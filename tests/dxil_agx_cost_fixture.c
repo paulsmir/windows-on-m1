@@ -2046,9 +2046,9 @@ main(int argc, char **argv)
       }
       if (print_bindings)
          for (unsigned i = 0; i < r.bindings.count; ++i)
-            printf("BINDING kind %u space %u reg %u slot %u flags %u\n", r.bindings.bindings[i].kind,
-                   r.bindings.bindings[i].space, r.bindings.bindings[i].reg, r.bindings.bindings[i].slot,
-                   r.bindings.bindings[i].flags);
+            printf("BINDING kind %u space %u reg %u slot %u flags %u\n", dxbc_binding_at(&r.bindings, i)->kind,
+                   dxbc_binding_at(&r.bindings, i)->space, dxbc_binding_at(&r.bindings, i)->reg, dxbc_binding_at(&r.bindings, i)->slot,
+                   dxbc_binding_at(&r.bindings, i)->flags);
       nir = r.nir;
    }
 translated:

@@ -24,6 +24,9 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
   they compute is right: the DXBC frontend read register 0 of a raw or
   structured SRV range whatever the index, sized the wrong one, and gave the
   mip count of another texture. Text checks of the translation missed that.
+- A shader that declares more registers one by one than the slots and 64 heap
+  ranges hold was refused ("heap ranges exhausted"), though a stage may use
+  every descriptor of its heap from binding tier 2 on.
 - A constant buffer index past its range reads the range's last register: past
   the slots it took an address that no buffer has.
 """
@@ -130,18 +133,18 @@ class BindlessShaders(unittest.TestCase):
     def probe_shader(self, name):
         header = (base.ROOT / 'drivers/apple-agx/windows/icd/agx_d3d12_probe_bindless_cs.h').read_text()
         arrays = dict(re.findall(r'g_bindless_(\w+)\[\] = \{(.*?)\};', header, re.S))
-        self.assertEqual(list(arrays), ['ranges', 'heapcbv', 'wide', 'direct', 'ranges_bc', 'heapcbv_bc'])
+        self.assertEqual(list(arrays), ['ranges', 'heapcbv', 'wide', 'direct', 'many', 'ranges_bc', 'heapcbv_bc', 'many_bc'])
         path = Path(self.tmp.name) / name
         path.write_bytes(bytes(int(v, 16) for v in re.findall(r'0x[0-9a-f]{2}', arrays[name])))
         return path
 
     def test_probe_shaders_translate_at_their_tier(self):
-        for name in ('ranges', 'heapcbv', 'wide', 'direct', 'ranges_bc', 'heapcbv_bc'):
+        for name in ('ranges', 'heapcbv', 'wide', 'direct', 'many', 'ranges_bc', 'heapcbv_bc', 'many_bc'):
             path, dxbc = self.probe_shader(name), name.endswith('_bc')
             binary, tier3 = (self.dxbc, ['--d3d12-tier3']) if dxbc else (self.dxil, ['--srv-ssbo', '--sm66'])
             self.assertIn('TRANSLATED', self.run_fixture(binary, path, *tier3), name)
             below = self.run_fixture(binary, path, *(['--d3d12-heap'] if dxbc else ['--srv-ssbo']))
-            self.assertIn('TRANSLATED' if name.startswith('ranges') else 'REFUSED', below, name)
+            self.assertIn('TRANSLATED' if name.startswith(('ranges', 'many')) else 'REFUSED', below, name)
 
     def test_probe_shaders_compute_what_they_say(self):
         # the probe's heap (agx_d3d12_probe_bindless.h): entry k views dwords k << 16 | j, 64 for a constant buffer,
@@ -178,6 +181,29 @@ class BindlessShaders(unittest.TestCase):
                 self.assertEqual([got.get(thread * 64 + 4 * w) for w in range(16)], want[name.split('_')[0]](thread),
                                  (name, flags, thread))
 
+    def test_a_shader_may_declare_more_ranges_than_the_near_table(self):
+        # the probe's MANYBUFFERS: t100-t403 are 128 slots and 176 heap ranges, 64 of them near
+        offset = lambda r: 16 * r if r < 64 else 9232 + 16 * (r - 64)
+        view = lambda k: [k << 16 | j for j in range(64)]
+        for name, binary, flags in (('many', self.dxil, ['--srv-ssbo']), ('many', self.dxil, []),
+                                    ('many_bc', self.dxbc, ['--d3d12-heap']),
+                                    ('many_bc', self.dxbc, ['--d3d12-heap', '--d3d12-srv-ssbo'])):
+            printed = self.run_fixture(binary, self.probe_shader(name), *flags, '--print-final')
+            self.assertEqual(len(re.findall(r'^BINDING kind 1 .* flags 2$', printed, re.M)), 176)
+            got = nir_values.stores(printed, {(1, 3): (100, 128)}, view, [1], 0, offset)
+            self.assertEqual(got, {4 * k: (128 + k) << 16 | 1 for k in range(304)}, (name, flags))
+
+    def test_far_sampler_ranges(self):
+        # 16 samplers in slots, 84 heap ranges before the 32 of the textures
+        out = self.run_fixture(self.dxil, DXIL / 'many_samplers_cs.dxil', '--srv-ssbo', '--print-final')
+        kinds = re.findall(r'^BINDING kind (\d) id \d+ space 0 reg \d+ slot (\d+) flags 2$', out, re.M)
+        self.assertEqual([k for k, _ in kinds], ['3'] * 84 + ['1'] * 32)
+        self.assertEqual([int(s) for _, s in kinds], list(range(116)))
+        constants = dict(re.findall(r'(%\d+) = load_const \((0x[0-9a-f]+)', out))
+        rows = {int(constants[at], 16) for slot, at in re.findall(r'@load_ubo \((%\d+) [^,]*, (%\d+) \(0x', out)
+                if int(constants[slot], 16) == 14}
+        self.assertEqual(rows, {16 * r for r in range(64)} | {9232 + 16 * r for r in range(52)})
+
     def test_queries_and_an_index_past_the_range(self):
         def view(k):
             return nir_values.Texture((100 + k, 200 + k), 1 + k) if k < 32 else nir_values.Rows(k << 16 | j for j in range(64))
@@ -194,6 +220,43 @@ class BindlessShaders(unittest.TestCase):
                                  (path.name, thread))
             # an index of -1 must not leave the range upwards either
             nir_values.stores(printed, table, view, [0xffffffff], 0)
+
+    def test_long_binding_maps_share_only_equal_tails(self):
+        # maps are copied by value and kept for the life of a pipeline: their
+        # bindings past the map's own must stay what they were filled with
+        code = """#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+#include "dxbc_parse.h"
+static void check(const struct dxbc_binding_map *map, uint32_t count, uint32_t salt) {
+   assert(map->active == 1 && map->count == count && !!map->more == (count > DXBC_BINDING_MAP_MAX));
+   for (uint32_t i = 0; i < count; ++i)
+      assert(dxbc_binding_at(map, i)->reg == i + (i == 236 ? salt : 0));
+}
+int main(void) {
+   static const uint32_t counts[] = {0, 5, 230, 234, 240, 233, 240, 240}, salts[] = {0, 0, 0, 0, 0, 0, 9, 0};
+   struct dxbc_binding_map maps[8];
+   for (int m = 0; m < 8; ++m) {
+      struct dxbc_binding *b = calloc(counts[m] + 1, sizeof(*b));
+      for (uint32_t i = 0; i < counts[m]; ++i)
+         b[i].reg = i + (i == 236 ? salts[m] : 0);
+      assert(dxbc_binding_map_fill(&maps[m], b, counts[m]));
+      free(b);
+   }
+   for (int m = 0; m < 8; ++m)
+      check(&maps[m], counts[m], salts[m]);
+   assert(maps[4].more == maps[7].more && maps[4].more != maps[6].more);
+   return 0;
+}
+"""
+        dxbc = base.ROOT / 'drivers/apple-agx/mesa/dxbc'
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / 'maps'
+            (Path(tmp) / 'maps.c').write_text(code)
+            subprocess.run(['clang', '-std=gnu11', '-g', '-fsanitize=address,undefined', '-I', str(dxbc), str(Path(tmp) / 'maps.c'),
+                            str(dxbc / 'dxbc_parse.c'), '-o', str(exe)], check=True, capture_output=True)
+            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr[-2000:])
 
 
 class BindingTierSwitch(unittest.TestCase):

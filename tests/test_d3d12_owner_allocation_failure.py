@@ -231,10 +231,11 @@ static void *GetProcessHeap(){return nullptr;}
 static void *HeapAlloc(void *,unsigned,size_t n){return malloc(n);}
 static void HeapFree(void *,unsigned,void *p){free(p);}
 struct AGX_D3D12_HEAP_BINDING {
- AGX_D3D12_BUFFER *Heap;unsigned SamplerCount,TextureCount,WriteCount,First[4];unsigned long long WholeSerial;
+ AGX_D3D12_BUFFER *Heap;unsigned SamplerCount,TextureCount,WriteCount,First[4],Ranges;unsigned long long WholeSerial;
  Sampler *Samplers;AGX_D3D12_BUFFER *Textures,*Writes;
 };
 struct AGX_D3D12_OWNER {pipe_context *Context;struct {unsigned long long Batch,Serial;bool Writes;} HeldHeap[2];AGX_D3D12_HEAP_BINDING PendingHeaps[6];uint32_t HeapTables[6][16];bool TirViewportValid;float TirViewport[4];};
+static uint32_t *heap_table_more(AGX_D3D12_OWNER *,unsigned,const AGX_D3D12_HEAP_BINDING &,unsigned *){return nullptr;}
 static int AgxWin32AsahiBatchSamplerHandles(pipe_context *,int,const void *,unsigned,unsigned count,uint16_t *handles) {
  void *p=allocate();if(!p)return 0;release(p);for(unsigned i=0;i<count;++i)handles[i]=28;return 1;
 }

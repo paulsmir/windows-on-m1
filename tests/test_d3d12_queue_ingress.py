@@ -22,6 +22,8 @@ import subprocess
 import tempfile
 import unittest
 
+from tests import d3d12_heap_ranges_source as heap_ranges
+
 ROOT = Path(__file__).resolve().parents[1]
 D3D12 = ROOT / 'drivers/apple-agx/d3d12'
 DDI = D3D12 / 'agx_d3d12_ddi.cpp'
@@ -61,6 +63,7 @@ static std::mutex big; static std::condition_variable changed;   /* one lock for
 static int live; static std::mutex live_lock;
 static void *GetProcessHeap(){return nullptr;}
 static void *HeapAlloc(void*,unsigned,size_t n){std::lock_guard<std::mutex> l(live_lock);++live;return calloc(1,n);}
+static void *HeapReAlloc(void*,UINT,void*p,SIZE_T n){return realloc(p,n);}
 static void HeapFree(void*,unsigned,void*p){std::lock_guard<std::mutex> l(live_lock);assert(p);--live;free(p);}
 struct SRWLOCK{void*p;}; static std::map<SRWLOCK*,std::mutex> locks; static std::mutex locks_lock;
 static std::mutex &of(SRWLOCK*s){std::lock_guard<std::mutex> l(locks_lock);return locks[s];}
@@ -156,11 +159,13 @@ static const Callbacks callbacks={set_error,k_context_gone};
 
 struct AgxD3d12CommandQueue{bool gpu_wait;HANDLE runtime;UINT flags;HANDLE context;AgxD3d12Device*device;struct AgxD3d12Ingress*ingress;SRWLOCK ingress_admission;bool ingress_tried;};
 struct AgxD3d12ViewportSet{AgxD3d12ViewportSet*next;UINT count;};
-enum:UINT{kCommandCopy=1,kCommandDraw=5};
-struct AgxD3d12Command{UINT kind;int work;union{struct{const AgxD3d12ViewportSet*viewport_set;}draw;UINT64 garbage;};};
+enum:UINT{kCommandCopy=1,kCommandDispatch=2,kCommandDraw=5,kCommandGsBind=10,kCommandHsBind=13,kCommandDsBind=14};
+//HEAP_RANGE_TYPES
+struct AgxD3d12Dispatch{AgxD3d12HeapRanges*more_ranges;};
+struct AgxD3d12Command{UINT kind;int work;union{struct{const AgxD3d12ViewportSet*viewport_set;AgxD3d12Dispatch vs_bind,ps_bind;}draw;AgxD3d12Dispatch dispatch;UINT64 garbage;};};
 struct AgxD3d12JobBarrierRecord{int id;};
 struct AgxD3d12IndirectState;
-struct AgxD3d12CommandList{UINT commands;AgxD3d12Command*command;UINT capacity;AgxD3d12ViewportSet*viewport_set,*viewport_sets;unsigned char*bundle;SIZE_T bundle_bytes,bundle_capacity;
+struct AgxD3d12CommandList{UINT commands;AgxD3d12Command*command;UINT capacity;AgxD3d12ViewportSet*viewport_set,*viewport_sets;AgxD3d12HeapRanges**heap_ranges;UINT heap_range_count,heap_range_capacity;unsigned char*bundle;SIZE_T bundle_bytes,bundle_capacity;
  AgxD3d12IndirectState*indirect_states;UINT indirect_state_count,indirect_state_capacity,replay;AgxD3d12JobBarrierRecord*job_barriers;UINT job_barrier_count,job_barrier_capacity;};
 struct AgxD3d12IndirectState{AgxD3d12CommandList list;};
 static volatile LONG g_foreign_textures;
@@ -179,6 +184,8 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue*q,UINT n,const D3D12DDI_HCOM
  for(UINT i=0;i<n;++i){auto*list=(AgxD3d12CommandList*)l[i].pDrvPrivate;
   for(UINT k=0;k<list->commands;++k){auto&x=list->command[k];int work=x.work;
    if(x.kind==kCommandDraw&&x.draw.viewport_set)work+=(int)x.draw.viewport_set->count;
+   if(x.kind==kCommandDraw)for(auto*b:{&x.draw.vs_bind,&x.draw.ps_bind})if(b->more_ranges)work+=(int)b->more_ranges->row[1][0];
+   if(x.kind==kCommandDispatch||x.kind==kCommandGsBind||x.kind==kCommandHsBind||x.kind==kCommandDsBind)if(x.dispatch.more_ranges)work+=(int)x.dispatch.more_ranges->row[1][0];
    put(o->context,{2,0,0,work});}
   for(UINT s=0;s<list->indirect_state_count;++s)put(o->context,{2,0,0,1000+(int)list->indirect_states[s].list.viewport_set->count});}
  return AgxD3d12OwnerSubmitForQueue(o,c?c:q->context);}
@@ -214,7 +221,7 @@ struct Queue:AgxD3d12CommandQueue{Queue(AgxD3d12Device*d):AgxD3d12CommandQueue{}
   auto*o=(AGX_D3D12_OWNER*)device->owner;AgxD3d12OwnerLock(o);const HRESULT hr=ReplayAndSubmit(this,n,l);AgxD3d12OwnerUnlock(o);return hr==S_OK?S_FALSE:hr;}};
 static AgxD3d12CommandList *list(std::vector<int> work){auto*l=(AgxD3d12CommandList*)HeapAlloc(0,0,sizeof(AgxD3d12CommandList));l->commands=(UINT)work.size();
  l->command=(AgxD3d12Command*)HeapAlloc(0,0,sizeof(AgxD3d12Command)*work.size());for(size_t i=0;i<work.size();++i){l->command[i].kind=kCommandCopy;l->command[i].work=work[i];}return l;}
-static void reset(AgxD3d12CommandList*l){FreeViewportSets(l);if(l->indirect_states){HeapFree(0,0,l->indirect_states);l->indirect_states=nullptr;}
+static void reset(AgxD3d12CommandList*l){FreeViewportSets(l);FreeHeapRanges(l);if(l->indirect_states){HeapFree(0,0,l->indirect_states);l->indirect_states=nullptr;}
  for(UINT i=0;i<l->commands;++i)l->command[i].work=-1;l->commands=0;l->indirect_state_count=0;}
 static void gone(AgxD3d12CommandList*l){reset(l);HeapFree(0,0,l->command);HeapFree(0,0,l);}
 static HRESULT exec(Queue&q,AgxD3d12CommandList*l){D3D12DDI_HCOMMANDLIST h={l};return q.run(1,&h);}
@@ -251,6 +258,14 @@ int main(int argc,char**argv){
   assert(until(g,1)&&done()==V({4,19,1002}));gone(l);
   assert(once(q,{5})!=E_FAIL);q.signal(g,2);assert(until(g,2)&&done()==V({5}));
   q.gone();}
+ {/* a stage's ranges beyond the record's own go with the list: a replay after its Reset reads the copies */
+  Queue q(&d);auto f=fence_new(),g=fence_new();q.wait(f,1);auto*l=list({1,1,1,1,1,1});
+  AgxD3d12HeapRanges*set[20];for(UINT i=0;i<20;++i){set[i]=NewHeapRanges(l,2+i%3);set[i]->row[1][0]=100*(i+1);}
+  l->command[0].kind=kCommandDraw;l->command[0].draw.vs_bind.more_ranges=set[1];l->command[0].draw.ps_bind.more_ranges=set[19];
+  const UINT kinds[4]={kCommandDispatch,kCommandGsBind,kCommandHsBind,kCommandDsBind};
+  for(UINT i=0;i<4;++i){l->command[1+i].kind=kinds[i];l->command[1+i].dispatch.more_ranges=set[2+i];}
+  assert(exec(q,l)==S_OK);for(auto*s:set)s->row[1][0]=7;gone(l);q.signal(g,1);cpu_signal(f,1);
+  assert(until(g,1)&&done()==V({2201,301,401,501,601,1}));q.gone();}
  {/* two devices: the consumer's Execute comes before the producer's */
   Queue consumer(&d),producer(&p);auto f=fence_new(),g=fence_new();
   consumer.wait(f,1);assert(once(consumer,{20})==S_OK);consumer.signal(g,1);
@@ -331,7 +346,7 @@ def bridge():
     free = re.search(r'static void FreeViewportSets\(.*?\n\}\n', text, re.S).group(0)
     tiles = text[text.index('struct AgxTileEmit {'):text.index("/* C53 T2D: D3D12_PACKED_MIP_INFO's")]
     destroy = re.search(r'static VOID APIENTRY DestroyCommandQueue\(.*?\n\}\n', text, re.S).group(0)
-    return free + tiles + destroy + text[start:end]
+    return heap_ranges.lists(text) + free + tiles + destroy + text[start:end]
 
 
 def device_error():
@@ -345,7 +360,7 @@ class QueueIngress(unittest.TestCase):
     def setUpClass(cls):
         cls.dir = tempfile.TemporaryDirectory(prefix='queue-ingress-')
         src, cls.exe = Path(cls.dir.name) / 't.cpp', Path(cls.dir.name) / 't'
-        src.write_text(SHIM.replace('//DEVICE_ERROR', device_error()) + bridge() + MAIN)
+        src.write_text(SHIM.replace('//DEVICE_ERROR', device_error()).replace('//HEAP_RANGE_TYPES', heap_ranges.types(DDI.read_text())) + bridge() + MAIN)
         p = subprocess.run(['c++', '-std=c++17', '-g', '-fsanitize=address,undefined', '-I', str(D3D12), str(src),
                             '-o', str(cls.exe)], capture_output=True, text=True)
         if p.returncode:

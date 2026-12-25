@@ -14,8 +14,8 @@ enum dxbc_binding_kind {
    DXBC_BINDING_KIND_COUNT = 4,
 };
 
-/* the slots (14 CBVs, 128 SRVs, 8 UAVs, 16 samplers) and the heap ranges
- * (DXBC_HEAP_RANGE_MAX) */
+/* the bindings a map holds itself: the slots (14 CBVs, 128 SRVs, 8 UAVs,
+ * 16 samplers) and the near heap ranges; more go to dxbc_binding_map::more */
 #define DXBC_BINDING_MAP_MAX (166 + 64)
 
 /* C34: SM5.1 SRV and sampler ranges flatten to one binding per register in
@@ -67,9 +67,14 @@ enum dxbc_binding_kind {
 #define DXBC_BINDING_SRV_SSBO 0x10000000u
 #define DXBC_BINDING_LIMIT_FLAGS (DXBC_BINDING_HEAP_RANGES | DXBC_BINDING_MINMAX | DXBC_BINDING_SRV_STATIC_FIRST | \
                                   DXBC_BINDING_SRV_SSBO)
-/* Tier 2: 64 UAVs per pipeline, which a shader may declare one register at
- * a time: 8 in slots, 56 heap ranges */
-#define DXBC_HEAP_RANGE_MAX 64u
+/* From binding tier 2 on a stage may use every descriptor of the heap, and a
+ * shader may declare them one register at a time. The near ranges (Tier 2:
+ * 64 UAVs per pipeline, 8 in slots) have their vec4 at the start of constant
+ * buffer DXBC_HEAP_TABLE_CB; a table of more ranges grows behind the sampler
+ * map and the viewport of dxbc_tir_gs.h, up to a constant buffer's 64 KiB
+ * (dxbc_heap_range_offset). */
+#define DXBC_HEAP_RANGE_NEAR 64u
+#define DXBC_HEAP_RANGE_MAX (DXBC_HEAP_RANGE_NEAR + (65536u - DXBC_HEAP_MORE_OFFSET) / 16u)
 #define DXBC_HEAP_TABLE_CB 14u
 #define DXBC_HEAP_MIRROR_CB 15u
 #define DXBC_HEAP_DESCRIPTOR_STRIDE 160u
@@ -84,8 +89,9 @@ enum dxbc_binding_kind {
  * handle in bits 0-15 and the sampler's MipLODBias as fp16 in bits 16-31,
  * which the shader applies (sampler index DXBC_HEAP_SAMPLER_INDEX keeps
  * Asahi's own bias lowering at 0) */
-#define DXBC_HEAP_SAMPLER_MAP_OFFSET (16u * DXBC_HEAP_RANGE_MAX)
+#define DXBC_HEAP_SAMPLER_MAP_OFFSET (16u * DXBC_HEAP_RANGE_NEAR)
 #define DXBC_HEAP_SAMPLER_MAP_MAX 2048u
+#define DXBC_HEAP_MORE_OFFSET (DXBC_HEAP_SAMPLER_MAP_OFFSET + 4u * DXBC_HEAP_SAMPLER_MAP_MAX + 16u)
 #define DXBC_HEAP_SAMPLER_INDEX 31u
 
 struct dxbc_binding {
@@ -95,7 +101,38 @@ struct dxbc_binding {
 struct dxbc_binding_map {
    uint32_t active, count;
    struct dxbc_binding bindings[DXBC_BINDING_MAP_MAX];
+   /* the bindings from DXBC_BINDING_MAP_MAX on (dxbc_binding_map_fill):
+    * constant and never freed, so a map may be copied like any value */
+   const struct dxbc_binding *more;
 };
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* An active map of these bindings; 0 when out of memory. */
+int dxbc_binding_map_fill(struct dxbc_binding_map *map, const struct dxbc_binding *bindings, uint32_t count);
+#ifdef __cplusplus
+}
+#endif
+
+static inline int
+dxbc_binding_map_whole(const struct dxbc_binding_map *map)
+{
+   return map->count <= DXBC_BINDING_MAP_MAX || map->more;
+}
+
+static inline const struct dxbc_binding *
+dxbc_binding_at(const struct dxbc_binding_map *map, uint32_t i)
+{
+   return i < DXBC_BINDING_MAP_MAX ? &map->bindings[i] : &map->more[i - DXBC_BINDING_MAP_MAX];
+}
+
+/* the byte offset of a heap range's vec4 in constant buffer DXBC_HEAP_TABLE_CB */
+static inline uint32_t
+dxbc_heap_range_offset(uint32_t range)
+{
+   return range < DXBC_HEAP_RANGE_NEAR ? 16u * range : DXBC_HEAP_MORE_OFFSET + 16u * (range - DXBC_HEAP_RANGE_NEAR);
+}
 
 /* IDs identify declarations inside one shader.  Root replay instead looks
  * up the semantic namespace key (kind, space, logical register). */
@@ -103,10 +140,10 @@ static inline const struct dxbc_binding *
 dxbc_binding_find(const struct dxbc_binding_map *map, uint32_t kind,
                   uint32_t space, uint32_t reg)
 {
-   if (!map || !map->active || map->count > DXBC_BINDING_MAP_MAX)
+   if (!map || !map->active || !dxbc_binding_map_whole(map))
       return 0;
    for (uint32_t i = 0; i < map->count; ++i) {
-      const struct dxbc_binding *binding = &map->bindings[i];
+      const struct dxbc_binding *binding = dxbc_binding_at(map, i);
       if (binding->kind == kind && binding->space == space && binding->reg == reg)
          return binding;
    }

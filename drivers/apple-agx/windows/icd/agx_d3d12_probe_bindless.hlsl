@@ -1,5 +1,5 @@
 /* Descriptor arrays indexed at run time (agx_d3d12_probe_bindless.h). Entry points: RANGES (binding tier 1), HEAPCBV and
- * WIDE (tier 3), DIRECT (SM 6.6). Four uint4 per thread go to u0. Sizes are asked for with one index
+ * WIDE (tier 3), DIRECT (SM 6.6), MANY (tier 2). Four uint4 per thread go to u0. Sizes are asked for with one index
  * for all threads: WARP answers a non-uniform one with the size that thread 0 names. Build lines: agx_d3d12_probe_bindless.build.txt */
 struct Item { uint4 a, b; };
 struct Rows { uint4 r[32]; };
@@ -38,6 +38,16 @@ uint4 words(uint64_t2 v) { return uint4((uint)v.x, (uint)(v.x >> 32), (uint)v.y,
     store(id, words(many[n].q[id]), uint4(many[n].a, (uint)many[n].b, (uint)(many[n].b >> 32), many[n].w),
           uint4(many[n].m[id % 3], many[n].v.y), words(many[n].q[(id * 5) & 7]));
 }
+#elif defined(MANY)
+/* 304 buffers, each declared by itself: t100-t403 */
+#define TEN(h, t) M(h##t##0) M(h##t##1) M(h##t##2) M(h##t##3) M(h##t##4) M(h##t##5) M(h##t##6) M(h##t##7) M(h##t##8) M(h##t##9)
+#define FIFTY(h) TEN(h, 0) TEN(h, 1) TEN(h, 2) TEN(h, 3) TEN(h, 4)
+#define HUNDRED(h) FIFTY(h) TEN(h, 5) TEN(h, 6) TEN(h, 7) TEN(h, 8) TEN(h, 9)
+#define M(n) ByteAddressBuffer b##n : register(t##n, space3);
+HUNDRED(1) HUNDRED(2) HUNDRED(3) M(400) M(401) M(402) M(403)
+#undef M
+#define M(n) result.Store((n - 100) * 4, b##n.Load(first * 4));
+[numthreads(1, 1, 1)] void main() { HUNDRED(1) HUNDRED(2) HUNDRED(3) M(400) M(401) M(402) M(403) }
 #elif defined(DIRECT)
 [numthreads(8, 1, 1)] void main(uint3 t : SV_DispatchThreadID) {
     const uint id = t.x;

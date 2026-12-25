@@ -74,6 +74,10 @@ def stores(printed, table, view, root, thread, more_ranges=None):
             for c in re.search(r'wrmask=(\w+)', line)[1]:
                 out[src(at)[0] + 4 * 'xyzw'.index(c)] = src(data)['xyzw'.index(c)]
             continue
+        if '@load_ssbo ' in line:  # a raw SRV slot follows the 16 UAV shader buffers (DXBC_SRV_SSBO_BASE)
+            dest, slot, at = re.search(r'(%\d+) = @load_ssbo \((%\d+) *, (%\d+) *\)', line).groups()
+            value[dest] = row(dwords(slots[SRV, src(slot)[0] - 16]), src(at)[0], int((re.search(r'32x(\d)', line) or [0, 1])[1]))
+            continue
         dest, op, rest = re.match(r'(?:con |div )?\s*32\S*\s+(%\d+) = (?:\(u?int32\))?(\S+) ?(.*)', line).groups()
         names = re.findall(r'%\d+(?:\.\w+)?', rest)
         if op == 'load_const':

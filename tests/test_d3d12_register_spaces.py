@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 import unittest
 
+from tests import d3d12_heap_ranges_source as heap_ranges
+
 ROOT = Path(__file__).resolve().parents[1]
 DDI = ROOT / 'drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp'
 
@@ -33,7 +35,7 @@ class StaticRegisterSpaces(unittest.TestCase):
             start = resolve
         extent = text.index("static UINT64 DescriptorHeapBytes(")
         code = text[extent:function_end(text, extent)] + "\n" + text[start:function_end(text, resolve)]
-        fixture = (ROOT / 'tests/d3d12_register_spaces_fixture.cpp').read_text()
+        fixture = heap_ranges.fill((ROOT / 'tests/d3d12_register_spaces_fixture.cpp').read_text(), text)
         cls.tmp = tempfile.TemporaryDirectory(prefix='d3d12-spaces-')
         source = Path(cls.tmp.name) / 'root.cpp'
         cls.binary = Path(cls.tmp.name) / 'root'
@@ -98,6 +100,14 @@ class StaticRegisterSpaces(unittest.TestCase):
         # must reach entry i of the heap SetDescriptorHeaps named, not an
         # entry behind some table, and never a heap other than the tables'.
         self.run_case('direct')
+
+    def test_a_stage_of_more_heap_ranges_than_a_record_holds(self):
+        # WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? From binding tier 2
+        # on a shader may use every descriptor of its heap, declared one by
+        # one. The 65th range had no place in the recorded stage: every range
+        # must keep its own first entry, count and kind, a sampler range the
+        # start of the sampler map, and no memory may stay behind.
+        self.run_case('many')
 
     def run_case(self, name):
         result = subprocess.run([str(self.binary), name], capture_output=True, text=True)

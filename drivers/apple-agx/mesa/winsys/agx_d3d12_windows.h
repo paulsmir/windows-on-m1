@@ -687,7 +687,7 @@ typedef struct {
  * (batch reads: residency and hazards). Set for every stage before the Draw
  * or Dispatch that uses it, which consumes it; records the caller keeps
  * alive until that call returns. Heap NULL = none. */
-#define AGX_D3D12_HEAP_RANGES 64u
+#define AGX_D3D12_HEAP_RANGES 64u /* DXBC_HEAP_RANGE_NEAR */
 enum { AGX_D3D12_HEAP_VS, AGX_D3D12_HEAP_PS, AGX_D3D12_HEAP_GS, AGX_D3D12_HEAP_HS, AGX_D3D12_HEAP_DS,
        AGX_D3D12_HEAP_CS, AGX_D3D12_HEAP_STAGES };
 typedef struct {
@@ -709,6 +709,8 @@ typedef struct {
    * same number always means the same lists: a batch they joined needs them
    * once. */
   unsigned long long WholeSerial;
+  /* the ranges from AGX_D3D12_HEAP_RANGES on, as First: .x and .y are read */
+  const uint32_t (*MoreFirst)[4];
 } AGX_D3D12_HEAP_BINDING;
 /* C47: a sampler-heap entry's heap form (AgxD3d12OwnerSamplerDescriptor) */
 typedef struct AGX_D3D12_HEAP_SAMPLER {

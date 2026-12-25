@@ -71,6 +71,8 @@ template<class T> static HRESULT owner_failure(T *, HRESULT fallback) { return f
 #define DXBC_SAMPLER_HANDLE_MASK 2047u
 #define DXBC_SAMPLER_MINMAX_SHIFT 11u
 #define DXBC_TIR_GS_HEAP_VIEWPORT_BYTES 80u
+#define DXBC_HEAP_SAMPLER_MAP_OFFSET 16u
+#define DXBC_HEAP_MORE_OFFSET 96u
 #define DXBC_HEAP_TABLE_CB 14u
 #define DXBC_HEAP_MIRROR_CB 15u
 #define MESA_SHADER_GEOMETRY 2
@@ -82,16 +84,17 @@ struct AGX_D3D12_HEAP_BINDING {
  const AGX_D3D12_BUFFER *Writes;unsigned WriteCount;
  const AGX_D3D12_HEAP_SAMPLER *Samplers;unsigned SamplerCount;
  unsigned long long WholeSerial;
+ const uint32_t (*MoreFirst)[4];
 };
 struct AGX_D3D12_OWNER {pipe_context *Context;AGX_D3D12_HEAP_BINDING PendingHeaps[6];
  struct {unsigned long long Batch,Serial;bool Writes;} HeldHeap[2];
- uint32_t HeapTables[6][24];bool TirViewportValid;float TirViewport[4];};
+ uint32_t HeapTables[6][24];uint32_t *HeapTableMore[6];unsigned HeapTableMoreBytes[6];bool TirViewportValid;float TirViewport[4];};
 static const mesa_shader_stage heap_stages[6]={0,1,2,3,4,5};
 static struct agx_device dev;
 static agx_batch batches[3];static agx_bo bos[3];
 static unsigned current,flushes,sets,allocation_calls,live,fail_alloc;
 static bool fail_flush,fail_map,fail_add;
-static uint32_t uploaded[6][24];
+static uint32_t uploaded[6][64];static unsigned uploaded_bytes[6];
 static void *GetProcessHeap(){return nullptr;}
 static void *HeapAlloc(void *,unsigned,size_t n) {
  if(++allocation_calls==fail_alloc)return nullptr;
@@ -123,7 +126,7 @@ static void AgxWin32AsahiBatchWriteResources(pipe_context *,pipe_resource **r,un
  for(unsigned i=0;i<n;++i)batches[current].writes|=1u<<r[i]->id;
 }
 static void set_cb(pipe_context *,int stage,unsigned slot,const pipe_constant_buffer *b){
- ++sets;if(slot==14)memcpy(uploaded[stage],b->user_buffer,b->buffer_size);
+ ++sets;if(slot==14){memcpy(uploaded[stage],b->user_buffer,b->buffer_size);uploaded_bytes[stage]=b->buffer_size;}
 }
 @@OWNER@@
 int main(int argc,char **argv){
@@ -182,6 +185,27 @@ int main(int argc,char **argv){
   h.WholeSerial=0;assert(again()==0x1u);assert(again()==0x1u);      // an ordinary table: every time
   return 0;
  }
+ if(mode==15){ // more ranges than the stage's own table: the same table, then the others
+  uint32_t more[5][4];for(unsigned i=0;i<20;++i)more[i/4][i%4]=900+i;
+  auto &g=o.PendingHeaps[2];g=o.PendingHeaps[0]; // geometry, with the viewport of a wrapped shader
+  o.TirViewportValid=true;for(unsigned i=0;i<4;++i)o.TirViewport[i]=1.5f+i;
+  for(unsigned s=0;s<=2;s+=2){auto &h=o.PendingHeaps[s];h.First[0][0]=70+s;h.Ranges=s?6:3;h.MoreFirst=more;}
+  o.HeapTables[0][4+3]=0xdeadu; // what an earlier draw left behind the samplers
+  assert(bind_heaps(&o,false)==S_OK);
+  for(unsigned s=0;s<=2;s+=2){
+   assert(uploaded_bytes[s]==96+(s?80u:32u) && uploaded[s][0]==70+s);
+   for(unsigned i=0;i<3;++i)assert((uploaded[s][4+i]&2047u)>=28 && uploaded[s][4+i]==o.HeapTables[s][4+i]);
+   for(unsigned i=7;i<20;++i)assert(!uploaded[s][i]);
+   assert(!memcmp(&uploaded[s][24],more,s?80:32));
+  }
+  assert(!memcmp(&uploaded[2][20],o.TirViewport,16) && !uploaded[0][20] && uploaded_bytes[1]==16+12);
+  uint32_t *const kept=o.HeapTableMore[2];o.PendingHeaps[2].Ranges=2;assert(bind_heaps(&o,false)==S_OK);
+  assert(o.HeapTableMore[2]==kept && uploaded_bytes[2]==96+16); // no smaller one is made
+  o.PendingHeaps[2].Ranges=1;assert(bind_heaps(&o,false)==S_OK && uploaded_bytes[2]==96); // only the viewport is behind
+  o.PendingHeaps[0].Ranges=5;sets=0;allocation_calls=0;fail_alloc=3;assert(bind_heaps(&o,false)==E_OUTOFMEMORY && !sets && live==2);
+  for(auto *p:o.HeapTableMore)HeapFree(nullptr,0,p);
+  assert(!live);return 0;
+ }
  HRESULT hr=bind_heaps(&o,mode==2);
  bool failure=mode>=4 && mode<=8 || mode==10 || mode==11;
  if(failure){assert(FAILED(hr));assert(!sets);assert(!batches[current].reads && !batches[current].writes);}
@@ -216,13 +240,13 @@ class HeapBatchRollover(unittest.TestCase):
             p = Path(directory)
             (p/'fixture.h').write_text(HEADER)
             (p/'native.c').write_text('#include "fixture.h"\n'+native)
-            (p/'owner.cpp').write_text(PROGRAM.replace('@@OWNER@@', helpers+function(owner, 'static HRESULT bind_heaps(')))
+            (p/'owner.cpp').write_text(PROGRAM.replace('@@OWNER@@', helpers+function(owner, 'static uint32_t *heap_table_more(')+function(owner, 'static HRESULT bind_heaps(')))
             for command in [
                 ['clang','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-c',str(p/'native.c'),'-o',str(p/'native.o')],
                 ['clang++','-std=c++17','-Wall','-Wextra','-Wno-unused-function','-Wno-logical-op-parentheses','-Werror','-fsanitize=address,undefined',str(p/'owner.cpp'),str(p/'native.o'),'-o',str(p/'replay')]]:
                 result = subprocess.run(command,capture_output=True,text=True)
                 self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-            for mode in range(15):
+            for mode in range(16):
                 with self.subTest(mode=mode):
                     run = subprocess.run([str(p/'replay'),str(mode)],capture_output=True,text=True)
                     self.assertEqual(run.returncode,0,run.stdout+run.stderr)

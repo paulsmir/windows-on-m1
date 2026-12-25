@@ -522,7 +522,7 @@ class Wiring(unittest.TestCase):
         self.assertLess(replay.index('AgxD3d12OwnerJobTaTableReads();'), replay.index('SetStageHeap('))
         # a heap table holds no CBV the walk could skip in silence; with
         # binding tier 3 the walk takes CBVs too
-        self.assertIn('if ((binding.kind == DXBC_BINDING_CBV && !DirectHeaps()) || slot >= kHeapRanges) return 5u;', d)
+        self.assertIn('if ((binding.kind == DXBC_BINDING_CBV && !DirectHeaps()) || (slot >= kHeapRanges && slot >= ranges)) return 5u;', d)
         self.assertIn('!(live && view->kind == kDescriptorCbv)) || !view->heap) continue;', d)
 
     def test_resolve_scope(self):

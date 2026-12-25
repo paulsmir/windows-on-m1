@@ -3252,7 +3252,7 @@ static D3D12DDI_GPU_VIRTUAL_ADDRESS APIENTRY CheckResourceVirtualAddress(D3D12DD
  * heap form (AgxD3d12HeapForm), which shaders read through bindless handles */
 static constexpr UINT kCbvSrvUavDescriptorBytes = 160u;
 static constexpr UINT kSamplerDescriptorBytes = 128u;
-static constexpr UINT kHeapRanges = 64u; /* DXBC_HEAP_RANGE_MAX */
+static constexpr UINT kHeapRanges = 64u; /* DXBC_HEAP_RANGE_NEAR: more go to AgxD3d12HeapRanges */
 static constexpr UINT kHeapFormOffset = 64u;
 static UINT DescriptorBytes(D3D12DDI_DESCRIPTOR_HEAP_TYPE type) {
     /* C47: sampler descriptors carry a heap form (AgxD3d12SamplerForm) too */
@@ -3338,7 +3338,7 @@ struct AgxD3d12HeapForm {
 static_assert(kHeapFormOffset + sizeof(AgxD3d12HeapForm) == kCbvSrvUavDescriptorBytes, "the heap form ends the descriptor");
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
 static_assert(kCbvSrvUavDescriptorBytes == DXBC_HEAP_DESCRIPTOR_STRIDE && kHeapFormOffset == DXBC_HEAP_DESCRIPTOR_AGX_OFFSET &&
-                  kHeapRanges == DXBC_HEAP_RANGE_MAX && kHeapRanges == AGX_D3D12_HEAP_RANGES &&
+                  kHeapRanges == DXBC_HEAP_RANGE_NEAR && kHeapRanges == AGX_D3D12_HEAP_RANGES &&
                   sizeof(AgxD3d12HeapForm::texture) == AGX_D3D12_HEAP_TEXTURE_BYTES,
               "the translator's heap layout (dxbc_bindings.h)");
 #endif
@@ -4492,6 +4492,18 @@ struct AgxD3d12Indirect {
     AgxD3d12Heap *count;
     UINT64 count_offset;
 };
+/* The heap ranges from kHeapRanges on of one recorded stage, owned by its list
+ * until the Reset and named by index in a copied list. A row is what the
+ * shader's range table holds (AGX_D3D12_HEAP_BINDING::MoreFirst) and more. */
+enum : UINT { kRangeFirst = 0, kRangeLowestSampler = 1, kRangeCount = 2, kRangeSampler = 3 };
+struct AgxD3d12HeapRanges {
+    UINT index; /* in AgxD3d12CommandList::heap_ranges */
+    UINT count;
+    UINT row[1][4]; /* count */
+};
+static SIZE_T HeapRangesBytes(UINT count) {
+    return offsetof(AgxD3d12HeapRanges, row) + static_cast<SIZE_T>(count) * sizeof(AgxD3d12HeapRanges::row[0]);
+}
 struct AgxD3d12Dispatch {
 #ifdef APPLE_AGX_GPUVA_WINSYS
     uint8_t ref_cb_root[kCbSlots], ref_srv_root[kSrvSlots], ref_uav_root[kUavSlots];
@@ -4526,7 +4538,30 @@ struct AgxD3d12Dispatch {
     UINT heap_ranges;
     AgxD3d12Heap *sampler_descriptors; /* C47: the shader-visible sampler heap of heap sampler ranges */
     UINT64 heap_sampler_mask;          /* the heap ranges that are sampler ranges */
+    AgxD3d12HeapRanges *more_ranges;   /* the ranges from kHeapRanges on; null: none */
 };
+struct AgxD3d12HeapRange {
+    UINT first, count;
+    bool sampler;
+};
+static AgxD3d12HeapRange HeapRangeAt(const AgxD3d12Dispatch &b, UINT r) {
+    if (r < kHeapRanges) return {b.heap_first[r], b.heap_count[r], ((b.heap_sampler_mask >> r) & 1u) != 0};
+    const UINT *row = b.more_ranges->row[r - kHeapRanges];
+    return {row[kRangeFirst], row[kRangeCount], row[kRangeSampler] != 0};
+}
+static void SetHeapRange(AgxD3d12Dispatch *b, UINT r, const AgxD3d12HeapRange &range) {
+    if (r >= b->heap_ranges) b->heap_ranges = r + 1u;
+    if (r >= kHeapRanges) {
+        UINT *row = b->more_ranges->row[r - kHeapRanges];
+        row[kRangeFirst] = range.first;
+        row[kRangeCount] = range.count;
+        row[kRangeSampler] = range.sampler;
+        return;
+    }
+    b->heap_first[r] = range.first;
+    b->heap_count[r] = range.count;
+    if (range.sampler) b->heap_sampler_mask |= 1ull << r;
+}
 /* C6a: a recorded ClearRenderTargetView (the RTV read at record time) */
 static constexpr UINT kClearRects = 8;
 struct AgxD3d12Clear {
@@ -4716,6 +4751,8 @@ struct AgxD3d12CommandList {
     AgxD3d12ViewportSet more_viewports;  /* the current viewports and scissors 1..15 */
     AgxD3d12ViewportSet *viewport_set;   /* their recorded copy, null after a setter */
     AgxD3d12ViewportSet *viewport_sets;  /* every copy of this recording */
+    AgxD3d12HeapRanges **heap_ranges;    /* AgxD3d12Dispatch::more_ranges of this recording */
+    UINT heap_range_count, heap_range_capacity;
     UINT topology;
     AgxD3d12VertexBuffer vb[kDrawVertexBuffers]; /* slots 0..15 */
     UINT vb_high_live; /* vb_high is valid; 0 until a slot above 15 is set */
@@ -4814,6 +4851,29 @@ static void FreeViewportSets(AgxD3d12CommandList *list) {
     }
     list->viewport_set = nullptr;
 }
+static void FreeHeapRanges(AgxD3d12CommandList *list) {
+    for (UINT i = 0; i < list->heap_range_count; ++i) HeapFree(GetProcessHeap(), 0, list->heap_ranges[i]);
+    if (list->heap_ranges) HeapFree(GetProcessHeap(), 0, list->heap_ranges);
+    list->heap_ranges = nullptr;
+    list->heap_range_count = list->heap_range_capacity = 0;
+}
+static AgxD3d12HeapRanges *NewHeapRanges(AgxD3d12CommandList *list, UINT count) {
+    if (list->heap_range_count == list->heap_range_capacity) {
+        const UINT capacity = list->heap_range_capacity ? 2u * list->heap_range_capacity : 16u;
+        const SIZE_T bytes = capacity * sizeof(*list->heap_ranges);
+        void *grown = list->heap_ranges ? HeapReAlloc(GetProcessHeap(), 0, list->heap_ranges, bytes)
+                                        : HeapAlloc(GetProcessHeap(), 0, bytes);
+        if (!grown) return nullptr;
+        list->heap_ranges = static_cast<AgxD3d12HeapRanges **>(grown);
+        list->heap_range_capacity = capacity;
+    }
+    auto *set = static_cast<AgxD3d12HeapRanges *>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, HeapRangesBytes(count)));
+    if (!set) return nullptr;
+    set->index = list->heap_range_count;
+    set->count = count;
+    list->heap_ranges[list->heap_range_count++] = set;
+    return set;
+}
 /* The recorded copy of the current viewports 1..15, made at the first draw
  * after a setter; true with none while one viewport is set. */
 static bool CaptureViewportSet(AgxD3d12CommandList *list) {
@@ -4829,6 +4889,7 @@ static VOID APIENTRY DestroyCommandList(D3D12DDI_HDEVICE, D3D12DDI_HCOMMANDLIST 
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
     if (!list) return;
     FreeViewportSets(list);
+    FreeHeapRanges(list);
     if (list->bundle) HeapFree(GetProcessHeap(), 0, list->bundle);
     list->bundle = nullptr;
     list->bundle_bytes = list->bundle_capacity = 0;
@@ -4876,6 +4937,7 @@ static VOID APIENTRY ResetCommandList(D3D12DDI_HCOMMANDLIST handle, const D3D12D
     memset(&list->viewport, 0, sizeof(list->viewport));
     memset(&list->scissor, 0, sizeof(list->scissor));
     FreeViewportSets(list);
+    FreeHeapRanges(list);
     memset(&list->more_viewports, 0, sizeof(list->more_viewports));
     list->topology = 0;
     memset(list->vb, 0, sizeof(list->vb));
@@ -6784,20 +6846,29 @@ static constexpr UINT kUnboundTable = 12u;
 static UINT ResolveMappedRoot(AgxD3d12CommandList *list, const AgxD3d12RootSignature *root,
                               const UINT64 *va, const UINT *dwords, UINT stage,
                               const struct dxbc_binding_map &map, AgxD3d12Dispatch *out) {
-    if (map.count > DXBC_BINDING_MAP_MAX) return 5u;
+    if (!dxbc_binding_map_whole(&map)) return 5u;
     memcpy(out->root_dwords, dwords, kRootArguments * sizeof(UINT));
     out->descriptors = nullptr;
     out->sampler_descriptors = nullptr;
     out->heap_ranges = 0;
     out->heap_sampler_mask = 0;
+    out->more_ranges = nullptr;
     memset(out->heap_count, 0, sizeof(out->heap_count));
+    UINT ranges = 0;
+    for (UINT m = kHeapRanges; m < map.count; ++m) { /* more ranges have more bindings */
+        const struct dxbc_binding &binding = *dxbc_binding_at(&map, m);
+        if ((binding.flags & DXBC_BINDING_HEAP) && binding.slot >= ranges) ranges = binding.slot + 1u;
+    }
+    if (ranges > DXBC_HEAP_RANGE_MAX) return 5u;
+    if (ranges > kHeapRanges && !(out->more_ranges = NewHeapRanges(list, ranges - kHeapRanges))) return 11u;
+    UINT lowest_sampler = UINT_MAX;
     for (UINT m = 0; m < map.count; ++m) {
-        const struct dxbc_binding &binding = map.bindings[m];
+        const struct dxbc_binding &binding = *dxbc_binding_at(&map, m);
         const UINT slot = binding.slot;
         if (binding.flags & DXBC_BINDING_HEAP) {
             /* C47: a heap range reads the shader-visible heap from the heap
              * index of the table entry its first register names */
-            if ((binding.kind == DXBC_BINDING_CBV && !DirectHeaps()) || slot >= kHeapRanges) return 5u;
+            if ((binding.kind == DXBC_BINDING_CBV && !DirectHeaps()) || (slot >= kHeapRanges && slot >= ranges)) return 5u;
             const bool sampler = binding.kind == DXBC_BINDING_SAMPLER;
             const UINT stride = DescriptorBytes(sampler ? D3D12DDI_DESCRIPTOR_HEAP_TYPE_SAMPLER
                                                         : D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -6808,10 +6879,8 @@ static UINT ResolveMappedRoot(AgxD3d12CommandList *list, const AgxD3d12RootSigna
                 if (!DirectHeaps()) return 5u;
                 if (!heap || !heap->cpu || (bound && bound != heap)) return 6u;
                 bound = heap;
-                if (sampler) out->heap_sampler_mask |= 1ull << slot;
-                out->heap_first[slot] = 0u;
-                out->heap_count[slot] = static_cast<UINT>(DescriptorHeapBytes(heap) / stride);
-                if (slot >= out->heap_ranges) out->heap_ranges = slot + 1;
+                if (sampler) lowest_sampler = 0u;
+                SetHeapRange(out, slot, {0u, static_cast<UINT>(DescriptorHeapBytes(heap) / stride), sampler});
                 continue;
             }
             bool found = false;
@@ -6834,15 +6903,14 @@ static UINT ResolveMappedRoot(AgxD3d12CommandList *list, const AgxD3d12RootSigna
                     if (!heap || !heap->cpu) return kUnboundTable;
                     if (offset % stride || (bound && bound != heap)) return 6u;
                     bound = heap;
-                    if (sampler) out->heap_sampler_mask |= 1ull << slot;
                     const UINT64 first = offset / stride + range.offset + static_cast<UINT64>(delta);
                     const UINT64 entries = DescriptorHeapBytes(heap) / stride;
                     if (first >= entries || first > UINT_MAX) return kUnboundTable;
                     const UINT64 available = entries - first;
                     const UINT64 declared = range.count == UINT_MAX ? available : range.count - delta;
-                    out->heap_first[slot] = static_cast<UINT>(first);
-                    out->heap_count[slot] = static_cast<UINT>(declared < available ? declared : available);
-                    if (slot >= out->heap_ranges) out->heap_ranges = slot + 1;
+                    if (sampler && first < lowest_sampler) lowest_sampler = static_cast<UINT>(first);
+                    SetHeapRange(out, slot, {static_cast<UINT>(first),
+                                             static_cast<UINT>(declared < available ? declared : available), sampler});
                     found = true;
                 }
             }
@@ -6851,7 +6919,7 @@ static UINT ResolveMappedRoot(AgxD3d12CommandList *list, const AgxD3d12RootSigna
         }
         if (slot >= MappedSlotLimit(binding.kind)) return 5u;
         for (UINT prev = 0; prev < m; ++prev) {
-            const struct dxbc_binding &other = map.bindings[prev];
+            const struct dxbc_binding &other = *dxbc_binding_at(&map, prev);
             if (other.flags & DXBC_BINDING_HEAP) continue;
             if (other.kind == binding.kind && (other.slot == slot ||
                 (other.space == binding.space && other.reg == binding.reg))) return 5u;
@@ -6940,6 +7008,10 @@ static UINT ResolveMappedRoot(AgxD3d12CommandList *list, const AgxD3d12RootSigna
         }
         if (!matched && !(binding.flags & DXBC_BINDING_OPTIONAL)) return 6u;
     }
+    /* the sampler map starts at the lowest sampler range (SetStageHeapWalk) */
+    for (UINT r = kHeapRanges; r < out->heap_ranges; ++r)
+        if (out->more_ranges->row[r - kHeapRanges][kRangeSampler])
+            out->more_ranges->row[r - kHeapRanges][kRangeLowestSampler] = lowest_sampler;
     return 0u;
 }
 static UINT ResolveRoot(AgxD3d12CommandList *list, const AgxD3d12RootSignature *root, const UINT64 *va, const UINT *dwords,
@@ -7724,10 +7796,15 @@ static HRESULT SetStageHeap(AGX_D3D12_OWNER *owner, unsigned stage, const AgxD3d
 /* Bindless indexing may reach every entry in its root range, but not
  * unrelated tables or the rest of the heap. Holes in the stage map are empty.
  * Keep unbounded ranges conservative through the logical heap end. */
-static bool HeapSlotReachable(const AgxD3d12Dispatch *b, UINT index) {
-    for (UINT r = 0; r < b->heap_ranges; ++r)
-        if (!(b->heap_sampler_mask & (1ull << r)) && index >= b->heap_first[r] &&
-            index - b->heap_first[r] < b->heap_count[r]) return true;
+static bool HeapSlotReachable(const AgxD3d12Dispatch *b, UINT index, UINT *last) {
+    /* a table's ranges follow each other: the last match or the next one */
+    for (UINT n = 0, r = *last; n < b->heap_ranges; ++n, ++r) {
+        if (r >= b->heap_ranges) r = 0;
+        const AgxD3d12HeapRange range = HeapRangeAt(*b, r);
+        if (range.sampler || index < range.first || index - range.first >= range.count) continue;
+        *last = r;
+        return true;
+    }
     return false;
 }
 /* DirectHeaps: the draw or dispatch being replayed; its stages share one
@@ -7742,8 +7819,10 @@ static void NextHeapUser() {
  * may reach */
 static bool WideHeapTable(const AgxD3d12Dispatch &b) {
     if (!b.descriptors || !b.descriptors->reach) return false;
-    for (UINT r = 0; r < b.heap_ranges; ++r)
-        if (!(b.heap_sampler_mask & (1ull << r)) && b.heap_count[r] > 256u) return true;
+    for (UINT r = 0; r < b.heap_ranges; ++r) {
+        const AgxD3d12HeapRange range = HeapRangeAt(b, r);
+        if (!range.sampler && range.count > 256u) return true;
+    }
     return false;
 }
 template<class T> static bool ReachReserve(T **array, UINT *capacity, UINT count) {
@@ -7886,16 +7965,19 @@ static HRESULT SetStageHeapWalk(AGX_D3D12_OWNER *owner, unsigned stage, const Ag
     h.binding.ReadSlots = h.read_slots;
     h.binding.WriteSlots = h.write_slots;
     h.binding.Samplers = h.samplers;
-    UINT lowest = UINT_MAX, lowest_sampler = UINT_MAX;
+    h.binding.MoreFirst = b->more_ranges ? b->more_ranges->row : nullptr;
+    UINT lowest = UINT_MAX, lowest_sampler = UINT_MAX, end = 0;
     for (UINT r = 0; r < b->heap_ranges; ++r) {
-        h.binding.First[r][0] = b->heap_first[r];
-        UINT &low = b->heap_sampler_mask & (1ull << r) ? lowest_sampler : lowest;
-        if (b->heap_first[r] < low) low = b->heap_first[r];
+        const AgxD3d12HeapRange range = HeapRangeAt(*b, r);
+        if (r < kHeapRanges) h.binding.First[r][0] = range.first;
+        UINT &low = range.sampler ? lowest_sampler : lowest;
+        if (range.first < low) low = range.first;
+        if (!range.sampler && range.count > end - (range.first < end ? range.first : end)) end = range.first + range.count;
     }
     if (b->sampler_descriptors && lowest_sampler != UINT_MAX) {
         /* C47: the sampler map covers the heap from the lowest sampler range */
         const UINT samplers = static_cast<UINT>(DescriptorHeapBytes(b->sampler_descriptors) / kSamplerDescriptorBytes);
-        for (UINT r = 0; r < b->heap_ranges; ++r)
+        for (UINT r = 0; r < b->heap_ranges && r < kHeapRanges; ++r) /* the others: ResolveMappedRoot */
             if (b->heap_sampler_mask & (1ull << r)) h.binding.First[r][1] = lowest_sampler;
         for (UINT i = lowest_sampler; i < samplers && h.binding.SamplerCount < DXBC_HEAP_SAMPLER_MAP_MAX; ++i) {
             void *d = static_cast<BYTE *>(b->sampler_descriptors->cpu) + static_cast<SIZE_T>(i) * kSamplerDescriptorBytes;
@@ -7936,8 +8018,9 @@ static HRESULT SetStageHeapWalk(AGX_D3D12_OWNER *owner, unsigned stage, const Ag
      * accesses carry AGX_D3D12_JOB_VERTEX) */
     const unsigned job_stage = stage == AGX_D3D12_HEAP_PS || stage == AGX_D3D12_HEAP_CS ? 0u : AGX_D3D12_JOB_VERTEX;
     bool drained = false;
-    for (UINT i = lowest; i < count; ++i) {
-        if (!HeapSlotReachable(b, i)) continue;
+    UINT last = 0;
+    for (UINT i = lowest; i < count && i < end; ++i) {
+        if (!HeapSlotReachable(b, i, &last)) continue;
         auto *view = reinterpret_cast<AgxD3d12Descriptor *>(static_cast<BYTE *>(b->descriptors->cpu) +
                                                             static_cast<SIZE_T>(i) * kCbvSrvUavDescriptorBytes);
         const bool uav = UavDescriptorKind(view->kind);
@@ -8034,7 +8117,7 @@ static void JobStageRanges(JobRangeSink sink, const AgxD3d12Dispatch &b, unsigne
 static bool JobStageHeapTable(const AgxD3d12Dispatch &b) {
     if (!b.descriptors) return false;
     for (UINT r = 0; r < b.heap_ranges; ++r)
-        if (!(b.heap_sampler_mask & (1ull << r))) return true;
+        if (!HeapRangeAt(b, r).sampler) return true;
     return false;
 }
 /* the 4-byte counters of the stage's directly bound UAVs, for the tracker's sets and the exact proof */
@@ -8580,7 +8663,12 @@ static HRESULT ReplayIndirectExpand(AGX_D3D12_OWNER *owner, const AgxD3d12Comman
             scratch->indirect_state_count = scratch->indirect_state_capacity = 0;
             scratch->job_barriers = nullptr; /* OV1: the snapshot shares the list's log */
             scratch->job_barrier_count = scratch->job_barrier_capacity = 0;
+            scratch->heap_ranges = nullptr; /* the list's, too */
+            scratch->heap_range_count = scratch->heap_range_capacity = 0;
             scratch->replay = 1;
+        } else if (scratch) {
+            HeapFree(GetProcessHeap(), 0, scratch);
+            scratch = nullptr;
         }
         const D3D12DDI_HCOMMANDLIST handle = {scratch};
         for (UINT i = 0; SUCCEEDED(hr) && i < count; ++i) {
@@ -8640,6 +8728,7 @@ static HRESULT ReplayIndirectExpand(AGX_D3D12_OWNER *owner, const AgxD3d12Comman
                     ++skipped;
                 }
             }
+            FreeHeapRanges(scratch);
         }
         if (scratch && scratch->command) HeapFree(GetProcessHeap(), 0, scratch->command);
         if (scratch) HeapFree(GetProcessHeap(), 0, scratch);
@@ -9104,6 +9193,7 @@ static void IngressFreeLists(AgxD3d12IngressLists *lists) {
         auto *list = static_cast<AgxD3d12CommandList *>(lists->handle[i].pDrvPrivate);
         if (!list) continue;
         FreeViewportSets(list);
+        FreeHeapRanges(list);
         if (list->command) HeapFree(GetProcessHeap(), 0, list->command);
         if (list->indirect_states) HeapFree(GetProcessHeap(), 0, list->indirect_states);
         if (list->job_barriers) HeapFree(GetProcessHeap(), 0, list->job_barriers);
@@ -9121,6 +9211,10 @@ template<class T> static bool IngressCopy(T **to, const T *from, UINT count, UIN
     *total += bytes;
     return true;
 }
+/* a copied command's ranges are the copied list's of the same index */
+static void OwnHeapRanges(const AgxD3d12CommandList *list, AgxD3d12Dispatch *b) {
+    if (b->more_ranges) b->more_ranges = list->heap_ranges[b->more_ranges->index];
+}
 /* The list as recorded now, with its own copy of everything a Reset frees. */
 static bool IngressCopyList(AgxD3d12CommandList *to, const AgxD3d12CommandList *from, UINT64 *total) {
     memcpy(to, from, sizeof(*to));
@@ -9128,6 +9222,8 @@ static bool IngressCopyList(AgxD3d12CommandList *to, const AgxD3d12CommandList *
     to->indirect_states = nullptr;
     to->job_barriers = nullptr;
     to->viewport_set = to->viewport_sets = nullptr;
+    to->heap_ranges = nullptr;
+    to->heap_range_count = to->heap_range_capacity = 0;
     to->bundle = nullptr; /* ExecuteBundle recorded its commands into the list */
     to->bundle_bytes = to->bundle_capacity = 0;
     to->replay = 1; /* its runtime handle may be gone: no list errors through it */
@@ -9151,6 +9247,27 @@ static bool IngressCopyList(AgxD3d12CommandList *to, const AgxD3d12CommandList *
         for (UINT s = 0; s < to->indirect_state_count; ++s)
             if (to->indirect_states[s].list.viewport_set == set) to->indirect_states[s].list.viewport_set = copy;
     }
+    for (UINT i = 0; i < from->heap_range_count; ++i) {
+        const AgxD3d12HeapRanges *set = from->heap_ranges[i];
+        AgxD3d12HeapRanges *copy = NewHeapRanges(to, set->count);
+        if (!copy) return false;
+        memcpy(copy->row, set->row, set->count * sizeof(set->row[0]));
+        *total += HeapRangesBytes(set->count);
+    }
+    if (to->heap_range_count)
+        for (UINT c = 0; c < to->commands; ++c) {
+            AgxD3d12Command &command = to->command[c];
+            switch (command.kind) {
+            case kCommandDraw:
+                OwnHeapRanges(to, &command.draw.vs_bind);
+                OwnHeapRanges(to, &command.draw.ps_bind);
+                break;
+            case kCommandDispatch: case kCommandGsBind: case kCommandHsBind: case kCommandDsBind:
+                OwnHeapRanges(to, &command.dispatch);
+                break;
+            default: break;
+            }
+        }
     return true;
 }
 static AgxD3d12IngressLists *IngressCopyLists(UINT count, const D3D12DDI_HCOMMANDLIST *lists) {

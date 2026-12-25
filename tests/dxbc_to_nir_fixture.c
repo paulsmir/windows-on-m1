@@ -261,9 +261,9 @@ main(int argc, char **argv)
                 dxbc_nir_uav_dimensions(nir, uav_dims) ? 1 : 0);
       }
       for (uint32_t i = 0; nir && heap && i < d3d12_map.count; ++i)
-         printf("BINDING kind %u id %u space %u reg %u slot %u flags %u\n", d3d12_map.bindings[i].kind,
-                d3d12_map.bindings[i].id, d3d12_map.bindings[i].space, d3d12_map.bindings[i].reg,
-                d3d12_map.bindings[i].slot, d3d12_map.bindings[i].flags);
+         printf("BINDING kind %u id %u space %u reg %u slot %u flags %u\n", dxbc_binding_at(&d3d12_map, i)->kind,
+                dxbc_binding_at(&d3d12_map, i)->id, dxbc_binding_at(&d3d12_map, i)->space, dxbc_binding_at(&d3d12_map, i)->reg,
+                dxbc_binding_at(&d3d12_map, i)->slot, dxbc_binding_at(&d3d12_map, i)->flags);
    } else if (program.type == DXBC_PROGRAM_HULL) {
       /* the output signature (OSGN: count, 8, then 24-byte entries with
        * the system value at +8 and the register at +16) names the control
