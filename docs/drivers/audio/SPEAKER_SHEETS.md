@@ -973,13 +973,85 @@ A clear tone at -80 dB, or any harsh sound: mute at once.
 - **Not our data:** both channels get the same samples, no jump, the right side is clean. **Hardly the speaker:** the amplifier sets this voltage [inference].
 - **Left amplifier or its voltage sense.** The left current grew as it should, the left voltage reading did not: that points to the sense. Not proven, because the
   receipt has harmonics for the V channels only.
-- At -80 dB the same lines are below the noise, so how they grow is not known. At -40 dB: about 0.3 % for a sense error of constant size, 2.5 % if it grows
-  with the tone, 25 % if with its square.
-- **Next:** record harmonics 2 to 10 of the I channels too, then 60 s at -60 dB. The left current at 2 kHz: about 0.44 LSB peak if the amplifier makes them,
-  below 0.03 if the sense does. No louder step before that.
+- **They grow faster than the tone** (corrected, the first version called the growth unknown). A fixed share of the tone would be 0.054 LSB at 2 kHz at -80 dB;
+  measured 0.005 +-0.008, 6 sigma below. The power is at least 1.4; the square fits (0.0053). Anything in the data, before the amplifier's
+  digital volume, would keep its share: **so it is not the data, whatever the ring holds.**
+- **Not the rounding of the sense:** without any noise a perfect sine of 21 LSB shows at most 0.17 LSB at 2 kHz and 0.18 at 3 kHz; the 9 LSB rms of
+  noise before the rounding take even that away.
+- **Not the settings:** 32 registers per amplifier, read in three slots, are equal left and right except the audio slots (0x0D, 0x0F, 0x10), temperature
+  and battery voltage. Against Linux: word length 32 and RX_SCFG 01, on both sides. There is no macOS reading of these registers.
+- **Not only at the start:** 2 kHz was 0.50 +-0.04 after 2.1 s and 0.53 +-0.02 over the 10 s.
+- **Next:** S-HARM. No louder step before that.
 
 **What makes -30 dB safe** is the calculation: 8 mW for a sine, 16 mW for a square wave, per speaker. That EXP2770 already played at
 -30 dB proves less: it probably played the wrong block, and a real full-scale tone has about 1.5 times its power.
+
+## S-HARM: 0.1.12.30, the amplifier or its voltage sense?
+
+Order of the acting architect, 2026-12-25, after step 2 of S-FIRST. 0.1.12.30 = 0.1.12.29 plus one thing: the sense receipt also has harmonics 2 to 10
+of both **current** channels. Volume, ceiling and protection are unchanged. **Every audible run needs Pavel's own yes for that run, with Pavel at the
+machine; nothing louder than -60 dB.** Four runs of 60 s, about 15 minutes.
+
+**Idea:** a bent output voltage drives a current through the speaker, so V and I both show the harmonic. One that only the V sense makes is not in the current.
+
+### Before
+
+- Gates of S-FIRST, with the hashes of the 0.1.12.30 folder. Player: `spk.exe` from `AUDIO-RING-TOOLS/next30` (`tone`, `ltone` = left only, `rtone` = right only).
+- **Silent first:** muted, `spk.exe tone 60`, judged as run 1 of S-FIRST part 1. Not passed: no audible run.
+- Restart the audio device before every run (muted before and after), save the raw receipts after every run, mute between the runs.
+
+### Runs, the quieter one first
+
+| Run | Level | Play | `appliedCdB` | PLAY_CFG2 | Question | Yes |
+|---|---|---|---|---|---|---|
+| 1 | -70 dB | `tone 60` | -7000 | 0x8c | with run 2: how does it grow? | own yes |
+| 2 | -60 dB | `tone 60` | -6000 | 0x78 | **is it in the current?** | own yes |
+| 3 | -60 dB | `ltone 60` | -6000 | 0x78 | does it need the right side? | own yes |
+| 4 | -60 dB | `rtone 60` | -6000 | 0x78 | does the right side reach the left sense? | own yes |
+
+If the time runs out, run 2 counts most. `SpkPcmRcpt` shows `or` = 0 for the silent side in runs 3 and 4, otherwise the run does not count.
+
+### Limits, set before the run
+
+| What, per playing side | -70 dB | -60 dB |
+|---|---|---|
+| 1 kHz in V, LSB peak | 6.6, pass 4.7 to 9.3 | 20.9, pass 14.8 to 29.5 |
+| 1 kHz in I, LSB peak | at most 7.1 | at most 22.5 |
+| **Each of 2 to 10 kHz, in V and in I** | **1 % of the tone: 0.066** | **1 % of the tone: 0.21** |
+
+**Stop** (mute, no further run): V above 29 LSB rms or 1 kHz above twice the expected value; right I chunk above 35 LSB rms, left above 30; any amplifier fault, guard violation
+or lease expiry; a buzz or any harsh sound; Pavel says stop.
+
+**Why 1 %, and why the same for every line:**
+- Step 3 of S-FIRST demands less than 1 % for all harmonics together, so a single line above 1 % can never pass there.
+- The healthy right side has 0.1 %, ten times less. The noise of a 60 s run is about 0.008 LSB, eight times below the limit even at -70 dB.
+- Relative, because wrong data in the ring (what 3, 6 and 9 kHz were watched for) scales with the volume too. A limit never lies below five times the noise.
+- This loosens nothing: at -60 dB it is 0.21 against the old 0.20 for 3 kHz. The left side of EXP3318 fails it at 3 kHz (0.24) **and now at 2 kHz** (0.53).
+
+### Judge
+
+`python3 tools/audio/sense_harmonics.py <run1.txt> <run2.txt>`: amplitude, phase to the tone, one verdict per side, and the law of growth.
+
+| Verdict, left, run 2 | 2 kHz in the left current | Meaning | Then |
+|---|---|---|---|
+| IN THE OUTPUT | above half of the expected 0.45 LSB | the amplifier's output is bent | the settings are equal already: registers we do not read yet, against Linux. No louder step |
+| ONLY IN THE V SENSE | below 0.09 | the sound is right, the measurement is not | the rule for the protection, below. Then the architect may decide about -40 dB |
+| UNCLEAR | between | no conclusion | no louder step |
+| CLEAN | | it has gone; the start or the package matters | repeat run 2 |
+
+- **Growth, runs 1 and 2, 2 kHz:** power 2 gives 0.053 LSB at -70 dB, power 1.4 gives 0.106. Three levels with EXP3318, not two.
+- **Run 3:** the harmonics stay: the left side alone. They vanish: the right side takes part.
+- **Run 4:** the tool's verdict for a silent side does not count. Left V and I at 1 kHz: below 0.21 LSB, more is crosstalk.
+- The growth of runs 3 and 4 is not judged; the tool compares both sides only.
+
+### If it is the sense: what the protection must do before -40 dB
+
+- The model multiplies V and I. A left V that reads 2.55 % low makes the power 2.55 % low, and at the limit (70 K above the start of 50 C) the coil 1.8 K hotter than
+  calculated. The 15 K of headroom cover up to about 20 %. **But at -40 dB the error is unknown:** 25 % if the square goes on.
+- Today this harms nothing: the model is a shadow. The volume ceiling protects, and it does not use the sense.
+- **Rule for the model, before it may protect:** never believe a V lower than the one we sent. The driver knows samples, volume and gain; it takes the larger of measured and sent V
+  for the power. Today the check against the sent level reacts only below half (`SS_FEED_LOW`).
+- Until then, at -40 dB: the left V is judged against the sent level (within 10 %), and the power is calculated from the sent V.
 
 ## S-LADDER: the attended part after S-SILENT, on one page (package 0.1.12.26; Pavel at the machine)
 

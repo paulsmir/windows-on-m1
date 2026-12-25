@@ -13,10 +13,11 @@ import ring_pattern as rp  # noqa: E402
 F = 2560
 
 
-def raw(pattern, seed=1, chunks=1202, elapsed=None, gap=50040, starts=1, capture=1, laps=562, noise=8.0, cut=0, band=None, amp=0.15, frames=F):
+def raw(pattern, seed=1, chunks=1202, elapsed=None, gap=50040, starts=1, capture=1, laps=562, noise=8.0, cut=0, band=None, amp=0.15, frames=F, version=3):
     """The text of `reg query` for a capture whose V words repeat `pattern` (left, right) under white noise."""
     rnd = random.Random(seed)
-    sense = [3, 2000, 2400, chunks, 0, starts, 0, 1, 0, 2, (chunks - 1) * 50000 - 160 if elapsed is None else elapsed, gap]
+    size = {3: 2000, 4: 2576}[version]
+    sense = [version, size, 2400, chunks, 0, starts, 0, 1, 0, 2, (chunks - 1) * 50000 - 160 if elapsed is None else elapsed, gap]
     ring = struct.pack("<8I2BHI", 1, 51240, capture, frames, 2400, chunks, chunks - 2, 0, 1, 3, 0, 0)
     ring += struct.pack("<%dH" % (2 * F), *([laps] * frames + [0] * (F - frames)) * 2)
     for _ in range(2):
@@ -26,7 +27,7 @@ def raw(pattern, seed=1, chunks=1202, elapsed=None, gap=50040, starts=1, capture
             wave = [sum(c * math.cos(math.tau * k * i / F) + d * math.sin(math.tau * k * i / F) for k, c, d in lines) for i in range(F)]
             ring += struct.pack("<%di" % F, *[round(laps * (pattern[v][i] + wave[i]) + rnd.gauss(0, noise * math.sqrt(laps))) for i in range(frames)] + [0] * (F - frames))
     ring += bytes(24)
-    text = "    SpkSenseRcpt    REG_BINARY    " + (struct.pack("<12I", *sense) + bytes(1976)).hex().upper() + "\r\n"
+    text = "    SpkSenseRcpt    REG_BINARY    " + (struct.pack("<12I", *sense) + bytes(size - 24)).hex().upper() + "\r\n"
     return text + "    SpkRingRcpt    REG_BINARY    " + ring.hex().upper()[:len(ring) * 2 - cut] + "\r\n"
 
 
@@ -52,6 +53,12 @@ class RingPatternTests(unittest.TestCase):
                          (dict(elapsed=1201 * 50000 + 22580), "elapsed"),  # the clock stood still (checkpoint 3)
                          (dict(gap=75000), "gap"), (dict(starts=2), "capture"), (dict(chunks=900), "50 s")):
             self.assertTrue(any(word in p for p in rp.problems(rp.read(raw(ZERO, **kw)))), kw)
+
+    def test_the_next_sense_receipt_is_read_too(self):
+        # 0.1.12.30: SpkSenseRcpt v4 is v3 with 576 bytes more behind it
+        self.assertEqual(rp.problems(rp.read(raw(ZERO, version=4))), [])
+        with self.assertRaises(ValueError):  # the size of one version under the number of the other
+            rp.read(raw(ZERO, version=4).replace("REG_BINARY    04", "REG_BINARY    03", 1))
 
     def test_cut_receipt_is_refused(self):
         with self.assertRaises(ValueError):

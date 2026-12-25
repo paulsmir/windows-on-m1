@@ -13,7 +13,7 @@ import struct
 import sys
 from operator import mul
 
-RING_LEN, SENSE_LEN, FMAX = 51240, 2000, 2560
+RING_LEN, SENSE_LEN, FMAX = 51240, {3: 2000, 4: 2576}, 2560  # SENSE_LEN: by receipt version
 SIDES = ("L V", "R V")
 
 
@@ -26,11 +26,25 @@ def _value(text, name, size):
     return bytes.fromhex(m.group(1))
 
 
+def sense(text):
+    """The bytes of SpkSenseRcpt, any version with coherent sums; number and size must belong together."""
+    for version, size in SENSE_LEN.items():
+        try:
+            b = _value(text, "SpkSenseRcpt", size)
+        except ValueError as e:
+            error = e
+            continue
+        if struct.unpack_from("<I", b)[0] != version:
+            raise ValueError("unknown receipt version")
+        return b
+    raise error
+
+
 def read(text):
-    s = struct.unpack_from("<12I", _value(text, "SpkSenseRcpt", SENSE_LEN))
+    s = struct.unpack_from("<12I", sense(text))
     b = _value(text, "SpkRingRcpt", RING_LEN)
     h = struct.unpack_from("<8I", b)
-    if s[0] != 3 or h[0] != 1 or not 0 <= h[3] <= FMAX:
+    if h[0] != 1 or not 0 <= h[3] <= FMAX:
         raise ValueError("unknown receipt version")
     n = struct.unpack_from("<%dH" % (2 * FMAX), b, 40)
     t = struct.unpack_from("<%di" % (4 * FMAX), b, 40 + 4 * FMAX)

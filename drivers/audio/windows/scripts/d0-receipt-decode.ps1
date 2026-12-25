@@ -743,7 +743,7 @@ if ($pr -and $pr.Length -ge 128 -and $prSt -eq 'CURRENT') {
     }
 } elseif (-not $pr) { 'SpkPcmRcpt none' }
 'S-RCPT VERDICT: ' + $(if ($RcptFail -eq 0 -and $RcptPass -gt 0) { 'PASS' } elseif ($RcptFail -eq 0) { 'NO DATA' } else { 'FAIL' }) + ' (' + $RcptPass + ' pass, ' + $RcptFail + ' fail)'
-# SpkSenseRcpt v3 (struct aa_snr, 2000 B + trailer; v2, 1288 B, is the same without the last block; diagnostic): its own verdict line,
+# SpkSenseRcpt v4 (struct aa_snr, 2576 B + trailer; v3, 2000 B, and v2, 1288 B, end earlier; diagnostic): its own verdict line,
 # so the S-RCPT verdict above stays comparable with EXP2774.  Layout: 12 u32 header (version, bytes, chunk_frames,
 # chunks, short_chunks, starts, start_status, stops, admac_errors, facts, elapsed_us, max_gap_us), read_ok[3] u32,
 # reg[3][24] u32 (points BEFORE / STARTED / STOP), ch[4] x 40 B at 348 (mean_q8 i32, ac_rms_q8, fund_rms_q8,
@@ -753,6 +753,9 @@ if ($pr -and $pr.Length -ge 128 -and $prSt -eq 'CURRENT') {
 # fund_e[4] u64 at 1112, harm_e[2][9] u64 at 1144 (sums over the ACTIVE chunks).  Channels: L I, L V, R I, R V.
 # v3: coh_chunks[2] u32 at 1288, coh_f[2 banks][4 ch][cos, sin] i64 at 1296, coh_h[2 banks][2 V][h2..h10][cos, sin] i64
 # at 1424: phase-coherent sums (LSB x 256) over the ACTIVE chunks of the last capture.
+# v4 (0.1.12.30): coh_i[2 banks][2 I][h2..h10][cos, sin] i64 at 2000: the same for the I channels, in ascending order.
+# Printed per harmonic: amplitude, and its phase to the tone = phase(h) - h x phase(tone), which does not depend on the
+# start of the capture.  Which part makes the harmonics: tools/audio/sense_harmonics.py (sheet S-HARM).
 # A chunk is ACTIVE when the amps were ACTIVE over all of it (the driver's tag); the floor, rails and distortion lines
 # are judged from ACTIVE chunks, the all-chunk values printed beside them.  Broadband THD+N is noise-limited at the
 # allowed levels (EXP2780: floor 7..10 LSB rms) and is recorded, not judged; THD(harmonics) is judged.
@@ -780,7 +783,7 @@ $snSt = InstState $sn
 $snVerdict = 'NO DATA'
 if ($sn -and $snSt -ne 'CURRENT') { 'SpkSenseRcpt ' + (InstText $sn) + ' - not judged' }
 $snVer = if ($sn -and $sn.Length -ge 4) { [int64][BitConverter]::ToUInt32($sn, 0) } else { 0 }
-if ($sn -and $snSt -eq 'CURRENT' -and (($snVer -eq 2 -and $sn.Length -ge 1288) -or ($snVer -eq 3 -and $sn.Length -ge 2000))) {
+if ($sn -and $snSt -eq 'CURRENT' -and (($snVer -eq 2 -and $sn.Length -ge 1288) -or ($snVer -eq 3 -and $sn.Length -ge 2000) -or ($snVer -eq 4 -and $sn.Length -ge 2576))) {
     $h = 0..11 | ForEach-Object { [int64][BitConverter]::ToUInt32($sn, 4 * $_) }
     $facts = $h[9]
     $rate = if ($h[10] -gt 0 -and $h[3] -ge 2) { ($h[3] - 1) * $h[2] * 1e6 / $h[10] } else { 0 }
@@ -904,16 +907,22 @@ if ($sn -and $snSt -eq 'CURRENT' -and (($snVer -eq 2 -and $sn.Length -ge 1288) -
         $lr = if ($fundRms[$vch[0]] -gt 0 -and $fundRms[$vch[1]] -gt 0) { 20 * [math]::Log10($fundRms[$vch[0]] / $fundRms[$vch[1]]) } else { 99 }
         '  L/R V within 1 dB (' + [math]::Round($lr, 2) + ' dB): ' + (SnMark ([math]::Abs($lr) -le 1))
     }
-    if ($snVer -eq 3) {
+    if ($snVer -ge 3) {
         # amplitude in LSB peak = 2 / N / 256 x |mean of the two bank means|; noise = half of |their difference|
         $cn = @([double][BitConverter]::ToUInt32($sn, 1288), [double][BitConverter]::ToUInt32($sn, 1292))
         $cohK = 2.0 / $h[2] / 256.0
         function SnCoh([int]$o0, [int]$o1) {
-            if ($cn[0] -lt 1 -or $cn[1] -lt 1) { return [pscustomobject]@{ A = 0.0; N = 0.0 } }
+            if ($cn[0] -lt 1 -or $cn[1] -lt 1) { return [pscustomobject]@{ A = 0.0; N = 0.0; P = 0.0 } }
             $i0 = $cohK * [BitConverter]::ToInt64($sn, $o0) / $cn[0]; $q0 = $cohK * [BitConverter]::ToInt64($sn, $o0 + 8) / $cn[0]
             $i1 = $cohK * [BitConverter]::ToInt64($sn, $o1) / $cn[1]; $q1 = $cohK * [BitConverter]::ToInt64($sn, $o1 + 8) / $cn[1]
             return [pscustomobject]@{ A = [math]::Sqrt(($i0 + $i1) * ($i0 + $i1) + ($q0 + $q1) * ($q0 + $q1)) / 2
-                                      N = [math]::Sqrt(($i0 - $i1) * ($i0 - $i1) + ($q0 - $q1) * ($q0 - $q1)) / 2 }
+                                      N = [math]::Sqrt(($i0 - $i1) * ($i0 - $i1) + ($q0 - $q1) * ($q0 - $q1)) / 2
+                                      P = [math]::Atan2(-($q0 + $q1), $i0 + $i1) * 180 / [math]::PI }
+        }
+        # degrees, -180..180: harmonics 2..10 against the tone
+        function SnPhases($f1, $list) {
+            $n = 1
+            return ($list | ForEach-Object { $n++; $d = $_.P - $n * $f1.P; [math]::Round($d - 360 * [math]::Floor($d / 360 + 0.5)) }) -join ' '
         }
         $want = 6.31 * [math]::Sqrt(2) * [math]::Pow(10, $SenseLevelDb / 20) / $vScale
         '  coherent sums: chunks ' + $cn[0] + ' + ' + $cn[1] + ' (' + [math]::Round(($cn[0] + $cn[1]) * $h[2] / 48000.0, 1) +
@@ -922,6 +931,11 @@ if ($sn -and $snSt -eq 'CURRENT' -and (($snVer -eq 2 -and $sn.Length -ge 1288) -
         foreach ($c in $ich) {
             $x = SnCoh (1296 + 16 * $c) (1360 + 16 * $c)
             '  coherent ' + $SnCh[$c] + ' fundamental ' + [math]::Round($x.A, 4) + ' LSB peak, noise ' + [math]::Round($x.N, 4) + ' (recorded)'
+            if ($snVer -ge 4) {
+                $v = [array]::IndexOf($ich, $c)
+                $hc = @(0..8 | ForEach-Object { SnCoh (2000 + 144 * $v + 16 * $_) (2288 + 144 * $v + 16 * $_) })
+                '    ' + $SnCh[$c] + ' h2..h10: ' + (($hc | ForEach-Object { [math]::Round($_.A, 4) }) -join ' ') + '; phase to the tone h2..h10: ' + (SnPhases $x $hc)
+            }
         }
         for ($v = 0; $v -lt 2; $v++) {
             $f1 = SnCoh (1296 + 16 * $vch[$v]) (1360 + 16 * $vch[$v])
@@ -936,6 +950,7 @@ if ($sn -and $snSt -eq 'CURRENT' -and (($snVer -eq 2 -and $sn.Length -ge 1288) -
             '  coherent ' + $SnCh[$vch[$v]] + ' fundamental ' + [math]::Round($f1.A, 4) + ' LSB peak (' + [math]::Round($db, 2) +
                 ' dB to the level), harmonics 2..10 ' + [math]::Round($hsum, 4) + ' LSB = ' + [math]::Round(100 * $ratio, 1) +
                 ' %, noise per bin ' + [math]::Round($noise, 4) + '; h2..h10: ' + (($hc | ForEach-Object { [math]::Round($_.A, 4) }) -join ' ')
+            '    ' + $SnCh[$vch[$v]] + ' phase to the tone h2..h10: ' + (SnPhases $f1 $hc)
             if ($SenseStep -eq '1s') {
                 $res = if ($noise -le 0 -or $noise -gt $want / 8) { 'INCONCLUSIVE (noise too high for this level)' }
                        elseif ($hsum -gt 5 * $noise -and $ratio -gt 1.0) { 'WORD ERROR (the harmonics exceed the fundamental)' }

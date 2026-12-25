@@ -321,6 +321,90 @@ static void TestCoherentSilentCheck(void)
     CHECK(r.coh_chunks[0] + r.coh_chunks[1] == 1200u);
 }
 
+/* v4 (after EXP3318: harmonics in the left V sense at -60 dB, no way to see whether the current has them too):
+ * harmonics 2..10 of the two current channels, amplitude and phase, under the noise of the sense.  The I channels are
+ * the two that are not V, in ascending order. */
+static double CohPhase(const struct aa_snr *r, const int64_t a[2], const int64_t b[2]) /* of A cos(w t + phase) */
+{
+    return atan2(-((double)a[1] / r->coh_chunks[0] + (double)b[1] / r->coh_chunks[1]),
+                 (double)a[0] / r->coh_chunks[0] + (double)b[0] / r->coh_chunks[1]);
+}
+
+static double Turn(double x) /* to -pi..pi */
+{
+    return x - 2.0 * PI * floor(x / (2.0 * PI) + 0.5);
+}
+
+static void TestCurrentHarmonics(void)
+{
+    static struct aa_snr r;
+    static const double amp[4] = {17.9, 21.0, 18.5, 20.7}, h2[4] = {0.45, 0.53, 0.0, 0.0}, h9[4] = {0.0, 0.0, 0.3, 0.0};
+    uint32_t i, n, c, seed = 5u;
+    double noise, ph;
+
+    AaSnrReset(&r);
+    for (i = 0; i < 1200u; i++) { /* 60 s */
+        for (n = 0; n < N; n++) {
+            double t = 2.0 * PI * (double)(n % 48u) / 48.0 + 0.7;
+            for (c = 0; c < 4u; c++)
+                g_buf[n * AA_SENSE_CHANNELS + c] = Sat(amp[c] * cos(t) + h2[c] * cos(2.0 * t + 0.4) +
+                                                           h9[c] * cos(9.0 * t - 1.0) + 8.0 * Gauss(&seed), 0);
+        }
+        AaSnrChunk(&r, g_buf, N, 1);
+    }
+    CHECK(fabs(CohAmp(&r, r.coh_i[0][0][0], r.coh_i[1][0][0], &noise) - 0.45) < 0.03 && noise < 0.03); /* L I, 2 kHz */
+    CHECK(CohAmp(&r, r.coh_i[0][1][0], r.coh_i[1][1][0], NULL) < 0.03);                                /* R I, 2 kHz */
+    CHECK(fabs(CohAmp(&r, r.coh_i[0][1][7], r.coh_i[1][1][7], NULL) - 0.3) < 0.03);                    /* R I, 9 kHz */
+    CHECK(fabs(CohAmp(&r, r.coh_h[0][0][0], r.coh_h[1][0][0], NULL) - 0.53) < 0.03);                   /* L V, 2 kHz */
+    ph = CohPhase(&r, r.coh_f[0][0], r.coh_f[1][0]);
+    CHECK(fabs(Turn(CohPhase(&r, r.coh_i[0][0][0], r.coh_i[1][0][0]) - 2.0 * ph - 0.4)) < 0.07);
+    ph = CohPhase(&r, r.coh_f[0][2], r.coh_f[1][2]);
+    CHECK(fabs(Turn(CohPhase(&r, r.coh_i[0][1][7], r.coh_i[1][1][7]) - 9.0 * ph + 1.0)) < 0.1);
+    /* other V channels: the I channels follow */
+    AaSnrReset(&r);
+    AaSnrSetVoltageChannels(&r, 0u, 2u);
+    AaSnrChunk(&r, g_buf, N, 0); /* not ACTIVE: nothing summed */
+    CHECK(r.coh_i[0][0][0][0] == 0 && r.coh_i[1][1][8][1] == 0);
+    Fill(1, 0.0, 1000.0, 0.0, 0.10, 0, 0);
+    Fill(3, 0.0, 1000.0, 0.0, 0.05, 0, 0);
+    AaSnrChunk(&r, g_buf, N, 1);
+    AaSnrChunk(&r, g_buf, N, 1);
+    CHECK(fabs(CohAmp(&r, r.coh_i[0][0][1], r.coh_i[1][0][1], NULL) - 100.0) < 0.2);
+    CHECK(fabs(CohAmp(&r, r.coh_i[0][1][1], r.coh_i[1][1][1], NULL) - 50.0) < 0.2);
+}
+
+/* The sums are exact integers: each equals the plain sum over the 2400 frames, whatever shortcut the DPC takes. */
+static void TestSumsAreExact(void)
+{
+    static struct aa_snr r;
+    static const uint8_t ch[4] = {1u, 3u, 0u, 2u}; /* L V, R V, L I, R I */
+    uint32_t n, k, h, seed = 3u;
+    int32_t cos48[48];
+
+    for (k = 0; k < 48u; k++)
+        cos48[k] = (int32_t)lround(1073741824.0 * cos(2.0 * PI * k / 48.0));
+    AaSnrReset(&r);
+    for (n = 0; n < 4u * N; n++)
+        g_buf[n] = Sat(20000.0 * Gauss(&seed), 0); /* up to the rails */
+    AaSnrChunk(&r, g_buf, N, 1);
+    for (k = 0; k < 4u; k++)
+        for (h = 2; h <= AA_SNR_HARMONICS; h++) {
+            const int64_t *got = k < 2u ? r.coh_h[0][k][h - 2u] : r.coh_i[0][k - 2u][h - 2u];
+            int64_t s[2] = {0, 0}, a[2];
+            uint32_t j;
+            for (n = 0; n < N; n++) {
+                s[0] += (int64_t)g_buf[4u * n + ch[k]] * cos48[h * n % 48u];
+                s[1] += (int64_t)g_buf[4u * n + ch[k]] * cos48[(h * n + 36u) % 48u];
+            }
+            for (j = 0; j < 2u; j++) {
+                CHECK(got[j] == (s[j] >= 0 ? (s[j] + (1ll << 21)) >> 22 : -((-s[j] + (1ll << 21)) >> 22)));
+                a[j] = s[j] >= 0 ? (s[j] + (1ll << 29)) >> 30 : -((-s[j] + (1ll << 29)) >> 30);
+            }
+            if (k < 2u)
+                CHECK(r.harm_e[k][h - 2u] == 2u * (uint64_t)(a[0] * a[0] + a[1] * a[1]) / N);
+        }
+}
+
 /* 0.1.12.27: the averages belong to one capture (one tone); what the glue records stays. */
 static void TestCaptureReset(void)
 {
@@ -345,6 +429,7 @@ static void TestCaptureReset(void)
     AaSnrChunk(&r, g_buf, N, 0);
     AaSnrChunk(&r, NULL, N, 1);
     CHECK(r.act[3].rail_hits > 0u && r.fund_e[1] > 0u && r.harm_e[0][1] > 0u && r.short_chunks == 1u);
+    CHECK(r.coh_i[0][0][1][1] != 0 && r.coh_i[0][1][1][1] != 0);
     AaSnrCaptureReset(&r);
     CHECK(r.version == AA_SNR_VERSION && r.bytes == AA_SNR_BYTES && r.chunk_frames == N);
     CHECK(r.starts == 2u && r.stops == 1u && r.admac_errors == 4u && r.facts == 2u);
@@ -359,7 +444,7 @@ static void TestCaptureReset(void)
               r.act[c].thdn_ppm_max == 0u && r.fund_e[c] == 0u);
     }
     for (h = 0; h < AA_SNR_HARMONICS - 1u; h++)
-        CHECK(r.harm_e[0][h] == 0u && r.harm_e[1][h] == 0u);
+        CHECK(r.harm_e[0][h] == 0u && r.harm_e[1][h] == 0u && r.coh_i[0][0][h][0] == 0 && r.coh_i[0][1][h][1] == 0);
     /* a quiet tone after a loud one shows only itself */
     for (c = 0; c < 4u; c++)
         Fill(c, 0.0, 100.0, 0.0, 0.0, 0, 0);
@@ -465,7 +550,7 @@ static void TestLayout(void)
 
     CHECK(sizeof(struct aa_snr_chan) == 40u);
     CHECK(sizeof(struct aa_snr) == AA_SNR_BYTES);
-    CHECK(AA_SNR_VERSION == 3u && AA_SNR_BYTES == 2000u && AA_SNR_BYTES % 8u == 0u);
+    CHECK(AA_SNR_VERSION == 4u && AA_SNR_BYTES == 2576u && AA_SNR_BYTES % 8u == 0u);
     CHECK((size_t)((const char *)&r.active_chunks - (const char *)&r) == 1020u);
     CHECK((size_t)((const char *)&r.act[0] - (const char *)&r) == 1028u);
     CHECK((size_t)((const char *)&r.thd_ppm[0] - (const char *)&r) == 1092u);
@@ -475,6 +560,7 @@ static void TestLayout(void)
     CHECK((size_t)((const char *)&r.coh_chunks[0] - (const char *)&r) == 1288u); /* v3 appends: v2 offsets unchanged */
     CHECK((size_t)((const char *)&r.coh_f[0][0][0] - (const char *)&r) == 1296u);
     CHECK((size_t)((const char *)&r.coh_h[0][0][0][0] - (const char *)&r) == 1424u);
+    CHECK((size_t)((const char *)&r.coh_i[0][0][0][0] - (const char *)&r) == 2000u); /* v4 appends: v3 offsets unchanged */
     /* a read-back of 0xffffffff (the RXB slot mask 0) is a value, not "not read": read_ok says which were read */
     memset(&r, 0x5a, sizeof(r));
     AaSnrReset(&r);
@@ -492,6 +578,8 @@ int main(void)
     TestActiveTagging();
     TestHarmonics();
     TestCoherentSilentCheck();
+    TestCurrentHarmonics();
+    TestSumsAreExact();
     TestCaptureReset();
     TestRingSum();
     TestLayout();

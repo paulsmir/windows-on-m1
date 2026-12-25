@@ -7,6 +7,7 @@ src/speaker.c, speaker code exists only inside #ifdef AA_SPEAKER_PROTECTION bloc
 """
 from pathlib import Path
 import json
+import math
 import re
 import unittest
 
@@ -550,6 +551,28 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
             self.assertNotIn(old, ladder)
         for step in ("-60 dB", "-40 dB", "-30 dB"):  # each louder step is named and has its own yes
             self.assertRegex(sec, rf"(?m)^\| \d \| {step}.*\| own yes \|$")
+
+    def test_harmonics_sheet(self):
+        # After EXP3318, step 2: what separates the amplifier from its V sense.  Limits stated before the run, every audible
+        # run with Pavel's own yes, nothing louder than -60 dB; the numbers follow from the level and the tool's own rule.
+        sheet = (ROOT / "docs" / "drivers" / "audio" / "SPEAKER_SHEETS.md").read_text()
+        sec = sheet[sheet.index("## S-HARM:"):sheet.index("## S-LADDER:")]
+        runs = re.findall(r"(?m)^\| (\d) \| -(\d+) dB \| `(\w+) 60` \| -(\d+) \| 0x(\w\w) \|.*\| own yes \|$", sec)
+        self.assertEqual([(r[0], r[2]) for r in runs], [("1", "tone"), ("2", "tone"), ("3", "ltone"), ("4", "rtone")])
+        for _, db, _, cdb, code in runs:
+            self.assertGreaterEqual(int(db), 60)
+            self.assertEqual((int(cdb), int(code, 16)), (100 * int(db), 2 * int(db)))
+        full = 6.31 * math.sqrt(2) / 14 * 32768  # LSB peak of a full-scale tone at 0 dB
+        for db, tone, lim in ((70, "6.6", "0.066"), (60, "20.9", "0.21")):
+            self.assertAlmostEqual(full * 10 ** (-db / 20), float(tone), delta=0.05)
+            self.assertAlmostEqual(0.01 * full * 10 ** (-db / 20), float(lim), delta=0.002)
+            self.assertIn(f"1 % of the tone: {lim}", sec)
+        tool = (ROOT / "tools" / "audio" / "sense_harmonics.py").read_text()
+        for verdict in ("IN THE OUTPUT", "ONLY IN THE V SENSE", "UNCLEAR", "CLEAN"):
+            self.assertIn(f"| {verdict} |", sec)
+            self.assertIn(f'"{verdict}"', tool)
+        for word in ("Pavel's own yes for that run", "Silent first", "nothing louder than -60 dB", "never believe a V lower than the one we sent"):
+            self.assertIn(word, sec.replace("**", ""))
 
     def test_no_switch_moves_the_speaker_ring(self):
         # The test switches of 0.1.12.28 are gone after EXP3314: no registry value decides about a device address.
@@ -1830,6 +1853,11 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
         ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
         for word in ("'1s'", "2000", "1296", "1424", "WORDS CORRECT", "WORD ERROR", "HALF LEVEL", "INCONCLUSIVE"):
             self.assertIn(word, ps)
+        # v4 (0.1.12.30): the current channels' harmonics too, and the phase of every harmonic
+        for word in ("($snVer -eq 4 -and $sn.Length -ge 2576)", "$snVer -ge 3", "2000 + 144 * $v + 16 * $_", "2288 + 144 * $v + 16 * $_",
+                     "phase to the tone h2..h10"):
+            self.assertIn(word, ps)
+        self.assertNotIn("$snVer -eq 3)", ps.replace("($snVer -eq 3 -and", ""))  # nothing v3 has is lost in v4
         sheet = (ROOT / "docs" / "drivers" / "audio" / "SPEAKER_SHEETS.md").read_text()
         sec = sheet[sheet.index("## S-SILENT"):]
         sec = sec[:sec.index("\n## ", 5)]

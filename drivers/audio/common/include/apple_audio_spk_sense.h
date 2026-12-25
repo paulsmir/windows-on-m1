@@ -21,8 +21,9 @@
 extern "C" {
 #endif
 
-#define AA_SNR_VERSION 3u /* v2 (after EXP2780): amp-state tags, ACTIVE-only lines, harmonics 2..10 of the V channels;
-                           * v3: phase-coherent sums (the silent waveform check at the lowest volume step) */
+#define AA_SNR_VERSION 4u /* v2 (after EXP2780): amp-state tags, ACTIVE-only lines, harmonics 2..10 of the V channels;
+                           * v3: phase-coherent sums (the silent waveform check at the lowest volume step);
+                           * v4 (after EXP3318): harmonics 2..10 of the I channels, to tell the amplifier from its V sense */
 #define AA_SNR_COH_BANKS 2u
 #define AA_SNR_HARMONICS 10u /* the fundamental and harmonics 2..10 (10 kHz, below Nyquist) */
 #define AA_SNR_RAW_FRAMES 64u
@@ -107,13 +108,18 @@ struct aa_snr {
     uint32_t coh_chunks[AA_SNR_COH_BANKS];
     int64_t coh_f[AA_SNR_COH_BANKS][AA_SENSE_CHANNELS][2];              /* the fundamental, every channel */
     int64_t coh_h[AA_SNR_COH_BANKS][2][AA_SNR_HARMONICS - 1u][2];       /* harmonics 2..10, the V channels */
+    /* v4: the same for the two I channels = the two that are not V, in ascending order.  A harmonic of the amplifier's
+     * output is in both, one that only the V sense makes is not in the current.  Phase of A cos(w t + phase):
+     * atan2(-sine sum, cosine sum). */
+    int64_t coh_i[AA_SNR_COH_BANKS][2][AA_SNR_HARMONICS - 1u][2];
 };
 #define AA_SNR_V1_BYTES ((12u + AA_SNR_POINTS) * 4u + AA_SNR_POINTS * AA_SNR_REGS * 4u + AA_SENSE_CHANNELS * 40u + \
                          AA_SNR_RAW_FRAMES * AA_SENSE_CHANNELS * 2u)
 #define AA_SNR_V2_BYTES (AA_SNR_V1_BYTES + 8u + AA_SENSE_CHANNELS * 16u + 16u + 4u + AA_SENSE_CHANNELS * 8u + \
                          2u * (AA_SNR_HARMONICS - 1u) * 8u)
-#define AA_SNR_BYTES (AA_SNR_V2_BYTES + AA_SNR_COH_BANKS * (4u + AA_SENSE_CHANNELS * 16u + \
-                                                            2u * (AA_SNR_HARMONICS - 1u) * 16u))
+#define AA_SNR_V3_BYTES (AA_SNR_V2_BYTES + AA_SNR_COH_BANKS * (4u + AA_SENSE_CHANNELS * 16u + \
+                                                               2u * (AA_SNR_HARMONICS - 1u) * 16u))
+#define AA_SNR_BYTES (AA_SNR_V3_BYTES + AA_SNR_COH_BANKS * 2u * (AA_SNR_HARMONICS - 1u) * 16u)
 
 /* Zeroes the analysis and the glue fields; sets version, bytes, chunk_frames and every register NOT_READ. */
 void AaSnrReset(struct aa_snr *r);

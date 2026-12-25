@@ -16,6 +16,7 @@ static const int32_t kCos48[48] = {
 typedef char aa_snr_size_check[(sizeof(struct aa_snr) == AA_SNR_BYTES && sizeof(struct aa_snr_chan) == 40u) ? 1 : -1];
 typedef char aa_snr_v1_prefix_check[(AA_SNR_V1_BYTES == 1020u) ? 1 : -1]; /* v1 offsets unchanged */
 typedef char aa_snr_v2_prefix_check[(AA_SNR_V2_BYTES == 1288u) ? 1 : -1]; /* v2 offsets unchanged */
+typedef char aa_snr_v3_prefix_check[(AA_SNR_V3_BYTES == 2000u) ? 1 : -1]; /* v3 offsets unchanged */
 typedef char aa_ring_size_check[(sizeof(struct aa_ring) == AA_RING_BYTES) ? 1 : -1];
 typedef char aa_snr_bin_check[(AA_SENSE_CHUNK_FRAMES % 48u == 0u) ? 1 : -1]; /* whole 1 kHz periods */
 
@@ -119,6 +120,7 @@ void AaSnrCaptureReset(struct aa_snr *r)
     Zero(r->coh_chunks, sizeof(r->coh_chunks));
     Zero(r->coh_f, sizeof(r->coh_f));
     Zero(r->coh_h, sizeof(r->coh_h));
+    Zero(r->coh_i, sizeof(r->coh_i));
     Extremes(r);
 }
 
@@ -182,17 +184,32 @@ static void CohAdd(int64_t acc[2], int64_t ci, int64_t si)
     acc[1] += RoundDiv(si, 1ll << 22);
 }
 
-/* Energy of harmonic h (1..10) of 1 kHz in channel ch of the chunk: 2 (I^2 + Q^2) / N, exact bin; its cosine and sine
- * sums go into the coherent accumulator. */
-static uint64_t BinEnergy(const int16_t *f, uint32_t ch, uint32_t h, int64_t acc[2])
+/* The chunk's 50 periods of channel ch on top of each other.  Every harmonic of 1 kHz repeats after 48 frames, so its
+ * sums over the folded period equal those over the chunk to the last bit, at 48 products instead of 2400: the harmonics
+ * of all four channels cost the DPC less than those of the two V channels did in v3. */
+static void Fold(const int16_t *f, uint32_t ch, int32_t period[48])
+{
+    uint32_t n, k;
+
+    for (k = 0; k < 48u; k++)
+        period[k] = 0;
+    for (n = 0, k = 0; n < AA_SENSE_CHUNK_FRAMES; n++) {
+        period[k] += f[n * AA_SENSE_CHANNELS + ch]; /* < 2^21 */
+        if (++k == 48u)
+            k = 0;
+    }
+}
+
+/* Energy of harmonic h (1..10) of 1 kHz in a folded chunk: 2 (I^2 + Q^2) / N, exact bin; its cosine and sine sums go
+ * into the coherent accumulator. */
+static uint64_t BinEnergy(const int32_t period[48], uint32_t h, int64_t acc[2])
 {
     int64_t ci = 0, si = 0, i_amp, q_amp;
     uint32_t n, k = 0;
 
-    for (n = 0; n < AA_SENSE_CHUNK_FRAMES; n++) {
-        int32_t x = f[n * AA_SENSE_CHANNELS + ch];
-        ci += (int64_t)x * kCos48[k];
-        si += (int64_t)x * kCos48[(k + 36u) % 48u];
+    for (n = 0; n < 48u; n++) {
+        ci += (int64_t)period[n] * kCos48[k];
+        si += (int64_t)period[n] * kCos48[(k + 36u) % 48u];
         k += h;
         if (k >= 48u)
             k -= 48u;
@@ -207,6 +224,7 @@ void AaSnrChunk(struct aa_snr *r, const int16_t *f, uint32_t nframes, int active
 {
     const int64_t n_frames = (int64_t)AA_SENSE_CHUNK_FRAMES;
     uint32_t ch, n, k, v, h, bank;
+    int32_t period[48];
 
     if (!r)
         return;
@@ -281,13 +299,22 @@ void AaSnrChunk(struct aa_snr *r, const int16_t *f, uint32_t nframes, int active
         r->coh_chunks[bank]++;
         for (v = 0; v < 2u; v++) {
             uint64_t sum = 0;
+            Fold(f, r->v_ch[v], period);
             for (h = 2; h <= AA_SNR_HARMONICS; h++) {
-                r->harm_e[v][h - 2u] += BinEnergy(f, r->v_ch[v], h, r->coh_h[bank][v][h - 2u]);
+                r->harm_e[v][h - 2u] += BinEnergy(period, h, r->coh_h[bank][v][h - 2u]);
                 sum += r->harm_e[v][h - 2u];
             }
             /* the average fundamental of the ACTIVE chunks at least 1 LSB rms: E >= N x active x (1/1)^2 */
             r->thd_ppm[v] = r->fund_e[r->v_ch[v]] >= (uint64_t)AA_SENSE_CHUNK_FRAMES * r->active_chunks
                                 ? RatioPpm(sum, r->fund_e[r->v_ch[v]]) : AA_SNR_THDN_NONE;
+        }
+        for (ch = 0, v = 0; ch < AA_SENSE_CHANNELS; ch++) {
+            if (ch == r->v_ch[0] || ch == r->v_ch[1])
+                continue;
+            Fold(f, ch, period);
+            for (h = 2; h <= AA_SNR_HARMONICS; h++)
+                (void)BinEnergy(period, h, r->coh_i[bank][v][h - 2u]);
+            v++; /* two channels are V and differ (AaSnrSetVoltageChannels), so two are left */
         }
     } else {
         r->other_chunks++;
