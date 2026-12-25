@@ -88,6 +88,8 @@ class Depth2PacketCap(unittest.TestCase):
         code = prefix + caps_source() + 'int main(void) {\n' + setup + CASES
         self.build_run(code, [RA / 'src/render_job_ahead.c',
                              SHARED / 'src/apple_agx_g4_submit.c',
+                             SHARED / 'src/apple_agx_gdi_job.c',
+                             SHARED / 'src/apple_agx_cdm.c',
                              SHARED / 'src/apple_agx_scheduler.c'], ['-DREPLAY_JOB_AHEAD'])
 
     def test_real_runtime_rr_then_waiting_requests_retire_exactly(self):

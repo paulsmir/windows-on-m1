@@ -7298,6 +7298,8 @@ static NTSTATUS AdmissionG3SubmitGdi(ADMISSION_CONTEXT *adapter,
                context->GpuvaG3RootIpa == 0ULL ||
                !context->SchedulerContext.Active) {
       reason = 2u;
+    } else if (AppleAgxGdiJobOverlaps(&submission->Job)) {
+      reason = 4u; /* as for a present: the kernels have no order */
     } else {
       RtlZeroMemory(&present, sizeof(present));
       present.Gdi = &submission->Job;

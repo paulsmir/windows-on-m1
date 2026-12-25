@@ -345,6 +345,24 @@ static void gdi_cases(ADMISSION_CONTEXT *adapter, ADMISSION_G3_STATE *state,
   assert(adapter->GdiJobs[AdmissionGdiJobLost] == 0 &&
          adapter->GdiJobs[AdmissionGdiJobRejected] == 0);
 
+  /* A blit onto its own source: the kernels have no order, the CPU draws. */
+  {
+    static const APPLE_AGX_GDI_JOB_RECT to = {8, 8, 40, 40}, from = {0, 0, 32, 32};
+    APPLE_AGX_GDI_CMD blit;
+    memset(&blit, 0, sizeof(blit));
+    blit.OpCode = APPLE_AGX_GDI_OP_BITBLT; blit.CommandSize = sizeof(blit);
+    blit.u.BitBlt.Src = from; blit.u.BitBlt.Dst = to; blit.u.BitBlt.Rop = 1u;
+    blit.u.BitBlt.SubRects = &to; blit.u.BitBlt.NumSubRects = 1u;
+    blit.u.BitBlt.SrcPitch = blit.u.BitBlt.DstPitch = 256u;
+    gdi_idle(adapter, state, &other);
+    offset = 0u; before = gdi_cpu_jobs;
+    assert(gdi_render(&other, &second, &blit, sizeof(blit), &offset) == STATUS_SUCCESS &&
+           second.Private.Job.OpCount == 1u);
+    assert(gdi_submit(adapter, &other, &second, 69u) == STATUS_SUCCESS &&
+           gdi_cpu_jobs == before + 1u &&
+           adapter->GdiJobs[AdmissionGdiJobCpuWhy] == 4);
+  }
+
   /* Unknown private data on a GDI context: only the fence, and counted
    * unless Windows will repeat it. Another context keeps its refusal. */
   gdi_idle(adapter, state, &other);

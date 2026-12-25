@@ -867,6 +867,74 @@ static void add_text(int a, int g, int d, U32 gamma, U32 rects) {
   c->Color = rnd() * 5u; c->Color2 = rnd() * 5u;
 }
 
+/* Source and destination in one surface, in every direction and size, the
+ * destination cut into pieces in any order: the result is that of a source
+ * copied first (surface 1 is that copy, for the reference only). */
+static void overlapping(void) {
+  static APPLE_AGX_GDI_JOB job;
+  APPLE_AGX_GDI_TRANSLATION t;
+  U32 k, i, n, cursor, over = 0u, plain = 0u;
+  for (k = 0; k < 2400u; ++k) {
+    const U32 w = 1u + rnd() % 90u, h = 2u + rnd() % 60u;
+    APPLE_AGX_GDI_CMD *c = (APPLE_AGX_GDI_CMD *)stream;
+    BOX *r, dst;
+    int x[5], y[5], a, b;
+    surface(0, w + 2u, h, 4, 0);
+    surface(1, w + 2u, h, 4, 0);
+    for (i = 0; i < h; ++i)
+      memcpy(surf[1].want + i * surf[1].pitch, surf[0].want + i * surf[0].pitch,
+             4u * (w + 2u));
+    start();
+    switch (k % 4u) {
+    case 0: add_bitblt(1, 0, 5u, rnd() & 255u, 1u); dst = c->u.BitBlt.Dst; break;
+    case 1: add_stretch(1, 0, rnd() & 3u, 1u); dst = c->u.StretchBlt.Dst; break;
+    case 2: add_alpha(1, 0, rnd() & 255u, (int)(rnd() & 1u), 1u);
+      dst = c->u.AlphaBlend.Dst; break;
+    default: add_transparent(1, 0, rnd() & 1u, 1u); dst = c->u.TransparentBlt.Dst;
+    }
+    if (dst.Left < 0) dst.Left = 0;
+    if (dst.Top < 0) dst.Top = 0;
+    if (dst.Right > (int)w + 2) dst.Right = (int)w + 2;
+    if (dst.Bottom > (int)h) dst.Bottom = (int)h;
+    x[0] = dst.Left; x[4] = dst.Right; y[0] = dst.Top; y[4] = dst.Bottom;
+    for (a = 1; a < 4; ++a) {
+      x[a] = between(x[a - 1], dst.Right);
+      y[a] = between(y[a - 1], dst.Bottom);
+    }
+    r = rect_store + 16;
+    for (n = 0, a = 0; a < 4; ++a)
+      for (b = 0; b < 4; ++b)
+        if (x[a] < x[a + 1] && y[b] < y[b + 1] && rnd() % 6u) {
+          const U32 to = rnd() % (n + 1u);
+          r[n] = r[to];
+          r[to].Left = x[a]; r[to].Right = x[a + 1];
+          r[to].Top = y[b]; r[to].Bottom = y[b + 1];
+          ++n;
+        }
+    if (!n) continue;
+#define OVER(member) do { \
+    c->u.member.SubRects = r; c->u.member.NumSubRects = n; \
+    reference(c); \
+    c->u.member.SrcIndex = 0u; c->u.member.SrcPitch = surf[0].pitch; } while (0)
+    switch (k % 4u) {
+    case 0: OVER(BitBlt); break;
+    case 1: OVER(StretchBlt); break;
+    case 2: OVER(AlphaBlend); break;
+    default: OVER(TransparentBlt);
+    }
+    memcpy(surf[1].now, surf[1].want, surf[1].v.Bytes);
+    cursor = 0u;
+    assert(AppleAgxGdiTranslate(stream, stream_bytes, lookup, NULL, &cursor, &job, &t));
+    assert(!t.Refused && job.OpCount == 1u);
+    if (AppleAgxGdiJobOverlaps(&job)) { ++over; assert(t.Overlapped); }
+    else ++plain;
+    drawn_begin();
+    assert(!draw_cpu(&job));
+    drawn_compare("overlapping");
+  }
+  assert(over > 500u && plain > 50u);
+}
+
 int main(void) {
   APPLE_AGX_GDI_TRANSLATION t;
   U32 i, k;
@@ -1100,6 +1168,7 @@ int main(void) {
     assert(!job.OpCount && !t.Refused);
   }
   bounded();
+  overlapping();
   puts("gdi job: PASS");
   return 0;
 }
