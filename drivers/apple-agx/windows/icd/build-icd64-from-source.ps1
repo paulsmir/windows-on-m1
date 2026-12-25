@@ -3,7 +3,9 @@
 # runtime closure against the Mesa build of configure-x86-nir.ps1 -NDebug or configure-gl64-nir.ps1, then
 # build-icd-x86.ps1 -Architecture and the gates of a packaged binary. -Out must not exist.
 param([Parameter(Mandatory=$true)][string]$Inputs,[Parameter(Mandatory=$true)][string]$Out,
- [ValidateSet('x86','x64','arm64')][string]$Architecture='x64')
+ [ValidateSet('x86','x64','arm64')][string]$Architecture='x64',
+ [int]$PackageBuild=0)
+if($Architecture -ne 'x86' -and !$PackageBuild){throw 'a 64-bit ICD needs -PackageBuild'}
 $builderRoot=if($env:APPLE_AGX_BUILDER_ROOT){$env:APPLE_AGX_BUILDER_ROOT}else{'C:\Users\pauls\APB12E~1\active'}  # builder root: APPLE AGX\active (8.3 alias, no space)
 $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'
 # the pinned Mesa tree with the unsigned bit-fields of project-shader-info-abi.py in shader_info.h: the one of the D3D drivers
@@ -37,8 +39,8 @@ if(!$m.Success){throw 'EVIDENCE_ABSENT'}
 $state=Join-Path $Out 'native-source';$closure=Join-Path $Out 'closure';$icd=Join-Path $Out 'icd'
 Run $venv 'prepare' @((Join-Path $scripts 'build-native-asahi-state.py'),'--output',$state,'--windows-platform-declarations','--native-batch-lifecycle','--gpuva','--prepare-only','--architecture',$Architecture,'--project',$src,'--mesa-build',$build,'--mesa-source',$mesa) 300
 Run $venv 'closure' @((Join-Path $scripts 'build-asahi-runtime-closure.py'),'--project',$src,'--architecture',$Architecture,'--native-source',$state,'--output',$closure,'--gpuva','--source-manifest',(Join-Path $Inputs 'source-manifest.json'),'--mesa-source',$mesa,'--mesa-build',$build,'--compiler-evidence',$m.Groups[1].Value) 1800
-Run 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' 'icd-link' @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $src 'drivers\apple-agx\windows\icd\build-icd-x86.ps1'),'-Architecture',$Architecture,'-Repository',$src,'-Closure',$closure,'-Out',$icd,'-MesaBuild',$build) 900
-$dll=Join-Path $icd 'libgallium_wgl.dll'
+Run 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' 'icd-link' @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $src 'drivers\apple-agx\windows\icd\build-icd-x86.ps1'),'-Architecture',$Architecture,'-Repository',$src,'-Closure',$closure,'-Out',$icd,'-MesaBuild',$build,'-PackageBuild',$PackageBuild) 900
+$dll=Join-Path $icd (@{x86='libgallium_wgl.dll';x64='AppleAgxOpenGLX64.dll';arm64='AppleAgxOpenGLArm64.dll'}[$Architecture])
 if(!(Test-Path $dll)){throw 'ICD_ABSENT'}
 Run $py 'crt-asserts' @('-I','-S','-B',(Join-Path $src 'drivers\apple-agx\render-admission\scripts\check_no_crt_asserts.py'),$dll) 120
 "ICD_$($Architecture.ToUpper())_PASS "+(Get-FileHash $dll).Hash

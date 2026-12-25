@@ -29,6 +29,8 @@ param(
     # AppleAgxRenderAdmissionUmdX64.dll (EXP1805); pass both or neither.
     [string]$X64Umd,
     [string]$Arm64xForwarder,
+    # The package that ships: the WOW64 UMD must carry the DriverVer too.
+    [switch]$RequireWowVersion,
     [Parameter(Mandatory = $true)][string]$SignerThumbprint,
     [string]$Kit = 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0',
     [string]$SignTool = ''
@@ -102,4 +104,4 @@ if ($LASTEXITCODE) { throw "Inf2Cat failed $LASTEXITCODE" }
 & $SignTool sign /ph /fd sha256 /sha1 $SignerThumbprint (Join-Path $Out 'appleagxrenderadmission.cat')
 if ($LASTEXITCODE) { throw "signtool failed $LASTEXITCODE" }
 $ErrorActionPreference = 'Stop'
-& (Join-Path $PSScriptRoot 'verify-package-version.ps1') -PackageDirectory $Out
+& (Join-Path $PSScriptRoot 'verify-package-version.ps1') -PackageDirectory $Out -RequireWowVersion:$RequireWowVersion

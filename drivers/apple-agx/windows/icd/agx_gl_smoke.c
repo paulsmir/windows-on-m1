@@ -228,6 +228,18 @@ static int expect(const char *what, int x, int y, unsigned rgb) {
   return ok;
 }
 
+/* The package's OpenGL DLLs in this process: a 64-bit one gets its ICD through
+ * the forwarder, so the name says which of the two answered. */
+static void icd_modules(void) {
+  static const char *const names[] = {"AppleAgxOpenGL32.dll", "AppleAgxOpenGL64.dll",
+                                      "AppleAgxOpenGLArm64.dll", "AppleAgxOpenGLX64.dll"};
+  for (unsigned i = 0; i < ARRAYSIZE(names); ++i) {
+    char path[MAX_PATH];
+    HMODULE module = GetModuleHandleA(names[i]);
+    if (module && GetModuleFileNameA(module, path, MAX_PATH)) printf("ICD_MODULE %s\n", path);
+  }
+}
+
 int main(int argc, char **argv) {
   int frames = argc > 1 ? atoi(argv[1]) : 120;
   setvbuf(stdout, NULL, _IONBF, 0);
@@ -298,6 +310,7 @@ int main(int argc, char **argv) {
   InterlockedIncrement(&frame_progress);
   rc = wglCreateContext(dc);
   if (!rc || !wglMakeCurrent(dc, rc)) { printf("NO_CONTEXT %lu\n", GetLastError()); return 4; }
+  icd_modules();
   printf("GL_VENDOR %s\nGL_RENDERER %s\nGL_VERSION %s\n", (const char *)glGetString(GL_VENDOR),
          (const char *)glGetString(GL_RENDERER), (const char *)glGetString(GL_VERSION));
   if (want && !strstr((const char *)glGetString(GL_RENDERER), want)) {
