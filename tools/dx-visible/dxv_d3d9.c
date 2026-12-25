@@ -20,7 +20,8 @@ static HRESULT open9(dxv_context *x) {
     typedef IDirect3D9 *(WINAPI *create9)(UINT);
     typedef HRESULT (WINAPI *create9ex)(UINT, IDirect3D9Ex **);
     const BOOL ex = x->c->api == DXV_D3D9EX, exclusive = x->c->screen == DXV_EXCLUSIVE;
-    const D3DFORMAT format = x->c->format == DXV_A8R8G8B8 ? D3DFMT_A8R8G8B8 : D3DFMT_X8R8G8B8;
+    const D3DFORMAT format = x->c->format == DXV_A8R8G8B8 ? D3DFMT_A8R8G8B8
+                           : x->c->format == DXV_R5G6B5 ? D3DFMT_R5G6B5 : D3DFMT_X8R8G8B8;
     HMODULE dll;
     HRESULT hr;
     D3DADAPTER_IDENTIFIER9 id;
@@ -44,6 +45,8 @@ static HRESULT open9(dxv_context *x) {
     dxv_adapter(x, id.Description, id.VendorId, id.DeviceId, 0);
     hr = IDirect3D9_GetAdapterDisplayMode(g.d3d, D3DADAPTER_DEFAULT, &mode);
     if (FAILED(hr)) return hr;
+    /* exclusive: the display mode has the back buffer's format */
+    if (exclusive && format == D3DFMT_R5G6B5) mode.Format = format;
     hr = IDirect3D9_CheckDeviceType(g.d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, mode.Format, format, !exclusive);
     if (FAILED(hr)) return hr;
     if (x->c->samples > 1) {
@@ -61,7 +64,7 @@ static HRESULT open9(dxv_context *x) {
     g.pp.hDeviceWindow = x->hwnd;
     g.pp.Windowed = !exclusive;
     g.pp.FullScreen_RefreshRateInHz = exclusive ? mode.RefreshRate : 0;
-    g.pp.PresentationInterval = D3DPRESENT_INTERVAL_ONE;
+    g.pp.PresentationInterval = x->c->special == DXV_NO_VSYNC ? D3DPRESENT_INTERVAL_IMMEDIATE : D3DPRESENT_INTERVAL_ONE;
     g.modeex.Size = sizeof(g.modeex);
     g.modeex.Width = mode.Width;
     g.modeex.Height = mode.Height;
@@ -114,6 +117,12 @@ static HRESULT draw9(dxv_context *x) {
 static HRESULT present9(dxv_context *x) {
     HRESULT hr = g.deviceex ? IDirect3DDevice9Ex_PresentEx(g.deviceex, NULL, NULL, NULL, NULL, 0)
                             : IDirect3DDevice9_Present(g.device, NULL, NULL, NULL, NULL);
+    if (SUCCEEDED(hr) && x->c->special == DXV_RESIZE && (x->s->presents == 2 || x->s->presents == 5)) {
+        const BOOL shrink = x->s->presents == 2;
+        x->width = g.pp.BackBufferWidth = (UINT)x->s->width * (shrink ? 3 : 4) / 4;
+        x->height = g.pp.BackBufferHeight = (UINT)x->s->height * (shrink ? 3 : 4) / 4;
+        return IDirect3DDevice9_Reset(g.device, &g.pp);
+    }
     if (hr == D3DERR_DEVICELOST && x->s->resets < 3) {
         /* a lost device is normal when the focus moves: wait and reset, as games do */
         for (int i = 0; i < 20; ++i) {
@@ -146,9 +155,12 @@ static HRESULT readback9(dxv_context *x) {
     if (SUCCEEDED(hr)) hr = IDirect3DSurface9_LockRect(sys, &lock, NULL, D3DLOCK_READONLY);
     if (SUCCEEDED(hr)) {
         for (UINT y = 0; y < x->height; ++y)
-            for (UINT i = 0; i < x->width; ++i)
-                x->pixels[(size_t)y * x->width + i] =
-                    ((const uint32_t *)((const BYTE *)lock.pBits + (size_t)y * lock.Pitch))[i] & 0xFFFFFFu;
+            for (UINT i = 0; i < x->width; ++i) {
+                const BYTE *row = (const BYTE *)lock.pBits + (size_t)y * lock.Pitch;
+                const uint32_t p = x->c->format == DXV_R5G6B5 ? ((const uint16_t *)row)[i] : ((const uint32_t *)row)[i];
+                x->pixels[(size_t)y * x->width + i] = x->c->format != DXV_R5G6B5 ? p & 0xFFFFFFu
+                    : (p & 0xF800u) << 8 | (p & 0xE000u) << 3 | (p & 0x7E0u) << 5 | (p & 0x600u) >> 1 | (p & 31u) << 3 | (p & 0x1Cu) >> 2;
+            }
         IDirect3DSurface9_UnlockRect(sys);
     }
     if (sys) IDirect3DSurface9_Release(sys);

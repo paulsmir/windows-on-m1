@@ -99,6 +99,13 @@ int main(void) {
         memcpy(&p.v[(8 + 32) * 6], &next.v[(8 + 32) * 6], 16 * 6 * sizeof(dxv_vertex));
         CHECK(dxv_decode(raster, &p, 7).pic == DXV_PIC_TORN);
     }
+    for (int i = 0; i < 256; ++i) {
+        const float back = dxv_to_srgb(dxv_to_linear((float)i / 255.0f)) * 255.0f;
+        CHECK(back > (float)i - 0.1f && back < (float)i + 0.1f);
+    }
+    /* a missing or doubled sRGB step is outside the decoder's tolerance */
+    CHECK(!dxv_near(DXV_RGB_CLEAR, (uint32_t)(dxv_to_linear(64.0f / 255.0f) * 255.0f) * 0x010101u));
+    CHECK(!dxv_near(DXV_RGB_CLEAR, (uint32_t)(dxv_to_srgb(64.0f / 255.0f) * 255.0f) * 0x010101u));
     CHECK(dxv_after(1, 0) && dxv_after(3, 65530) && !dxv_after(0, 1) && !dxv_after(4, 4));
 
     /* verdicts: the good ones */
@@ -160,11 +167,15 @@ int main(void) {
         if (c->api == DXV_GDI) { CHECK(!c->archs && !c->smoke_archs && !c->extra); continue; }
         CHECK(!(c->smoke_archs & ~c->archs) && !(c->smoke_archs && (c->extra || c->screen == DXV_EXCLUSIVE)));
         CHECK(c->samples == 1 || c->present == DXV_BLT_DISCARD);
-        CHECK(!(c->special & ~3u) && (!c->special || c->screen == DXV_WINDOWED));
+        CHECK(!(c->special & (c->special - 1)) && c->special <= DXV_NO_VSYNC && (!c->special || c->screen == DXV_WINDOWED));
         CHECK(c->special != DXV_SMALL_BACK || dxv_is_blt(c));
         CHECK(c->special != DXV_OWN_RESOLVE || (c->api == DXV_D3D11 && c->samples == 1));
         CHECK(c->api != DXV_D3D12 || !dxv_is_blt(c));
-        CHECK((c->api == DXV_D3D9 || c->api == DXV_D3D9EX) == (c->format == DXV_X8R8G8B8 || c->format == DXV_A8R8G8B8));
+        CHECK((c->api == DXV_D3D9 || c->api == DXV_D3D9EX) == (c->format <= DXV_R5G6B5));
+        /* DXGI refuses sRGB buffers in the flip model; the drawing of these exists in Direct3D 11 only */
+        CHECK(c->format != DXV_RGBA8_SRGB || dxv_is_blt(c));
+        CHECK(!(c->special & (DXV_SRGB_VIEW | DXV_COMPUTE)) || (c->api == DXV_D3D11 && c->samples == 1 && c->format == DXV_RGBA8));
+        CHECK(c->special != DXV_TOGGLE || c->format > DXV_R5G6B5);
         for (unsigned a = 1; a <= 4; a <<= 1) { smoke += dxv_in_set(c, "smoke", a); full += dxv_in_set(c, "full", a); }
     }
     printf("smoke %u full %u\n", smoke, full);

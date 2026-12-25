@@ -1,4 +1,5 @@
 #include "dxv_pattern.h"
+#include <math.h>
 
 static const uint32_t markers[8] = {0xFF0000u, 0x00FF00u, 0x0000FFu, 0xFFFF00u,
                                     0x00FFFFu, 0xFF00FFu, 0xFFFFFFu, 0x000000u};
@@ -13,6 +14,9 @@ int dxv_near(uint32_t a, uint32_t b) {
     }
     return 1;
 }
+
+float dxv_to_linear(float c) { return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f); }
+float dxv_to_srgb(float c) { return c <= 0.0031308f ? c * 12.92f : 1.055f * powf(c, 1.0f / 2.4f) - 0.055f; }
 
 int dxv_after(uint16_t a, uint16_t b) {
     uint16_t d = (uint16_t)(a - b);

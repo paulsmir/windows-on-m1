@@ -38,6 +38,10 @@ static const char hlsl[] =
     "Texture2DMS<float4, 4> t : register(t0);\n"
     "float4 pr(float4 p : SV_Position) : SV_Target { int2 q = int2(p.xy);\n"
     " return (t.Load(q, 0) + t.Load(q, 1) + t.Load(q, 2) + t.Load(q, 3)) / 4; }\n";
+/* DXV_COMPUTE: every texel of the back buffer is an unordered access write */
+static const char hlsl_copy[] =
+    "Texture2D<float4> t : register(t0); RWTexture2D<unorm float4> u : register(u0);\n"
+    "[numthreads(8, 8, 1)] void cs(uint3 q : SV_DispatchThreadID) { u[q.xy] = t[q.xy]; }\n";
 
 static struct {
     IDXGIFactory2 *factory;
@@ -47,6 +51,7 @@ static struct {
     IDXGISwapChainMedia *media;
     DXGI_FORMAT format;
     BOOL exclusive_now;
+    UINT flags;             /* of the swap chain */
     ID3DBlob *vs, *ps;
     vertexc v[DXV_MAX_VERTICES];
     ID3D10Device *d10;
@@ -65,6 +70,9 @@ static struct {
     ID3D11PixelShader *ps11, *pr11;
     ID3D11RenderTargetView *hdr_rtv;
     ID3D11ShaderResourceView *hdr_srv;
+    /* DXV_COMPUTE: drawn into hdr_rtv (RGBA8 here), copied by the shader */
+    ID3D11ComputeShader *cs11;
+    ID3D11UnorderedAccessView *uav11;
     ID3D12Device *d12;
     ID3D12CommandQueue *queue;
     ID3D12CommandAllocator *allocator;
@@ -206,6 +214,12 @@ static HRESULT create_state(dxv_context *x) {
             if (SUCCEEDED(hr)) hr = ID3D11Device_CreatePixelShader(g.d11, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &g.pr11);
             RELEASE(b);
         }
+        if (SUCCEEDED(hr) && x->c->special == DXV_COMPUTE) {
+            ID3DBlob *b = NULL;
+            hr = compile(hlsl_copy, sizeof(hlsl_copy) - 1, NULL, NULL, NULL, "cs", "cs_5_0", 0, 0, &b, NULL);
+            if (SUCCEEDED(hr)) hr = ID3D11Device_CreateComputeShader(g.d11, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &g.cs11);
+            RELEASE(b);
+        }
         return hr;
     }
     {
@@ -281,7 +295,10 @@ static HRESULT make_offscreen(dxv_context *x) {
     if (g.d11) {
         D3D11_TEXTURE2D_DESC d = {0};
         d.Width = x->width; d.Height = x->height; d.MipLevels = d.ArraySize = 1;
-        d.Format = g.format; d.SampleDesc.Count = x->c->samples; d.BindFlags = D3D11_BIND_RENDER_TARGET;
+        /* only a swap chain's typed buffer may have a view of another format */
+        d.Format = x->c->special == DXV_SRGB_VIEW ? DXGI_FORMAT_R8G8B8A8_TYPELESS : g.format;
+        d.SampleDesc.Count = x->c->samples;
+        d.BindFlags = D3D11_BIND_RENDER_TARGET | (x->c->special == DXV_COMPUTE ? D3D11_BIND_UNORDERED_ACCESS : 0);
         return ID3D11Device_CreateTexture2D(g.d11, &d, NULL, &g.off11);
     }
     {
@@ -306,21 +323,25 @@ static void drop_targets(void) {
     (void)wait_idle();
     RELEASE(g.rtv10);
     RELEASE(g.rtv11);
+    RELEASE(g.uav11);
+    RELEASE(g.hdr_srv);
+    RELEASE(g.hdr_rtv);
     for (int i = 0; i < BUFFERS; ++i) RELEASE(g.back[i]);
     if (g.ctx) ID3D11DeviceContext_Flush(g.ctx);
 }
 
-/* what an engine with its own resolve shader creates; a view refused here has no other way to the picture */
+/* what an engine with its own resolve or copy shader creates; a view refused here has no other way to the picture */
 static HRESULT make_hdr(dxv_context *x) {
     D3D11_TEXTURE2D_DESC d = {0};
     D3D11_SHADER_RESOURCE_VIEW_DESC v = {0};
     ID3D11Texture2D *t = NULL;
     HRESULT hr;
     d.Width = x->width; d.Height = x->height; d.MipLevels = d.ArraySize = 1;
-    d.Format = v.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    d.SampleDesc.Count = 4;
+    d.Format = v.Format = x->c->special == DXV_COMPUTE ? g.format : DXGI_FORMAT_R16G16B16A16_FLOAT;
+    d.SampleDesc.Count = x->c->special == DXV_COMPUTE ? 1 : 4;
     d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    v.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+    v.ViewDimension = x->c->special == DXV_COMPUTE ? D3D11_SRV_DIMENSION_TEXTURE2D : D3D11_SRV_DIMENSION_TEXTURE2DMS;
+    if (x->c->special == DXV_COMPUTE) v.Texture2D.MipLevels = 1;
     hr = ID3D11Device_CreateTexture2D(g.d11, &d, NULL, &t);
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateRenderTargetView(g.d11, (ID3D11Resource *)t, NULL, &g.hdr_rtv);
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateShaderResourceView(g.d11, (ID3D11Resource *)t, &v, &g.hdr_srv);
@@ -338,9 +359,16 @@ static HRESULT make_targets(dxv_context *x) {
     } else if (x->c->api == DXV_D3D11) {
         ID3D11Texture2D *t = NULL;
         hr = back_buffer(0, &my_ID3D11Texture2D, (void **)&t);
-        if (SUCCEEDED(hr)) hr = ID3D11Device_CreateRenderTargetView(g.d11, (ID3D11Resource *)t, NULL, &g.rtv11);
+        if (SUCCEEDED(hr) && x->c->special == DXV_SRGB_VIEW) {
+            D3D11_RENDER_TARGET_VIEW_DESC v = {0};
+            v.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+            v.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+            hr = ID3D11Device_CreateRenderTargetView(g.d11, (ID3D11Resource *)t, &v, &g.rtv11);
+        } else if (SUCCEEDED(hr)) hr = ID3D11Device_CreateRenderTargetView(g.d11, (ID3D11Resource *)t, NULL, &g.rtv11);
+        if (SUCCEEDED(hr) && x->c->special == DXV_COMPUTE)
+            hr = ID3D11Device_CreateUnorderedAccessView(g.d11, (ID3D11Resource *)t, NULL, &g.uav11);
         RELEASE(t);
-        if (SUCCEEDED(hr) && x->c->special == DXV_OWN_RESOLVE) hr = make_hdr(x);
+        if (SUCCEEDED(hr) && (x->c->special == DXV_OWN_RESOLVE || x->c->special == DXV_COMPUTE)) hr = make_hdr(x);
     } else {
         D3D12_CPU_DESCRIPTOR_HANDLE h;
         ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(g.rtvs, &h);
@@ -352,11 +380,12 @@ static HRESULT make_targets(dxv_context *x) {
     return hr;
 }
 
-static HRESULT resize_buffers(dxv_context *x) {
+/* 0, 0: the size of the window */
+static HRESULT resize_buffers(dxv_context *x, UINT width, UINT height) {
     DXGI_SWAP_CHAIN_DESC1 desc = {0};
     HRESULT hr;
     drop_targets();
-    hr = IDXGISwapChain1_ResizeBuffers(g.chain, 0, 0, 0, DXGI_FORMAT_UNKNOWN, 0);
+    hr = IDXGISwapChain1_ResizeBuffers(g.chain, 0, width, height, DXGI_FORMAT_UNKNOWN, g.flags);
     if (SUCCEEDED(hr)) hr = IDXGISwapChain1_GetDesc1(g.chain, &desc);
     if (SUCCEEDED(hr)) {
         x->width = desc.Width;
@@ -372,7 +401,9 @@ static HRESULT open_dxgi(dxv_context *x) {
     DXGI_SWAP_CHAIN_DESC1 sd = {0};
     IUnknown *device;
     HRESULT hr;
-    g.format = x->c->format == DXV_BGRA8 ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+    g.format = x->c->format == DXV_BGRA8 ? DXGI_FORMAT_B8G8R8A8_UNORM : x->c->format == DXV_RGB10A2 ? DXGI_FORMAT_R10G10B10A2_UNORM
+             : x->c->format == DXV_RGBA16F ? DXGI_FORMAT_R16G16B16A16_FLOAT
+             : x->c->format == DXV_RGBA8_SRGB ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
     dxv_stage_set(x, DXV_STAGE_LOAD);
     hr = pick_adapter(x);
     if (FAILED(hr)) return hr;
@@ -387,7 +418,8 @@ static HRESULT open_dxgi(dxv_context *x) {
     sd.Height = x->height;
     sd.Format = g.format;
     sd.SampleDesc.Count = x->c->samples;
-    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT | (x->c->special == DXV_COMPUTE ? DXGI_USAGE_UNORDERED_ACCESS : 0);
+    sd.Flags = g.flags = x->c->special == DXV_NO_VSYNC && !dxv_is_blt(x->c) ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
     sd.BufferCount = dxv_is_blt(x->c) ? 1 : BUFFERS;
     sd.Scaling = DXGI_SCALING_STRETCH;
     sd.SwapEffect = effects[x->c->present];
@@ -414,7 +446,7 @@ static HRESULT open_dxgi(dxv_context *x) {
         g.exclusive_now = TRUE;
         dxv_pump();
         dxv_stage_set(x, DXV_STAGE_TARGETS);
-        return resize_buffers(x);
+        return resize_buffers(x, 0, 0);
     }
     dxv_stage_set(x, DXV_STAGE_TARGETS);
     return make_targets(x);
@@ -443,7 +475,9 @@ static HRESULT submit(void) {
 
 static HRESULT draw_dxgi(dxv_context *x) {
     const float alpha = (float)x->c->alpha / 255.0f, grey = (float)(DXV_RGB_CLEAR & 255) / 255.0f;
-    const float clear[4] = {grey, grey, grey, alpha};
+    /* a half-float buffer holds linear values, an sRGB view expects them */
+    const BOOL linear = x->c->format == DXV_RGBA16F || x->c->format == DXV_RGBA8_SRGB || x->c->special == DXV_SRGB_VIEW;
+    const float back = linear ? dxv_to_linear(grey) : grey, clear[4] = {back, back, back, alpha};
     const UINT bytes = x->vertex_count * (UINT)sizeof(vertexc);
     HRESULT hr;
     for (unsigned i = 0; i < x->vertex_count; ++i) {
@@ -457,6 +491,7 @@ static HRESULT draw_dxgi(dxv_context *x) {
         o->g = (float)((v->rgb >> 8) & 255) / 255.0f;
         o->b = (float)(v->rgb & 255) / 255.0f;
         o->a = alpha;
+        if (linear) { o->r = dxv_to_linear(o->r); o->g = dxv_to_linear(o->g); o->b = dxv_to_linear(o->b); }
     }
     if (x->c->api == DXV_D3D10) {
         const D3D10_VIEWPORT vp = {0, 0, x->width, x->height, 0.0f, 1.0f};
@@ -482,7 +517,17 @@ static HRESULT draw_dxgi(dxv_context *x) {
         ID3D11DeviceContext_RSSetViewports(g.ctx, 1, &vp);
         ID3D11DeviceContext_ClearRenderTargetView(g.ctx, g.hdr_rtv ? g.hdr_rtv : g.rtv11, clear);
         ID3D11DeviceContext_Draw(g.ctx, x->vertex_count, 0);
-        if (g.hdr_rtv) {
+        if (g.uav11) {
+            ID3D11ShaderResourceView *none = NULL;
+            ID3D11UnorderedAccessView *nothing = NULL;
+            ID3D11DeviceContext_OMSetRenderTargets(g.ctx, 0, NULL, NULL);
+            ID3D11DeviceContext_CSSetShader(g.ctx, g.cs11, NULL, 0);
+            ID3D11DeviceContext_CSSetShaderResources(g.ctx, 0, 1, &g.hdr_srv);
+            ID3D11DeviceContext_CSSetUnorderedAccessViews(g.ctx, 0, 1, &g.uav11, NULL);
+            ID3D11DeviceContext_Dispatch(g.ctx, (x->width + 7) / 8, (x->height + 7) / 8, 1);
+            ID3D11DeviceContext_CSSetUnorderedAccessViews(g.ctx, 0, 1, &nothing, NULL);
+            ID3D11DeviceContext_CSSetShaderResources(g.ctx, 0, 1, &none);
+        } else if (g.hdr_rtv) {
             ID3D11ShaderResourceView *none = NULL;
             ID3D11DeviceContext_OMSetRenderTargets(g.ctx, 1, &g.rtv11, NULL);
             ID3D11DeviceContext_VSSetShader(g.ctx, g.vr11, NULL, 0);
@@ -528,7 +573,21 @@ static HRESULT draw_dxgi(dxv_context *x) {
 static HRESULT present_dxgi(dxv_context *x) {
     HRESULT hr;
     if (g.offscreen) return S_OK;
-    hr = IDXGISwapChain1_Present(g.chain, 1, 0);
+    hr = x->c->special != DXV_NO_VSYNC ? IDXGISwapChain1_Present(g.chain, 1, 0)
+                                       : IDXGISwapChain1_Present(g.chain, 0, g.flags ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    if (SUCCEEDED(hr) && (x->s->presents == 2 || x->s->presents == 5)) {
+        const BOOL first = x->s->presents == 2;
+        if (x->c->special == DXV_RESIZE)
+            return resize_buffers(x, (UINT)x->s->width * (first ? 3 : 4) / 4, (UINT)x->s->height * (first ? 3 : 4) / 4);
+        if (x->c->special == DXV_TOGGLE) {
+            if (first) dxv_foreground(x->hwnd);
+            hr = IDXGISwapChain1_SetFullscreenState(g.chain, first, NULL);
+            if (FAILED(hr)) return hr;
+            g.exclusive_now = first;
+            dxv_pump();
+            return resize_buffers(x, 0, 0);
+        }
+    }
     if (x->c->screen == DXV_EXCLUSIVE && (hr == DXGI_ERROR_INVALID_CALL || hr == DXGI_STATUS_OCCLUDED) && x->s->resets < 3) {
         /* the focus moved and Windows left full screen: enter again, as games do */
         BOOL now = FALSE;
@@ -537,7 +596,7 @@ static HRESULT present_dxgi(dxv_context *x) {
             ++x->s->resets;
             dxv_foreground(x->hwnd);
             hr = IDXGISwapChain1_SetFullscreenState(g.chain, TRUE, NULL);
-            if (SUCCEEDED(hr)) hr = resize_buffers(x);
+            if (SUCCEEDED(hr)) hr = resize_buffers(x, 0, 0);
             if (SUCCEEDED(hr)) hr = S_FALSE;
         }
     }
@@ -567,12 +626,28 @@ static void stats_dxgi(dxv_context *x, LONG phase) {
 }
 
 /* ---- the child's own last frame ---- */
+static uint32_t half_to_byte(uint16_t h) {
+    const int e = (h >> 10) & 31;
+    float f = e ? 1.0f + (float)(h & 1023) / 1024.0f : (float)(h & 1023) / 512.0f;
+    for (int i = e; i < 15; ++i) f *= 0.5f;
+    if (h & 0x8000) f = 0.0f;
+    return e >= 15 ? 255u : (uint32_t)(dxv_to_srgb(f) * 255.0f + 0.5f);
+}
+
 static void convert(dxv_context *x, const void *data, size_t pitch) {
     for (UINT y = 0; y < x->height; ++y)
         for (UINT i = 0; i < x->width; ++i) {
-            const uint32_t p = ((const uint32_t *)((const BYTE *)data + (size_t)y * pitch))[i];
-            x->pixels[(size_t)y * x->width + i] =
-                x->c->format == DXV_BGRA8 ? p & 0xFFFFFFu : ((p & 255u) << 16) | (p & 0xFF00u) | ((p >> 16) & 255u);
+            const BYTE *row = (const BYTE *)data + (size_t)y * pitch;
+            uint32_t *to = &x->pixels[(size_t)y * x->width + i];
+            if (x->c->format == DXV_RGBA16F) {
+                const uint16_t *h = (const uint16_t *)row + 4 * i;
+                *to = half_to_byte(h[0]) << 16 | half_to_byte(h[1]) << 8 | half_to_byte(h[2]);
+            } else {
+                const uint32_t p = ((const uint32_t *)row)[i];
+                *to = x->c->format == DXV_BGRA8 ? p & 0xFFFFFFu
+                    : x->c->format == DXV_RGB10A2 ? ((p >> 2) & 255u) << 16 | ((p >> 12) & 255u) << 8 | ((p >> 22) & 255u)
+                    : ((p & 255u) << 16) | (p & 0xFF00u) | ((p >> 16) & 255u);
+            }
         }
 }
 
@@ -644,7 +719,7 @@ static HRESULT readback11(dxv_context *x) {
 
 static HRESULT readback12(dxv_context *x) {
     const UINT index = back_index();
-    const UINT pitch = (x->width * 4u + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u);
+    const UINT pitch = (x->width * (x->c->format == DXV_RGBA16F ? 8u : 4u) + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u);
     D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
     D3D12_RESOURCE_DESC bd = {0};
     D3D12_TEXTURE_COPY_LOCATION from = {0}, to = {0};
@@ -701,7 +776,7 @@ static void close_dxgi(dxv_context *x) {
     RELEASE(g.vb12); RELEASE(g.pso); RELEASE(g.root); RELEASE(g.list); RELEASE(g.allocator); RELEASE(g.rtvs);
     RELEASE(g.fence); RELEASE(g.queue); RELEASE(g.d12);
     RELEASE(g.off11); RELEASE(g.off10);
-    RELEASE(g.hdr_srv); RELEASE(g.hdr_rtv); RELEASE(g.pr11); RELEASE(g.vr11); RELEASE(g.ps11); RELEASE(g.vs11);
+    RELEASE(g.cs11); RELEASE(g.pr11); RELEASE(g.vr11); RELEASE(g.ps11); RELEASE(g.vs11);
     RELEASE(g.vb11); RELEASE(g.ctx); RELEASE(g.d11);
     if (g.d10) ID3D10Device_ClearState(g.d10);
     RELEASE(g.vb10); RELEASE(g.il10); RELEASE(g.ps10); RELEASE(g.vs10); RELEASE(g.d10);

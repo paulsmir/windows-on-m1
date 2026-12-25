@@ -52,6 +52,9 @@ unsigned dxv_build(uint16_t counter, uint16_t nonce, dxv_vertex out[DXV_MAX_VERT
 dxv_decoded dxv_decode(dxv_sampler sample, void *user, uint16_t nonce);
 const char *dxv_pic_name(dxv_pic pic);
 int dxv_near(uint32_t a, uint32_t b);
+/* one channel, 0..1, by the sRGB transfer function and back */
+float dxv_to_linear(float encoded);
+float dxv_to_srgb(float linear);
 /* a is after b, modulo 65536 */
 int dxv_after(uint16_t a, uint16_t b);
 #endif
