@@ -1631,7 +1631,7 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
         # harmonics 2..10 judged (1a' > 30 % = distorted, stop; 1b < 1 % clean, > 5 % distorted, between = repeat
         # once); the broadband residual recorded, not judged; v2 layout offsets from the C struct.
         ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
-        for word in ("SpkSenseRcpt v2", "1288", "THD(harmonics)", "> 30 %", "< 1 % clean", "> 5 % distorted",
+        for word in ("SpkSenseRcpt v", "1288", "THD(harmonics)", "> 30 %", "< 1 % clean", "> 5 % distorted",
                      "repeat once", "ACTIVE chunks", "all chunks (not judged)", "broadband THD+N (recorded, not judged)",
                      "1020", "1028", "1092", "1108", "1112", "1144"):
             self.assertIn(word, ps)
@@ -1646,6 +1646,23 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
         sec = sec[:sec.index("\n## ", 5)]
         for word in ("0.1.12.20", "THD(harmonics) > 30 %", "THD(harmonics) < 1 %", "> 5 %", "repeat once",
                      "1a again", "ACTIVE", "capped at -40 dB", "EXP2780"):
+            self.assertIn(word, sec)
+
+    def test_sense_silent_waveform_check(self):
+        # v3: the amp's receive words judged at the lowest volume step (nothing audible): phase-coherent sums over one
+        # capture, reset at every SENSE_START; decoder step 1s; the sheet states the pass lines before the run.
+        sense = _src("speaker_sense.c")
+        start = sense[sense.index("NTSTATUS AaSenseStart("):]
+        start = start[:start.index("\n}\n")]
+        self.assertLess(start.index("AaSnrCoherentReset(&Ctx->SenseRcpt);"), start.index("AaAdmacPlanStart("))
+        ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
+        for word in ("'1s'", "2000", "1296", "1424", "WORDS CORRECT", "WORD ERROR", "HALF LEVEL", "INCONCLUSIVE"):
+            self.assertIn(word, ps)
+        sheet = (ROOT / "docs" / "drivers" / "audio" / "SPEAKER_SHEETS.md").read_text()
+        sec = sheet[sheet.index("## S-SILENT"):]
+        sec = sec[:sec.index("\n## ", 5)]
+        for word in ("AA_SENSE_STEP=1s", "-95.5 dB", "60 s", "WORDS CORRECT", "WORD ERROR", "HALF LEVEL",
+                     "INCONCLUSIVE", "nothing audible"):
             self.assertIn(word, sec)
 
     def test_sense_decoder_table_pinned_to_the_c_plans(self):

@@ -234,19 +234,110 @@ static void TestHarmonics(void)
     CHECK(r.v_ch[0] == 0u && r.v_ch[1] == 2u);
 }
 
+/* v3: the silent waveform check.  A receive-word error of the amp (a shifted or doubled word) sits BEFORE its digital
+ * volume, so its shape is the same at the lowest volume step, where nothing is audible.  There the fundamental is
+ * ~0.35 LSB peak under ~8 LSB rms of noise (EXP2780): only phase-coherent sums show it.  Chunks alternate between two
+ * banks; half the difference of the two bank means is the noise of the result, measured in the same run. */
+static double Gauss(uint32_t *s)
+{
+    double u, v;
+    *s = *s * 1664525u + 1013904223u;
+    u = ((double)(*s >> 8) + 1.0) / 16777217.0;
+    *s = *s * 1664525u + 1013904223u;
+    v = (double)(*s >> 8) / 16777216.0;
+    return sqrt(-2.0 * log(u)) * cos(2.0 * PI * v);
+}
+
+enum { M_CLEAN, M_LATE, M_EARLY, M_NONE };
+
+static double Model(double x, int m) /* what the amp decodes from a word x (1.0 = full scale) */
+{
+    if (m == M_LATE) { /* one bit late: doubled, wrapped */
+        x *= 2.0;
+        return x >= 1.0 ? x - 2.0 : x < -1.0 ? x + 2.0 : x;
+    }
+    return m == M_EARLY ? x / 2.0 : m == M_NONE ? 0.0 : x;
+}
+
+static void CohRun(struct aa_snr *r, uint32_t chunks, int left, int right)
+{
+    uint32_t i, n, c, seed = 99u;
+    for (i = 0; i < chunks; i++) {
+        for (n = 0; n < N; n++) {
+            double x = 0.985 * sin(2.0 * PI * (double)(n % 48u) / 48.0 + 0.7);
+            for (c = 0; c < 4u; c++)
+                g_buf[n * AA_SENSE_CHANNELS + c] =
+                    Sat(0.356 * Model(x, c < 2u ? left : right) + 8.0 * Gauss(&seed), 0);
+        }
+        AaSnrChunk(r, g_buf, N, 1);
+    }
+}
+
+/* LSB peak of one coherent sum pair, and its noise. */
+static double CohAmp(const struct aa_snr *r, const int64_t a[2], const int64_t b[2], double *noise)
+{
+    double k = 2.0 / N / 256.0, i0 = k * (double)a[0] / r->coh_chunks[0], q0 = k * (double)a[1] / r->coh_chunks[0];
+    double i1 = k * (double)b[0] / r->coh_chunks[1], q1 = k * (double)b[1] / r->coh_chunks[1];
+    if (noise)
+        *noise = hypot(i0 - i1, q0 - q1) / 2.0;
+    return hypot(i0 + i1, q0 + q1) / 2.0;
+}
+
+static double CohHarm(const struct aa_snr *r, uint32_t v)
+{
+    double e = 0.0, a;
+    uint32_t h;
+    for (h = 0; h < AA_SNR_HARMONICS - 1u; h++) {
+        a = CohAmp(r, r->coh_h[0][v][h], r->coh_h[1][v][h], NULL);
+        e += a * a;
+    }
+    return sqrt(e);
+}
+
+static void TestCoherentSilentCheck(void)
+{
+    static struct aa_snr r;
+    double noise, f;
+
+    AaSnrReset(&r);
+    CohRun(&r, 1200u, M_CLEAN, M_LATE); /* 60 s */
+    CHECK(r.coh_chunks[0] == 600u && r.coh_chunks[1] == 600u);
+    CHECK(r.thd_ppm[0] == AA_SNR_THDN_NONE); /* the energy sums cannot judge at this level */
+    f = CohAmp(&r, r.coh_f[0][1], r.coh_f[1][1], &noise);
+    CHECK(fabs(f - 0.985 * 0.356) < 0.03 && noise < 0.03);
+    CHECK(CohHarm(&r, 0) < 0.3 * f); /* clean */
+    f = CohAmp(&r, r.coh_f[0][3], r.coh_f[1][3], NULL);
+    CHECK(f < 0.12 && CohHarm(&r, 1) > 1.5 * f && CohHarm(&r, 1) > 0.1); /* the doubled, wrapped word */
+    f = CohAmp(&r, r.coh_f[0][0], r.coh_f[1][0], NULL); /* the current channels: fundamental */
+    CHECK(fabs(f - 0.985 * 0.356) < 0.03);
+    AaSnrCoherentReset(&r); /* a new capture: a new phase */
+    CHECK(r.coh_chunks[0] == 0u && r.coh_chunks[1] == 0u && r.coh_f[0][1][0] == 0 && r.coh_h[1][1][8][1] == 0);
+    CHECK(r.chunks == 1200u); /* the rest of the receipt stays */
+    CohRun(&r, 1200u, M_EARLY, M_NONE);
+    f = CohAmp(&r, r.coh_f[0][1], r.coh_f[1][1], NULL);
+    CHECK(fabs(f - 0.985 * 0.178) < 0.03);
+    CHECK(CohAmp(&r, r.coh_f[0][3], r.coh_f[1][3], NULL) < 0.03);
+    /* amps-off chunks do not enter the sums */
+    AaSnrChunk(&r, g_buf, N, 0);
+    CHECK(r.coh_chunks[0] + r.coh_chunks[1] == 1200u);
+}
+
 static void TestLayout(void)
 {
     struct aa_snr r;
 
     CHECK(sizeof(struct aa_snr_chan) == 40u);
     CHECK(sizeof(struct aa_snr) == AA_SNR_BYTES);
-    CHECK(AA_SNR_VERSION == 2u && AA_SNR_BYTES == 1288u && AA_SNR_BYTES % 8u == 0u);
+    CHECK(AA_SNR_VERSION == 3u && AA_SNR_BYTES == 2000u && AA_SNR_BYTES % 8u == 0u);
     CHECK((size_t)((const char *)&r.active_chunks - (const char *)&r) == 1020u);
     CHECK((size_t)((const char *)&r.act[0] - (const char *)&r) == 1028u);
     CHECK((size_t)((const char *)&r.thd_ppm[0] - (const char *)&r) == 1092u);
     CHECK((size_t)((const char *)&r.v_ch[0] - (const char *)&r) == 1108u);
     CHECK((size_t)((const char *)&r.fund_e[0] - (const char *)&r) == 1112u);
     CHECK((size_t)((const char *)&r.harm_e[0][0] - (const char *)&r) == 1144u);
+    CHECK((size_t)((const char *)&r.coh_chunks[0] - (const char *)&r) == 1288u); /* v3 appends: v2 offsets unchanged */
+    CHECK((size_t)((const char *)&r.coh_f[0][0][0] - (const char *)&r) == 1296u);
+    CHECK((size_t)((const char *)&r.coh_h[0][0][0][0] - (const char *)&r) == 1424u);
     /* a read-back of 0xffffffff (the RXB slot mask 0) is a value, not "not read": read_ok says which were read */
     memset(&r, 0x5a, sizeof(r));
     AaSnrReset(&r);
@@ -263,6 +354,7 @@ int main(void)
     TestAccumulation();
     TestActiveTagging();
     TestHarmonics();
+    TestCoherentSilentCheck();
     TestLayout();
     if (g_failures) {
         fprintf(stderr, "apple_audio_spk_sense_test: %d failure(s)\n", g_failures);
