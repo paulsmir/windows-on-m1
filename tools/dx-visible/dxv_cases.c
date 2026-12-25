@@ -144,6 +144,10 @@ const dxv_case dxv_cases[] = {
     {"d3d10-discard-2x-win", DXV_D3D10, DXV_BLT_DISCARD, WIN, DXV_RGBA8, 2, 255, DXV_X86, 0, 0, 0, 0, 0, DXV_X86},
     {"d3d11-discard-2x-win", DXV_D3D11, DXV_BLT_DISCARD, WIN, DXV_RGBA8, 2, 255, DXV_X64, 0, 0, 0, 0, 0, DXV_X64},
     {"d3d9-r5g6b5-games-win", DXV_D3D9, DXV_BLT_DISCARD, WIN, DXV_R5G6B5, 1, 255, DXV_X86, 0, 0, 0, 0, 0, DXV_X86},
+    /* "a0" writes alpha 0 into the undefined bit: it must stay opaque */
+    {"d3d9-x1r5g5b5-games-win", DXV_D3D9, DXV_BLT_DISCARD, WIN, DXV_X1R5G5B5, 1, 255, DXV_X86, 0, 1, 0, 0, 0, DXV_X86},
+    {"d3d9-x1r5g5b5-a0-games-win", DXV_D3D9, DXV_BLT_DISCARD, WIN, DXV_X1R5G5B5, 1, 0, DXV_X86, 0, 1, 0, 0, 0, DXV_X86},
+    {"d3d9-a1r5g5b5-games-win", DXV_D3D9, DXV_BLT_DISCARD, WIN, DXV_A1R5G5B5, 1, 255, DXV_X86, 0, 1, 0, 0, 0, DXV_X86},
     {"d3d9-exclusive-r5g6b5-800x600", DXV_D3D9, DXV_BLT_DISCARD, EX, DXV_R5G6B5, 1, 255, DXV_X86, 0, 1, 0, SIZE(800, 600), 0, DXV_X86},
     {"d3d9-lockable-win", DXV_D3D9, DXV_BLT_DISCARD, WIN, DXV_X8R8G8B8, 1, 255, DXV_X86, 0, 0, DXV_LOCKABLE, 0, 0, DXV_X86},
     {"d3d9-rects-win", DXV_D3D9, DXV_BLT_COPY, WIN, DXV_X8R8G8B8, 1, 255, DXV_X86, 0, 0, DXV_RECTS, 0, 0, DXV_X86},

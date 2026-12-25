@@ -106,6 +106,8 @@ static HRESULT open9(dxv_context *x) {
     const BOOL ex = x->c->api == DXV_D3D9EX, exclusive = x->c->screen == DXV_EXCLUSIVE;
     HWND own;
     const D3DFORMAT format = x->c->format == DXV_A8R8G8B8 ? D3DFMT_A8R8G8B8
+                           : x->c->format == DXV_X1R5G5B5 ? D3DFMT_X1R5G5B5
+                           : x->c->format == DXV_A1R5G5B5 ? D3DFMT_A1R5G5B5
                            : x->c->format == DXV_R5G6B5 ? D3DFMT_R5G6B5 : D3DFMT_X8R8G8B8;
     HMODULE dll;
     HRESULT hr;
@@ -313,8 +315,11 @@ static HRESULT readback9(dxv_context *x) {
         for (UINT y = 0; y < x->height; ++y)
             for (UINT i = 0; i < x->width; ++i) {
                 const BYTE *row = (const BYTE *)lock.pBits + (size_t)y * lock.Pitch;
-                const uint32_t p = x->c->format == DXV_R5G6B5 ? ((const uint16_t *)row)[i] : ((const uint32_t *)row)[i];
-                x->pixels[(size_t)y * x->width + i] = x->c->format != DXV_R5G6B5 ? p & 0xFFFFFFu
+                const int five = x->c->format == DXV_X1R5G5B5 || x->c->format == DXV_A1R5G5B5;
+                const uint32_t p = five || x->c->format == DXV_R5G6B5 ? ((const uint16_t *)row)[i] : ((const uint32_t *)row)[i];
+                x->pixels[(size_t)y * x->width + i] = five
+                    ? (p & 0x7C00u) << 9 | (p & 0x7000u) << 4 | (p & 0x3E0u) << 6 | (p & 0x380u) << 1 | (p & 31u) << 3 | (p & 0x1Cu) >> 2
+                    : x->c->format != DXV_R5G6B5 ? p & 0xFFFFFFu
                     : (p & 0xF800u) << 8 | (p & 0xE000u) << 3 | (p & 0x7E0u) << 5 | (p & 0x600u) >> 1 | (p & 31u) << 3 | (p & 0x1Cu) >> 2;
             }
         IDirect3DSurface9_UnlockRect(sys);
