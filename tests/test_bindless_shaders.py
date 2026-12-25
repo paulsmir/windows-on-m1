@@ -16,10 +16,16 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
   slot of another buffer.
 - An unbounded CBV range below tier 3 has no descriptor form to read and is
   refused, never half bound.
+- A heap constant buffer is read at every scalar size HLSL has.
+- Tier 3 in an interface 0076 process is on request only, and SM 6.6 (whose
+  ResourceDescriptorHeap needs it) never without interface 0094 and tier 3:
+  a wrong pair of caps lets an application create shaders that are refused.
 """
+import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import unittest
 
 from tests import test_dxil_to_nir as base
@@ -94,6 +100,65 @@ class BindlessShaders(unittest.TestCase):
             self.assertIn('REFUSED', self.run_fixture(self.dxbc, DXBC / 'cs51cbvrange.dxbc', tier), tier)
         self.assertIn('REFUSED status 2 unbounded register range outside the heap (space 1 register 0 ',
                       self.run_fixture(self.dxil, DXIL / 'heap_cbv_types_cs.dxil', '--srv-ssbo'))
+
+    def test_heap_constant_buffer_loads_have_every_scalar_size(self):
+        # float16/uint16, float, int64/uint64 and row-major matrices
+        out = self.run_fixture(self.dxil, DXIL / 'heap_cbv_types_cs.dxil', '--sm66', '--srv-ssbo', '--print-final')
+        self.assertIn('TRANSLATED', out)
+        constants = dict(re.findall(r'(%\d+) = load_const \((0x[0-9a-f]+)', out))
+        self.assertEqual({int(constants[b], 16) for b in re.findall(r'@load_ubo \((%\d+) ', out)}, {0, 14})
+
+
+class BindingTierSwitch(unittest.TestCase):
+    def test_tier_3_and_shader_model_6_6_by_interface(self):
+        source = (base.ROOT / 'drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp').read_text()
+
+        def function(name):
+            start = source.index(f'static bool {name}() {{')
+            return source[start:source.index('\n}\n', start) + 3]
+
+        code = """#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define APPLE_AGX_D3D12_NATIVE_OWNER
+static unsigned GetEnvironmentVariableA(const char *n, char *v, unsigned size) {
+    const char *e = getenv(n);
+    if (!e) return 0;
+    if (strlen(e) >= size) return (unsigned)strlen(e) + 1;
+    strcpy(v, e);
+    return (unsigned)strlen(e);
+}
+static int interface_number;
+static bool Negotiated0076() { return interface_number == 76; }
+static bool Negotiated0094() { return interface_number == 94; }
+static bool ShaderModel6Enabled() { return !getenv("NO_SM6"); }
+""" + function('DirectHeaps') + function('ShaderModel66') + """
+int main(int, char **argv) {
+    interface_number = atoi(argv[1]);
+    printf("%d%d", DirectHeaps(), ShaderModel66());
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / 'tier'
+            (Path(tmp) / 'tier.cpp').write_text(code)
+            subprocess.run([os.environ.get('CXX', 'clang++'), '-std=c++17', '-Wall', '-Werror', str(Path(tmp) / 'tier.cpp'),
+                            '-o', str(exe)], check=True, capture_output=True)
+
+            def run(interface, tier3=None, sm66=None, **more):
+                env = {k: v for k, v in (('APPLE_AGX_D3D12_BINDING_TIER3', tier3), ('APPLE_AGX_D3D12_SM66', sm66)) if v}
+                return subprocess.run([str(exe), str(interface)], env={**env, **more}, capture_output=True, text=True,
+                                      check=True).stdout
+
+            for sm66 in (None, '1'):
+                want66 = '1' if sm66 else '0'
+                self.assertEqual(run(76, None, sm66), '00')
+                self.assertEqual(run(76, '0', sm66), '00')
+                self.assertEqual(run(76, '1', sm66), '10')
+                self.assertEqual(run(94, None, sm66), '1' + want66)
+                self.assertEqual(run(94, '1', sm66), '1' + want66)
+                self.assertEqual(run(94, '0', sm66), '00')
+                self.assertEqual(run(42, '1', sm66), '00')
+                self.assertEqual(run(76, '1', sm66, NO_SM6='1'), '00')
 
 
 if __name__ == '__main__':
