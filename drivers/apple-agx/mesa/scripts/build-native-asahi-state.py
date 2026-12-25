@@ -4525,8 +4525,11 @@ AgxD3d10CreateXfbState(struct pipe_context *pipe, Shader *shader,
          texture->nr_samples,texture->nr_storage_samples,
          PIPE_BIND_SAMPLER_VIEW|PIPE_BIND_RENDER_TARGET)) {
       const UINT refused[4]={(UINT)srv->format,(UINT)texture->target,first,last};
+      /* The runtime lets GenerateMips through on every view. On a format or a
+       * resource that cannot have it the call has no effect (Microsoft,
+       * GenerateMips); an error here would remove the device. */
       AgxD3d10WindowsDiagnostic("reject-d3d11-genmips",E_NOTIMPL,refused,4u);
-      SetError(hDevice,E_NOTIMPL);return;
+      return;
    }
    for(unsigned level=first+1;level<=last;++level) {
       /* The source texture_map below waits for the preceding mip writer;
@@ -5221,6 +5224,22 @@ AgxD3d10CopyRawFormat(const Resource *source, const Resource *destination,
    }
 }
 
+/* One DXGI cast family whose two storage formats no blit can read and write as
+ * the same bits: a depth format on one side (R32_TYPELESS as depth and
+ * R32_FLOAT). AgxD3d10CopyBlocks moves the texels through maps, which have the
+ * API's layout on both sides. */
+static bool
+AgxD3d10CastCopy(const Resource *source, const Resource *destination,
+                 const struct pipe_resource *src, const struct pipe_resource *dst)
+{
+   DXGI_FORMAT parent = AgxD3d10WindowsCastParent(source->Format, NULL);
+   return parent != DXGI_FORMAT_UNKNOWN &&
+      parent == AgxD3d10WindowsCastParent(destination->Format, NULL) &&
+      src->format != dst->format && src->target != PIPE_BUFFER &&
+      util_format_get_blockwidth(src->format) == 1 && util_format_get_blockheight(src->format) == 1 &&
+      util_format_get_blockwidth(dst->format) == 1 && util_format_get_blockheight(dst->format) == 1;
+}
+
 /* EXP1030: CPU Map/Unmap of a texture needs only a known texel layout.
  * EXP1029 text probe: Map of a dynamic A8 glyph texture returned
  * E_INVALIDARG, so Direct2D/DirectWrite text never reached the GPU.
@@ -5749,7 +5768,8 @@ AgxD3d10ResourceWithinRequiredLimits(
    bool compressed = dst && src && src->format == dst->format &&
       util_format_is_compressed(src->format);
    bool blockCopy = dst && src &&
-      AgxD3d10BlockCopyCompatible(source->Format, destination->Format) &&
+      (AgxD3d10BlockCopyCompatible(source->Format, destination->Format) ||
+       (raw == PIPE_FORMAT_NONE && AgxD3d10CastCopy(source, destination, src, dst))) &&
       util_format_get_blocksize(src->format) == util_format_get_blocksize(dst->format);
    if (!dst || !src || (raw==PIPE_FORMAT_NONE && !compressed && !blockCopy) ||
        dst->target!=src->target || dst->target==PIPE_BUFFER ||
@@ -5864,7 +5884,8 @@ AgxD3d10ResourceWithinRequiredLimits(
    unsigned dstLayer = DstSubResource / destination->MipLevels;
    enum pipe_format raw = AgxD3d10CopyRawFormat(source, destination, src, dst);
    bool compressed = src->format == dst->format && util_format_is_compressed(src->format);
-   bool blockCopy = AgxD3d10BlockCopyCompatible(source->Format, destination->Format) &&
+   bool blockCopy = (AgxD3d10BlockCopyCompatible(source->Format, destination->Format) ||
+       (raw == PIPE_FORMAT_NONE && AgxD3d10CastCopy(source, destination, src, dst))) &&
       util_format_get_blocksize(src->format) == util_format_get_blocksize(dst->format);
    unsigned srcW = u_minify(src->width0, srcLevel), srcH = u_minify(src->height0, srcLevel);
    unsigned srcD = src->target == PIPE_TEXTURE_3D ? u_minify(src->depth0, srcLevel) : 1;
