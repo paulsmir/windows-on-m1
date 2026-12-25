@@ -113062,3 +113062,8 @@ EXP3319 HARDWARE ACTUAL 2026-12-25 (30.0.3131.0 = a2b540d0d5047f28b94c49cd4aa880
 - CS 1.6 recorded walk, 3771 frames, started by the bench with the owner's word: 52.366, 55.953, 56.132 fps, first run cold. The last reference in this ledger, EXP2896 with 30.0.2883.0, had 70.448 warm. Conditions of the two boots differ and were not compared, so this is a lead and no verdict.
 
 Verdict: Portal 2 is playable on 3131, but its memory margin is small. That the recorder caused the end of run 1 is likely, one run each, not proven.
+
+EXP3319 NOTE 2026-12-25 (correction of the CS 1.6 comparison in the EXP3319 ACTUAL)
+
+- The number 70.448 taken from the EXP2896 ACTUAL is the run time in seconds, not frames per second; that entry labels it wrongly. The raw logs of EXP2896 say: 3771 frames in 70.448 s = 53.529 fps, 69.841 s = 53.994 fps, 66.881 s = 56.384 fps.
+- 3131 in EXP3319: 52.366, 55.953, 56.132 fps. The two sets lie in the same range. There is no lead of a CS 1.6 loss; the lead in the ACTUAL is withdrawn.
