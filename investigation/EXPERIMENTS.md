@@ -112293,3 +112293,28 @@ EXP3291 HARDWARE ACTUAL 2026-12-25T06:01:07Z: Wi-Fi driver 0.1.76.0 is installed
 NOTE 2026-12-25T06:02:07Z to EXP3291, cause given by the Wi-Fi line from its source: at every device start 0.1.76.0 deletes all values in Device Parameters except Wdf* (BcmClearReceipts) and reads TxEarlyDone and TxBellBatch from the same key only later. Neither switch can take effect in this package. Arm B was a second run with both switches off, so EXP3291 says nothing about either switch. 0.1.76.0 stays installed and is not run again; a corrected package with the switches in the Parameters key of the service follows.
 
 EXP3290 HARDWARE ACTUAL 2026-12-25T06:09:10Z: NOT STARTED, bench fault. The kit of the first run of 30.0.3123.0 stopped at 06:08:18Z before the staging step, on its own wrong comparison (it expected the word absent with a prefix, the reader gives it without one). No package, no setting and no boot was changed; 3122 stays bound. The run follows as EXP3292 with a corrected kit.
+
+EXP3292 HARDWARE BEFORE 2026-12-25T06:12:40Z:
+First run of 30.0.3123.0 (AGX-S123B-0bc88ffac-signed, source 0bc88ffac1ad0c029f6e04b063942a3fd7cb72a5, SHA256SUMS sha256 7a591d427450b0977033589b797b14bf73c966dc4e1d00103cba0bdc5afdd760), own boot, no benchmark (architect order 2026-12-25). Base of the driver line is STANDING 30.0.3119.0; the package before this one is 30.0.3122.0 (EXP3286 to EXP3289).
+Pair: m1n1 750619fa + Mu 170a91b4, unchanged. Installed by KIT-VIS3123R-0bc88ffac: the sealed 3122 kit with the new candidate. Recovery: 3122 (BASE-3122-bench, SHA256SUMS 22aa316f) with APPLE_AGX_D3D12_GPU_WAIT set to 1 again, then 3121, 3120, STANDING 3119, emergency only 3113.
+ATOMIC CONTRACT: none. Separate changes over 3122, each with its own case or receipt:
+1. Back buffers in 10 bit, FP16 and sRGB, back buffers written by compute, 4x MSAA in exclusive full screen; copies of presented buffers in dwm.
+2. Six more full-screen modes (Wom1GameModes=0 turns them off), receipt Wom1DisplayModesReceipt.
+3. Busy copies are tried again without losing data (APPLE_AGX_COPY_BUSY_RETRY=0 turns it off), receipt measure-copy-busy-total.
+4. A present that cannot be copied is skipped and counted (Wom1PresentSkipOff=1 brings the error back), receipt Wom1PresentStaging word 14.
+5. Scene eviction above 246 units (Wom1PrivateEvictGrown=0 turns it off); refused creations report out of memory (APPLE_AGX_CREATE_REFUSAL_REMOVES=1 is the old way).
+6. APPLE_AGX_D3D12_GPU_WAIT is on by default, exactly 0 turns it off (EXP3289). The kit removes the variable (old value 1) from the bench user before this boot, so that the default acts.
+Off by default and checked absent before the boot: Wom1Ov2CrossLead, Wom1NativeProofKeep, Wom1TvbMapRuns.
+HYPOTHESIS 1: the dxv set "games" gives no WRONG picture and leaves the desktop mode as it was after every case; no case of the full set is worse than on 3122.
+HYPOTHESIS 2: without the variable the driver reports measure-d3d12-queue-sync 1 1.
+WHY THIS HYPOTHESIS: on 3122 these formats were refused by the driver itself and were not a hardware limit; EXP3289 showed that the wait alone is worth 11.6 % in GravityMark, and the only change for it is the default of one variable.
+WINDOWS CONTRACT: a flip-model back buffer may be R10G10B10A2, R16G16B16A16_FLOAT or an sRGB view of an 8-bit buffer; dwm composes it when it cannot be scanned out. AGX/ASAHI CONTRACT: the GPU renders and samples these formats; the display path takes the BGRA8 desktop buffer.
+TRANSLATION: such a buffer lives in the pool and is copied or composed into the desktop buffer.
+WHAT IS STILL UNKNOWN: whether dwm accepts the new views in every mode, and whether each new full-screen mode returns to the desktop mode.
+STEPS: 1 desktop, dwm the same process for 5 minutes, dxv smoke, then full. 2 dxv bin-cases5, set "games". 3 the FP16, 10-bit and X8 flip cases with the driver trace of dwm. Portal 2 is left out: the owner's permission was for the night.
+PASS: both hypotheses; no reset; dwm the same process; receipts readable.
+STOP: a case that does not restore the desktop mode, a bugcheck, a GPU reset or a dead desktop: save the evidence, back to 3122.
+No GPU reset is provoked, the display stays on.
+Launch: CAND_DIR=AGX-S123B-0bc88ffac-signed/package promo-boot.sh 3292 3288 EXP3288-std bef3292body.txt, started by chain3292.sh.
+was the first start of this run: its kit stopped before the staging step, because its own new check expected the word absent with a prefix and the reader gives it without one. Nothing was changed on the guest. KIT-VIS3123R has only that comparison corrected (four places).
+- Launcher launch-kbd3292.sh sha256 5d0ed3cc2cdce5a9 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 791a1d4fa.
