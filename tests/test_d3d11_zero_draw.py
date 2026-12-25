@@ -3,7 +3,9 @@
 A zero instance or per-instance count produces no primitives and consumes
 no index buffer/topology/state (D3D draw no-op contract). The generated
 instanced DDIs validated those unused bindings first and set E_NOTIMPL.
-Compile actual bodies; nonzero draws must still validate and submit.
+Compile actual bodies; nonzero draws must still validate and submit. A draw
+without an index buffer or topology is legal and draws nothing: it is counted,
+because an error from a draw DDI removes the device.
 """
 import unittest
 from test_d3d10_copy_bc_reinterpret import compile_run
@@ -25,6 +27,7 @@ static Device*CastDevice(Device*d){return d;}
 static void SetError(Device*,int e){error=e;}
 static bool AgxWin32AsahiContextDrawReceipt(pipe_context*){++receipts;return false;}
 static int AgxD3d10WindowsFlushRetire(void*){return 0;}
+static unsigned skipped;static void AgxD3d10SkippedDraw(Device*,unsigned){++skipped;}
 static void ResolveState(Device*){++resolves;}
 static void util_draw_init_info(pipe_draw_info*i){*i={};}
 static void AgxD3d10NoTargetReceipt(Device*,unsigned,unsigned){}
@@ -43,10 +46,10 @@ int main(){pipe_context p={draw};Device d={nullptr,0,MESA_PRIM_COUNT,&p,nullptr,
 '''+'call(&d,0,2'+tail+');call(&d,3,0'+tail+');'+r'''
  assert(!error && !resolves && !submits && !receipts);
 '''+'call(&d,3,2'+tail+');'+r'''
- assert(error && !resolves && !submits && !receipts);
+ assert(!error && skipped==1 && !resolves && !submits && !receipts);
  d.primitive=3;d.index_buffer=&d;d.index_size=4;error=0;
 '''+'call(&d,3,2'+tail+');'+r'''
- assert(!error && resolves==1 && submits==1 && receipts==1);
+ assert(!error && skipped==1 && resolves==1 && submits==1 && receipts==1);
 }
 ''')
 

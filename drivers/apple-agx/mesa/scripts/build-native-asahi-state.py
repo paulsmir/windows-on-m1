@@ -1841,18 +1841,48 @@ SetError(D3D10DDI_HDEVICE hDevice, HRESULT hr)
       Device *pDevice = CastDevice(hDevice);
       pDevice->UMCallbacks.pfnSetErrorCb(pDevice->hRTCoreLayer, hr);
    }
-}''','''static inline void
+}''','''/* A Create* or OpenResource DDI may report only E_OUTOFMEMORY or a removed
+ * device (WDK "Handling Errors", AllowOutOfMemory); the runtime takes any
+ * other code as a critical error and removes the device. An object that is
+ * refused must cost the application this one creation. The receipt keeps the
+ * reason. APPLE_AGX_CREATE_REFUSAL_REMOVES=1 reports the reason as before. */
+static inline HRESULT
+AgxCreateRefusal(const char *origin, HRESULT hr)
+{
+   if (strncmp(origin, "Create", 6) && strncmp(origin, "create_", 7) &&
+       strcmp(origin, "OpenResource"))
+      return hr;
+   if (hr != E_NOTIMPL && hr != E_INVALIDARG && hr != E_FAIL)
+      return hr;
+   return AgxD3d10WindowsDiagnosticSwitch("APPLE_AGX_CREATE_REFUSAL_REMOVES") ?
+      hr : E_OUTOFMEMORY;
+}
+
+static inline void
 AgxSetErrorWithOrigin(D3D10DDI_HDEVICE hDevice, HRESULT hr,
                       const char *origin, UINT line)
 {
    if (FAILED(hr)) {
       AgxD3d10WindowsDiagnosticSetError(origin, line, hr);
+      hr = AgxCreateRefusal(origin, hr);
       Device *pDevice = CastDevice(hDevice);
       pDevice->UMCallbacks.pfnSetErrorCb(pDevice->hRTCoreLayer, hr);
    }
 }
 #define SetError(device, hr) \
    AgxSetErrorWithOrigin((device), (hr), __func__, __LINE__)
+
+/* A draw that D3D allows but that cannot produce a pixel: no index buffer
+ * bound (every index reads 0) or no topology. Skipped; an error here would
+ * remove the device. */
+static inline void
+AgxD3d10SkippedDraw(Device *pDevice, UINT kind)
+{
+   static volatile LONG records;
+   if (InterlockedIncrement(&records) > 24) return;
+   UINT values[3] = {kind, (UINT)pDevice->primitive, pDevice->index_size};
+   AgxD3d10WindowsDiagnostic("measure-skipped-draw", S_OK, values, 3u);
+}
 
 /* EXP1064 receipt-only: a draw reaching the pipe with neither a color nor a
  * depth target (EXP1063 kind-6 drops: text quads), with the last binding. */
@@ -4667,8 +4697,9 @@ MesaD3d10FrontendFormatMappedForTest(DXGI_FORMAT format)
    LOG_ENTRYPOINT();''','''DrawAuto(D3D10DDI_HDEVICE hDevice)  // IN
 {
    Device *windows_device=CastDevice(hDevice);
-   if(!windows_device||!windows_device->draw_so_target) {
-      SetError(hDevice,E_NOTIMPL);return;
+   if(!windows_device) return;
+   if(!windows_device->draw_so_target) {
+      AgxD3d10SkippedDraw(windows_device,5u);return; /* no vertex count: nothing to draw */
    }
    LOG_ENTRYPOINT();''')])
     # EXP1065: Notepad and the atlas probe crashed at agx_update_vs reading a
@@ -4712,10 +4743,11 @@ MesaD3d10FrontendFormatMappedForTest(DXGI_FORMAT format)
     replace_function_body('src/gallium/frontends/d3d10umd/Draw.cpp','DrawIndexed','''   Device *pDevice = CastDevice(hDevice);
    /* EXP1064: DrawIndexed(0) is a D3D no-op, not an error. */
    if (pDevice && !IndexCount) return;
-   if (!pDevice || pDevice->primitive >= MESA_PRIM_COUNT ||
+   if (!pDevice) return;
+   if (pDevice->primitive >= MESA_PRIM_COUNT ||
        !pDevice->index_buffer ||
        (pDevice->index_size != 2 && pDevice->index_size != 4)) {
-      SetError(hDevice, E_NOTIMPL);
+      AgxD3d10SkippedDraw(pDevice, 2u);
       return;
    }
    /* D3D-G10c: adjacency topologies are drawn natively; Asahi feeds them
@@ -4742,10 +4774,11 @@ MesaD3d10FrontendFormatMappedForTest(DXGI_FORMAT format)
    pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, NULL, &draw, 1);''')
     replace_function_body('src/gallium/frontends/d3d10umd/Draw.cpp','DrawIndexedInstanced','''   Device *pDevice=CastDevice(hDevice);
    if(pDevice && (!InstanceCount || !IndexCountPerInstance)) return;
-   if(!pDevice || !pDevice->index_buffer ||
+   if(!pDevice) return;
+   if(!pDevice->index_buffer ||
       (pDevice->index_size!=2 && pDevice->index_size!=4) ||
       pDevice->primitive>=MESA_PRIM_COUNT) {
-      SetError(hDevice,E_NOTIMPL);return;
+      AgxD3d10SkippedDraw(pDevice,3u);return;
    }
    /* D3D-G10c: adjacency topologies are drawn natively; Asahi feeds them
     * to the bound geometry shader or a passthrough one (agx_state.c
@@ -4766,8 +4799,9 @@ MesaD3d10FrontendFormatMappedForTest(DXGI_FORMAT format)
    pDevice->pipe->draw_vbo(pDevice->pipe,&info,0,NULL,&draw,1);''')
     replace_function_body('src/gallium/frontends/d3d10umd/Draw.cpp','DrawInstanced','''   Device *pDevice=CastDevice(hDevice);
    if(pDevice && (!InstanceCount || !VertexCountPerInstance)) return;
-   if(!pDevice || pDevice->primitive>=MESA_PRIM_COUNT) {
-      SetError(hDevice,E_NOTIMPL);return;
+   if(!pDevice) return;
+   if(pDevice->primitive>=MESA_PRIM_COUNT) {
+      AgxD3d10SkippedDraw(pDevice,4u);return;
    }
    /* D3D-G10c: adjacency topologies are drawn natively; Asahi feeds them
     * to the bound geometry shader or a passthrough one (agx_state.c
@@ -5804,7 +5838,11 @@ AgxD3d10ResourceWithinRequiredLimits(
    bool valid = (raw != PIPE_FORMAT_NONE || compressed || blockCopy) &&
       AgxD3d10CopyTargetFamily(src->target) &&
       AgxD3d10CopyTargetFamily(src->target) == AgxD3d10CopyTargetFamily(dst->target) &&
-      src->nr_samples <= 1 && dst->nr_samples <= 1 &&
+      /* a multisampled subresource is only copied whole, at its count */
+      MAX2(src->nr_samples, 1) == MAX2(dst->nr_samples, 1) &&
+      (src->nr_samples <= 1 ||
+       (!compressed && !blockCopy && !left && !top && !DstX && !DstY &&
+        right == srcW && bottom == srcH && srcW == dstW && srcH == dstH)) &&
       back <= srcD &&
       (blockCopy ? blockBox :
        (right <= srcWa && bottom <= srcHa &&
@@ -6130,15 +6168,19 @@ AgxD3d10ResourceWithinRequiredLimits(
       if (pDstBox->right <= pDstBox->left || pDstBox->bottom <= pDstBox->top ||
           pDstBox->back <= pDstBox->front)
          return;
-      if (pDstBox->right > width || pDstBox->bottom > height || pDstBox->back > depth) {
+      /* As in ResourceCopyRegion (C72): the box of a block-compressed level
+       * covers whole blocks, 4x4 for a 2x2 or 1x1 level. */
+      if (pDstBox->right > AgxD3d10CopyExtent(width, util_format_get_blockwidth(dst->format)) ||
+          pDstBox->bottom > AgxD3d10CopyExtent(height, util_format_get_blockheight(dst->format)) ||
+          pDstBox->back > depth || pDstBox->left >= width || pDstBox->top >= height) {
          SetError(hDevice, E_INVALIDARG);
          return;
       }
       box.x = pDstBox->left;
       box.y = pDstBox->top;
       box.z = pDstBox->front + layer;
-      box.width = pDstBox->right - pDstBox->left;
-      box.height = pDstBox->bottom - pDstBox->top;
+      box.width = MIN2((unsigned)pDstBox->right, width) - pDstBox->left;
+      box.height = MIN2((unsigned)pDstBox->bottom, height) - pDstBox->top;
       box.depth = pDstBox->back - pDstBox->front;
    } else {
       box.x = 0;
@@ -6322,6 +6364,15 @@ AgxD3d10ResourceWithinRequiredLimits(
     replace_function_body('src/gallium/frontends/d3d10umd/InputAssembly.cpp','IaSetIndexBuffer','''   Device *pDevice = CastDevice(hDevice);
    Resource *resource = CastResource(hBuffer);
    if (!resource) {
+      pipe_resource_reference(&pDevice->index_buffer, NULL);
+      pDevice->index_size = 0;
+      pDevice->restart_index = 0;
+      pDevice->ib_offset = 0;
+      return;
+   }
+   if (Offset >= resource->logical_bytes) {
+      /* No index lies in the buffer, so every index reads 0, as with none
+       * bound (a ring buffer filled to its end is bound like this). */
       pipe_resource_reference(&pDevice->index_buffer, NULL);
       pDevice->index_size = 0;
       pDevice->restart_index = 0;

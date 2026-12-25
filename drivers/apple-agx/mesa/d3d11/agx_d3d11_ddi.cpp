@@ -135,12 +135,13 @@ AgxWddm2_0DdiEnabled(void)
 #define AGX_D3D11_UAV_SLOTS DXBC_NIR_UAV11_SLOTS
 
 static void
-refuse(D3D10DDI_HDEVICE hDevice, const char *what, UINT a, UINT b)
+refuse_from(const char *origin, D3D10DDI_HDEVICE hDevice, const char *what, UINT a, UINT b)
 {
    UINT values[2] = {a, b};
    AgxD3d10WindowsDiagnostic(what, E_NOTIMPL, values, 2u);
-   SetError(hDevice, E_NOTIMPL);
+   AgxSetErrorWithOrigin(hDevice, E_NOTIMPL, origin, __LINE__);
 }
+#define refuse(...) refuse_from(__func__, __VA_ARGS__)
 
 /* ------------------------------------------------------------------ */
 /* Resources and views                                                */
@@ -1323,9 +1324,13 @@ draw_indirect(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hArgs, UINT offset, b
    Device *device = CastDevice(hDevice);
    Resource *args = indirect_args(device, hArgs, offset, indexed ? 20u : 16u);
    struct pipe_resource *indices = NULL;
-   if (!args || device->primitive >= MESA_PRIM_COUNT ||
-       (indexed && (!device->index_buffer || (device->index_size != 2 && device->index_size != 4)))) {
+   if (!args) {
       refuse(hDevice, "reject-d3d11-draw-indirect", indexed, offset);
+      return;
+   }
+   if (device->primitive >= MESA_PRIM_COUNT ||
+       (indexed && (!device->index_buffer || (device->index_size != 2 && device->index_size != 4)))) {
+      AgxD3d10SkippedDraw(device, 6u);
       return;
    }
    if (!CheckPredicate(device))
