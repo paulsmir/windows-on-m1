@@ -112118,3 +112118,23 @@ Launch: CAND_DIR=AGX-S122-ecee2865a-signed/package promo-boot.sh 3286 3285 EXP32
 
 EXP3285 NOTE 2026-12-25T03:36:14Z: reading of the Wi-Fi line on EXP3285-exit/wifiread.txt (03:09:46Z, package 0.1.73.0, cable in). Wi-Fi disconnected with one auto-connect profile and WlanConnectTasks 0 is a Windows rule (fMinimizeConnections, no new automatic Wi-Fi connection while the cable is active), not a driver defect; in EXP2562 Wi-Fi connected 3 s after the cable was pulled. The setting stays unchanged.
 The same file shows the country set from scans alone, without an association: CountrySource 2, CountryConsensus 3, CountryApplied FR, read back FR, CountryAutoApplies 1. EXP3164 had listed that path as not yet seen on hardware.
+
+EXP3286 NOTE 2026-12-25T04:03:58Z: CORRECTION to the wording of the BEFORE. The first chainlint line is quoted there without the words in brackets; the tool prints: EVIDENCE dir EXP3286-vis (from promo-boot.sh) not used by the chain watchers. The present chain gives only "CHAINLINT FAIL LASTKNOWN no lastknown_fresh call in the chain" (EXP3286-vis/evidence/chainlint.txt). The words about the unrecoverable page come from the traces of EXP3279, EXP3282 and EXP3283, not from evidence of this experiment.
+
+EXP3286 ACTUAL 2026-12-25T04:03:37Z: 30.0.3122.0, first run, guest boot 03:31:50Z, chain end rc 0 at 03:35:39Z. Steps 1 to 4 passed, no reset, no bugcheck, dwm the same process (1316) through all steps. Evidence .local/experiments/EXP3286-vis and EXP3286-games.
+- State: APPLE_AGX_D3D_MSAA_CAPS=0 read back in winlogon, dwm and explorer, Wom1PresentStagingOff=0. APPLE_AGX_D3D12_GPU_WAIT=1 in the user environment, unchanged.
+- STEP 1: dxv smoke 16 and full 116 results without d3d9ex-flipex*. RGBA flip cases REFUSED 0x887a0005 -> NOT_PROVABLE on arm64, x64 and x86, 4x cases of D3D10/11 still REFUSED 0x80070057, d3d10-discard-exclusive REFUSED -> NOT_PROVABLE. Every other case that 3121 or 3120 also ran equals the newer of the two.
+- STEP 2 full screen 2560x1600, UMD trace on: portal2 pid 7660 lived 333 s and closed with code 0 (3121: dead after 17 to 18 s). 724 ReserveResource, all status 0, 103 of them SegmentId 2; no 467 mark of the game. SegmentId 2 123, 161, 155 MiB (start, 1 min, end) of 311; SegmentId 3 217, 1067, 1055 MiB. Overlay 60 FPS, picture correct, main menu only.
+- STEP 2 borderless 60 s, no UMD trace: 10.37 frames per second (3121: 10.46), SegmentId 2 122 MiB (3121: 308), 646 ReserveResource, all status 0, closed with code 0.
+- STEP 3, APPLE_AGX_D3D_MSAA_CAPS=20 for the test process only: d3d10 4x, d3d11 4x, 4x-small, hdr4x-load, d3d9 x8 4x, 4x-small and d3d11-discard-win, each PASS on the three architectures. A0 was not needed.
+- STEP 4: d3d9ex-flipex x8-win and a8-win PASS, x8-borderless and x8-exclusive NOT_PROVABLE, three architectures each. The same x8-win case crashed dwm on 3120 (EXP3280). No UMD trace of dwm was taken, so measure-x8-presented-view is not shown.
+- Wom1LocalCharge at the end: word 18 = 0, 19 = 0, 20 = 191, 21 = 0.
+- OBSERVATION: one MarkDeviceAsError Reason 6 of explorer.exe (6200) at 03:37:20Z during the full set. explorer lived on. Cause not examined.
+- VERDICT: hypothesis 1 and hypothesis 2 confirmed. The frame rate of the borderless mode is not changed by this package.
+
+EXP3287 HARDWARE BEFORE 2026-12-25T04:03:37Z: 30.0.3122.0 with MSAA at its default, step 5 of the architect order of 2026-12-25. One ordered restart, nothing installed.
+SINGLE VARIABLE: the machine-wide APPLE_AGX_D3D_MSAA_CAPS=0 is removed, so every process including dwm uses the default policy 0x20. Package AGX-S122-ecee2865a-signed (SHA256SUMS 22aa316f), pair m1n1 750619fa + Mu 170a91b4, all other settings as in EXP3286.
+WHY THIS HYPOTHESIS: in EXP3286 the same policy worked for single processes on three architectures; dwm is the one process that has not used it.
+HYPOTHESIS: the desktop starts, dwm lives for 5 minutes, and dxv full without an exclusion ends with the 4x cases PASS and all other cases as in EXP3286.
+STOP: dead desktop, dwm restart, GPU reset or bugcheck. Way back: EXP3285-exit/msaa-off.sh off (one restart), then 3121 by KIT-VIS3122 RESTAGE=1, then 3120, STANDING 3119, emergency 3113.
+Restart by EXP3285-exit/rb.sh, which now writes the start and end stamps and the last-known record.
