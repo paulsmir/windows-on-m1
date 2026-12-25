@@ -1316,7 +1316,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                          struct util_dynarray *binary,
                          struct agx_shader_info *out)
 {'''
-ORDER_DECL = r'''#include "util/u_call_once.h"
+ORDER_DECL = r'''#include "c11/threads.h"
 /* C-ORDER (native-asahi-latency-schedule.py, APPLE_AGX_SCHED_ORDER): the raw
  * wait count of the function compiled last (every wait instruction after
  * agx_insert_waits), and the kernel's keep receipt {considered, kept, raw
@@ -1330,16 +1330,14 @@ int agx_win32_order_end(uint32_t out[8]);
  * selects nothing. Read once per process (per switch). */
 struct agx_win32_tagged_switch {
    const char *name, *tags_name;
-   util_once_flag once;
    bool enabled;
    unsigned count;
    uint32_t tags[16];
 };
 
 static void
-agx_win32_tagged_switch_read(const void *data)
+agx_win32_tagged_switch_read(struct agx_win32_tagged_switch *sw)
 {
-   struct agx_win32_tagged_switch *sw = (struct agx_win32_tagged_switch *)data;
    const char *env = getenv(sw->name);
    sw->enabled = !(env && env[0] == '0' && !env[1]);
    const char *t = getenv(sw->tags_name);
@@ -1360,9 +1358,8 @@ agx_win32_tagged_switch_read(const void *data)
 }
 
 static bool
-agx_win32_tagged_switch_selected(struct agx_win32_tagged_switch *sw)
+agx_win32_tagged_switch_selected(const struct agx_win32_tagged_switch *sw)
 {
-   util_call_once_data(&sw->once, agx_win32_tagged_switch_read, sw);
    if (!sw->enabled)
       return false;
    if (!sw->count)
@@ -1377,11 +1374,22 @@ agx_win32_tagged_switch_selected(struct agx_win32_tagged_switch *sw)
    return false;
 }
 
+static struct agx_win32_tagged_switch agx_win32_sched_order_switch = {
+   "APPLE_AGX_SCHED_ORDER", "APPLE_AGX_SCHED_ORDER_TAGS"};
+static void
+agx_win32_sched_order_read(void)
+{
+   agx_win32_tagged_switch_read(&agx_win32_sched_order_switch);
+}
+
+/* call_once, not util_call_once_data: the latter tests its flag with a relaxed
+ * read, which does not order the reads of the switch behind it on ARM64. */
 static bool
 agx_win32_sched_order_selected(void)
 {
-   static struct agx_win32_tagged_switch sw = {"APPLE_AGX_SCHED_ORDER", "APPLE_AGX_SCHED_ORDER_TAGS", UTIL_ONCE_FLAG_INIT};
-   return agx_win32_mix() == 2 || agx_win32_tagged_switch_selected(&sw);
+   static once_flag once = ONCE_FLAG_INIT;
+   call_once(&once, agx_win32_sched_order_read);
+   return agx_win32_mix() == 2 || agx_win32_tagged_switch_selected(&agx_win32_sched_order_switch);
 }
 
 /* C-TIGHT, C-ORDER and C-ROW act on compute functions. APPLE_AGX_SCHED_PIXEL

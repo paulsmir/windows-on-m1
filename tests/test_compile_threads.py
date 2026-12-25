@@ -29,6 +29,13 @@ FIXTURE_ONLY = {'agx_win32_spec_hoisted'}
 
 
 class CompileThreads(unittest.TestCase):
+    def test_no_relaxed_once(self):
+        """util_call_once* tests its flag with a relaxed read: on ARM64 the values read behind it may be older than
+        the flag. ThreadSanitizer did not report it in 20 runs."""
+        for path in ('scripts/native-asahi-latency-schedule.py', 'dxil/agx_dxil_to_nir.c'):
+            text = (ROOT / 'drivers/apple-agx/mesa' / path).read_text()
+            self.assertNotRegex(text, r'util_call_once(_data)?\(')
+
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory(prefix='compile-threads-')
