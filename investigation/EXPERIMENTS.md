@@ -113103,3 +113103,19 @@ EXPECTED if true: fast 45 to 65 us per frame shorter than follow, of about 17.05
 STOP: one wrong word in the memory test, a refused switch, fewer than 8 of 8 channels, a GPU reset, a bugcheck, dwm restarted: rule follow, then the way back.
 Launch: CAND_DIR=AGX-S131-a2b540d0d-signed/package promo-boot.sh 3317 3320 EXP3320-vis bef3317body.txt, started by chain3317.sh.
 - Launcher launch-kbd3317.sh sha256 ef7c854225fdde34 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 275fec7aff263bcd049587fd4acb04e7aed4a9c6dbd11faa5127876845d78116; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 4c6b60996.
+
+EXP3317 HARDWARE ACTUAL 2026-12-25 (DRAM rule test, 30.0.3131.0 = a2b540d0d5047f28b94c49cd4aa880c4f83f81e2, m1n1 275fec7a + Mu 170a91b4)
+
+- Boot 21:30:02Z, chain rc 0 21:33:35Z. All switches read back 8 of 8 channels. Memory test 1536 MB: follow 20 s 0 errors; fast 90 s, 76 rounds, 0 errors, with the P cluster slow in all 16 rule lines. Write 7723 and 7803 MB/s, read 15330 and 15525 MB/s: 1 percent more under fast. Smoke set under fast the same as in EXP3315.
+- Eight valid runs, order follow fast fast follow follow fast fast follow. Follow: 62.783, 62.880, 62.766, 62.563 fps, DRAM fast share 59, 53, 52, 37 percent. Fast: 62.867, 62.786, 62.895, 62.847 fps, share 100 percent.
+- Aligned frame time: follow 17.0626 ms, fast 17.0462 ms, difference -16.4 us, error 18.6 us. Without a known cause the last follow run is the slowest, 17.1140 ms.
+- Mean GPU clock: follow 1240, 1233, 1239, 1233, mean 1236.25 MHz; fast 1232, 1236, 1233, 1230, mean 1232.75 MHz. The difference of 3.5 MHz is above the limit of 2 MHz set before the run.
+- 0 resets, 0 bugchecks, 0 wrong rule lines, dwm the same process. Rule follow restored 22:27:47Z.
+- Mac load: a stray test program of another session used one full Mac core from 15:09Z to about 21:56Z. It covers EXP3315, EXP3320 and in this experiment the memory tests and the smoke set, not the timed runs; the first run started 21:56:13Z, at most its first seconds overlap. The follow runs without that load are not faster than the short runs of EXP3315 and EXP3320 with it.
+
+Verdict: undecided by the rule set before the run, because of the GPU clock. What the numbers do show: holding DRAM fast is clean in this test and gives no measurable gain in the short run, the expected 45 to 65 us did not appear. The FULL run was not tested.
+
+EXP3320 NOTE 2026-12-25 (Mac load and new KEEP rule)
+
+- The stray Mac program named in the EXP3317 ACTUAL ran during EXP3315 and EXP3320 and not during the morning runs of EXP3293. It is a candidate for the lower FULL scores of the evening, not proven.
+- KEEP rule from now on, architect: a package is judged against a control run of the same evening with the same m1n1 and Windows state. FULL mean at least the control mean minus 0.2 percent, no short run worse than the worst short run of the control by more than 0.3 percent. One control serves all packages of that evening. The limits 62.034 and 10128 are history; old verdicts are not rewritten.
