@@ -310,9 +310,8 @@ static void TestCoherentSilentCheck(void)
     CHECK(f < 0.12 && CohHarm(&r, 1) > 1.5 * f && CohHarm(&r, 1) > 0.1); /* the doubled, wrapped word */
     f = CohAmp(&r, r.coh_f[0][0], r.coh_f[1][0], NULL); /* the current channels: fundamental */
     CHECK(fabs(f - 0.985 * 0.356) < 0.03);
-    AaSnrCoherentReset(&r); /* a new capture: a new phase */
+    AaSnrCaptureReset(&r); /* a new capture: a new phase */
     CHECK(r.coh_chunks[0] == 0u && r.coh_chunks[1] == 0u && r.coh_f[0][1][0] == 0 && r.coh_h[1][1][8][1] == 0);
-    CHECK(r.chunks == 1200u); /* the rest of the receipt stays */
     CohRun(&r, 1200u, M_EARLY, M_NONE);
     f = CohAmp(&r, r.coh_f[0][1], r.coh_f[1][1], NULL);
     CHECK(fabs(f - 0.985 * 0.178) < 0.03);
@@ -320,6 +319,144 @@ static void TestCoherentSilentCheck(void)
     /* amps-off chunks do not enter the sums */
     AaSnrChunk(&r, g_buf, N, 0);
     CHECK(r.coh_chunks[0] + r.coh_chunks[1] == 1200u);
+}
+
+/* 0.1.12.27: the averages belong to one capture (one tone); what the glue records stays. */
+static void TestCaptureReset(void)
+{
+    static struct aa_snr r;
+    uint32_t c, h;
+
+    AaSnrReset(&r);
+    AaSnrSetVoltageChannels(&r, 3u, 1u);
+    r.starts = 2u;
+    r.stops = 1u;
+    r.admac_errors = 4u;
+    r.facts = 2u;
+    r.read_ok[1] = 7u;
+    r.reg[1][0] = 0x1234u;
+    r.elapsed_us = 999u;
+    r.max_gap_us = 77u;
+    Fill(0, 0.0, 9000.0, 0.0, 0.3, 0, 0);
+    Fill(1, 0.0, 30000.0, 0.0, 0.3, 0, 0);
+    Fill(2, 0.0, 9000.0, 0.0, 0.3, 0, 0);
+    Fill(3, 0.0, 40000.0, 0.0, 0.3, 0, 0); /* rails */
+    AaSnrChunk(&r, g_buf, N, 1);
+    AaSnrChunk(&r, g_buf, N, 0);
+    AaSnrChunk(&r, NULL, N, 1);
+    CHECK(r.act[3].rail_hits > 0u && r.fund_e[1] > 0u && r.harm_e[0][1] > 0u && r.short_chunks == 1u);
+    AaSnrCaptureReset(&r);
+    CHECK(r.version == AA_SNR_VERSION && r.bytes == AA_SNR_BYTES && r.chunk_frames == N);
+    CHECK(r.starts == 2u && r.stops == 1u && r.admac_errors == 4u && r.facts == 2u);
+    CHECK(r.read_ok[1] == 7u && r.reg[1][0] == 0x1234u && r.v_ch[0] == 3u && r.v_ch[1] == 1u);
+    CHECK(r.chunks == 0u && r.short_chunks == 0u && r.elapsed_us == 0u && r.max_gap_us == 0u);
+    CHECK(r.active_chunks == 0u && r.other_chunks == 0u);
+    CHECK(r.thd_ppm[0] == AA_SNR_THDN_NONE && r.thd_ppm[1] == AA_SNR_THDN_NONE);
+    for (c = 0; c < AA_SENSE_CHANNELS; c++) {
+        CHECK(r.ch[c].min == 32767 && r.ch[c].max == -32768 && r.ch[c].rail_hits == 0u);
+        CHECK(r.ch[c].ac_rms_q8_min == 0xffffffffu && r.ch[c].ac_rms_q8_max == 0u && r.ch[c].thdn_ppm_max == 0u);
+        CHECK(r.act[c].ac_rms_q8_min == 0xffffffffu && r.act[c].ac_rms_q8_max == 0u && r.act[c].rail_hits == 0u &&
+              r.act[c].thdn_ppm_max == 0u && r.fund_e[c] == 0u);
+    }
+    for (h = 0; h < AA_SNR_HARMONICS - 1u; h++)
+        CHECK(r.harm_e[0][h] == 0u && r.harm_e[1][h] == 0u);
+    /* a quiet tone after a loud one shows only itself */
+    for (c = 0; c < 4u; c++)
+        Fill(c, 0.0, 100.0, 0.0, 0.0, 0, 0);
+    AaSnrChunk(&r, g_buf, N, 1);
+    CHECK(r.active_chunks == 1u && Near(r.act[3].ac_rms_q8_max, 100.0 / sqrt(2.0) * 256.0, 0.02));
+}
+
+/* SpkRingRcpt: the V words summed at their place in the speaker ring.  `period` frames of random words repeat in
+ * the ring, on top of a correct tone and the amplifier's noise. */
+static double RingPower(const struct aa_ring *g, uint32_t v, uint32_t fold)
+{
+    static double a[2][AA_RING_FRAMES_MAX];
+    double m[2] = {0.0, 0.0}, p = 0.0;
+    uint32_t b, i;
+
+    for (b = 0; b < 2u; b++) {
+        for (i = 0; i < fold; i++)
+            a[b][i] = 0.0;
+        for (i = 0; i < g->frames; i++)
+            a[b][i % fold] += (double)g->sum[b][v][i] / g->n[b][i] * fold / g->frames;
+        for (i = 0; i < fold; i++)
+            m[b] += a[b][i] / fold;
+    }
+    for (i = 0; i < fold; i++)
+        p += (a[0][i] - m[0]) * (a[1][i] - m[1]) / fold;
+    return p; /* LSB^2: the noise of the two banks is independent and drops out */
+}
+
+static void RingRun(struct aa_ring *g, uint32_t chunks, uint32_t period, double amp)
+{
+    static double pat[AA_RING_FRAMES_MAX];
+    uint32_t i, n, t = 0, seed = 7u;
+
+    for (i = 0; i < period; i++)
+        pat[i] = amp * Gauss(&seed);
+    for (i = 0; i < chunks; i++) {
+        for (n = 0; n < N; n++, t++) {
+            double x = 2.09 * sin(2.0 * PI * (double)(t % 48u) / 48.0);
+            g_buf[4u * n] = g_buf[4u * n + 2u] = 0;
+            g_buf[4u * n + 1u] = Sat(x + pat[t % period] + 8.0 * Gauss(&seed), 0);
+            g_buf[4u * n + 3u] = Sat(x + 8.0 * Gauss(&seed), 0);
+        }
+        AaRingChunk(g, g_buf, N, 1);
+    }
+}
+
+static void TestRingSum(void)
+{
+    static struct aa_ring g;
+    double full, fold;
+    uint32_t i;
+
+    AaRingReset(&g, 2560u, 1u, 3u);
+    CHECK(g.version == AA_RING_VERSION && g.bytes == sizeof(g) && g.frames == 2560u && g.chunk_frames == N);
+    CHECK(g.v_ch[0] == 1u && g.v_ch[1] == 3u);
+    RingRun(&g, 1200u, 2560u, 0.5); /* 60 s: 1125 laps */
+    CHECK(g.chunks == 1200u && g.added == 1200u);
+    for (i = 0; i < 2560u; i++)
+        CHECK(g.n[0][i] + g.n[1][i] == 1125u);
+    full = RingPower(&g, 0, 2560u);
+    CHECK(fabs(full - 0.25) < 0.04);                      /* the repeated words, 0.5 LSB rms under 8 LSB of noise */
+    CHECK(fabs(RingPower(&g, 1, 2560u)) < 0.02);          /* a correct tone alone leaves nothing: 2560 is no multiple of 48 */
+    CHECK(RingPower(&g, 0, 256u) < 0.3 * full);           /* and it is the whole ring, not a shorter block */
+    AaRingReset(&g, 2560u, 1u, 3u);
+    CHECK(g.chunks == 0u && g.sum[0][0][5] == 0 && g.n[1][9] == 0u);
+    RingRun(&g, 1200u, 256u, 0.5);
+    full = RingPower(&g, 0, 2560u);
+    fold = RingPower(&g, 0, 256u);
+    CHECK(fabs(full - fold) < 0.04 && fold > 0.15);       /* a repeated block of 256 frames folds without loss */
+
+    /* a chunk that is not ACTIVE, or without data, moves the place but adds nothing */
+    AaRingReset(&g, 2560u, 1u, 3u);
+    for (i = 0; i < N; i++)
+        g_buf[4u * i + 1u] = g_buf[4u * i + 3u] = (int16_t)(i == 0u);
+    AaRingChunk(&g, g_buf, N, 0);
+    AaRingChunk(&g, NULL, N, 1);
+    CHECK(g.chunks == 2u && g.added == 0u && g.short_chunks == 1u);
+    AaRingChunk(&g, g_buf, N, 1);
+    CHECK(g.added == 1u && g.sum[0][0][(2u * N) % 2560u] == 1 && g.sum[0][0][0] == 0);
+    /* no ring this receipt can hold: counted, never summed */
+    AaRingReset(&g, AA_RING_FRAMES_MAX + 1u, 1u, 3u);
+    AaRingChunk(&g, g_buf, N, 1);
+    CHECK(g.frames == 0u && g.chunks == 1u && g.added == 0u);
+    AaRingReset(&g, 0u, 1u, 3u);
+    AaRingChunk(&g, g_buf, N, 1);
+    CHECK(g.frames == 0u && g.added == 0u);
+    /* the sums stop before a counter or a sum can overflow, the smallest ring first */
+    AaRingReset(&g, 1u, 1u, 3u);
+    for (i = 0; i < 4u * N; i++)
+        g_buf[i] = -32768;
+    for (i = 0; i < 100u; i++)
+        AaRingChunk(&g, g_buf, N, 1);
+    CHECK(g.chunks == 100u && g.added < 100u && g.n[0][0] <= 65535u && g.sum[0][0][0] < 0 &&
+          g.sum[0][0][0] == -32768 * (int32_t)g.n[0][0]);
+    CHECK((size_t)((const char *)&g.n[0][0] - (const char *)&g) == 40u);
+    CHECK((size_t)((const char *)&g.sum[0][0][0] - (const char *)&g) == 40u + 10240u);
+    CHECK(sizeof(g) == 51240u && sizeof(g) + 24u <= 0x10000u);
 }
 
 static void TestLayout(void)
@@ -355,6 +492,8 @@ int main(void)
     TestActiveTagging();
     TestHarmonics();
     TestCoherentSilentCheck();
+    TestCaptureReset();
+    TestRingSum();
     TestLayout();
     if (g_failures) {
         fprintf(stderr, "apple_audio_spk_sense_test: %d failure(s)\n", g_failures);

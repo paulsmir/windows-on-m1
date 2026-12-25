@@ -1696,13 +1696,68 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
                      "1a again", "ACTIVE", "capped at -40 dB", "EXP2780"):
             self.assertIn(word, sec)
 
+    def test_speakers_start_at_the_floor(self):
+        # 0.1.12.27: a stream opened before anyone set a volume played at the stage ceiling (-30 dB).
+        nc = re.sub(r"/\*.*?\*/", "", _src("speaker_stream.c"), flags=re.S)
+        prep = nc[nc.index("VOID AaSpeakerStreamPrepare("):]
+        prep = prep[:prep.index("\n}\n")]
+        self.assertIn("Ctx->SpkLevel[i] = AA_SPK_VOL_MIN_LEVEL;", prep)
+        self.assertNotIn("MaxLevel()", prep)
+        self.assertLess(nc.index("#define AA_SPK_VOL_MIN_LEVEL"), nc.index("VOID AaSpeakerStreamPrepare("))
+
+    def test_ring_sum_glue(self):
+        # SpkRingRcpt: every chunk of a capture moves the place in the ring, ACTIVE ones are summed; the ring length
+        # comes from the stream; written at the start and stop of a capture, not once a second (51 KB).
+        nc = re.sub(r"/\*.*?\*/", "", _src("speaker_sense.c"), flags=re.S)
+        start = nc[nc.index("NTSTATUS AaSenseStart("):]
+        start = start[:start.index("\n}\n")]
+        self.assertIn("AaRingReset(&Ctx->SenseRing, AA_RT_RING_PACKETS * Ctx->Strm[AA_RT_SPEAKER].ChunkBytes / AA_FRAME_BYTES,",
+                      start)
+        self.assertLess(start.index("AaRingReset("), start.index("AaAdmacPlanStart("))
+        self.assertIn("SenseRingPublish(Ctx);", start)
+        stop = nc[nc.index("VOID AaSenseStop("):]
+        stop = stop[:stop.index("\n}\n")]
+        self.assertLess(stop.index("SenseStopLocked(Ctx);"), stop.index("SenseRingPublish(Ctx);"))
+        dpc = nc[nc.index("VOID AaSenseDpc("):]
+        dpc = dpc[:dpc.index("\n}\n")]
+        self.assertLess(dpc.index("AaSnrChunk(&Ctx->SenseRcpt,"), dpc.index("AaRingChunk(&Ctx->SenseRing,"))
+        self.assertLess(dpc.index("AaRingChunk(&Ctx->SenseRing,"), dpc.index("SensePush(Ctx, buf);"))
+        pub = nc[nc.index("VOID AaSenseRcptPublish("):]
+        self.assertNotIn("Ring", pub[:pub.index("\n}\n")])
+        self.assertEqual(nc.count("SenseRingPublish("), 3)
+
+    def test_dma_address_receipt(self):
+        # SpkDmaRcpt: at every stream start the address the DMA reaches (the descriptor words really pushed, walked
+        # through the DART's TTBR and tables) beside the CPU's physical address of the same byte.  Reads only.
+        text = _src("speaker_stream.c")
+        nc = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+        act = nc[nc.index("    case AA_SA_FSM_START:"):nc.index("    case AA_SA_FSM_STOP:")]
+        self.assertLess(act.index("AaAdmacStart(Ctx, s)"), act.index("SpkDmaCapture(Ctx);"))
+        cap = nc[nc.index("static VOID SpkDmaCapture(PAA_DEVICE_CONTEXT Ctx)\n{"):]
+        cap = cap[:cap.index("\n}\n")]
+        for word in ("AaDartWalk(", "MmGetPhysicalAddress(", "MmGetMdlPfnArray(", "AA_DART_REG_TTBR(", "AA_DART_REG_ERROR",
+                     "Ctx->SpkDmaGranted", "AaSdrPageCount(", "Ctx->SpkDmaDesc["):
+            self.assertIn(word, cap)
+        self.assertNotIn("WRITE_REGISTER", cap)
+        self.assertNotIn("AaRunPlan", cap)
+        self.assertNotIn("Packets[buf].Iova", cap)  # the pushed descriptor, not what the driver meant to push
+        push = _src("admac.c")
+        push = push[push.index("static NTSTATUS AdPushDescriptor("):push.index("NTSTATUS AaAdmacStart(")]
+        self.assertLess(push.index("AA_ADMAC_REG_DESC_WRITE"), push.index("AaSpeakerRcptDesc(Ctx, Packet, words);"))
+
+    def test_ring_and_address_decoder(self):
+        ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
+        for word in ("$p.SpkRingRcpt", "51240", "$p.SpkDmaRcpt", "S-DMA VERDICT: ", "ADDRESSES EQUAL", "ADDRESSES DIFFER",
+                     "'SpkRingRcpt', 'SpkDmaRcpt'", "2560, 1280, 640, 512, 256"):
+            self.assertIn(word, ps)
+
     def test_sense_silent_waveform_check(self):
         # v3: the amp's receive words judged at the lowest volume step (nothing audible): phase-coherent sums over one
         # capture, reset at every SENSE_START; decoder step 1s; the sheet states the pass lines before the run.
         sense = _src("speaker_sense.c")
         start = sense[sense.index("NTSTATUS AaSenseStart("):]
         start = start[:start.index("\n}\n")]
-        self.assertLess(start.index("AaSnrCoherentReset(&Ctx->SenseRcpt);"), start.index("AaAdmacPlanStart("))
+        self.assertLess(start.index("AaSnrCaptureReset(&Ctx->SenseRcpt);"), start.index("AaAdmacPlanStart("))
         ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
         for word in ("'1s'", "2000", "1296", "1424", "WORDS CORRECT", "WORD ERROR", "HALF LEVEL", "INCONCLUSIVE"):
             self.assertIn(word, ps)
@@ -1773,7 +1828,8 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
         # service Parameters key goes through AaRcptAssign (the 24-byte instance trailer); AaInstance is written at
         # AddDevice; the decoder compares each receipt's trailer with AaInstance and does not judge a STALE one.
         names = {"StreamRcpt", "PosRcpt", "JackRcpt", "SdzGuardRcpt", "SpkB3Rcpt", "SpkAmpRcpt", "SpkCircuitRcpt",
-                 "SpkVolRcpt", "SpkLinkRcpt", "SpkPcmRcpt", "SpkSenseRcpt", "SpkShadowRcpt", "SpkFeedRcpt"}
+                 "SpkVolRcpt", "SpkLinkRcpt", "SpkPcmRcpt", "SpkSenseRcpt", "SpkShadowRcpt", "SpkFeedRcpt",
+                 "SpkRingRcpt", "SpkDmaRcpt"}
         seen = set()
         for src in SOURCES:
             text = src.read_text()

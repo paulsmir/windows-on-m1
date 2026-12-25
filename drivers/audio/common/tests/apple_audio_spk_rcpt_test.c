@@ -271,11 +271,51 @@ static void TestPcm(void)
     CHECK(r.chunks == 1u);
 }
 
+/* SpkDmaRcpt (0.1.12.27): the page the DMA reaches, walked from the DART's own registers and tables. */
+static void TestDmaWalk(void)
+{
+    static uint64_t l1[AA_DART_TABLE_ENTRIES], l2[AA_DART_TABLE_ENTRIES];
+    const uint64_t l1_pa = 0x9df3d0000ull, l2_pa = 0x9df3d4000ull;
+    uint32_t ttbr = AA_DART_TTBR_VALID | (uint32_t)(l1_pa >> 12);
+    struct aa_sdr_page p;
+    struct aa_spk_dma_rcpt r;
+
+    CHECK(ttbr == 0x809df3d0u); /* EXP3308's TTBR2_0 */
+    l1[0] = AaDartL1Entry(l2_pa);
+    l2[AaDartL2Index(0x200000u)] = AaDartPte(0x9df3f4000ull);
+    l2[AaDartL2Index(0x204000u)] = AaDartPte(0x9df3f8000ull);
+    memset(&p, 0x5a, sizeof(p));
+    CHECK(AaDartWalk(ttbr, l1, l1_pa, l2, l2_pa, 0x201000u, &p) == 0);
+    CHECK(p.iova == 0x201000u && p.dma_pa == 0x9df3f5000ull && p.l1e == l1[0] && p.l2e == 0x000fff09df3f4003ull);
+    CHECK(AaDartWalk(ttbr, l1, l1_pa, l2, l2_pa, 0x204000u, &p) == 0 && p.dma_pa == 0x9df3f8000ull);
+    /* what cannot be walked is never reported as an address */
+    CHECK(AaDartWalk(ttbr, l1, l1_pa, l2, l2_pa, 0x208000u, &p) != 0 && p.dma_pa == 0u && p.l2e == 0u);
+    CHECK(AaDartWalk(ttbr & 0x7fffffffu, l1, l1_pa, l2, l2_pa, 0x200000u, &p) != 0 && p.dma_pa == 0u);
+    CHECK(AaDartWalk(ttbr + 4u, l1, l1_pa, l2, l2_pa, 0x200000u, &p) != 0 && p.dma_pa == 0u); /* another table */
+    CHECK(AaDartWalk(ttbr, l1, l1_pa, l2, l2_pa + 0x4000u, 0x200000u, &p) != 0 && p.dma_pa == 0u);
+    CHECK(AaDartWalk(ttbr, l1, l1_pa, l2, l2_pa, 0x2200000u, &p) != 0 && p.dma_pa == 0u); /* no L1 entry */
+    CHECK(AaDartWalk(ttbr, NULL, l1_pa, l2, l2_pa, 0x200000u, &p) != 0 && p.dma_pa == 0u);
+
+    CHECK(sizeof(struct aa_sdr_page) == 48u && sizeof(r) == AA_SDR_BYTES && AA_SDR_BYTES == 512u);
+    CHECK((size_t)((const char *)&r.dart_pa - (const char *)&r) == 16u);
+    CHECK((size_t)((const char *)&r.l1_pa_dart - (const char *)&r) == 48u);
+    CHECK((size_t)((const char *)&r.admac_ch - (const char *)&r) == 72u);
+    CHECK((size_t)((const char *)&r.desc[0][0] - (const char *)&r) == 96u);
+    CHECK((size_t)((const char *)&r.page[0] - (const char *)&r) == 128u);
+    /* the 4 KiB pages of the ring: all of them, or the first ones and the last */
+    CHECK(AaSdrPageCount(20480u) == 5u && AaSdrPageOffset(20480u, 4u) == 0x4000u);
+    CHECK(AaSdrPageCount(4096u) == 1u && AaSdrPageOffset(4096u, 0u) == 0u);
+    CHECK(AaSdrPageCount(0x10000u) == 8u && AaSdrPageOffset(0x10000u, 1u) == 0x1000u &&
+          AaSdrPageOffset(0x10000u, 7u) == 0xf000u);
+    CHECK(AaSdrPageCount(0u) == 0u);
+}
+
 int main(void)
 {
     TestLayout();
     TestEcho();
     TestPcm();
+    TestDmaWalk();
     if (g_failures) {
         fprintf(stderr, "apple_audio_spk_rcpt_test: %d failure(s)\n", g_failures);
         return 1;

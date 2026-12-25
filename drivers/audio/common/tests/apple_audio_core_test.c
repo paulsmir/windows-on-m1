@@ -1102,6 +1102,7 @@ static void TestSpeakerPath(void)
     /* Executor: the machine table's amp links produce the same init plans. */
     memset(&ss, 0, sizeof(ss));
     CHECK(SsPrepare(&ss, m, 1, 1, now) == 0 && ss.model.enabled && !ss.model.fault && ss.amp_count == 2);
+    CHECK(ss.user_gain_cdb == SS_LOCK_CDB); /* 0.1.12.27: silent until a volume is asked for */
     CHECK(ss.cfg[0].rx_slot == 0 && ss.cfg[0].vsense_slot == 2 && ss.cfg[0].isense_slot == 0);
     CHECK(ss.cfg[1].rx_slot == 1 && ss.cfg[1].vsense_slot == 6 && ss.cfg[1].isense_slot == 4);
     CHECK(SsAmpInitPlan(&ss, 1, &plan) == 0 && (op = FindAmp(&plan, 1, TAS2770_REG_TDM_CFG3)) && op->value == 0x11u);
