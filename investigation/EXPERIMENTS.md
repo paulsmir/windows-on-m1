@@ -111889,3 +111889,15 @@ EXP3279 HARDWARE NOTE 2026-12-25T01:20:13Z: what is new in 3120 and what may be 
 - Neither of the two unpredicted defects (RGBA primary refused, DWM crash with a D3D9Ex flip surface) has been run on 3119. The code of the first reads the same in 3119. So nothing says that 3120 introduced them.
 - Evidence copied to .local/handoff/dx-visible/evidence-dwm: the three WER reports of the DWM crashes and one older DWM report of 2026-12-24 13:46 with another code (c00001ad, offset 1eb74c). No DWM dump of these crashes exists, and the smoke run had no driver trace, so there are no UMD lines of dwm or of the flipex process.
 - By the architect's order the full set runs now on 3120 case by case without every flipex case: 37 names, list full-noflipex.txt, started 01:18:21Z. The loop stops if dwm restarts, on a GPU reset or if the suite cannot run.
+
+EXP3280 HARDWARE BEFORE 2026-12-25T01:33:46Z: package 3120, last action of the EXP3277 boot: ONE recorded D3D9Ex flipex case on arm64 (architect order 2026-12-25).
+- State: 30.0.3120.0 (4d8a6280f, SHA256SUMS c7475fde...), m1n1 750619fa + Mu 170a91b4, Wi-Fi 0.1.73.0. Base of the driver line is STANDING 3119, emergency only 3113. Nothing is installed or changed.
+- HYPOTHESIS: a graphics call of dwm on the flip surface returns an error, dwm turns it into 0x8898008d and ends. The trace names the call or at least the surface.
+- WHY THIS HYPOTHESIS: EXP3279 smoke, three dwm crashes with one code and one offset in the time of the two flipex cases, no GPU reset, no TDR.
+- SINGLE VARIABLE: the recording. Same case and same program as in EXP3279.
+- RECORD: UMD lines of the case process; one event trace with DxgKrnl, DXGI, D3D9, Direct3D11 and Dwm-Core from 2 s before to 5 s after.
+- NOT RECORDED: UMD lines of dwm. They need a machine-wide variable and a new session; the bench tools set it only when they stage a package.
+- DUMP: LocalDumps for dwm.exe exists already as the bench standard (type 1, count 1, C:\CrashDumps). It is left as it is, because the staging script checks it. It produced no file at the three crashes of EXP3279, so none may appear now.
+- WHAT IS STILL UNKNOWN: which call fails.
+- EXPECTED: dwm restarts once or twice. STOP: GPU reset, bugcheck or a third dwm crash. No second run.
+- Evidence: .local/experiments/EXP3280-flipex/evidence. A dump holds desktop content and stays local, never in git.
