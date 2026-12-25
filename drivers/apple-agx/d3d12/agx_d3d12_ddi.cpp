@@ -8917,10 +8917,12 @@ static DWORD WINAPI IngressWorker(void *context) {
         QueryPerformanceCounter(&start);
         const HRESULT hr = IngressReplay(queue, head);
         QueryPerformanceCounter(&end);
-        /* the egress stands behind the submission's own wait on the same context */
-        HRESULT egress = SUCCEEDED(hr) ? IngressSignalGpu(queue->device, in->egress_context, in->egress_fence, head.egress)
-                                       : IngressSignalCpu(queue->device, in->egress_fence, head.egress);
         const bool removed = hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_HUNG || hr == DXGI_ERROR_DEVICE_RESET;
+        /* The egress stands behind the submission's own wait on the same context; that of a failed replay behind the
+         * entries before it, which may still be on the GPU: signalled from the CPU it would pass them, and their own
+         * signals would set the fence back. The CPU lets the queue go only when the context cannot. */
+        HRESULT egress = removed ? hr : IngressSignalGpu(queue->device, in->egress_context, in->egress_fence, head.egress);
+        if (FAILED(hr) && FAILED(egress)) egress = IngressSignalCpu(queue->device, in->egress_fence, head.egress);
         AcquireSRWLockExclusive(&in->lock);
         (void)agx_c2_replayed(&in->gate, removed ? 1 : 0, &ended);
         const UINT pending = in->gate.count;

@@ -84,5 +84,23 @@ class ProbeQwaitLife(unittest.TestCase):
             self.assertIn('AGX_D3D12_QWAITLIFE_%s:' % v, self.header)
 
 
+class ProbeQwaitDrop(unittest.TestCase):
+    """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+    QWAITDROP: a queue released while its work stands behind a wait that never ends. A step that signals the wait
+    before it looks, or that accepts a reached fence, could not fail on a hang or on a fence that claims dropped work."""
+    def test_drop(self):
+        header, probe = ((ICD / f).read_text() for f in ('agx_d3d12_probe_qwait.h', 'agx_d3d12_probe.c'))
+        self.assertIn('{"QWAITDROP", qwait_drop},', probe)
+        self.assertNotIn('run_isolated(adapter, "QWAITDROP"', probe[probe.index('int main(int argc'):])
+        block = header[header.index('static int qwait_drop('):header.index('/* QWAITX (named step')]
+        order = ['ID3D12CommandQueue_Wait(r.queue, n, 1)', 'qwait_exec(r.queue, &c, 0, 1)',
+                 'ID3D12CommandQueue_Signal(r.queue, g, 1)', 'qwait_release_thread', 'returned = (int)r.done',
+                 'at_release = ID3D12Fence_GetCompletedValue(g)', 'later = ID3D12Fence_GetCompletedValue(g)',
+                 'qwait_signal_cpu(n, 1, "QWAITDROP")']
+        at = [block.index(o) for o in order]
+        self.assertEqual(at, sorted(at))
+        self.assertIn('returned && at_release == 0 && later == 0 && bytes == 0 && works == 1', block)
+
+
 if __name__ == '__main__':
     unittest.main()

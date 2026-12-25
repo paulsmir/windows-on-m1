@@ -13,6 +13,7 @@ nothing at all happens in a process that opened no foreign texture. A tile
 mapping update stays behind the queue's deferred Executes; work dropped with
 its queue never lets the application's fence pass; the worker never enters the
 runtime's error callback, whose lock the thread destroying the queue may hold.
+A replay that fails does not let the queue pass work still on the GPU.
 """
 from pathlib import Path
 import os
@@ -97,7 +98,7 @@ static void run_locked(){
   for(auto&c:contexts)while(!c.second.empty()){auto p=c.second.front();
    if(p.kind==0&&*fences[p.fence]<p.value)break;
    if(p.kind==2&&gpu_busy)break;
-   if(p.kind==1){if(*fences[p.fence]<p.value)*fences[p.fence]=p.value;}
+   if(p.kind==1)*fences[p.fence]=p.value; /* written as it stands, also backwards */
    if(p.kind==2)gpu.push_back(p.work);
    c.second.pop_front();again=true;}}
  for(auto w=waiters.begin();w!=waiters.end();)if(*fences[w->fence]>=w->value){w->event->set=true;w=waiters.erase(w);}else ++w;
@@ -120,7 +121,8 @@ struct D3DDDICB_DESTROYCONTEXT{HANDLE hContext;};
 struct ADMISSION_WIN32_CONTEXT_CREATE{UINT Magic,Version,Bytes,Generation;};
 enum{ADMISSION_WIN32_CONTEXT_MAGIC=1,ADMISSION_WIN32_CONTEXT_VERSION=1};
 static const HANDLE RT=(HANDLE)7;
-static HRESULT k_signal(HANDLE d,const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU*s){assert(d==RT);put(s->hContext,{1,*s->ObjectHandleArray,*s->MonitoredFenceValueArray,0});return S_OK;}
+static std::atomic<HANDLE> refuse_signal{nullptr}; /* the context whose signals the OS refuses */
+static HRESULT k_signal(HANDLE d,const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU*s){assert(d==RT);if(s->hContext==refuse_signal)return E_FAIL;put(s->hContext,{1,*s->ObjectHandleArray,*s->MonitoredFenceValueArray,0});return S_OK;}
 static HRESULT k_wait(HANDLE d,const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU*s){assert(d==RT);put(s->hContext,{0,*s->ObjectHandleArray,*s->MonitoredFenceValueArray,0});return S_OK;}
 static HRESULT k_signal_cpu(HANDLE,const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMCPU*s){cpu_signal(*s->ObjectHandleArray,*s->FenceValueArray);return S_OK;}
 static bool refuse_arm; static std::recursive_mutex runtime_lock; static std::thread::id app;
@@ -275,6 +277,19 @@ int main(int argc,char**argv){
   q.signal(g,1);for(int i=0;i<200&&!got("measure-d3d12-ingress-fail");++i)Sleep(5);
   assert(done()==V({41})&&reached(g)==0);cpu_signal(f,1);assert(until(g,1));q.gone();}
  assert(errors.empty());
+ for(int refused=0;refused<2;++refused){/* a replay that runs without its wait and fails while the work before it is on the GPU:
+   * its egress follows that work; only when the OS refuses the signal does the CPU let the queue go */
+  Queue q(&d);auto f=fence_new(),g=fence_new();const int replays=got("measure-d3d12-ingress-replay");
+  auto replayed=[&](int n){for(int i=0;i<2000&&got("measure-d3d12-ingress-replay")<replays+n;++i)Sleep(1);assert(got("measure-d3d12-ingress-replay")==replays+n);};
+  {std::lock_guard<std::mutex> b(big);gpu_busy=true;}
+  q.wait(f,1);assert(once(q,{42})==S_OK);cpu_signal(f,1);replayed(1);
+  {std::lock_guard<std::recursive_mutex> o(owner.lock);owner.result=E_FAIL;}
+  if(refused)refuse_signal=q.ingress->egress_context;
+  refuse_arm=true;assert(once(q,{43})==S_OK);refuse_arm=false;q.signal(g,1);replayed(2);Sleep(20);
+  assert(done().empty()&&reached(g)==(refused?1u:0u));
+  {std::lock_guard<std::mutex> b(big);gpu_busy=false;run_locked();}
+  assert(until(g,1)&&done()==V({42}));refuse_signal=nullptr;owner.result=S_OK;
+  q.gone();assert(errors==std::vector<HRESULT>({E_FAIL})&&!d.worker_error);errors.clear();}
  {/* tile mappings keep their place among deferred Executes; a copy reads what the update before it wrote */
   Queue q(&d);auto f=fence_new(),g=fence_new();int native=0;
   AgxD3d12Heap::AgxD3d12TileMapping ta[4]={},tb[4]={};AgxD3d12Heap heap{&native,4*0x10000,nullptr,0,nullptr},ha{&native,4*0x10000,ta,4,nullptr},hb{&native,4*0x10000,tb,4,nullptr};

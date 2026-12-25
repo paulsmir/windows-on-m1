@@ -10454,7 +10454,7 @@ static int mpo_kmt(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence 
 
 static const struct { const char *name; probe_step step; } named_steps[] = {
     {"QWAIT", qwait},
-    {"QWAITLIFE", qwait_life},
+    {"QWAITLIFE", qwait_life}, {"QWAITDROP", qwait_drop},
     {"QWAITX", qwaitx},
     {"OVPAIR", ov_pair},
     {"OVPAIRH", ov_pair_heavy},

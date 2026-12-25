@@ -359,6 +359,68 @@ done:
     if (u2) ID3D12Resource_Release(u2);
     return failed;
 }
+/* QWAITDROP (named step, fresh device and queue): the application gives a queue up whose work can never start.
+ *   Wait(N,1) never signalled; Execute; Signal(G,1); Release(queue) in a thread.
+ * The Release must return within 3 s without N, and neither then nor 200 ms later may G be reached (the work before it
+ * never ran; a removed device reports ~0) or the READBACK be written. Afterwards the device still works: a fresh queue
+ * copies and completes. On a hang N is signalled as a rescue, so that the process can end; that is a FAIL.
+ * Needs the bridge: APPLE_AGX_D3D12_QUEUE_INGRESS=2. Without it the work runs at Execute (bytes 1, FAIL). */
+static int qwait_drop(ID3D12Device *device, ID3D12CommandQueue *unused_queue, ID3D12Fence *unused, UINT64 base) {
+    QWAIT_CTX c;
+    QWAIT_RELEASE r = {NULL, 0};
+    ID3D12CommandQueue *fresh = NULL;
+    ID3D12Fence *n = NULL, *g = NULL, *k = NULL;
+    HANDLE t = NULL;
+    UINT64 at_release = 0, later = 0;
+    int returned = 0, bytes = -1, works = -1, pass;
+    (void)unused_queue; (void)unused; (void)base;
+    HRESULT hr = qwait_setup(device, &c);
+    if (SUCCEEDED(hr)) hr = qwait_queue(device, &r.queue);
+    if (SUCCEEDED(hr)) hr = qwait_fence(device, 0, &n);
+    if (SUCCEEDED(hr)) hr = qwait_fence(device, 0, &g);
+    if (SUCCEEDED(hr)) hr = ID3D12CommandQueue_Wait(r.queue, n, 1);
+    if (SUCCEEDED(hr)) {
+        qwait_exec(r.queue, &c, 0, 1);
+        hr = ID3D12CommandQueue_Signal(r.queue, g, 1);
+    }
+    if (SUCCEEDED(hr)) {
+        t = CreateThread(NULL, 0, qwait_release_thread, &r, 0, NULL);
+        if (!t) hr = E_FAIL;
+    }
+    if (SUCCEEDED(hr)) {
+        for (int i = 0; i < 600 && !r.done; ++i) Sleep(5);
+        returned = (int)r.done;
+        at_release = ID3D12Fence_GetCompletedValue(g);
+        Sleep(200);
+        later = ID3D12Fence_GetCompletedValue(g);
+        bytes = qwait_state(&c, 0, 1);
+        if (!returned) {
+            qwait_signal_cpu(n, 1, "QWAITDROP");
+            for (int i = 0; i < 400 && !r.done; ++i) Sleep(5);
+        }
+    }
+    if (SUCCEEDED(hr) && returned) {
+        hr = qwait_queue(device, &fresh);
+        if (SUCCEEDED(hr)) hr = qwait_fence(device, 0, &k);
+        if (SUCCEEDED(hr)) { qwait_exec(fresh, &c, 1, 1); hr = ID3D12CommandQueue_Signal(fresh, k, 1); }
+        if (SUCCEEDED(hr) && qwait_await(k, 1, 2000)) works = qwait_state(&c, 1, 1);
+    }
+    pass = SUCCEEDED(hr) && returned && at_release == 0 && later == 0 && bytes == 0 && works == 1;
+    printf("QWAITDROP hr=0x%08lx released %d fence %llu later %llu bytes %d fresh %d removed 0x%08lx\n", (unsigned long)hr,
+           returned, (unsigned long long)at_release, (unsigned long long)later, bytes, works,
+           (unsigned long)ID3D12Device_GetDeviceRemovedReason(device));
+    printf("AGX_D3D12_QWAITDROP: %s\n", pass ? "PASS" : "FAIL");
+    /* a release that never returned, or work that never completed, may still use everything: nothing goes */
+    if ((t && !r.done) || (fresh && works < 0)) return 1;
+    if (t) CloseHandle(t);
+    else if (r.queue) ID3D12CommandQueue_Release(r.queue);
+    if (fresh) ID3D12CommandQueue_Release(fresh);
+    if (k) ID3D12Fence_Release(k);
+    if (g) ID3D12Fence_Release(g);
+    if (n) ID3D12Fence_Release(n);
+    qwait_free(&c);
+    return !pass;
+}
 /* QWAITX (named step, fresh device): the bridge in its default setting. Opening a shared texture arms it; then
  *   SHARED   the consumer queue takes Wait(F,1) and executes texture -> READBACK first; the producer queue executes
  *            UPLOAD -> texture and Signal(F,1) after it. The READBACK must hold the producer's bytes.
