@@ -584,6 +584,48 @@ RENDER_CHANGES = {
         (".maxFramebufferLayers = 2048,", ".maxFramebufferLayers = 1,"),
         ("      .KHR_multiview = true,\n", "      .KHR_multiview = false,\n"),
         ("      .multiview = true,\n", "      .multiview = false,\n")],
+    # So the runtime's own renders must have one layer too: a blit or resolve of
+    # several becomes one render for each. The source keeps its view; its layer
+    # or slice comes from z_off, which moves by one destination layer.
+    'src/vulkan/runtime/vk_meta_blit_resolve.c': [
+        ("static void\ndo_blit(struct vk_command_buffer *cmd,\n",
+         "static void\ndo_blit_layer(struct vk_command_buffer *cmd,\n"),
+        ("         .viewType = vk_image_sampled_view_type(dst_image),\n",
+         "         .viewType = vk_image_render_view_type(dst_image, 1),\n"),
+        ("void\nvk_meta_blit_image(struct vk_command_buffer *cmd,\n",
+         "static void\n"
+         "do_blit(struct vk_command_buffer *cmd,\n"
+         "        struct vk_meta_device *meta,\n"
+         "        struct vk_image *src_image,\n"
+         "        VkFormat src_format,\n"
+         "        VkImageLayout src_image_layout,\n"
+         "        VkImageSubresourceLayers src_subres,\n"
+         "        struct vk_image *dst_image,\n"
+         "        VkFormat dst_format,\n"
+         "        VkImageLayout dst_image_layout,\n"
+         "        VkImageSubresourceLayers dst_subres,\n"
+         "        VkSampler sampler,\n"
+         "        struct vk_meta_blit_key *key,\n"
+         "        const struct vk_meta_blit_push_data *push,\n"
+         "        const struct vk_meta_rect *dst_rect,\n"
+         "        uint32_t dst_layer_count)\n"
+         "{\n"
+         "   const uint32_t base_layer = dst_subres.baseArrayLayer;\n\n"
+         "   dst_subres.layerCount = 1;\n"
+         "   for (uint32_t l = 0; l < dst_layer_count; l++) {\n"
+         "      const uint32_t layer = dst_rect->layer + l;\n"
+         "      struct vk_meta_blit_push_data layer_push = *push;\n"
+         "      struct vk_meta_rect layer_rect = *dst_rect;\n\n"
+         "      dst_subres.baseArrayLayer = base_layer + layer;\n"
+         "      layer_push.z_off += layer * push->z_scale;\n"
+         "      layer_rect.layer = 0;\n"
+         "      do_blit_layer(cmd, meta,\n"
+         "                    src_image, src_format, src_image_layout, src_subres,\n"
+         "                    dst_image, dst_format, dst_image_layout, dst_subres,\n"
+         "                    sampler, key, &layer_push, &layer_rect, 1);\n"
+         "   }\n"
+         "}\n\n"
+         "void\nvk_meta_blit_image(struct vk_command_buffer *cmd,\n")],
 }
 for name, changes in RENDER_CHANGES.items():
     CHANGES.setdefault(name, {}).setdefault('replace', []).extend(changes)

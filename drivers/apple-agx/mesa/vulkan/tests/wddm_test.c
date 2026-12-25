@@ -772,6 +772,13 @@ render_build(const APPLE_AGX_G4_SUBMIT_VIEW *view)
    CHECK(AppleAgxRenderTemplateBuildRelocationObjectsRebased(
       arena, bytes, 0x800000000ull, 0x1503800000ull, 0x1503800000ull, bytes, objects,
       APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT, &roots));
+   /* the two rules of a builder without the feature */
+   APPLE_AGX_G4_NATIVE_RENDER render;
+   memcpy(&render, view->Render, sizeof(render));
+   if (!(model.info.Features & AGX_WIN32_DEVICE_FEATURE_FREE_DEPTH) &&
+       (render.Depth.Base || render.Stencil.Base))
+      CHECK(render.IspZlsPixels == ((render.WidthPx - 1u) | (render.HeightPx - 1u) << 15) &&
+            (render.Depth.Base || view->ColorFormat != APPLE_AGX_G4_COLOR_NONE));
    const bool built = AppleAgxG4BuildTa3dEx(view, arena, bytes, 1, objects,
                                             APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT, &step);
    if (!built)
@@ -1937,14 +1944,17 @@ render_refusals(void)
    CHECK(fd >= 0 && !make_buffer(fd, &a, 0, true) && !make_buffer(fd, &b, 1, true) &&
          !make_buffer(fd, &c, 2, false));
    CHECK(!bind_buffer(fd, &c, code, DRM_ASAHI_BIND_READ));
+   bool borrows = false; /* a scene, before the refusal */
 #define REFUSE_RENDER(edit, error)                                             \
    do {                                                                        \
       struct render_command r = make_render(&a, &b, 64, 64, 4);                \
+      const unsigned before = model.acquired;                                  \
       edit;                                                                    \
       CHECK(send_render(fd, &r, NULL, 0, 0) == -1);                            \
       CHECK(errno == (error));                                                 \
       CHECK(!model.job_total && !agx_win32_lost(fd) && !scenes_held());        \
       CHECK(!model.render_refusals);                                           \
+      CHECK(borrows || model.acquired == before);                              \
    } while (0)
    REFUSE_RENDER(r.render.layers = 2, EOPNOTSUPP);
    REFUSE_RENDER(r.render.layers = 0, EINVAL);
@@ -1961,12 +1971,17 @@ render_refusals(void)
    REFUSE_RENDER(r.render.ts_vtx.start.handle = a.object, EINVAL);
    REFUSE_RENDER(r.render.ts_frag.start.handle = a.object, EINVAL);
    REFUSE_RENDER(r.render.ts_frag.end.handle = 7, EINVAL);
-   REFUSE_RENDER(r.render.flags = 8, EINVAL);
    REFUSE_RENDER(r.render.width_px = 0, EINVAL);
    REFUSE_RENDER(r.render.width_px = 16385, EINVAL);
    REFUSE_RENDER(r.render.utile_width_px = 64, EINVAL);
    REFUSE_RENDER(r.render.samples = 3, EINVAL);
+   /* these need a kernel driver that takes them */
+   REFUSE_RENDER((r.render.depth.base = a.va, r.render.isp_zls_pixels = 0), EOPNOTSUPP);
+   REFUSE_RENDER((r.render.stencil.base = a.va, r.render.isp_zls_pixels += 1 << 15), EOPNOTSUPP);
+   REFUSE_RENDER((r.list[0].flags = 0, r.render.stencil.base = b.va), EOPNOTSUPP);
    /* only the parser of the kernel driver finds these */
+   borrows = true;
+   REFUSE_RENDER(r.render.flags = 8, EINVAL);
    REFUSE_RENDER(r.list[0].size = 6 * UNIT, EINVAL);
    REFUSE_RENDER(r.list[0].pointer += 64ull << 30, EINVAL); /* read-only */
    REFUSE_RENDER(r.list[0].pointer = APPLE_AGX_G4_PRIVATE_VA_BASE + 0x100000, EINVAL);
@@ -1989,8 +2004,6 @@ render_refusals(void)
    REFUSE_RENDER(r.render.sample_size_B = 12, EINVAL);
    REFUSE_RENDER(r.render.sample_size_B = 40, EINVAL); /* above the tile memory */
    REFUSE_RENDER(r.render.flags = DRM_ASAHI_RENDER_VERTEX_SCRATCH, EINVAL);
-   REFUSE_RENDER((r.render.depth.base = a.va, r.render.isp_zls_pixels = 0), EINVAL);
-   REFUSE_RENDER((r.list[0].flags = 0, r.render.stencil.base = b.va), EINVAL);
    REFUSE_RENDER((r.list[0].flags = 0, r.render.depth.base = a.va), EINVAL);
    CHECK(!model.renders && model.acquired > 10);
 
@@ -2030,6 +2043,29 @@ render_refusals(void)
    model_reach(model.signalled);
    const struct command compute = make_command(&a);
    CHECK(!send_command(fd, &compute, NULL, 0, 0) && !scenes_held());
+   agx_win32_close(fd);
+   end();
+
+   /* A kernel driver that takes other depth sizes and stencil alone. */
+   begin(1, 0, 0);
+   model.finish_waits = true;
+   model.info.Features |= AGX_WIN32_DEVICE_FEATURE_FREE_DEPTH;
+   fd = open_queue();
+   CHECK(fd >= 0 && !make_buffer(fd, &a, 0, true) && !make_buffer(fd, &b, 1, true));
+   REFUSE_RENDER((r.list[0].flags = 0, r.render.stencil.base = a.va), EINVAL);
+   REFUSE_RENDER((r.render.depth.base = a.va, r.render.isp_zls_pixels = 1u << 30), EINVAL);
+   r = make_render(&a, &b, 64, 64, 4);
+   r.list[r.count++] = (struct drm_asahi_attachment){a.va, UNIT, 0, 0};
+   r.render.depth.base = a.va;
+   r.render.isp_zls_pixels = 149 | 89 << 15;
+   CHECK(!send_render(fd, &r, NULL, 0, 0) && model.renders == 1);
+   check_render(&r, APPLE_AGX_G4_COLOR_BGRA8, 0);
+   r = make_render(&a, &b, 64, 64, 4);
+   r.list[0].flags = 0;
+   r.render.sample_size_B = 0;
+   r.render.stencil.base = b.va + PAGE / 2;
+   CHECK(!send_render(fd, &r, NULL, 0, 0) && model.renders == 2);
+   check_render(&r, APPLE_AGX_G4_COLOR_NONE, 0);
    agx_win32_close(fd);
    end();
 
@@ -2080,7 +2116,7 @@ refusals(void)
       case 0: model.info.Version = 2; break;
       case 1: model.info.GpuGeneration = 14; break;
       case 2: model.info.PageBytes = 0x1000; break;
-      case 3: model.info.Features = 0x80; break;
+      case 3: model.info.Features = 0x100; break;
       case 4: model.info.CoreMask = 0; break;
       case 5: model.info.Classes[0].Flags = 0x4; break;
       }

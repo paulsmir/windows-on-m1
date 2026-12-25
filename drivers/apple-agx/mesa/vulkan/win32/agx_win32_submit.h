@@ -42,6 +42,9 @@ struct agx_win32_render {
    APPLE_AGX_G4_NATIVE_RENDER render; /* a copy of the one in the envelope */
 };
 
+/* Only a KMD with AGX_WIN32_DEVICE_FEATURE_FREE_DEPTH builds this render. */
+bool agx_win32_needs_free_depth(const struct agx_win32_render *render);
+
 /* 0; EOPNOTSUPP for a render; EINVAL for anything the KMD would not run. */
 int agx_win32_compose_compute(const struct drm_asahi_submit *submit,
                               const struct agx_win32_vm *vm,

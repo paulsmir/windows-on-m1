@@ -23,6 +23,7 @@
     "src/asahi/vulkan/hk_physical_device.c": "aa69a4c9ebaea3aefa1c7bd0ce59a3ad1a09c80dc56a5b7f7ce45792e3f0e2f7",
     "src/asahi/vulkan/hk_instance.c": "473282d8b7d37ca256d22ecbe389fafbce97811ae033466ebdb41eab5c712333",
     "src/asahi/vulkan/hk_cmd_draw.c": "ff89d7f8202785daacca5a43cc55b3148369f660d8a1e5c07ca2fdc4c9d300b6",
+    "src/vulkan/runtime/vk_meta_blit_resolve.c": "5da6c470c5f1285924682ccd5cd35175dc209b3f3aed494caa02b798370b4be8",
     "src/asahi/compiler/agx_compiler.h": "c41df12679c1692cc50617e81d57eb03cf906d8c5fbada482b89fc6dde0c7741",
     "src/asahi/compiler/agx_pack.c": "f594448db4ccfe5d4f98f849c3f1e08b662264702f5de40a4c97d34be180cf00",
     "src/util/lut.h": "23caf6713955e6d9ad6c4300a83a0421cc92e6bcef23688216172f98c9bef456"

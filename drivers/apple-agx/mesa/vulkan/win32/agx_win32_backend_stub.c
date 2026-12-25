@@ -59,6 +59,7 @@ stub_open(struct agx_win32_device **device, struct agx_win32_info *info)
    *info = (struct agx_win32_info){
       .cores_per_cluster = 8,
       .core_mask = 0xff,
+      .free_depth = true,
       .max_bo_size = 1ull << 32,
       .submit = (*device)->mode != AGX_WIN32_SUBMIT_NONE,
       .render = (*device)->mode == AGX_WIN32_SUBMIT_CHECK ||

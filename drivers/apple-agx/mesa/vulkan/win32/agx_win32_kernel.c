@@ -539,6 +539,12 @@ submit_render(struct kernel_file *file, struct agx_win32_job *job,
               APPLE_AGX_G4_PRIVATE_LEASE *lease)
 {
    struct agx_win32_scene scene;
+   if (!file->info.free_depth && agx_win32_needs_free_depth(render)) {
+      fprintf(stderr, "agx_win32: a render with stencil alone, or with a depth buffer of "
+                      "another size; this KMD takes neither\n");
+      return EOPNOTSUPP;
+   }
+
    int error = acquire_scene(file, &render->render, &scene);
    if (error)
       return error;

@@ -717,6 +717,7 @@ wddm_open(struct agx_win32_device **out, struct agx_win32_info *out_info)
       .cores_per_cluster = info.CoresPerCluster,
       .core_mask = info.CoreMask,
       .soft_faults = info.Features & AGX_WIN32_DEVICE_FEATURE_SOFT_FAULTS,
+      .free_depth = info.Features & AGX_WIN32_DEVICE_FEATURE_FREE_DEPTH,
       .submit = device->mode != AGX_WIN32_SUBMIT_NONE,
       .render = device->mode == AGX_WIN32_SUBMIT_CHECK ||
                 device->mode == AGX_WIN32_SUBMIT_RENDER,

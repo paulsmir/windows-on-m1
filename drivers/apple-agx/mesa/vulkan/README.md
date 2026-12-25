@@ -9,8 +9,11 @@ AppleAgx adapter, `stub` host memory only, unset no device. `AGX_VK_SUBMIT` sele
 what a submission does: unset it fails, `check` asks the kernel driver and does not
 send the job, `compute` sends compute jobs only, `render` sends both.
 The kernel driver renders one layer, so the device reports `maxFramebufferLayers` 1
-and no multiview; Vulkan asks for more. A blit or resolve of several layers at once
-still makes a layered render in Mesa's meta code, and that is refused (device lost).
+and no multiview; Vulkan asks for more. Blits and resolves of several layers become
+one render for each layer. A render with stencil alone, or with a depth buffer smaller
+than a colour target, needs a kernel driver with `AGX_WIN32_DEVICE_FEATURE_FREE_DEPTH`;
+without it this layer refuses the render (device lost). A colour target 0 smaller than
+the render (another attachment is larger) is still refused by the builder, step 15.
 One VkDevice at a time in a process, because Windows gives a process one GPU
 address space and the driver uses fixed addresses. Sparse binding is off.
 

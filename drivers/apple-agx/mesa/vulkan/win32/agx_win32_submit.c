@@ -234,3 +234,13 @@ agx_win32_vm_run(const struct agx_win32_vm *vm, uint32_t *index, bool *write)
    }
    return size;
 }
+
+bool
+agx_win32_needs_free_depth(const struct agx_win32_render *render)
+{
+   const APPLE_AGX_G4_NATIVE_RENDER *r = &render->render;
+   if (!r->Depth.Base && !r->Stencil.Base)
+      return false;
+   return r->IspZlsPixels != ((r->WidthPx - 1u) | (r->HeightPx - 1u) << 15) ||
+          (!r->Depth.Base && render->color_class == APPLE_AGX_G4_COLOR_NONE);
+}

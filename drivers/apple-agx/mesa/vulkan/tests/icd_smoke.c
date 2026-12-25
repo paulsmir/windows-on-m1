@@ -1,7 +1,8 @@
 /* Loads the driver DLL the way the Vulkan loader does and walks the first
  * calls, with no loader, SDK import library or GPU.
  *
- *   icd_smoke.exe DRIVER.dll [stub|wddm [check|compute JOBS|render ROUNDS]]
+ *   icd_smoke.exe DRIVER.dll [stub|wddm [check [DRAW]|compute JOBS|
+ *                                        render ROUNDS [DRAW]]]
  *
  * The second argument is the value of AGX_VK_DEVICE. Without it the driver must
  * return an empty list. With it the one device is created, memory is mapped, a
@@ -13,7 +14,8 @@
  * JOBS above 1 fills, copies and timestamps follow, JOBS rounds of them. Every
  * byte of every buffer is compared. The stub runs nothing, so there only the
  * calls are checked. With render every draw of icd_smoke_draw.h runs ROUNDS
- * times instead. Exit code 0 = all passed. */
+ * times instead, or only number DRAW; check DRAW asks about the first command of
+ * that one. Exit code 0 = all passed. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -289,7 +291,8 @@ compute_test(PFN_vkGetDeviceProcAddr vkGetDeviceProcAddr, VkDevice device, VkQue
 
 static int
 device_test(PFN_vk_icdGetInstanceProcAddr gipa, VkInstance instance,
-            VkPhysicalDevice physical, unsigned jobs, int draws, int executed)
+            VkPhysicalDevice physical, unsigned jobs, int draws, unsigned draw,
+            int check, int executed)
 {
    INSTANCE(vkGetPhysicalDeviceProperties2);
    INSTANCE(vkGetPhysicalDeviceQueueFamilyProperties);
@@ -462,7 +465,8 @@ device_test(PFN_vk_icdGetInstanceProcAddr gipa, VkInstance instance,
    VkCommandPool pool;
    CHECK(!vkCreateCommandPool(device, &pool_info, NULL, &pool));
    if (draws) {
-      CHECK(!draw_test(vkGetDeviceProcAddr, device, queue, pool, layout, jobs, executed));
+      CHECK(!draw_test(vkGetDeviceProcAddr, device, queue, pool, layout, jobs, draw,
+                       executed, check));
       goto done;
    }
    if (jobs) {
@@ -504,9 +508,11 @@ main(int argc, char **argv)
 {
    const int with_device = argc > 2;
    const unsigned jobs = argc > 4 ? (unsigned)atoi(argv[4]) : 0;
-   const int draws = jobs && !strcmp(argv[3], "render");
+   const int check = argc > 3 && !strcmp(argv[3], "check");
+   const int draws = jobs && (check || !strcmp(argv[3], "render"));
+   const unsigned draw = check ? jobs : argc > 5 ? (unsigned)atoi(argv[5]) : 0;
    setvbuf(stdout, NULL, _IONBF, 0);
-   CHECK(argc > 1 && (argc <= 3 || draws || !strcmp(argv[3], jobs ? "compute" : "check")));
+   CHECK(argc > 1 && (argc <= 3 || draws || check || (jobs && !strcmp(argv[3], "compute"))));
    /* Before the DLL loads: the driver reads the process environment. */
    SetEnvironmentVariableA("AGX_VK_DEVICE", with_device ? argv[2] : NULL);
    SetEnvironmentVariableA("AGX_VK_SUBMIT", argc > 3 ? argv[3] : NULL);
@@ -556,7 +562,8 @@ main(int argc, char **argv)
    if (with_device) {
       VkPhysicalDevice physical;
       CHECK(!vkEnumeratePhysicalDevices(instance, &count, &physical));
-      if (device_test(gipa, instance, physical, jobs, draws, !strcmp(argv[2], "wddm")))
+      if (device_test(gipa, instance, physical, jobs, draws, draw, check,
+                      !strcmp(argv[2], "wddm")))
          return 1;
    }
    vkDestroyInstance(instance, NULL);

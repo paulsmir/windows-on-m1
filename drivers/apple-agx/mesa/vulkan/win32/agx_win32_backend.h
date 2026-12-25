@@ -22,6 +22,7 @@ struct agx_win32_info {
    bool soft_faults;
    bool submit; /* submit() may be called: AGX_VK_SUBMIT */
    bool render; /* and with renders */
+   bool free_depth; /* AGX_WIN32_DEVICE_FEATURE_FREE_DEPTH */
    uint64_t max_bo_size;
 };
 
