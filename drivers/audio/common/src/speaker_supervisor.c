@@ -945,7 +945,7 @@ int SsLeaseTest(struct ss_ctx *ss, const struct ss_amp_bus *bus, struct ss_gt_rc
     struct aa_plan plan;
     struct aa_spk_act a;
     uint64_t t0, t1;
-    uint32_t i, v;
+    uint32_t i, v, lost;
     int res;
 
     if (!r)
@@ -983,13 +983,23 @@ int SsLeaseTest(struct ss_ctx *ss, const struct ss_amp_bus *bus, struct ss_gt_rc
     t1 = bus->now_us(bus->ctx);
     r->setup_us = (uint32_t)(t1 - t0);
     r->silent_us = (uint32_t)Wait(bus, SS_GT_SILENT_US); /* no page access, no amp access, no renewal */
-    g = SdzpCheck(&ss->page); /* a lease m1n1 ended: refused with the reason, and dropped by the protocol */
+    for (;;) {
+        lost = ss->page.lost_reads;
+        g = SdzpCheck(&ss->page); /* a lease m1n1 ended: refused with the reason, and dropped by the protocol */
+        if (g.cls != SDZP_OK || ss->page.lost_reads == lost)
+            break; /* an answer; a dropped read is none (the protocol calls it OK: no evidence of a revoke) */
+        if (++r->lost_looks >= SS_GT_LOOKS)
+            break;
+        (void)Wait(bus, 2000u);
+    }
     r->end_low = g.low ? 1u : 0u;
     r->end_reason = g.reason;
     if (ss->page.granted)
         (void)SdzpDrop(&ss->page);
     AgPowerLost(&ss->gate);
-    if (g.cls == SDZP_OK || !g.low)
+    if (g.cls == SDZP_OK && r->lost_looks >= SS_GT_LOOKS)
+        r->result = SS_GT_LOOK_LOST;
+    else if (g.cls == SDZP_OK || !g.low)
         r->result = SS_GT_NOT_EXPIRED;
     else if (g.reason != SDZP_R_EXPIRED)
         r->result = SS_GT_OTHER_REASON;
@@ -1016,7 +1026,15 @@ static int GtSample(struct ss_ctx *ss, const struct ss_amp_bus *bus, struct ss_g
                 return -1;
             r->sample[n][i][k] = v;
         }
-    return 0;
+    for (i = 0; i < ss->amp_count; i++) {
+        /* reading cleared the latches: a named fault is acted on here, or never */
+        struct aa_spk_ev f = SsAmpLatched(ss, i, (uint8_t)r->sample[n][i][0], (uint8_t)r->sample[n][i][1]);
+        if (f.kind == AA_SE_PROT_FAULT) {
+            (void)AaSpkEvent(&ss->model, &f);
+            r->result = SS_GT_AMP_FAULT;
+        }
+    }
+    return r->result == SS_GT_AMP_FAULT ? -1 : 0;
 }
 
 int SsClockTest(struct ss_ctx *ss, const struct ss_amp_bus *bus, int (*set)(void *ctx, int on), void *ctx,
@@ -1076,8 +1094,48 @@ static uint32_t ModelWord(const struct ss_ctx *ss)
            ((uint32_t)(m->lease & 0xfu) << 24) | ((uint32_t)(AaFsmDesired(&m->fsm) & 0xfu) << 28);
 }
 
-/* SpkAmpRcpt v2: every listed register into the occasion's slot, after the v1 reads and decisions.  A
- * failed read is counted and leaves its bit clear; it decides nothing. */
+/* The two latched-interrupt registers clear when they are read: only ReadBack reads them, and judges what it read. */
+static int IsLatch(const struct ss_ctx *ss, uint32_t reg)
+{
+    return reg == ss->amp->reg[AA_AMP_REG_LAT0] || reg == ss->amp->reg[AA_AMP_REG_LAT1];
+}
+
+/* The values ReadBack judged, into the occasion's receipt slot. */
+static void SlotLatches(struct ss_ctx *ss, uint32_t why)
+{
+    struct ss_amp_rb *r = &ss->rb;
+    struct ss_amp_rb2_slot *s = why == SS_RB_PRE_ACTIVE ? &r->slot[SS_RB2_PRE_ACTIVE] :
+                                why == SS_RB_PERIODIC   ? &r->slot[SS_RB2_PERIODIC] :
+                                why == SS_RB_STOP       ? &r->slot[SS_RB2_STOP] : NULL;
+    uint32_t i, k;
+
+    if (!s)
+        return; /* right after ACTIVE: the v1 values only */
+
+    for (i = 0; i < ss->amp_count && i < AA_MAX_AMPS; i++)
+        for (k = 0; k < r->regs_count; k++)
+            if (IsLatch(ss, r->regs[k])) {
+                s->val[i][k] = (uint8_t)r->amp[i][r->regs[k] == ss->amp->reg[AA_AMP_REG_LAT0] ? SS_RB_LAT0 : SS_RB_LAT1];
+                s->ok[i] |= 1u << k;
+            }
+}
+
+/* A fault the reference names in anything this ReadBack has read so far (a register not read is all ones). */
+static int NamedFault(const struct ss_ctx *ss)
+{
+    uint32_t i, l0, l1;
+
+    for (i = 0; i < ss->amp_count; i++) {
+        l0 = ss->rb.amp[i][SS_RB_LAT0];
+        l1 = ss->rb.amp[i][SS_RB_LAT1];
+        if (ss->amp->latched_fault(l0 == 0xffffffffu ? 0u : (uint8_t)l0, l1 == 0xffffffffu ? 0u : (uint8_t)l1))
+            return 1;
+    }
+    return 0;
+}
+
+/* SpkAmpRcpt v2: every listed register into the occasion's slot, after the v1 reads and decisions, except the
+ * latched-interrupt registers (SlotLatches).  A failed read is counted and leaves its bit clear; it decides nothing. */
 static void ReadBackAll(struct ss_ctx *ss, const struct ss_amp_bus *bus, uint32_t why, uint64_t now)
 {
     struct ss_amp_rb *r = &ss->rb;
@@ -1099,6 +1157,8 @@ static void ReadBackAll(struct ss_ctx *ss, const struct ss_amp_bus *bus, uint32_
         s->ok[i] = 0;
         for (k = 0; k < r->regs_count; k++) {
             s->val[i][k] = 0xffu;
+            if (IsLatch(ss, r->regs[k]))
+                continue;
             r->diag_reads++;
             if (SsAmpRead(ss, bus, i, r->regs[k], &v) != SS_AMP_OK) {
                 r->diag_fail++;
@@ -1143,7 +1203,12 @@ static int ReadBack(struct ss_ctx *ss, const struct ss_amp_bus *bus, uint32_t wh
             if (x != SS_AMP_OK) {
                 struct aa_spk_ev f = Ev(AA_SE_PROT_FAULT, 0);
                 r->read_fail++;
-                if (AmpNakIsRevoke(ss, now)) {
+                if (NamedFault(ss)) {
+                    r->faults++;
+                    r->last_result = SS_RB_FAULT; /* read before the bus went away: it is cleared now, so act on it */
+                    SpAmpFault(&ss->prot);
+                    (void)AaSpkEvent(&ss->model, &f);
+                } else if (AmpNakIsRevoke(ss, now)) {
                     r->last_result = SS_RB_REVOKED; /* unpowered amps: ask again, no fault */
                 } else {
                     r->last_result = SS_RB_IO; /* an amp that cannot be read is not controlled */
@@ -1185,6 +1250,7 @@ static int ReadBack(struct ss_ctx *ss, const struct ss_amp_bus *bus, uint32_t wh
      * reads only. */
     if (why != SS_RB_PRE_ACTIVE)
         ReadBackAll(ss, bus, why, now);
+    SlotLatches(ss, why);
     return 0;
 }
 

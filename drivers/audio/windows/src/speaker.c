@@ -251,6 +251,8 @@ static ULONG GuardTestTake(PAA_DEVICE_CONTEXT Ctx)
         v = 0;
     else if (!NT_SUCCESS(WdfRegistryRemoveValue(key, &vTest)))
         v = 0; /* it would run again: not at all */
+    else if (!NT_SUCCESS(ZwFlushKey(WdfRegistryWdmGetHandle(key))))
+        v = 0; /* a crash during the test could bring it back */
     WdfRegistryClose(key);
     return v;
 }
@@ -567,11 +569,15 @@ VOID AaSpeakerTimer(_In_ WDFTIMER Timer)
         ctx->SpkGtTicks = SsClockTestReady(&ctx->Spk) ? ctx->SpkGtTicks + 1u : 0u;
         if (ctx->SpkGtTicks >= AA_GT_CLOCK_TICKS) {
             ctx->SpkGtClock = FALSE;
-            if (SsClockTest(&ctx->Spk, AmpBus(ctx), GuardTestClock, ctx, &ctx->SpkGt) && !ctx->SpkGt.restored) {
-                /* the clock did not come back: the amps off, as after any fault */
-                struct aa_spk_ev f = {AA_SE_PROT_FAULT, 0};
-                SpAmpFault(&ctx->Spk.prot);
-                SubmitLocked(ctx, f);
+            if (SsClockTest(&ctx->Spk, AmpBus(ctx), GuardTestClock, ctx, &ctx->SpkGt)) {
+                if (!ctx->SpkGt.restored) {
+                    /* the clock did not come back: the amps off, as after any fault */
+                    struct aa_spk_ev f = {AA_SE_PROT_FAULT, 0};
+                    SpAmpFault(&ctx->Spk.prot);
+                    SubmitLocked(ctx, f);
+                } else {
+                    SubmitLocked(ctx, none); /* a latched amplifier fault: the model's teardown now */
+                }
             }
             GuardTestReceiptWrite(ctx);
         }

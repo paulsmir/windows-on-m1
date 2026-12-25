@@ -230,18 +230,20 @@ int SsB3Prepare(struct ss_ctx *ss, const struct ss_amp_bus *bus, int pulse, stru
  * SsClockTest (a running silent stream with the endpoint muted): the amps' latched bits and mode, the speaker
  *   clock off for SS_GT_STOP_US, the same registers, the clock on again (always tried), twice the same registers.
  *   A measurement: SS_GT_OK = the sequence ran; the samples are the answer.  set() returns 0 when done.
+ *   A fault the reference names in any sample is a protection fault (SsAmpLatched): AMP_FAULT, clock on, amps off.
  */
 #if !defined(AA_SPK_STAGE_SILENT)
 #error "AA_SPK_GUARD_TEST needs the silent stage"
 #endif
-#define SS_GT_RCPT_VERSION 1u
+#define SS_GT_RCPT_VERSION 2u /* 2: lost_looks, AMP_FAULT, LOOK_LOST */
+#define SS_GT_LOOKS 2u         /* looks at the page after the silence; the protocol latches HARD above SDZP_LOST_CAP */
 #define SS_GT_SILENT_US 400000u
 #define SS_GT_STOP_US 20000u
 #define SS_GT_LEASE 2u /* checkpoint 2 */
 #define SS_GT_CLOCK 3u /* checkpoint 3 */
 enum ss_gt_result {
     SS_GT_OK = 0, SS_GT_NOT_ALLOWED = 1, SS_GT_REFUSED = 2, SS_GT_IO = 3, SS_GT_GATE = 4, SS_GT_ARMED = 5,
-    SS_GT_NOT_EXPIRED = 6, SS_GT_OTHER_REASON = 7
+    SS_GT_NOT_EXPIRED = 6, SS_GT_OTHER_REASON = 7, SS_GT_AMP_FAULT = 8, SS_GT_LOOK_LOST = 9
 };
 enum ss_gt_sample { SS_GT_BEFORE = 0, SS_GT_STOPPED = 1, SS_GT_RESTARTED = 2, SS_GT_SETTLED = 3, SS_GT_SAMPLES = 4 };
 struct ss_gt_rcpt {
@@ -253,6 +255,7 @@ struct ss_gt_rcpt {
     uint32_t end_low, end_reason;              /* checkpoint 2: SDZ held low by m1n1, and why */
     uint32_t stopped_us, restored;             /* checkpoint 3: clock off time; 1 = the clock is on again */
     uint32_t sample[SS_GT_SAMPLES][AA_MAX_AMPS][3]; /* checkpoint 3: LAT0, LAT1, MODE (0xffffffff: not read) */
+    uint32_t lost_looks;                       /* checkpoint 2: looks at the page that got no answer */
 };
 int SsLeaseTest(struct ss_ctx *ss, const struct ss_amp_bus *bus, struct ss_gt_rcpt *r);
 int SsClockTestReady(const struct ss_ctx *ss);

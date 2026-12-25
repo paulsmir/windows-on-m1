@@ -521,17 +521,19 @@ foreach ($n in 'StreamRcptTx', 'StreamRcptRx', 'StreamRcptSpk', 'PosRcptTx', 'Po
 }
 # SpkGuardTestRcpt (guard test package only): guard checkpoints 2 and 3 (struct ss_gt_rcpt, speaker_supervisor.h).
 $gt = $p.SpkGuardTestRcpt
-if ($gt -and $gt.Length -ge 152 -and [BitConverter]::ToUInt32($gt, 0) -eq 1) {
+$gtVer = $(if ($gt -and $gt.Length -ge 152) { [BitConverter]::ToUInt32($gt, 0) } else { 0 })
+if ($gtVer -eq 1 -or ($gtVer -eq 2 -and $gt.Length -ge 156)) {
     $g = 0..37 | ForEach-Object { [int64][BitConverter]::ToUInt32($gt, 4 * $_) }
-    $GtRes = @('OK', 'NOT_ALLOWED', 'REFUSED', 'IO', 'GATE', 'ARMED', 'NOT_EXPIRED', 'OTHER_REASON')
+    $GtRes = @('OK', 'NOT_ALLOWED', 'REFUSED', 'IO', 'GATE', 'ARMED', 'NOT_EXPIRED', 'OTHER_REASON', 'AMP_FAULT', 'LOOK_LOST')
     function GtHex($v) { if ($v -eq 0xffffffffL) { return 'not read' } return '0x' + $v.ToString('x2') }
-    'SpkGuardTestRcpt v1 checkpoint=' + $g[2] + ' stage=' + (StageName $g[1]) + ' result=' + $GtRes[[int][Math]::Min($g[3], 7)] +
+    'SpkGuardTestRcpt v' + $gtVer + ' checkpoint=' + $g[2] + ' stage=' + (StageName $g[1]) + ' result=' + $GtRes[[int][Math]::Min($g[3], 9)] +
         ' volume amp0=' + (GtHex $g[6]) + ' amp1=' + (GtHex $g[7]) + ' ' + (InstText $gt)
     $gtOk = ((InstState $gt) -eq 'CURRENT' -and $g[1] -eq 2 -and $g[3] -eq 0)
     foreach ($v in $g[6], $g[7]) { if ($v -eq 0xffffffffL -or $v -lt 0xc8) { $gtOk = $false } }
     if ($g[2] -eq 2) {
         '  release=' + $SdzClass[[int][Math]::Min($g[4], 4)] + '(' + (SdzName $g[5]) + ') setup=' + $g[8] + ' us; no page access for ' + $g[9] +
             ' us; then m1n1 holds SDZ low=' + $g[10] + ' reason=' + (SdzName $g[11])
+        if ($gtVer -ge 2) { '  looks at the page without an answer=' + [BitConverter]::ToUInt32($gt, 152) }
         if ($g[9] -lt 400000 -or $g[10] -ne 1 -or $g[11] -ne 8) { $gtOk = $false }
         '  the time to mute is NOT in this receipt: read it from the transition lines of the m1n1 report'
     } else {
@@ -542,6 +544,15 @@ if ($gt -and $gt.Length -ge 152 -and [BitConverter]::ToUInt32($gt, 0) -eq 1) {
                 'amp' + $_ + ' INT_LTCH0=' + (GtHex $g[$b]) + ' INT_LTCH1=' + (GtHex $g[$b + 1]) + ' PWR_CTRL=' + (GtHex $g[$b + 2]) }) -join '; ')
         }
         if ($g[13] -ne 1) { $gtOk = $false }
+        for ($k = 0; $k -lt 8; $k++) {
+            # over-temperature, over-current; brownout, supply low, supply high.  A register not read proves nothing.
+            $l0 = $g[14 + 3 * $k]; $l1 = $g[15 + 3 * $k]
+            if ($l0 -eq 0xffffffffL -or $l1 -eq 0xffffffffL) { $gtOk = $false; continue }
+            if (($l0 -band 0x03) -or ($l1 -band 0x0e)) {
+                $gtOk = $false
+                '  AMPLIFIER FAULT ' + $GtS[[Math]::Floor($k / 2)] + ' amp' + ($k % 2) + ' INT_LTCH0=' + (GtHex $l0) + ' INT_LTCH1=' + (GtHex $l1) + ': STOP'
+            }
+        }
         for ($a = 0; $a -lt 2; $a++) {
             $s0 = $g[14 + 6 + 3 * $a]; $s1 = $g[14 + 18 + 3 * $a]; $m1 = $g[14 + 18 + 3 * $a + 2]
             '  amp' + $a + ': clock error latched while stopped=' + $(if ($s0 -eq 0xffffffffL) { 'not read' } else { [bool]($s0 -band 4) }) +
