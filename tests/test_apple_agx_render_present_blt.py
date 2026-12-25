@@ -157,9 +157,17 @@ static NTSTATUS AdmissionCpuQueueSubmit(ADMISSION_CONTEXT *c,const DXGKARG_SUBMI
 typedef enum {AdmissionPresentStagingBltBuilt,AdmissionPresentStagingBltRefused,
  AdmissionPresentStagingGpuQueued,AdmissionPresentStagingGpuConverted,
  AdmissionPresentStagingSkipped,AdmissionPresentStagingCopyFailed,STAGING_EVENTS} STAGING_EVENT;
+typedef int LONG;typedef int KSPIN_LOCK;typedef int KIRQL;
+static void KeAcquireSpinLock(KSPIN_LOCK *l,KIRQL *i){assert(!*l);*l=1;*i=0;}
+static void KeReleaseSpinLock(KSPIN_LOCK *l,KIRQL i){(void)i;assert(*l);*l=0;}
+static LONG InterlockedCompareExchange(volatile LONG *p,LONG v,LONG c){LONG o=*p;if(o==c)*p=v;return o;}
+static LONG InterlockedIncrement(volatile LONG *p){return ++*p;}
+static LONG InterlockedDecrement(volatile LONG *p){return --*p;}
+static unsigned skip_run,skip_longest;
 static unsigned staging_events[STAGING_EVENTS],staging_reason;static NTSTATUS staging_status;
 static void AdmissionNotePresentStaging(ADMISSION_CONTEXT *c,STAGING_EVENT e,ULONG reason,
- NTSTATUS s,const ULONG *d,ULONG n){(void)d;(void)n;assert(c!=NULL);++staging_events[e];
+ NTSTATUS s,const ULONG *d,ULONG n){assert(c!=NULL);++staging_events[e];
+ if(e==AdmissionPresentStagingSkipped){assert(n>=12);skip_run=d[8];skip_longest=d[9];}
  staging_reason=reason;staging_status=s;}
 static void AdmissionQueueMpoPublish(ADMISSION_CONTEXT *c){(void)c;}
 typedef unsigned D3DDDIFORMAT;
@@ -414,6 +422,17 @@ int main(void){
    assert(AdmissionPresentSubmitVirtual(&adapter,&context,&virtual_submit)==STATUS_SUCCESS);
    assert(empty_calls==empty+1 && empty_fence==120 && staging_reason==8);
    assert(staging_events[AdmissionPresentStagingSkipped]==skipped+1);
+   /* A frozen window is a run: it grows with each skipped picture, and one
+    * picture that is copied ends it. */
+   { unsigned run=skip_run,longest;
+    assert(AdmissionPresentSubmitVirtual(&adapter,&context,&virtual_submit)==STATUS_SUCCESS);
+    assert(skip_run==run+1 && skip_longest>=skip_run);longest=skip_longest;
+    gpu_present_status=STATUS_SUCCESS;
+    assert(AdmissionPresentSubmitVirtual(&adapter,&context,&virtual_submit)==STATUS_SUCCESS);
+    gpu_present_status=STATUS_NOT_SUPPORTED;
+    assert(AdmissionPresentSubmitVirtual(&adapter,&context,&virtual_submit)==STATUS_SUCCESS);
+    assert(skip_run==1 && skip_longest==longest);
+   }
    /* a refusal that is not about time stays one; so does a stopped queue */
    queue_status=STATUS_INVALID_PARAMETER;
    assert(AdmissionPresentSubmitVirtual(&adapter,&context,&virtual_submit)==STATUS_INVALID_PARAMETER);

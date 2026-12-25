@@ -1320,16 +1320,23 @@ CreatePixelShader11(D3D10DDI_HDEVICE hDevice, const UINT *code, D3D10DDI_HSHADER
 static void
 draw_indirect(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hArgs, UINT offset, bool indexed)
 {
-   AgxTirScope tir(hDevice);
    Device *device = CastDevice(hDevice);
+   if (indexed && device->primitive < MESA_PRIM_COUNT && !AgxD3d10HasIndices(device, 0)) {
+      AgxD3d10ZeroIndices zeros(device);
+      if (zeros.buffer)
+         draw_indirect(hDevice, hArgs, offset, true);
+      else
+         AgxD3d10SkippedDraw(device, 10u);
+      return;
+   }
+   AgxTirScope tir(hDevice);
    Resource *args = indirect_args(device, hArgs, offset, indexed ? 20u : 16u);
    struct pipe_resource *indices = NULL;
    if (!args) {
       refuse(hDevice, "reject-d3d11-draw-indirect", indexed, offset);
       return;
    }
-   if (device->primitive >= MESA_PRIM_COUNT ||
-       (indexed && (!device->index_buffer || (device->index_size != 2 && device->index_size != 4)))) {
+   if (device->primitive >= MESA_PRIM_COUNT) {
       AgxD3d10SkippedDraw(device, 6u);
       return;
    }
