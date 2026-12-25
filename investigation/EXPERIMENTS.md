@@ -113156,3 +113156,16 @@ EXP3322 HARDWARE ACTUAL 2026-12-25T22:49:55Z: Vulkan step 4: check for draws 1 t
 - Evidence: experiments/EXP3322-vk4/ (series.out, d1.out, evidence/check, evidence/d1, evidence/bugcheck/full.log).
 - Verdict: check confirmed, first render rejected, cause open. No further Vulkan render before the dump is read. OpenGL step A was not run on this boot.
 - Next: ordered start of the standing pair, then stop code and dump first.
+
+EXP3323 HARDWARE BEFORE 2026-12-25T22:52:26Z:
+Recovery start after the EXP3322 bugcheck (first Vulkan render). Standing pair m1n1 750619fa + Mu 170a91b4, package 30.0.3131.0 (a2b540d0d) already installed, nothing staged or removed. GPU 3131 instead of the standing 3119: ordered control boot for 3132; emergency fallback 3113.
+HYPOTHESIS: the stop came from the draw, not from a damaged installation, so Windows starts normally with the package bound.
+WHY THIS HYPOTHESIS: the same package ran EXP3315, EXP3317 and EXP3321 without a stop; the bugcheck fell into the run of draw 1; no file of the installation was changed by the Vulkan steps.
+SINGLE VARIABLE: none new. m1n1 returns from the test image 275fec7a to the standing 750619fa.
+EXPECTED: desktop, SSH, APPL0002 with 30.0.3131.0 and no problem code. FAILURE: no SSH, or a second bugcheck: stop, no third start.
+FIRST: read System event 1001, copy the minidump and the kernel dump, before any other step. No measurement before the architect has the stop code.
+RECOVERY: none needed on success; on failure the proxy, then the architect.
+ORDER: architect, start approved. Record check lastknown_fresh7 (unchanged tool): LASTKNOWN_FRESH FAIL rule=window record_utc=2026-12-25T21:33:34.7282638Z prev_guest=EXP3317-vis launch_start=21:29:57Z(gate) end=NA. A bugcheck leaves none of the session ends the tool knows.
+Architect exception, EXP3323 only: the record was read inside the session (after the launch at 21:29:57Z, before BUGCHECK and PSCI RESET at the end of the m1n1 log, 22:45:10Z), no package was staged or removed since, the record names 30.0.3131.0 with one staged package and problem 0, and the launcher guard checks the record before and the live state after the boot. If the live guard shows anything but 3131: stop.
+Script: bench-tools/v2/std-3131-atproxy.sh (std-l1prod.sh with m1n1 750619fa, the 3131 record, no camera removal). Evidence .local/experiments/EXP3323-std/.
+- Launcher launch-kbd3323.sh sha256 32117c69e3b9f135 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 5fa8b8931.
