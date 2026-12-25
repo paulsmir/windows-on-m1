@@ -112269,3 +112269,9 @@ WHY THIS HYPOTHESIS: EXP3275 had 255 packets in flight in the 4-stream upload, t
 HYPOTHESIS: A1 is as fast as P; B lets more than 255 packets fly; C writes far fewer doorbells at the same speed.
 STOP: device not OK, no connect in 3 attempts, wrong receipt, TxRescues, DataTxBadId or StallEpisodes above 0, an SError or bugcheck line, lost saved network. The script then removes both values and restarts the device. Way back: 0.1.73.0 (BCMWLAN-W5730-854c4c40e-signed).
 The Windows setting fMinimizeConnections stays unchanged. Other sessions compile on the Mac during the run, so the speeds are compared inside the run only.
+
+CORRECTION 2026-12-25T05:55:29Z to EXP3250 and EXP3272 (30.0.3119.0), EXP3277 (30.0.3120.0) and EXP3288 (30.0.3122.0): their GravityMark scores were obtained with APPLE_AGX_D3D12_GPU_WAIT=1 in the environment of the bench user.
+- Proof: the driver log of the first short run of each of the four has measure-d3d12-queue-sync 1 1. The other runs of these experiments were not read for this note.
+- These packages do not turn the wait on by themselves. Without the variable 30.0.3122.0 was 11.6 % slower in the short run (EXP3289, one pair: 62.734 and 55.429 frames per second). 3119 and 3120 were not measured without it, and no FULL run exists without it.
+- The old results stay as they are; they are valid for a machine with the variable set.
+- Decision of the architect: 30.0.3123.0 is built from 0bc88ffac1ad0c029f6e04b063942a3fd7cb72a5, where the wait is on by default and exactly 0 turns it off. The finished build of 3edb38cf4 is an unused artifact and is never staged.
