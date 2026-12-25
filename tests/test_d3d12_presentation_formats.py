@@ -22,7 +22,7 @@ CONTRACT = ROOT / 'drivers/apple-agx/render-admission/include/render_allocation.
 SHIM = r'''
 #include <cstdio>
 enum DXGI_FORMAT { DXGI_FORMAT_R16G16B16A16_FLOAT = 10, DXGI_FORMAT_R10G10B10A2_UNORM = 24, DXGI_FORMAT_R11G11B10_FLOAT = 26,
-  DXGI_FORMAT_R8G8B8A8_UNORM = 28, DXGI_FORMAT_B5G6R5_UNORM = 85, DXGI_FORMAT_B8G8R8A8_UNORM = 87, DXGI_FORMAT_B8G8R8X8_UNORM = 88,
+  DXGI_FORMAT_R8G8B8A8_UNORM = 28, DXGI_FORMAT_B5G6R5_UNORM = 85, DXGI_FORMAT_B5G5R5A1_UNORM = 86, DXGI_FORMAT_B8G8R8A8_UNORM = 87, DXGI_FORMAT_B8G8R8X8_UNORM = 88,
   DXGI_FORMAT_B8G8R8A8_UNORM_SRGB = 91, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB = 93 };
 enum { AGX_D3D12_BIND_RENDER_TARGET = 1, AGX_D3D12_BIND_SAMPLER = 2, D3D12DDI_HEAP_FLAG_PRIMARY = 16 };
 typedef int HRESULT;
@@ -52,7 +52,7 @@ int main() {
   const struct { DXGI_FORMAT app; int store; bool own; } back[] = {
     {DXGI_FORMAT_B8G8R8A8_UNORM, 87, false}, {DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, 91, false}, {DXGI_FORMAT_R8G8B8A8_UNORM, 28, false},
     {DXGI_FORMAT_B8G8R8X8_UNORM, 87, true}, {DXGI_FORMAT_B8G8R8X8_UNORM_SRGB, 91, true}, {DXGI_FORMAT_R10G10B10A2_UNORM, 28, true},
-    {DXGI_FORMAT_B5G6R5_UNORM, 87, true},
+    {DXGI_FORMAT_B5G6R5_UNORM, 87, true}, {DXGI_FORMAT_B5G5R5A1_UNORM, 87, true},
     {DXGI_FORMAT_R16G16B16A16_FLOAT, 28, true}};
   for (const auto &b : back) {
     const int flags = b.app == DXGI_FORMAT_R16G16B16A16_FLOAT ? 0x30 : 0x20; /* D3D9On12: no PRIMARY mark */
@@ -91,6 +91,15 @@ class PresentationFormats(unittest.TestCase):
             self.assertEqual(built.returncode, 0, built.stderr)
             ran = subprocess.run([str(binary)], text=True, capture_output=True)
             self.assertEqual(ran.returncode, 0, ran.stdout)
+
+    def test_the_undefined_bit_of_x1r5g5b5_does_not_make_a_window_transparent(self):
+        # Old games clear with alpha 0; stored as BGRA8 alpha 0 the window
+        # vanishes, the C66b defect of X8R8G8B8.
+        owner = OWNER.read_text()
+        start = owner.index('extern "C" HRESULT AgxD3d12OwnerPreparePresent(')
+        prepare = owner[start:owner.index('\n}\n', start)]
+        self.assertRegex(prepare, r'blit\.src\.format = record->Converted->format == PIPE_FORMAT_B5G5R5A1_UNORM \? '
+                                  r'PIPE_FORMAT_B5G5R5X1_UNORM\s+: record->Converted->format;')
 
 
 if __name__ == '__main__':
