@@ -112235,3 +112235,23 @@ BENCH ADDENDUM (EXP3288):
 - After the kit, in the same boot, with its own record: one short pair with and without APPLE_AGX_D3D12_GPU_WAIT, then Portal 2 full screen 60 s without it.
 - No GPU reset is provoked, the display stays on.
 - Launcher launch-kbd3288.sh sha256 2061b6a6a7fe8816 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD db01ea43e.
+
+EXP3288 HARDWARE ACTUAL 2026-12-25T05:42:48Z: KEEP kit of 30.0.3122.0 PASS, end=KEEP, 3122 stays bound. Chain 04:28:52Z to 05:40:10Z, rc 0. Evidence .local/experiments/EXP3288-std, .local/bench-state/chain3288.out.
+- FULL f1 10152, f2 10152, mean 10152.0 (limit 10128.0; 3119 in EXP3272 10158.5, 3120 in EXP3277 10141.5). No frame above 0.2 s in f1 or f2.
+- Short runs p1 62.982, p2 62.706, p3 62.784, s1 62.874; worst of p1 and p2 62.706, +0.07 % against 3119 (62.661), limit 62.034. s2 (APPLE_AGX_SHARED_INDEX=0) 62.594.
+- LAUNCH RULE: span of p1 8906.9 ms (limit 10572.0). Compile work over p1 and p2 2970.5 ms, above the limit of 2838, so p3 ran as the rule says; the minimum over three runs is 2755.7 ms, PASS. 3120 had 2681.7 ms over two runs. The cause of the higher first value is not known.
+- PICTURES: the new pairing by capture time gives PAIR IN, 14 frames, worst sky 0.9 %, nebula 1.0 %, belt 0.6 % (limit 3.0 %).
+- Tool suites 126 / 0 on arm64, x64, x86 and arm64 with the switches at 0. All other gates ok. GPU resets 0, 4101 events 0, bugcheck lines 0.
+- EXTRA RUN, not judged: 62.873 frames per second; SegmentId 2 (scan-out) peak 159 of 311 MiB, SegmentId 3 (pool) peak 2963 of 4096 MiB.
+- DISTURBANCE: two test jobs of other sessions ran on the Mac from the start of p1 at 05:00:34Z for about 46 s (load about 4). p1 is the best of the short runs, so it was not repeated. 173 of 262 host samples of the whole chain show a host job.
+- APPLE_AGX_D3D12_GPU_WAIT=1 was set in the user environment, as planned.
+- VERDICT: hypothesis confirmed. 3122 replaces 3121 as the way back for the next package. No promotion; STANDING stays 30.0.3119.0 until the owner's wake test.
+
+EXP3289 HARDWARE BEFORE 2026-12-25T05:42:48Z: 30.0.3122.0, APPLE_AGX_D3D12_GPU_WAIT with and without, in the running boot of EXP3288. Nothing is installed, no restart (architect order 2026-12-25).
+SINGLE VARIABLE: the process environment of GravityMark. Four short runs in the order 1, absent, absent, 1, by EXP3289-gw/pair.sh with the run function of the sealed 3122 kit. The order asked for one pair; the second pair in reverse order removes a drift of the boot.
+Then Portal 2 full screen 60 s without the variable, by the owner's Steam (his permission for this night), main menu only.
+WHY THIS HYPOTHESIS: the switch decides at queue creation whether waits between queues go to the GPU scheduler (agx_d3d12_ddi.cpp, pfnWaitForSynchronizationObjectFromGpuCb). It is set only on this machine; an ordinary user does not have it. All traced score runs had it on.
+HYPOTHESIS: without it the frame rate of GravityMark changes by less than the scatter of two runs (0.59 %), and Portal 2 lives for 60 s.
+PROOF OF THE STATE: the driver line measure-d3d12-queue-sync in each driver log, 1 1 with and 0 0 without.
+STOP: a GPU reset, a 4101 event, a device loss or a run that does not start. Way back: end the process; the machine setting is not changed.
+The package 3123 is built on the builder during these runs; the Mac only holds the connection. Base of the driver line stays STANDING 3119; 3122 is bound.
