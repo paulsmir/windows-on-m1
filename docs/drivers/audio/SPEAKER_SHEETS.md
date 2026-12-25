@@ -506,7 +506,9 @@ amplifiers do when their clock stops and returns? Nothing here has run on hardwa
   2. The same guard source (4e261f5a), compiled for the host and driven by this driver code, mutes within 260 ms with reason
      EXPIRED when the driver stops talking.
 - **Package:** `.local/experiments/AUDIO-SPK-0.1.12.24`, sys f5d7b20f298c4a0bbaa773e0a47342343ca37145b857d3ba1690b0634bd6233a, commit 575a45c5,
-  **with its own decoder** (older ones do not know the receipt). Test package only: do not keep it, do not use it for S-SILENT or
+  **Decoder:** `.local/experiments/AUDIO-SPK-0.1.12.24-decoder/d0-receipt-decode.ps1`, sha256
+  4914a5b97f7ea841eb9bc0e4e72b3dd4b13ccfb170491a81660ab58374b59b75. It reads this package's receipt and also applies
+  condition B: a real fault bit prints `AMPLIFIER FAULT ... STOP` and fails the verdict. The one in the package folder does not. Test package only: do not keep it, do not use it for S-SILENT or
   S-LADDER.
 - **Released** by the architect on 2026-12-25 after an independent review: yes, with conditions A to D below.
 - **Difference to 0.1.12.22:** only code behind `AA_SPK_GUARD_TEST`. Without the registry value it behaves like 0.1.12.22.
@@ -604,7 +606,7 @@ limit: it collects the old ones and names who mutes. Nothing here has run with 0
    graphics package that is installed now. 2 and 3: sheet S-GTEST with 0.1.12.24, not run yet.
    **This ladder is closed (architect, 2026-12-25), and 0.1.12.23 must not be used for it:** once a second it checks the amplifiers'
    latched faults, then reads the same registers again for the receipt and ignores that second answer. Reading clears them, so a
-   short over-current or over-temperature fault between the two reads is lost. A corrected package is needed.
+   short over-current or over-temperature fault between the two reads is lost. Corrected in source c77f8d439; no package built yet.
 2. S-SILENT: **WORDS CORRECT on both sides**, and the muted control fell by 4.5 +-1.5 dB. WORD ERROR, HALF LEVEL or
    INCONCLUSIVE: nobody listens; report.
 3. Pavel at the Mac, headset out, stop word "Стоп" / "Stop" agreed, each step announced with a clock time.
