@@ -748,18 +748,8 @@ static void owner_variant_cache(const uint32_t *values, unsigned count) {
   words[9] = static_cast<UINT>(owner_presents);
   AdmissionUmdDiagnostic("measure-variant-cache", S_OK, words, ARRAYSIZE(words));
 }
-/* EXP3286 receipt: "measure-d3d12-pass-store" {lookups, hits, entries,
- * evictions, passes run late (a variant had to be compiled after a hit), of
- * those with another result (must stay 0), presents} every 64 creations of the
- * pass record store (agx_win32_variant_cache.h AGX_WIN32_PASS_*). */
-extern "C" void (*AgxWin32PassStoreHook)(const uint32_t *values, unsigned count);
-static void owner_pass_store(const uint32_t *values, unsigned count) {
-  UINT words[7] = {0};
-  if (!values || count != 6u) return;
-  for (UINT i = 0; i < 6u; ++i) words[i] = values[i];
-  words[6] = static_cast<UINT>(owner_presents);
-  AdmissionUmdDiagnostic("measure-d3d12-pass-store", S_OK, words, ARRAYSIZE(words));
-}
+extern "C" void (*AgxWin32PassStoreHook)(const uint32_t *values, unsigned count); /* AdmissionUmdPassStoreReceipt */
+extern "C" void agx_win32_pass_store_last(void);
 /* EXP3205 receipt: "measure-d3d12-cache-hit" {shader hi, lo, source hi, lo,
  * stage (| 0x100 untagged, as in the shader statistics), nir_blake3 lo, hi,
  * binary bytes, code hash of this hit, code hash of the source's compile}, one
@@ -1934,6 +1924,7 @@ extern "C" HRESULT AgxD3d12OwnerDestroy(AGX_D3D12_OWNER *owner) {
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
   AdmissionUmdScreenCpuAccessSnapshot(&owner->Runtime, S_OK, 3u);
   owner_perf_flush(); /* C82: the tail of a short run */
+  agx_win32_pass_store_last();
   BOOL consumed = FALSE;
   HRESULT hr = S_OK;
   if (owner->Context) {
@@ -2250,7 +2241,7 @@ extern "C" HRESULT AgxD3d12OwnerCreate(const AGX_D3D12_OWNER_ARGS *args, AGX_D3D
     AgxWin32FirstFaultHook = owner_first_fault;
     AgxWin32PerfHook = AdmissionUmdMeasureEnabled() ? owner_perf_note : NULL;
     AgxWin32VariantCacheHook = AdmissionUmdMeasureEnabled() ? owner_variant_cache : NULL;
-    AgxWin32PassStoreHook = AdmissionUmdMeasureEnabled() ? owner_pass_store : NULL;
+    AgxWin32PassStoreHook = AdmissionUmdMeasureEnabled() ? AdmissionUmdPassStoreReceipt : NULL;
     AgxWin32VariantCacheShaderHook = AdmissionUmdMeasureEnabled() ? owner_variant_shader : NULL;
     AgxWin32VariantCacheHitHook = AdmissionUmdMeasureEnabled() ? owner_variant_hit : NULL;
 #ifdef APPLE_AGX_GPUVA_WINSYS

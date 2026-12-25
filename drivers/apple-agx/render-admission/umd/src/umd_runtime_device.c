@@ -193,6 +193,7 @@ static char AdmissionUmdTraceBuffer[ADMISSION_UMD_TRACE_BUFFER_BYTES];
 static DWORD AdmissionUmdTraceUsed;
 static LONGLONG AdmissionUmdTraceOldestQpc;
 static volatile LONG AdmissionUmdTraceDetached;
+static __declspec(thread) BOOL AdmissionUmdTraceNoWait; /* AdmissionUmdDiagnosticNoWait */
 
 static VOID AdmissionUmdTraceWriteLocked(VOID) {
   BOOL refusalsOnly;
@@ -242,7 +243,7 @@ static VOID AdmissionUmdTraceAppend(const char *Line, DWORD Bytes,
   LARGE_INTEGER frequency;
   (void)QueryPerformanceFrequency(&frequency);
   if (!TryAcquireSRWLockExclusive(&AdmissionUmdTraceLock)) {
-    if (InterlockedCompareExchange(&AdmissionUmdTraceDetached, 0, 0)) return;
+    if (AdmissionUmdTraceNoWait || InterlockedCompareExchange(&AdmissionUmdTraceDetached, 0, 0)) return;
     AcquireSRWLockExclusive(&AdmissionUmdTraceLock);
   }
   if (AdmissionUmdTraceUsed + Bytes > ADMISSION_UMD_TRACE_BUFFER_BYTES)
@@ -308,6 +309,28 @@ VOID AdmissionUmdDiagnostic(PCSTR Stage, HRESULT Status,
       diagnosticQpc.QuadPart);
  done:
   SetLastError(saved);
+}
+
+/* A line that is dropped when the trace lock is not free: a device can be
+ * destroyed inside ExitProcess, before our DllMain knows of it. */
+VOID AdmissionUmdDiagnosticNoWait(PCSTR Stage, HRESULT Status,
+                                  const UINT *Values, UINT Count) {
+  AdmissionUmdTraceNoWait = TRUE;
+  AdmissionUmdDiagnostic(Stage, Status, Values, Count);
+  AdmissionUmdTraceNoWait = FALSE;
+}
+
+/* EXP3286 receipt: "measure-d3d12-pass-store" {lookups, hits, entries,
+ * evictions, late (passes run after a hit), of those with another result than
+ * the record (must stay 0), 1 in the last row of a device or process}: the
+ * AGX_WIN32_PASS_* words of the pass record store (agx_win32_variant_cache.h
+ * AgxWin32PassStoreHook), in every library that links it. */
+VOID AdmissionUmdPassStoreReceipt(const UINT *Values, UINT Count) {
+  if (Values == NULL || Count != 7u) return;
+  if (Values[6])
+    AdmissionUmdDiagnosticNoWait("measure-d3d12-pass-store", S_OK, Values, Count);
+  else
+    AdmissionUmdDiagnostic("measure-d3d12-pass-store", S_OK, Values, Count);
 }
 
 static BOOL AdmissionUmdPresentMeasureSample(ULONG Count) {

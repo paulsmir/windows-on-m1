@@ -58,6 +58,7 @@ typedef struct { void *p; } INIT_ONCE, *PINIT_ONCE; typedef struct { void *p; } 
 #define ARRAYSIZE(a) (sizeof(a)/sizeof((a)[0]))
 #define INVALID_HANDLE_VALUE ((HANDLE)(intptr_t)-1)
 #define FILE_APPEND_DATA 4
+#define __declspec(x) thread_local
 #define FILE_SHARE_READ 1
 #define FILE_SHARE_WRITE 2
 #define FILE_SHARE_DELETE 4

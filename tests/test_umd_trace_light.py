@@ -98,11 +98,19 @@ static PCWSTR AdmissionUmdTraceConfig(BOOL *r) { *r = 0; return "t"; }
 static HANDLE AdmissionUmdTraceHandle(PCWSTR p) { return (HANDLE)p; }
 static BOOL WriteFile(HANDLE h, const void *b, DWORD n, DWORD *w, void *o) { (void)h; (void)b; (void)o; written += (int)(*w = n); return 1; }
 static BOOL AdmissionUmdTraceSync;
+#define __declspec(x) _Thread_local
+#define TRUE 1
+#define FALSE 0
+typedef const char *PCSTR; typedef int32_t HRESULT; typedef uint32_t UINT;
+static void AdmissionUmdDiagnostic(PCSTR s, HRESULT h, const UINT *v, UINT c);
 CODE
+static void AdmissionUmdDiagnostic(PCSTR s, HRESULT h, const UINT *v, UINT c) { (void)h; (void)v; (void)c; AdmissionUmdTraceAppend(s, 1, 1, 0); }
 int main(void) {
   AdmissionUmdTraceAppend("a", 1, 1, 0);
   assert(written == 1);
   AdmissionUmdTraceLock = 1;                /* a thread died inside WriteFile */
+  AdmissionUmdDiagnosticNoWait("n", 0, 0, 0); /* a device destroyed before our DllMain */
+  assert(written == 1 && !AdmissionUmdTraceNoWait);
   AdmissionUmdDiagnosticDetach();
   AdmissionUmdTraceAppend("b", 1, 1, 0);
   AdmissionUmdDiagnosticFlush();
@@ -157,7 +165,8 @@ class TraceLight(unittest.TestCase):
         start = TEXT.index('#define ADMISSION_UMD_TRACE_BUFFER_BYTES')
         code = TEXT[start:TEXT.index('static VOID AdmissionUmdTraceWriteLocked')]
         for name in ('static VOID AdmissionUmdTraceWriteLocked(', 'VOID AdmissionUmdDiagnosticDetach(',
-                     'static VOID AdmissionUmdTraceAppend(', 'VOID AdmissionUmdDiagnosticFlush('):
+                     'static VOID AdmissionUmdTraceAppend(', 'VOID AdmissionUmdDiagnosticFlush(',
+                     'VOID AdmissionUmdDiagnosticNoWait('):
             code += block(TEXT, name) + '\n'
         self.run_c(LOCK.replace('CODE', code, 1))
         main = UMD[UMD.index('if (Reason == DLL_PROCESS_DETACH) {'):]

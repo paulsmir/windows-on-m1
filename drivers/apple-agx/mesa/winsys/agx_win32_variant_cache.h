@@ -126,17 +126,25 @@ enum agx_win32_pass_store_word {
    AGX_WIN32_PASS_HITS,
    AGX_WIN32_PASS_ENTRIES,
    AGX_WIN32_PASS_EVICTIONS,
-   AGX_WIN32_PASS_LATE,   /* passes run after a hit: a variant was compiled */
-   AGX_WIN32_PASS_DIFFER, /* of those, with another NIR than the record's */
+   AGX_WIN32_PASS_LATE,   /* passes run after a hit: a variant was compiled,
+                           * or APPLE_AGX_D3D12_PASS_CACHE_CHECK=1 */
+   AGX_WIN32_PASS_DIFFER, /* of those, with another result than the record */
+   AGX_WIN32_PASS_LAST,   /* 1: the row of agx_win32_pass_store_last */
    AGX_WIN32_PASS_WORDS
 };
-/* Receives the words every AGX_WIN32_VARIANT_CACHE_REPORT_EVERY lookups. */
+/* Receives the words every AGX_WIN32_VARIANT_CACHE_REPORT_EVERY lookups, at
+ * once at each of the first 64 differences, and from
+ * agx_win32_pass_store_last. */
 extern void (*AgxWin32PassStoreHook)(const uint32_t *values, unsigned count);
 
 /* 1 and the record of exactly this key and size, or 0. */
 int agx_win32_pass_store_get(const uint8_t key[32], void *record, size_t size);
 void agx_win32_pass_store_put(const uint8_t key[32], const void *record, size_t size);
 void agx_win32_pass_store_late(int differ);
+/* The words after the last full AGX_WIN32_VARIANT_CACHE_REPORT_EVERY, for the
+ * end of a device or process. Never waits: a thread that ExitProcess ended may
+ * own the lock; then there is no row. */
+void agx_win32_pass_store_last(void);
 void agx_win32_pass_store_stats(uint32_t values[AGX_WIN32_PASS_WORDS]);
 
 /* Host tests only: a different budget, and an empty store. */

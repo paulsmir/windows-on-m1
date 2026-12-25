@@ -157,6 +157,8 @@ static void AgxD3d10PerfNote(const char *message) {
  *  miss_blake3_lo, miss_blake3_hi, presents}; miss_blake3 is the first 8
  * bytes of the last missed shader's nir_blake3 as little-endian words. */
 extern "C" void (*AgxWin32VariantCacheHook)(const uint32_t *values,unsigned count);
+extern "C" void (*AgxWin32PassStoreHook)(const uint32_t *values,unsigned count);
+extern "C" void agx_win32_pass_store_last(void);
 static void AgxD3d10VariantCacheReceipt(const uint32_t *values,unsigned count) {
   static volatile LONG lines;
   UINT words[10]={0};
@@ -652,6 +654,12 @@ static HRESULT native_close_error(const AGX_D3D10_WINDOWS_DEVICE *owner) {
                                                 : HRESULT_FROM_WIN32(ERROR_BUSY);
 }
 
+static void begin_close(AGX_D3D10_WINDOWS_DEVICE *owner) {
+  if(owner->Stage>=AgxD3d10DeviceClosing) return;
+  owner->Stage=AgxD3d10DeviceClosing;
+  agx_win32_pass_store_last();
+}
+
 static HRESULT close_device(AGX_D3D10_WINDOWS_DEVICE **inout) {
   AGX_D3D10_WINDOWS_DEVICE *owner=*inout;
   BOOL consumed=FALSE;
@@ -660,7 +668,7 @@ static HRESULT close_device(AGX_D3D10_WINDOWS_DEVICE **inout) {
     unlink_and_free(inout);
     return S_OK;
   }
-  if(owner->Stage<AgxD3d10DeviceClosing) owner->Stage=AgxD3d10DeviceClosing;
+  begin_close(owner);
   owner->Backend.Closing=1;
   if(owner->Stage==AgxD3d10DeviceClosing) {
     if(owner->Backend.ContextCount>(owner->Context?1u:0u))
@@ -828,6 +836,7 @@ HRESULT AgxD3d10WindowsCreateDevice(AGX_D3D10_WINDOWS_ADAPTER *Adapter,
   AgxWin32FirstFaultHook=AgxD3d10FirstFault;
   AgxWin32PerfHook=AgxD3d10PerfNote;
   AgxWin32VariantCacheHook=AgxD3d10VariantCacheReceipt;
+  AgxWin32PassStoreHook=AdmissionUmdPassStoreReceipt;
   owner->Stage=AgxD3d10DeviceReady;
   *Device = owner;
   AdmissionUmdDiagnostic("g4-create-device-exit",S_OK,NULL,0u);
@@ -905,7 +914,7 @@ HRESULT AgxD3d10WindowsDestroyDeviceDdi(AGX_D3D10_WINDOWS_DEVICE **Device,
   if(Consumed) *Consumed=FALSE;
   if(!Device || !*Device || !Consumed) return E_INVALIDARG;
   owner=*Device;
-  if(owner->Stage<AgxD3d10DeviceClosing) owner->Stage=AgxD3d10DeviceClosing;
+  begin_close(owner);
   owner->Backend.Closing=1;
   if(owner->Backend.ContextCount>(owner->Context?1u:0u))
     return terminalize_device(Device,HRESULT_FROM_WIN32(ERROR_BUSY));

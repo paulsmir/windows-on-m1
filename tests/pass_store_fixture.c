@@ -2,6 +2,10 @@
  * shader created from a pass record must be the shader the passes give.
  * usage: pass_store_fixture <file>[,uavs,cbvs]...   (hex root view masks)
  *        pass_store_fixture --keys <file>
+ *        pass_store_fixture --differ <file>...   a wrong record must be seen
+ * PASS_STORE_FLAGS: gl (a context of the OpenGL library: no robustness),
+ * bindful (APPLE_AGX_D3D12_CRAWL_BINDFUL), xfb (each vertex shader gets one
+ * stream output).
  * One line per program: a digest of all that its creation and its variants
  * hold. TIME: microseconds of a creation with the passes and with the record. */
 #include "gallium/drivers/asahi/agx_state.c"
@@ -39,6 +43,7 @@ static struct agx_screen screen;
 static struct agx_context *ctx;
 static AGX_WIN32_ASAHI_BACKEND backend;
 
+static const char *flags = "";
 static nir_shader *load(const char *arg)
 {
    char path[1024];
@@ -77,6 +82,15 @@ static nir_shader *load(const char *arg)
    if (!nir) return NULL;
    dxbc_nir_mark_root_views(nir, cbvs, uavs, NULL);
    if (nir->info.stage == MESA_SHADER_FRAGMENT) dxbc_nir_lower_fragment_position(nir);
+   if (nir->info.stage == MESA_SHADER_VERTEX && strstr(flags, "xfb")) {
+      nir->xfb_info = rzalloc_size(nir, nir_xfb_info_size(1));
+      nir->xfb_info->buffers_written = nir->xfb_info->streams_written = 1;
+      nir->xfb_info->buffers[0].stride = 16;
+      nir->xfb_info->buffers[0].varying_count = nir->xfb_info->output_count = 1;
+      nir->xfb_info->outputs[0].location = VARYING_SLOT_POS;
+      nir->xfb_info->outputs[0].component_mask = 0xf;
+      nir->info.xfb_stride[0] = 4;
+   }
    return nir;
 }
 
@@ -183,6 +197,85 @@ static void keys(const char *arg)
    printf("KEYS OK table %zu bytes\n", sizeof(pass_records));
 }
 
+static unsigned rows, last_rows;
+static void count_row(const uint32_t *values, unsigned count)
+{
+   CHECK(count == AGX_WIN32_PASS_WORDS);
+   ++rows;
+   last_rows += values[AGX_WIN32_PASS_LAST];
+}
+/* One changed byte in each field of a record: found by the late run and, with
+ * APPLE_AGX_D3D12_PASS_CACHE_CHECK=1, at the hit; the shader is right after. */
+static void differ(const char *arg)
+{
+#define FIELD(f) {#f, offsetof(struct agx_win32_pass_record, f), sizeof(((struct agx_win32_pass_record *)0)->f)}
+   static const struct { const char *name; size_t at, size; } fields[] = {FIELD(nir_blake3), FIELD(info),
+      FIELD(xfb_strides), FIELD(type), FIELD(crawl_bindful), FIELD(has_xfb_info), FIELD(uses_bindless_samplers)};
+   uint8_t d[2][32];
+   uint32_t a[AGX_WIN32_PASS_WORDS], b[AGX_WIN32_PASS_WORDS];
+   const bool check = agx_win32_pass_store_check();
+   nir_shader *nir = load(arg);
+   CHECK(nir && nir->info.stage != MESA_SHADER_GEOMETRY);
+   agx_win32_variant_cache_reset_for_test(AGX_WIN32_VARIANT_CACHE_BUDGET);
+   AgxWin32PassStoreHook = count_row;
+   struct agx_uncompiled_shader *so = create(nir);
+   digest(so, d[0]);
+   struct pass_record *record = NULL;
+   for (unsigned i = 0; i < AGX_WIN32_PASS_RECORDS / PASS_WAYS; ++i)
+      for (unsigned k = 0; k < PASS_WAYS; ++k)
+         if (pass_records[i][k].used) { CHECK(!record); record = &pass_records[i][k]; }
+   CHECK(record && record->size == sizeof(struct agx_win32_pass_record));
+   size_t covered = 0;
+   for (unsigned f = 0; f < ARRAY_SIZE(fields); ++f) {
+      covered += fields[f].size;
+      for (size_t i = 0; i < fields[f].size; ++i) {
+         if (!check && !strcmp(fields[f].name, "crawl_bindful")) continue; /* only a receipt's count: at the hit */
+         name = fields[f].name;
+         agx_win32_pass_store_stats(a);
+         const unsigned before = rows;
+         struct agx_uncompiled_shader *again;
+         if (check) {
+            record->data[fields[f].at + i] ^= 1;
+            again = create(nir);
+         } else {
+            struct agx_win32_pass_record wrong;
+            again = create(nir);
+            agx_win32_pass_record_fill(&wrong, again, 0);
+            ((uint8_t *)&wrong)[fields[f].at + i] ^= 1;
+            agx_win32_pass_record_apply(again, &wrong);
+            agx_win32_shader_passes_late(&screen.dev, again);
+         }
+         agx_win32_pass_store_stats(b);
+         CHECK(b[AGX_WIN32_PASS_HITS] == a[AGX_WIN32_PASS_HITS] + 1);
+         CHECK(b[AGX_WIN32_PASS_LATE] == a[AGX_WIN32_PASS_LATE] + 1);
+         CHECK(b[AGX_WIN32_PASS_DIFFER] == a[AGX_WIN32_PASS_DIFFER] + 1);
+         CHECK(b[AGX_WIN32_PASS_DIFFER] > 64 || rows > before); /* told at once */
+         digest(again, d[1]);
+         CHECK(!memcmp(d[0], d[1], 32));
+         struct agx_uncompiled_shader *right = create(nir); /* the record is right (again) */
+         if (!check) agx_win32_shader_passes_late(&screen.dev, right);
+         agx_win32_pass_store_stats(a);
+         CHECK(a[AGX_WIN32_PASS_LATE] == b[AGX_WIN32_PASS_LATE] + 1 && a[AGX_WIN32_PASS_DIFFER] == b[AGX_WIN32_PASS_DIFFER]);
+      }
+   }
+   name = "record";
+   CHECK(covered + 2 == sizeof(struct agx_win32_pass_record)); /* every field; two bytes of padding */
+   /* the last row: once, never for a lock a dead thread owns */
+   const unsigned was = rows;
+   CHECK(!last_rows);
+   pthread_mutex_lock(&cache_lock);
+   agx_win32_pass_store_last();
+   pthread_mutex_unlock(&cache_lock);
+   CHECK(rows == was);
+   agx_win32_pass_store_last();
+   CHECK(rows == was + 1 && last_rows == 1);
+   last_rows = 0;
+   agx_win32_variant_cache_reset_for_test(AGX_WIN32_VARIANT_CACHE_BUDGET);
+   agx_win32_pass_store_last(); /* no shader was made */
+   CHECK(rows == was + 1);
+   printf("DIFFER OK %s %u\n", _mesa_shader_stage_to_abbrev(nir->info.stage), so->has_xfb_info);
+}
+
 static int by_value(const void *a, const void *b) { return *(double *)a < *(double *)b ? -1 : *(double *)a > *(double *)b; }
 
 int main(int argc, char **argv)
@@ -193,12 +286,19 @@ int main(int argc, char **argv)
    ctx->support_lod_bias = ctx->robust = ctx->windows_d3d_robust = true;
    screen.dev.params.features = DRM_ASAHI_FEATURE_SOFT_FAULTS;
    screen.dev.windows_private = &backend;
+   if (getenv("PASS_STORE_FLAGS")) flags = getenv("PASS_STORE_FLAGS");
+   if (strstr(flags, "gl")) ctx->robust = ctx->windows_d3d_robust = false;
+   if (strstr(flags, "bindful")) backend.D3dCrawlBindful = 1;
+   if (argc > 2 && !strcmp(argv[1], "--differ")) {
+      for (int i = 2; i < argc; ++i) differ(argv[i]);
+      return 0;
+   }
    if (argc == 3 && !strcmp(argv[1], "--keys")) {
       name = argv[2];
       keys(argv[2]);
       return 0;
    }
-   const bool on = agx_win32_pass_store_enabled();
+   const bool on = agx_win32_pass_store_enabled(), check = agx_win32_pass_store_check();
    size_t kept = 0, dropped = 0;
    unsigned programs = 0;
    for (int i = 1; i < argc; ++i) {
@@ -217,7 +317,7 @@ int main(int argc, char **argv)
       struct agx_uncompiled_shader *again = create(nir);
       CHECK(again && (again->serialized_nir.data == NULL) == (on && !gs));
       agx_win32_pass_store_stats(s);
-      CHECK(s[AGX_WIN32_PASS_HITS] == (on && !gs) && s[AGX_WIN32_PASS_LATE] == 0);
+      CHECK(s[AGX_WIN32_PASS_HITS] == (on && !gs) && s[AGX_WIN32_PASS_LATE] == (on && !gs && check) && !s[AGX_WIN32_PASS_DIFFER]);
       digest(again, d[1]);
       /* the code is gone, the record is not: the passes run late */
       forget_variants();
@@ -225,7 +325,7 @@ int main(int argc, char **argv)
       CHECK(late);
       digest(late, d[2]); /* a domain shader compiles its first variant here */
       agx_win32_pass_store_stats(t);
-      CHECK(late->serialized_nir.data && t[AGX_WIN32_PASS_LATE] == (on && !gs) && !t[AGX_WIN32_PASS_DIFFER]);
+      CHECK(late->serialized_nir.data && t[AGX_WIN32_PASS_LATE] == (on && !gs ? 1 + 2 * check : 0) && !t[AGX_WIN32_PASS_DIFFER]);
       CHECK(!memcmp(d[0], d[1], 32) && !memcmp(d[0], d[2], 32));
       kept += so->early_serialized_nir.size;
       dropped += so->serialized_nir.size;

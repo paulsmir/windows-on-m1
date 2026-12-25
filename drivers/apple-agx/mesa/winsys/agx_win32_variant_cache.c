@@ -9,11 +9,13 @@
 #include <windows.h>
 static SRWLOCK cache_lock = SRWLOCK_INIT;
 #define CACHE_LOCK() AcquireSRWLockExclusive(&cache_lock)
+#define CACHE_TRYLOCK() TryAcquireSRWLockExclusive(&cache_lock)
 #define CACHE_UNLOCK() ReleaseSRWLockExclusive(&cache_lock)
 #else
 #include <pthread.h>
 static pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
 #define CACHE_LOCK() pthread_mutex_lock(&cache_lock)
+#define CACHE_TRYLOCK() (pthread_mutex_trylock(&cache_lock) == 0)
 #define CACHE_UNLOCK() pthread_mutex_unlock(&cache_lock)
 #endif
 
@@ -294,10 +296,29 @@ agx_win32_pass_store_put(const uint8_t key[32], const void *record, size_t size)
 void
 agx_win32_pass_store_late(int differ)
 {
+   uint32_t values[AGX_WIN32_PASS_WORDS];
    CACHE_LOCK();
    pass_stats[AGX_WIN32_PASS_LATE]++;
    pass_stats[AGX_WIN32_PASS_DIFFER] += differ ? 1u : 0u;
+   memcpy(values, pass_stats, sizeof(values));
    CACHE_UNLOCK();
+   void (*hook)(const uint32_t *, unsigned) = AgxWin32PassStoreHook;
+   if (differ && hook && values[AGX_WIN32_PASS_DIFFER] <= 64)
+      hook(values, AGX_WIN32_PASS_WORDS);
+}
+
+void
+agx_win32_pass_store_last(void)
+{
+   uint32_t values[AGX_WIN32_PASS_WORDS];
+   void (*hook)(const uint32_t *, unsigned) = AgxWin32PassStoreHook;
+   if (!hook || !CACHE_TRYLOCK())
+      return;
+   memcpy(values, pass_stats, sizeof(values));
+   CACHE_UNLOCK();
+   values[AGX_WIN32_PASS_LAST] = 1;
+   if (values[AGX_WIN32_PASS_LOOKUPS])
+      hook(values, AGX_WIN32_PASS_WORDS);
 }
 
 void
