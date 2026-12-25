@@ -112595,3 +112595,15 @@ HYPOTHESIS: with allocation sizes in whole 64 KiB units the kernel driver accept
 WHY THIS HYPOTHESIS: the receipts of EXP3298 name our kernel driver as the refuser (DDI 2, status 0xc000000d); its CreateAllocation wants multiples of 64 KiB and the first buffer had 16 KiB; the corrected model fails with the old build exactly as the bench did.
 WINDOWS CONTRACT, AGX/ASAHI CONTRACT, TRANSLATION: sheet SHEET-step1.md. WHAT IS STILL UNKNOWN: the 128 GiB reservation, unmapping with NoAccess, residency, locks and the fence for a device without a context.
 STOP: the first failure, a new fault or reset, a frozen desktop, a bugcheck; no second try. RECOVERY: end the test programs, restart if one cannot be ended. Nothing is installed or submitted. Run: experiments/EXP3300-vk1b/run.sh.
+
+EXP3299 OBSERVATION 2026-12-25T10:09:56Z: step 8 of AU1 PASS, unmuted at 50 percent on the headset endpoint. Part A of the audio order is finished.
+- wasapi-glitch v3, 60 s each (10:06:35Z to 10:07:38Z and 10:07:39Z to 10:08:41Z). chrome: verdict pass, events 0, starvations 0, start_starvations 1, late events 0, discontinuity flags 0. deep: verdict pass, events 0, starvations 0, late events 0, discontinuity flags 1. The analyser was valid in both runs.
+- Driver: admacErrors 0, 37 to 38 completions per second over the whole 60 s, maxIsrToDpcUs 42, staleFull 0. PACED, STORM, DART, BUGCHECK 0. Before each run exactly one active render endpoint, Headphones.
+- Afterwards volume 0 and mute, read back 10:08:46Z.
+- What this does not show: how it sounds. Nobody listened; the listening check with the owner is still open.
+
+EXP3300 HARDWARE ACTUAL 2026-12-25T10:09:56Z: Vulkan step 1b PASS, last line STEP1 PASS, and the fence line of step 2 is there.
+- Model test and ICD without a device PASS. kernel_smoke wddm 10 and wddm 1000 PASS: address space reserved and mapped, second owner refused, 64 MiB buffer ok, 1000 cycles in 4172 ms with usage 131072 before and after, fence 200 values in 82 ms, address space free again, usage 0 before and after.
+- icd_smoke wddm PASS: one physical device, Apple M1 (G13G B1), api 1.4, driver Honeykrisp, vkCreateDevice 0, second device refused as intended, 1000 memory cycles, compute pipeline created, fences and timeline ok, submit refused as intended.
+- No new System event, fault, reset or 4101; dwm the same process; no test process left; D3D12 suite afterwards 126 / 0. The run took 11 s and was made once.
+VERDICT: confirmed for memory, mapping and the fence. Not shown: that the GPU sees the mapped pages, nothing was submitted. Evidence: experiments/EXP3300-vk1b.
