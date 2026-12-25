@@ -206,6 +206,18 @@ static BOOL wgl_deep_diagnostics(void) {
   return enabled > 0;
 }
 
+/* OpenGL 3.0 requires 4x multisampling, and Mesa then derives every later
+ * version from it: without it the ICD stays at OpenGL 2.1 however much the
+ * GPU can do (Mesa main/version.c compute_version). The KMD encodes 2x and 4x
+ * renders for D3D (D3D-G5), so the ICD advertises them too; a renderer that
+ * asks for a 4x framebuffer (EXP1162) now gets one. APPLE_AGX_GL_MSAA=0 in a
+ * process's environment returns it to single-sampled OpenGL 2.1. */
+static int wgl_multisample(void) {
+  char value[4];
+  return !(GetEnvironmentVariableA("APPLE_AGX_GL_MSAA", value, sizeof(value)) == 1u &&
+           value[0] == '0');
+}
+
 static void wgl_note(const char *stage, HRESULT status) {
   UINT values[1] = {AgxWgl ? AgxWgl->Bridge.Receipt.LastFailedOp : 0u};
   AdmissionUmdDiagnostic(stage, status, values, 1u);
@@ -330,6 +342,7 @@ static struct pipe_screen *wgl_screen_create(HDC hdc) {
     a->Owner.Backend = &a->Backend;
     /* Every Mesa WGL pixel format has depth: GL windows submit ZLS. */
     a->Backend.ZlsAttachments = 1;
+    a->Backend.Multisample = wgl_multisample();
     AdmissionUmdAsahiOwnerOperations(&a->OwnerOperations);
     a->Screen = AgxWin32AsahiScreenCreateForWindows(&a->Backend, &a->Device.Screen,
         &a->OwnerOperations, &a->Owner, AdmissionUmdAsahiBatchOperations());
