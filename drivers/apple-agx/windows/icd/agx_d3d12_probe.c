@@ -11516,6 +11516,7 @@ static int pl_view(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT6
 static int pl_box(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) { return pl_step(d, q, f, b, PL_BOX); }
 
 #include "agx_d3d12_probe_msabi.h"
+#include "agx_d3d12_probe_soak.h"
 static const struct { const char *name; probe_step step; } named_steps[] = {
     /* the groups N3124 (eight) and PLANES (six) first, run_named counts on it */
     {"INT64", n24_int64}, {"VPRTVS", n24_layer_vs}, {"VPRTDS", n24_layer_ds}, {"SREF", n24_sref},
@@ -11526,6 +11527,7 @@ static const struct { const char *name; probe_step step; } named_steps[] = {
     {"QWAITLIFE", qwait_life}, {"QWAITDROP", qwait_drop},
     {"QWAITX", qwaitx},
     {"GATHER", step_gather}, {"MSARRAY", step_msarray}, {"CENTROID", step_centroid},
+    {"SOAK4X", soak_4x}, {"MSRES", ms_resolve},
     {"OVPAIR", ov_pair},
     {"OVPAIRH", ov_pair_heavy},
     {"MEMBW", mem_bw},
@@ -11562,6 +11564,8 @@ static void run_named(IDXGIAdapter1 *adapter, int argc, char **argv, int from) {
     static const struct { const char *name; unsigned first, count; } groups[] = {{"N3124", 0, 8}, {"PLANES", 8, 6}};
     for (int b = from; b < argc; ++b)
         if (!strcmp(argv[b], "plant")) g_plant = 1;
+        else if (!strncmp(argv[b], "minutes=", 8)) g_minutes = (UINT)strtoul(argv[b] + 8, NULL, 10);
+        else if (!strncmp(argv[b], "cell=", 5)) g_cell = (UINT)strtoul(argv[b] + 5, NULL, 10);
     for (int b = from; b < argc; ++b) {
         for (unsigned g = 0; g < 2; ++g) {
             unsigned count[3] = {0};
@@ -11600,7 +11604,7 @@ int main(int argc, char **argv) {
             FAILED(IDXGIFactory4_EnumWarpAdapter(factory4, &IID_IDXGIAdapter1, (void **)&adapter))) { puts("WARP unavailable"); return 1; }
         g_warp = 1;
         run_named(adapter, argc, argv, a + 1);
-        return 0;
+        return g_exit;
     }
     for (UINT i = 0; IDXGIFactory1_EnumAdapters1(factory, i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
         DXGI_ADAPTER_DESC1 desc;
@@ -11613,7 +11617,7 @@ int main(int argc, char **argv) {
             for (int a = 1; a < argc; ++a) {
                 if (strcmp(argv[a], "only")) continue;
                 run_named(adapter, argc, argv, a + 1);
-                return 0;
+                return g_exit;
             }
             hr = D3D12CreateDevice((IUnknown *)adapter, D3D_FEATURE_LEVEL_11_0,
                                    &IID_ID3D12Device, (void **)&device);
