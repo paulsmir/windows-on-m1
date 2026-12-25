@@ -99,6 +99,7 @@ void dxv_raster(const dxv_context *x, void *bits, size_t pitch, UINT width, UINT
 /* DXV_RENDER, dxv_render.c and dxv_render9.c */
 HRESULT dxv_render(dxv_context *x);
 HRESULT dxv_next(dxv_context *x); /* the cases "next-", dxv_next.c */
+HRESULT dxv_video(dxv_context *x); /* the cases "video-", dxv_video.c */
 void dxv_pump(void);
 
 int dxv_child_main(int argc, wchar_t **argv);

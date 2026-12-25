@@ -185,6 +185,20 @@ const dxv_case dxv_cases[] = {
     {"next-d3d12-draw", DXV_D3D12, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64, 0, 1, DXV_RENDER, 0, 0, 0},
     {"next-d3d12-quads", DXV_D3D12, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64, 0, 1, DXV_RENDER, 0, 0, 0},
     {"next-d3d12-row", DXV_D3D12, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64, 0, 1, DXV_RENDER, 0, 0, 0},
+    /* video (dxv_video.c): NV12 and P010 textures, and the video processor, against the values of the standards */
+    {"video-create", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64 | DXV_ARM64, 0, 1, DXV_RENDER, 0, 0, 0},
+    {"video-copy", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64 | DXV_ARM64, 0, 1, DXV_RENDER, 0, 0, 0},
+    {"video-views", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64 | DXV_ARM64, 0, 1, DXV_RENDER, 0, 0, 0},
+    {"video-target", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64 | DXV_ARM64, 0, 1, DXV_RENDER, 0, 0, 0},
+    {"video-refuse", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64 | DXV_ARM64, 0, 1, DXV_RENDER, 0, 0, 0},
+    {"video-colour", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64 | DXV_ARM64, 0, 1, DXV_RENDER, 0, 0, 0},
+    {"video-wide", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64 | DXV_ARM64, 0, 1, DXV_RENDER, 0, 0, 0},
+    {"video-rects", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64 | DXV_ARM64, 0, 1, DXV_RENDER, 0, 0, 0},
+    {"video-streams", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64 | DXV_ARM64, 0, 1, DXV_RENDER, 0, 0, 0},
+    {"video-outputs", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64 | DXV_ARM64, 0, 1, DXV_RENDER, 0, 0, 0},
+    {"video-state", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64 | DXV_ARM64, 0, 1, DXV_RENDER, 0, 0, 0},
+    {"video-media", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64 | DXV_ARM64, 0, 1, DXV_RENDER, 0, 0, 0},
+    {"video-off", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64 | DXV_ARM64, 0, 1, DXV_RENDER, 0, 0, 0},
 };
 const unsigned dxv_case_count = sizeof(dxv_cases) / sizeof(dxv_cases[0]);
 
