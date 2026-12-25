@@ -191,6 +191,22 @@ class DxbcToNir(unittest.TestCase):
         sizes = re.findall(r"32x(\d) +%\d+ = @image_size .*image_dim=2D, image_array=(\w+)", result.stdout)
         self.assertEqual(sorted(sizes), [("2", "false"), ("2", "false"), ("3", "true")])
 
+    def test_video_processor_shader_reads_its_constants_beside_the_application(self):
+        # WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? The driver's own
+        # compute shader (agx_d3d11_video.cpp) runs between the application's
+        # dispatches with its constants in slot 15: a load left at slot 0
+        # would read the application's constants. It must also translate, and
+        # read the typed target it blends with.
+        result = subprocess.run([str(self.binary), str(FIXTURES / "cs50video.dxbc"), "--move-cb0-to-15",
+                                 "--print"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout[-2000:] + result.stderr[-3000:])
+        self.assertIn("MOVED 1", result.stdout)
+        self.assertRegex(result.stdout, r"TRANSLATED stage MESA_SHADER_COMPUTE .* textures 2 .* images 1 block 8x8x1 ")
+        slots = re.findall(r"@load_ubo \(%\d+ \((0x[0-9a-f]+)\)", result.stdout)
+        self.assertGreater(len(slots), 8)
+        self.assertEqual({int(slot, 16) for slot in slots}, {15}, result.stdout[-3000:])
+        self.assertIn("@image_load", result.stdout)
+
     def test_buffer_srvs_read_as_whole_shader_buffer_loads_under_srv1(self):
         # WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? OPTWIN 2026-11-13: a
         # float4 ld_structured / ld_raw on a buffer SRV became four 1-dword

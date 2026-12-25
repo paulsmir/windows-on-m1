@@ -60,7 +60,7 @@ main(int argc, char **argv)
    struct dxbc_error perr;
    struct dxbc_nir_error terr;
    nir_shader *nir;
-   bool print = false, print_final = false, d3d12 = false, heap = false, uav64 = false, minmax = false, srv_ssbo = false;
+   bool print = false, print_final = false, d3d12 = false, heap = false, uav64 = false, minmax = false, srv_ssbo = false, move_cb = false;
    unsigned tir = 0, tir_pass = 0;
    const char *tir_gs = NULL;
    bool tir_wrap = false, tir_wrap_heap = false;
@@ -72,6 +72,7 @@ main(int argc, char **argv)
       minmax |= !strcmp(argv[a], "--d3d12-minmax"); /* C65: with --d3d12-heap */
       srv_ssbo |= !strcmp(argv[a], "--d3d12-srv-ssbo"); /* SRV-1: with --d3d12 */
       uav64 |= !strcmp(argv[a], "--d3d11-uav64");
+      move_cb |= !strcmp(argv[a], "--move-cb0-to-15");
       if (!strcmp(argv[a], "--tir") && a + 1 < argc)
          tir = (unsigned)atoi(argv[a + 1]);
       if (!strcmp(argv[a], "--tir-pass") && a + 1 < argc)
@@ -276,6 +277,10 @@ main(int argc, char **argv)
       return 0;
    }
    nir_validate_shader(nir, "dxbc_to_nir");
+   if (move_cb) {
+      printf("MOVED %d\n", dxbc_nir_move_constant_buffer(nir, 0, 15));
+      nir_validate_shader(nir, "move constant buffer");
+   }
    /* the binding ranges the frontend sizes its set_shader_buffers /
     * set_shader_images calls from */
    unsigned ssbos = nir->info.num_ssbos, images = nir->info.num_images;

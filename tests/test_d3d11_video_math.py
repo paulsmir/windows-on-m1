@@ -1,20 +1,25 @@
-"""D3D11 planar formats and video processor: colour arithmetic and plane
-layouts.
+"""D3D11 planar formats and video processor: colour arithmetic, plane layouts
+and the embedded shader.
 
 WHAT REAL BUG OR INVARIANT WILL THESE TESTS CATCH? A wrong matrix, range or
 bit position shows as a colour cast nobody reports as a driver defect; a
-wrong plane offset or chroma position as shifted colours. The
+wrong plane offset or chroma position as shifted colours; a stale
+agx_video_cs.h as a shader reading constants from the wrong place. The
 expected values are computed here from the standards' definitions (forward
 RGB -> Y'CbCr, quantized), not from the header's inverse.
 """
+import hashlib
+import importlib.util
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 D3D11 = ROOT / "drivers/apple-agx/mesa/d3d11"
+CONTAINER = ROOT / "tests/fixtures/dxbc/cs50video.dxbc"
 
 PROGRAM = r'''
 #include <stdio.h>
@@ -171,6 +176,27 @@ class D3d11VideoMath(unittest.TestCase):
         k = self.sampling((8, 4, 40, 20), (0, 0, 8, 8))
         self.assertEqual(k[8:16], [8.5, 4.5, 39.5, 19.5, 4.5, 2.5, 19.5, 9.5])
         self.assertEqual((k[3], k[7]), (2, 1))      # 4:1 and 2:1 shrinking
+
+    def test_the_constants_match_the_shader_registers(self):
+        self.assertEqual(self.ask("z"), [16 * 16])
+        text = (D3D11 / "agx_video_cs.hlsl").read_text()
+        block = text[text.index("cbuffer constants"):text.index("};")]
+        shader = re.findall(r"(\w+)(?:\[(\d)\])?(?=[,;])", block)
+        header = (D3D11 / "agx_video_math.h").read_text()
+        struct = header[header.index("struct agx_video_constants {"):]
+        fields = re.findall(r"^   (?:float|int32_t) (\w+)(?:\[(\d)\])?\[4\];", struct[:struct.index("\n};")], re.M)
+        self.assertEqual(shader, fields)
+
+    def test_the_embedded_shader_is_the_one_in_the_tree(self):
+        header = (D3D11 / "agx_video_cs.h").read_text()
+        digest = hashlib.sha256((D3D11 / "agx_video_cs.hlsl").read_bytes()).hexdigest()
+        self.assertIn("source sha256 " + digest, header)
+        spec = importlib.util.spec_from_file_location(
+            "embed_video_cs", ROOT / "drivers/apple-agx/mesa/scripts/embed-video-cs.py")
+        embed = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(embed)
+        tokens = [int(t, 16) for t in re.findall(r"0x([0-9a-f]{8}),", header)]
+        self.assertEqual(tokens, list(embed.shader_tokens(CONTAINER.read_bytes())))
 
 
 if __name__ == "__main__":

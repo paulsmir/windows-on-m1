@@ -714,6 +714,23 @@ note_stage_shader(Device *device, mesa_shader_stage stage, Shader *shader)
    apply_uavs(device, stage);
 }
 
+/* After a dispatch of the driver's own (the video processor, which uses
+ * sampler views and images from slot 0 and sampler 0): what the application
+ * has bound to the compute stage. */
+void
+AgxD3d11RestoreCompute(Device *device)
+{
+   struct pipe_context *pipe = device->pipe;
+   const Shader *shader = static_cast<const Shader *>(device->agx_stage_shader[MESA_SHADER_COMPUTE]);
+   pipe->bind_compute_state(pipe, shader ? shader->handle : NULL);
+   pipe->set_sampler_views(pipe, MESA_SHADER_COMPUTE, 0, PIPE_MAX_SHADER_SAMPLER_VIEWS, 0,
+                           device->sampler_views[MESA_SHADER_COMPUTE]);
+   pipe->bind_sampler_states(pipe, MESA_SHADER_COMPUTE, 0, 1, device->samplers[MESA_SHADER_COMPUTE]);
+   /* also without application views: the driver's image is unbound */
+   device->agx_uav_stages |= 1u << MESA_SHADER_COMPUTE;
+   apply_uavs(device, MESA_SHADER_COMPUTE);
+}
+
 /* Binds slots [first, first + count) of a pipeline: views[i - start] for the
  * slots in [start, start + n), nothing for the others; an initial count other
  * than ~0 sets a counter view's hidden counter. */

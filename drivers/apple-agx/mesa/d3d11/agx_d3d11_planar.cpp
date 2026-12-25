@@ -25,6 +25,7 @@
 
 #include "agx_d3d11_ddi.h"
 #include "agx_d3d11_planar.h"
+#include "agx_d3d11_video.h"
 
 extern "C" BOOL AgxD3d10WindowsDiagnosticSwitch(const char *Name);
 
@@ -466,6 +467,7 @@ CheckFormatSupportPlanar(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT format, UINT *cap
       /* what the two planes' formats do, through their views */
       *caps = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE | D3D11_1DDI_FORMAT_SUPPORT_UAV_WRITES |
               (planar_targets() ? D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET : 0u);
+   *caps |= AgxD3d11VideoFormatSupport(format);
 }
 
 } /* namespace */

@@ -36,6 +36,7 @@
 
 #include "agx_d3d11_ddi.h"
 #include "agx_d3d11_planar.h"
+#include "agx_d3d11_video.h"
 #define AGX_DXGI_MPO_DDI_TYPES
 #include "agx_dxgi_mpo.h"
 
@@ -1315,8 +1316,11 @@ AgxWddm2_0RetrieveSubObject(D3D10DDI_HDEVICE, UINT32 id, SIZE_T paramSize, void 
          AgxD3d10WindowsDiagnostic("measure-wddm2-retrieve-subobject", E_INVALIDARG, values, 2u);
          return E_INVALIDARG;
       }
-      if (!input->Relocate)
+      if (!input->Relocate) {
          agx_video_ddi_fill(input->pWDDM2_0VideoDeviceFuncs);
+         if (AgxD3d11VideoProcessorEnabled())
+            AgxD3d11VideoProcessorFill(input->pWDDM2_0VideoDeviceFuncs);
+      }
       AgxD3d10WindowsDiagnostic("measure-wddm2-retrieve-subobject", S_OK, values, 2u);
       return S_OK;
    }
