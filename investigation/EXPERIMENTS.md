@@ -112584,3 +112584,14 @@ EXP3299 OBSERVATION 2026-12-25T10:00:48Z: steps A, B and C of AU1; the boot stay
 - OWN RESULT, cold plug: Headphones 0x1 and Microphone 0x1 at the start without a re-plug, raw value 0x0c, atPlug 0x0c, changes 1, transitionReads 2, pollErrors 0, forcedPlugged 0, the same 36 s later. The value is the one a real headset gave in EXP2757. That a headset is really in the jack is not confirmed yet by the owner.
 - Nothing was forced and no stream was opened by the bench. Endpoint volume 0 and mute on, read back at 10:00:00Z.
 - Open: D steps 1 to 4 and step 8 after the owner's answer. The full verdict of step 8 stays open in any case, it needs a signal and belongs to the attended hour.
+
+EXP3299 OBSERVATION 2026-12-25T10:05:30Z: the owner confirmed in the architect's chat that a headset is in the jack and that nobody wears it, and allowed sound tests. Step D, steps 1 to 4, with zero samples, volume 0 and muted, nothing forced: clean.
+- 23 streams, every probe hr 0, 0 event timeouts, 0 errors, admacErrors 0. Completions per second 100 (event mode), 187 to 188 (timer mode), 37 to 38 (shared engine, 10.27 s). maxIsrToDpcUs 15 to 17; the value to compare with in November was 497. PACED, STORM, DART, BUGCHECK 0.
+- Next: step 8, wasapi-glitch v3 at volume 50 percent on the headset endpoint only, announced in the chat for 11:06:30 local time, afterwards volume 0 and mute.
+
+EXP3300 HARDWARE BEFORE 2026-12-25T10:05:30Z: Vulkan step 1b, memory, mapping and fence over WDDM (architect order 2026-12-25), in the boot EXP3299-vis after step 8: 30.0.3123.0, m1n1 a41c5572 + Mu 9f3c60ca. STANDING stays 3119.
+SINGLE VARIABLE against EXP3298: the build. Files handoff/vulkan/step1b, SHA256SUMS sha256 ead9a2c9beea3dde30db, DLL 259d1f191a9764f6d9ea7251be12ffd992adbae05ea6fc20867c457c2492567d, source arch/vulkan 4e16481e8. The boot also differs (3123 and the audio pair, not 3124 and the standing pair); the refused rule is the same in both packages.
+HYPOTHESIS: with allocation sizes in whole 64 KiB units the kernel driver accepts the allocations, and the run ends with STEP1 PASS and the fence line.
+WHY THIS HYPOTHESIS: the receipts of EXP3298 name our kernel driver as the refuser (DDI 2, status 0xc000000d); its CreateAllocation wants multiples of 64 KiB and the first buffer had 16 KiB; the corrected model fails with the old build exactly as the bench did.
+WINDOWS CONTRACT, AGX/ASAHI CONTRACT, TRANSLATION: sheet SHEET-step1.md. WHAT IS STILL UNKNOWN: the 128 GiB reservation, unmapping with NoAccess, residency, locks and the fence for a device without a context.
+STOP: the first failure, a new fault or reset, a frozen desktop, a bugcheck; no second try. RECOVERY: end the test programs, restart if one cannot be ended. Nothing is installed or submitted. Run: experiments/EXP3300-vk1b/run.sh.
