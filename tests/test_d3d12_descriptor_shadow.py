@@ -32,8 +32,8 @@ class DescriptorShadow(unittest.TestCase):
             self.assertEqual(body.count('MirrorHeapForms('), body.count('DescriptorsWritten(') +
                              ('static void FillHeapForm' in head), head)
             self.assertGreater(body.count('DescriptorsWritten('), 0, head)
-        walk = function(text, 'static HRESULT SetStageHeapWalk(AGX_D3D12_OWNER *owner, unsigned stage, const AgxD3d12Dispatch *b, AgxD3d12HeapScratch **scratch,\n                                bool *minmax, JobRangeSink table) {')
-        self.assertRegex(walk, r'PackHeapForm\(owner, view\);\s*MirrorHeapForms\(b->descriptors, view, 1u\);')
+        visit = function(text, 'static HRESULT VisitHeapSlot(')  # test_d3d12_heap_slot_repack
+        self.assertRegex(visit, r'PackHeapForm\(owner, view\);\s*MirrorHeapForms\(heap, view, 1u\);')
         # the view creators reach the heap through FillHeapForm only
         for name in ('CreateShaderResourceViewInHeap', 'CreateConstantBufferViewInHeap',
                      'CreateUnorderedAccessViewInHeap'):

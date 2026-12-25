@@ -34,7 +34,8 @@ class DeviceInitialization(unittest.TestCase):
         # C50: the R2+ allocation bridge is outside this contract
         actual += ('static const D3DDDI_DEVICECALLBACKS *AdmitKernelCallbacks(AgxD3d12Device *, '
                    'const D3D12DDIARG_CREATEDEVICE_0003 *arg) { return arg->pKTCallbacks; }\n')
-        for marker in ('static HRESULT APIENTRY CreateDevice(',
+        actual += 'static thread_local bool t_ingress_worker;\n'
+        for marker in ('static HRESULT APIENTRY CreateDevice(', 'static void SetDeviceError(',
                        'static void OwnerError(', 'static AGX_D3D12_OWNER *EnsureOwner('):
             actual += block(source, marker) + '\n'
         cls.tmp = tempfile.TemporaryDirectory(prefix='d3d12-device-initialization-')
