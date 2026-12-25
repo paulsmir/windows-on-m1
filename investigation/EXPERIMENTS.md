@@ -112607,3 +112607,11 @@ EXP3300 HARDWARE ACTUAL 2026-12-25T10:09:56Z: Vulkan step 1b PASS, last line STE
 - icd_smoke wddm PASS: one physical device, Apple M1 (G13G B1), api 1.4, driver Honeykrisp, vkCreateDevice 0, second device refused as intended, 1000 memory cycles, compute pipeline created, fences and timeline ok, submit refused as intended.
 - No new System event, fault, reset or 4101; dwm the same process; no test process left; D3D12 suite afterwards 126 / 0. The run took 11 s and was made once.
 VERDICT: confirmed for memory, mapping and the fence. Not shown: that the GPU sees the mapped pages, nothing was submitted. Evidence: experiments/EXP3300-vk1b.
+
+EXP3299 HARDWARE ACTUAL 2026-12-25T10:15:40Z: AU1 PASS, the silent headset boot and the headset stream checks; plus the before-run of the new picture sets on 30.0.3123.0.
+- Boot 09:57:34Z to 09:58:56Z, step B PASS: contract as preregistered, maps 61 and routes 15, failed_mask=0x0, graphics, Wi-Fi and storage up. Step C: AppleAudio 0.1.12.12 AddStep 301, D0Step 499; the jack read plugged, a headset was in it (see the two OBSERVATIONs). Step D steps 1 to 4 and step 8 clean, endpoint at volume 0 and muted afterwards.
+- Deviation from the sheet: the jack was not empty, so ForceJackPlugged was never set; the owner allowed it, nobody wore the headset.
+- Vulkan step 1b ran in the same boot (EXP3300).
+- Picture sets of cases8 on 3123, the reference for 3125: games 69 cases, extra 27 cases, 0 different from their expectation; no reset, dwm the same process, no new System event. Refused on 3123 as known: d3d11-alttab-win and d3d11-altenter-win 0x887a0005, all R5G6B5 and 1555 cases, the six next-d3d12 cases; d3d11on12-flip-win INVISIBLE clear-only.
+- HV at the end of step 8: PACED, STORM, DART, BUGCHECK 0. Display, SSH, Wi-Fi and storage alive.
+VERDICT: confirmed for the headset path without a listener: deep idle and the performance-state code of today's base do not disturb the audio interrupts (maxIsrToDpcUs at most 42). Open: listening with the owner. Evidence: experiments/EXP3299-vis/evidence/aud, experiments/EXP3299-cases8. Next: EXP3301, speaker guard checkpoint 1.
