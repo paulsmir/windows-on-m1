@@ -379,8 +379,8 @@ the machine for S2 and later.
 
 ## S-SENSE v2: one sitting with Pavel - 1a again, 1a', 1b (package 0.1.12.21; architect order after EXP2780)
 
-**0.1.12.23 and 0.1.12.25 are withdrawn (2026-12-25).** **0.1.12.26** replaces them, once its review is done
-(entry gates of S-LADDER).
+**0.1.12.23 and 0.1.12.25 are withdrawn (2026-12-25).** **0.1.12.26** replaces them (reviewed; entry
+gates of S-LADDER).
 
 **Update 2026-12-25:** S-SILENT (below) runs first. The sitting then uses package **0.1.12.26** (stage S), which is 0.1.12.21
 plus the coherent sums of S-SILENT, the latched-fault fix and the volume compare. All lines of this sheet stay as they are. 0.1.12.21 was never run.
@@ -609,7 +609,8 @@ limit: it collects the old ones and names who mutes. Nothing here has run with 0
 
 1. Checkpoint 1 on b016a77a and checkpoints 2 and 3 on 86cda775 passed (`SPEAKER_GUARD_DEEP_IDLE.md` section 6), with the
    graphics package that is installed now. 2 and 3: sheet S-GTEST with 0.1.12.24, not run yet.
-   **This ladder stays closed until the independent review of 0.1.12.26 is done and the architect opens it.**
+   **Review of 0.1.12.26 (2026-12-25): yes with conditions, no code defect; the conditions are on this page. The ladder stays
+   closed until all gates have passed and the architect opens it.**
    **0.1.12.23 and 0.1.12.25 are withdrawn (architect, 2026-12-25); never install them for sound.**
    0.1.12.23 reads the amplifiers' latched faults a second time for the receipt and ignores that answer. Reading clears them, so
    a short over-current or over-temperature fault between the two reads is lost. 0.1.12.25 fixed only that. 0.1.12.26 also
@@ -622,7 +623,8 @@ limit: it collects the old ones and names who mutes. Nothing here has run with 0
 4. Steam, games, browser and players closed: only `spk.exe` may play. The endpoint also carries game and system sounds.
 5. **0.1.12.26** installed, pinned by the hash of the installed file, not by its version: `AppleAudio.sys` sha256
    `234fa36406b1c7fe8fe9307b825caedf17d456237064cab9c1d9b84f8b239f91`. The file must **not** contain the text
-   `SpeakerGuardTest` (UTF-16; 0.1.12.24 does), and the service's Parameters must have no such value.
+   `SpeakerGuardTest` (UTF-16; 0.1.12.24 does), and the **device key** (`$k` of S-GTEST, where `SpeakerProtection` is) must have no
+   such value. It is not in the service's Parameters.
    `SpeakerProtection` = 1, device restarted. Decoder of the same package, sha256
    `042b34c5302acfcbd1a2a1041bea076b1639ff98660ea3bb101792babd692650`. The endpoint comes up at **-30 dB** by default,
    so the ARMLOW step of EXP2770 must lower it at once. Then `SpkVolRcpt`: `stage=1`, `ceilingCdB=-3000`, `appliedCdB` <= -9000.
@@ -659,6 +661,8 @@ play. One stream per step. Mute after each step; the next one starts only after 
 | Baseline before ACTIVE, both amplifiers | **0x00/0x00** | anything else |
 | Guard: `SdzGuardRcpt` | grants = drops after the stop, hard false, clamped 0, refused 0 | hard, REVOKE, EXPIRED, clamped or refused above 0 |
 | Guard line of m1n1 | attached, mute low after the stop | pin high after the stop; an uncovered gap above 40 ms since clear |
+| V floor (step 1), "noise" of the L V and R V lines, ACTIVE chunks | at most 10 LSB rms | above **10 LSB rms** on either side; the decoder prints it |
+| V fundamental (step 2), "fundamental avg" of the L V and R V lines | about 15 LSB rms (6.3 mV) | above **29 LSB rms** (12.6 mV, +6 dB) on either side. **Read it yourself: the decoder does not judge it** |
 | Voltage (steps 3, 4) | within +-3 dB | outside **+-6 dB**; 3 to 6 dB off: no next step |
 | Current (steps 3, 4) = voltage / impedance line | 2.45 to 7.35 ohm | outside that range |
 | Distortion | step 2 below 30 %, steps 3 and 4 below 1 % | step 2 above **30 %**, steps 3 and 4 above **5 %** |
@@ -674,6 +678,13 @@ read with music: voltage, current, distortion. For these, steps 3 and 4 and the 
 
 **`FAULT` with LAT_INT0/1 = 0x00 is still a real fault.** The driver keeps a fault bit it saw earlier, but the receipt shows only
 the last reading. Stop as for any fault.
+
+**A clock-error bit (LAT_INT0 = 0x04) around the start may be a false stop:** the clock may only just have started. It is
+still a stop. Read the receipt and report; do not try again, and never louder.
+
+**A wrong level can be missed at the end of a step:** at a normal stop the driver writes the floor before it reads, so a wrong
+volume that appears after the last reading of the poll is not recorded. The PERIODIC reading and the measured voltage count,
+not the STOP reading.
 
 **Known gap in 0.1.12.26 (rated low):** if amplifier 0 shows a bit without a name (a clock error, for example) and m1n1 revokes
 the grant before amplifier 1 is read, that bit is not judged. The revoke has already taken the amplifiers' power. It shows as
