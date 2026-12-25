@@ -36,6 +36,7 @@ extern "C" {
 #include "../dxbc/dxbc_minmax_bits.h"
 #ifdef APPLE_AGX_D3D12_DXIL
 #include "../dxil/agx_dxil_to_nir.h"
+#include "../dxbc/dxbc_translation_cache.h"
 #endif
 #include "util/format/u_format.h"
 #include "util/u_surface.h"
@@ -2854,11 +2855,11 @@ static void dump_shader_nir(const UINT *tokens, mesa_shader_stage stage, struct 
  * (agx_dxil_nir_xfb, the R1 runtime converts every DXBC shader); a DXIL hull shader
  * always has its control point function, so the pass-through registers
  * (a DXBC hull shader without a control point phase) do not apply. */
-static struct nir_shader *translate_shader(const UINT *tokens, mesa_shader_stage stage,
-                                           const nir_shader_compiler_options *options, struct dxbc_binding_map *bindings,
-                                           uint32_t passthrough_registers, uint32_t passthrough_positions,
-                                           const struct dxbc_nir_xfb *xfb, struct dxbc_nir_error *error) {
-  dump_shader_input(tokens, stage, 0u);
+static struct nir_shader *translate_shader_now(const UINT *tokens, mesa_shader_stage stage,
+                                               const nir_shader_compiler_options *options,
+                                               struct dxbc_binding_map *bindings, uint32_t passthrough_registers,
+                                               uint32_t passthrough_positions, const struct dxbc_nir_xfb *xfb,
+                                               struct dxbc_nir_error *error) {
 #ifdef APPLE_AGX_D3D12_DXIL
   if (tokens && tokens[1] >= 6 && tokens[1] < 0x4000000u &&
       agx_dxil_is_program(tokens, static_cast<size_t>(tokens[1]) * 4u)) {
@@ -2888,6 +2889,60 @@ static struct nir_shader *translate_shader(const UINT *tokens, mesa_shader_stage
   (void)stage;
   return dxbc_translate_tokens_bindings_xfb(tokens, options, dxbc_binding_limits(), bindings, passthrough_registers,
                                             passthrough_positions, xfb, error);
+}
+/* EXP3286: a program this process already translated with the same inputs comes
+ * from the store (dxbc_translation_cache.h). APPLE_AGX_D3D12_TRANSLATION_CACHE=0
+ * translates every time. Receipt: {stage, hash lo, from the store, us, entries,
+ * bytes, evictions}. */
+static struct nir_shader *translate_shader(const UINT *tokens, mesa_shader_stage stage,
+                                           const nir_shader_compiler_options *options, struct dxbc_binding_map *bindings,
+                                           uint32_t passthrough_registers, uint32_t passthrough_positions,
+                                           const struct dxbc_nir_xfb *xfb, struct dxbc_nir_error *error) {
+  dump_shader_input(tokens, stage, 0u);
+  char off[2] = {};
+  const bool cached = tokens && tokens[1] >= 2 && tokens[1] < 0x4000000u &&
+                      !(GetEnvironmentVariableA("APPLE_AGX_D3D12_TRANSLATION_CACHE", off, sizeof(off)) == 1 && off[0] == '0');
+  struct dxbc_translation_input input = {};
+  LARGE_INTEGER from, to, frequency;
+  QueryPerformanceCounter(&from);
+  struct nir_shader *nir = NULL;
+  bool dxil = false;
+  if (cached) {
+    input.tokens = tokens;
+    input.bytes = static_cast<size_t>(tokens[1]) * 4u;
+    input.stage = static_cast<uint32_t>(stage);
+    input.limits = dxbc_binding_limits();
+#ifdef APPLE_AGX_D3D12_DXIL
+    dxil = tokens[1] >= 6 && agx_dxil_is_program(tokens, input.bytes);
+    if (dxil) input.limits = dxil_binding_limits();
+#endif
+    input.passthrough_registers = passthrough_registers;
+    input.passthrough_positions = passthrough_positions;
+    input.xfb = xfb;
+    input.options = options;
+    nir = dxbc_translation_cache_get(&input, bindings);
+  }
+  const bool hit = nir != NULL;
+  if (hit && dxil) { /* the receipt words of an accepted DXIL program */
+    error->opcode = 0x10000u;
+    error->offset = static_cast<uint32_t>(stage);
+  }
+  if (!hit) {
+    nir = translate_shader_now(tokens, stage, options, bindings, passthrough_registers, passthrough_positions, xfb, error);
+    if (nir && cached) dxbc_translation_cache_put(&input, nir, bindings);
+  }
+  if (nir && cached && AdmissionUmdMeasureEnabled()) {
+    QueryPerformanceCounter(&to);
+    QueryPerformanceFrequency(&frequency);
+    struct dxbc_translation_stats stats = {};
+    dxbc_translation_cache_stats(&stats);
+    const UINT values[] = {static_cast<UINT>(stage), static_cast<UINT>(agx_win32_shader_hash(tokens, input.bytes)),
+                           hit ? 1u : 0u,
+                           static_cast<UINT>((to.QuadPart - from.QuadPart) * 1000000 / frequency.QuadPart),
+                           stats.entries, stats.bytes, stats.evictions};
+    AdmissionUmdDiagnostic("measure-d3d12-translation", S_OK, values, ARRAYSIZE(values));
+  }
+  return nir;
 }
 extern "C" HRESULT AgxD3d12OwnerCreateCompute(AGX_D3D12_OWNER *owner, const UINT *tokens,
                                               AGX_D3D12_COMPUTE *compute) {
