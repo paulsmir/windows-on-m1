@@ -616,6 +616,7 @@ HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *Owner, const AGX_D3D12_GRAP
 void AgxD3d12OwnerDestroyGraphics(AGX_D3D12_OWNER *Owner, AGX_D3D12_GRAPHICS *Graphics);
 #define AGX_D3D12_VB_SLOTS 16
 #define AGX_D3D12_VIEWPORTS 16
+#define AGX_D3D12_ZERO_INDICES_MAX (1u << 24) /* 32 MiB of zeros for one draw */
 typedef struct {
   AGX_D3D12_GRAPHICS *Pipeline;
   unsigned NumRtvs;
@@ -646,7 +647,8 @@ typedef struct {
   unsigned StencilRef;
   unsigned VertexCount, InstanceCount, StartVertex, StartInstance;
   /* C6d: an indexed draw (IndexSize 2 or 4): VertexCount/StartVertex count
-   * indices; RestartIndex 0 = no strip cut */
+   * indices; RestartIndex 0 = no strip cut. IndexBuffer NULL (a direct draw,
+   * IndexSize 2, at most AGX_D3D12_ZERO_INDICES_MAX indices): every index is 0 */
   const AGX_D3D12_BUFFER *IndexBuffer;
   unsigned long long IndexOffset;
   unsigned IndexSize;

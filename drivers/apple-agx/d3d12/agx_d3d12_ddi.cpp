@@ -6976,6 +6976,18 @@ static UINT DrawTargets(const AgxD3d12CommandList *list) {
     return 0;
 }
 #endif
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+/* Without an index buffer (never set, or its memory released) D3D12 reads
+ * every index as 0: each triangle and line is one point and covers no
+ * sample. Such a draw may be dropped unless another stage sees the vertices:
+ * tessellation, a geometry shader, stream output or the vertex shader's own
+ * unordered-access writes. The pipeline must be compiled. */
+static bool DegenerateDraw(const AgxD3d12PipelineState *pso, UINT topology) {
+    const bool lines_or_triangles = (topology >= 2u && topology <= 5u) || (topology >= 10u && topology <= 13u);
+    return lines_or_triangles && !pso->gs_dwords && !pso->hs_dwords && !pso->so.declared && pso->graphics.Vs &&
+           pso->graphics.VsMemoryAccess < DXBC_NIR_MEMORY_WRITE;
+}
+#endif
 /* C6b: DrawInstanced snapshots the graphics state; C6c resolves the
  * graphics root signature for the VS and the PS (C27: and the GS, recorded
  * as a kCommandGsBind slot just before the draw so draws without a GS keep
@@ -6990,16 +7002,7 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
                  : !pso->hs_dwords != !pso->ds_dwords ? 4u
                  : (list->topology >= 33u && list->topology <= 64u) != (pso->hs_dwords != 0) ? 9u /* C37: patches <=> HS+DS */
                  : pso->so.declared && pso->hs_dwords ? 10u /* C39: stream output after tessellation */
-                 : indexed && !list->index_heap ? 6u
                  : list->commands + (pso->gs_dwords ? 1u : 0u) + (pso->hs_dwords ? 2u : 0u) >= kListCommands ? 3u : 0u;
-    if (refusal == 6u) {
-        /* D3D12: without an index buffer every index is 0, so each triangle
-         * and line is one point and covers no sample. Dropped, not an error;
-         * points, patches and vertex shader writes of such a draw are lost. */
-        const UINT dropped[] = {6u, vertices, instances, list->rtvs, list->topology, 0u, pso->ps_tag};
-        AdmissionUmdDiagnostic("measure-d3d12-draw", S_OK, dropped, 7);
-        return;
-    }
     AgxD3d12Dispatch vs_bind = {}, ps_bind = {};
     if (!refusal && !CaptureViewportSet(list)) refusal = 11u;
     if (!refusal && FAILED(CompileForRecord(list->device, pso, list->graphics_root, false))) refusal = 7u;
@@ -7030,7 +7033,11 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
         if (!refusal)
             unbound |= UnboundRoot(stage.stage, pso->graphics.Unchecked[stage.stage], bind_slot->dispatch, pso->ps_tag);
     }
-    const UINT receipt[] = {refusal, vertices, instances, list->rtvs, list->topology, indexed ? list->index_size : 0u,
+    const bool no_indices = indexed && !list->index_heap;
+    /* reason 6 is no error: the draw changes nothing (or, for more zero
+     * indices than the owner keeps, cannot be drawn) */
+    const bool nothing = !refusal && no_indices && (DegenerateDraw(pso, list->topology) || vertices > AGX_D3D12_ZERO_INDICES_MAX);
+    const UINT receipt[] = {nothing ? 6u : refusal, vertices, instances, list->rtvs, list->topology, indexed ? list->index_size : 0u,
                             pso ? pso->ps_tag : 0u};
     AdmissionUmdDiagnostic("measure-d3d12-draw", refusal ? E_NOTIMPL : S_OK, receipt, 7);
     if (refusal) {
@@ -7038,7 +7045,7 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
         ListError(list, refusal == 3u ? E_INVALIDARG : E_NOTIMPL);
         return;
     }
-    if (unbound) {
+    if (unbound || nothing) {
         list->commands = first_slot;
         return;
     }
@@ -7074,6 +7081,10 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
         draw.index_size = list->index_size;
         draw.index_bytes = list->index_bytes;
         draw.base_vertex = base_vertex;
+    }
+    if (no_indices) { /* the owner's zero indices (IndexBuffer NULL) */
+        draw.index_size = 2u;
+        draw.start_vertex = 0;
     }
     if (indirect) draw.indirect = *indirect;
 #else
@@ -7210,7 +7221,14 @@ static VOID APIENTRY ExecuteIndirect(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOM
         indirect.count = c->heap;
         indirect.count_offset = c->gpuva - c->heap->gpuva + count.BaseAddress.UMD.Offset;
     }
-    if (signature->arguments > 1) {
+    bool expand = signature->arguments > 1;
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+    /* zero indices need their count on the CPU */
+    if (!expand && signature->kind == 2u && !list->index_heap && list->pso && list->pso->vs_dwords &&
+        SUCCEEDED(CompileForRecord(list->device, list->pso, list->graphics_root, false)))
+        expand = !DegenerateDraw(list->pso, list->topology);
+#endif
+    if (expand) {
         /* C31: the list state and signature at this call */
         if (list->commands >= kListCommands || !CaptureViewportSet(list)) {
             ListError(list, E_INVALIDARG);
@@ -8281,7 +8299,10 @@ static __declspec(noinline) HRESULT ReplayDraw(AGX_D3D12_OWNER *owner, const Agx
     draw.StartVertex = d.start_vertex;
     draw.StartInstance = d.start_instance;
     AGX_D3D12_BUFFER &index_buffer = scratch->index_buffer;
-    if (d.index_size && d.index_heap) {
+    if (d.index_size && !d.index_heap) { /* zero indices: no strip cut */
+        draw.IndexSize = d.index_size;
+        draw.BaseVertex = d.base_vertex;
+    } else if (d.index_size) {
         index_buffer = HeapBuffer(d.index_heap);
         draw.IndexBuffer = &index_buffer;
         draw.IndexOffset = d.index_offset;

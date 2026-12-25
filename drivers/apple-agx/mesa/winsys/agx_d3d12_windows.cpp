@@ -140,6 +140,8 @@ struct AGX_D3D12_OWNER {
   /* EXP1891B: a PSO without an input layout draws with this empty vertex
    * elements state -- Asahi's agx_update_vs always reads the bound one */
   void *EmptyVelems;
+  /* 16-bit zeros: the indices of a draw without an index buffer */
+  struct pipe_resource *ZeroIndices;
   /* depth and stencil tests off: every draw without a depth-stencil view */
   void *NoDepthDsa;
   struct AGX_D3D12_PRESENTATION *PendingPresentations; /* C7b: released, kernel allocation still registered */
@@ -1888,6 +1890,7 @@ extern "C" HRESULT AgxD3d12OwnerDestroy(AGX_D3D12_OWNER *owner) {
   }
   owner->Backend.Closing = 1;
   if (owner->UploadStaging) AgxWin32AsahiResourceRelease(&owner->UploadStaging);
+  if (owner->ZeroIndices) AgxWin32AsahiResourceRelease(&owner->ZeroIndices);
   if (owner->DownloadStaging) AgxWin32AsahiResourceRelease(&owner->DownloadStaging);
   if (owner->LevelRing.Resource) AgxD3d12OwnerDestroyBuffer(owner, &owner->LevelRing);
   for (UINT i = 0; i < AGX_D3D12_DIAG_ARGS_SLOTS; ++i) /* K48G */
@@ -6728,6 +6731,37 @@ static void *draw_depth_stencil(AGX_D3D12_OWNER *owner, void *pipeline_state, bo
 }
 
 
+/* At least count 16-bit zeros. AGX does not read 0 past the end of an index
+ * buffer (Mesa libagx draws.cl, libagx_draw_robust_index), so every index of
+ * the draw has its own. Batches keep their references to a smaller one. */
+static struct pipe_resource *zero_indices(AGX_D3D12_OWNER *owner, unsigned count) {
+  unsigned bytes = 65536u;
+  while (bytes / 2u < count) bytes *= 2u;
+  if (owner->ZeroIndices && owner->ZeroIndices->width0 >= bytes) return owner->ZeroIndices;
+  if (owner->ZeroIndices) AgxWin32AsahiResourceRelease(&owner->ZeroIndices);
+  struct pipe_resource templ = {};
+  templ.target = PIPE_BUFFER;
+  templ.format = PIPE_FORMAT_R8_UNORM;
+  templ.width0 = bytes;
+  templ.height0 = 1;
+  templ.depth0 = 1;
+  templ.array_size = 1;
+  templ.usage = PIPE_USAGE_DEFAULT;
+  templ.bind = PIPE_BIND_INDEX_BUFFER;
+  owner->ZeroIndices = owner->Screen->resource_create(owner->Screen, &templ);
+  if (!owner->ZeroIndices) return NULL;
+  struct pipe_context *pipe = owner->Context;
+  struct pipe_transfer *transfer = NULL;
+  struct pipe_box box = {};
+  box.width = static_cast<int>(bytes);
+  box.height = 1;
+  box.depth = 1;
+  void *map = pipe->buffer_map(pipe, owner->ZeroIndices, 0, PIPE_MAP_WRITE, &box, &transfer);
+  if (map) memset(map, 0, bytes);
+  if (transfer) pipe->buffer_unmap(pipe, transfer);
+  if (!map) AgxWin32AsahiResourceRelease(&owner->ZeroIndices); /* sets it NULL */
+  return owner->ZeroIndices;
+}
 extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRAW *draw) {
   OwnerLock lock(owner);
   const LONGLONG entered = qpc_now();
@@ -6949,15 +6983,23 @@ extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRA
   if (draw->IndexSize) {
     /* Direct draws fold the view base into StartIndex. Indirect arguments
      * supply StartIndex on the GPU, so the native IB address carries it. */
-    const AGX_D3D12_BUFFER *ib = draw->IndexBuffer;
-    if (!ib || !ib->Resource || (draw->IndexSize != 2 && draw->IndexSize != 4) || draw->IndexOffset % draw->IndexSize ||
+    AGX_D3D12_BUFFER zeros = {};
+    const bool no_indices = !draw->IndexBuffer && !draw->Indirect.Buffer && draw->IndexSize == 2 &&
+                            draw->VertexCount <= AGX_D3D12_ZERO_INDICES_MAX;
+    if (no_indices) {
+      struct pipe_resource *resource = zero_indices(owner, draw->VertexCount);
+      zeros.Resource = resource;
+      zeros.Bytes = resource ? resource->width0 : 0u;
+    }
+    const AGX_D3D12_BUFFER *ib = draw->IndexBuffer ? draw->IndexBuffer : &zeros;
+    if (!ib->Resource || (draw->IndexSize != 2 && draw->IndexSize != 4) || draw->IndexOffset % draw->IndexSize ||
         draw->IndexOffset >= ib->Bytes ||
         draw->IndexOffset >= static_cast<struct pipe_resource *>(ib->Resource)->width0) {
       unbind_stage(pipe, MESA_SHADER_VERTEX, vs_views, vs_view_count);
       unbind_stage(pipe, MESA_SHADER_FRAGMENT, ps_views, ps_view_count);
       release_samplers(pipe, vs_samplers, vs_sampler_count, ps_samplers, ps_sampler_count);
       release_optional_stages(pipe, stages, false);
-      return E_INVALIDARG;
+      return no_indices && !ib->Resource ? E_OUTOFMEMORY : E_INVALIDARG;
     }
     info.index_size = static_cast<uint16_t>(draw->IndexSize);
     info.index.resource = static_cast<struct pipe_resource *>(ib->Resource);

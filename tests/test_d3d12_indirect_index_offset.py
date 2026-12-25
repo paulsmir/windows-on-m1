@@ -83,20 +83,26 @@ int main(){struct agx_context c={};c.base.draw_vbo=draw_cb;AGX_D3D12_OWNER o={&c
 #include <cassert>
 using uint8_t=unsigned char;using uint16_t=unsigned short;
 #define E_INVALIDARG (-1)
+#define E_OUTOFMEMORY (-2)
 #define MESA_SHADER_VERTEX 0
 #define MESA_SHADER_FRAGMENT 1
 #define unbind_stage(...) ((void)0)
 #define release_samplers(...) ((void)0)
 #define release_optional_stages(...) ((void)0)
-struct pipe_resource {unsigned width0;};
+#define AGX_D3D12_ZERO_INDICES_MAX (1u << 24)
+struct pipe_resource {unsigned width0;};struct AGX_D3D12_OWNER {};
+static pipe_resource zero={65536};static bool no_memory;static unsigned zero_count;
+static pipe_resource *zero_indices(AGX_D3D12_OWNER *,unsigned count){zero_count=count;return no_memory?nullptr:&zero;}
 struct AGX_D3D12_BUFFER {void *Resource;unsigned long long Bytes;};
 struct AGX_D3D12_INDIRECT {AGX_D3D12_BUFFER *Buffer,*CountBuffer;unsigned MaxCount,Stride;unsigned long long Offset,CountOffset;};
 struct Draw {unsigned StartInstance,InstanceCount,StartVertex,VertexCount,IndexSize,RestartIndex;int BaseVertex;unsigned long long IndexOffset;AGX_D3D12_BUFFER *IndexBuffer;AGX_D3D12_INDIRECT Indirect;};
 struct pipe_draw_info {uint8_t mode;unsigned start_instance,instance_count;uint16_t index_size;struct {pipe_resource *resource;} index;bool primitive_restart;unsigned restart_index;};
 struct pipe_draw_start_count_bias {unsigned start,count;int index_bias;};
 struct pipe_draw_indirect_info {pipe_resource *buffer,*indirect_draw_count;unsigned offset,stride,draw_count,indirect_draw_count_offset;};
-static int check(Draw *draw){unsigned mode=4;
+static int check(Draw *draw,bool zeros=false){unsigned mode=4;AGX_D3D12_OWNER *owner=nullptr;
 ''' + setup + r'''
+ if(zeros){assert(info.index.resource==&zero&&info.index_size==2&&!range.start&&range.count==draw->VertexCount&&range.index_bias==-7&&!info.primitive_restart);return 1;}
+ assert(info.index.resource==draw->IndexBuffer->Resource);
  assert(range.start==(in->Buffer ? 3u : 3u+unsigned(draw->IndexOffset/draw->IndexSize)));
  assert(range.index_bias==-7);
  if(in->Buffer)assert(indirect.buffer==in->Buffer->Resource&&indirect.draw_count==2);
@@ -108,15 +114,59 @@ int main(){pipe_resource resource={4096};AGX_D3D12_BUFFER ib={&resource,4096},ar
  d.Indirect.Buffer=nullptr;assert(check(&d)==0);
  d.Indirect.Buffer=&args;d.IndexOffset=4096;assert(check(&d)==E_INVALIDARG);
  d.IndexOffset=513;assert(check(&d)==E_INVALIDARG);
+ /* no index buffer: a direct draw reads zeros, one per index; an indirect count is unknown */
+ d={};d.BaseVertex=-7;d.IndexSize=2;d.VertexCount=40000;assert(check(&d,true)==1&&zero_count==40000);
+ no_memory=true;assert(check(&d,true)==E_OUTOFMEMORY);no_memory=false;
+ d.VertexCount=(1u<<24)+1;assert(check(&d,true)==E_INVALIDARG);d.VertexCount=3;
+ d.Indirect={&args,nullptr,2,20,0,0};assert(check(&d,true)==E_INVALIDARG);
 }
 '''
         with tempfile.TemporaryDirectory() as td:
             run(self, Path(td), code, True)
 
+    def test_zero_indices_cover_the_whole_draw(self):
+        # AGX does not read 0 past the end of an index buffer: one zero per
+        # index, written before use, kept until the owner goes.
+        text = (WINSYS / 'agx_d3d12_windows.cpp').read_text()
+        code = r'''
+#include <cassert>
+#include <initializer_list>
+#include <cstdlib>
+#include <cstring>
+enum {PIPE_BUFFER,PIPE_FORMAT_R8_UNORM,PIPE_USAGE_DEFAULT,PIPE_BIND_INDEX_BUFFER=4,PIPE_MAP_WRITE=2};
+struct pipe_resource {unsigned width0,height0,depth0,array_size,target,format,usage,bind;unsigned char *memory;};
+struct pipe_box {int x,width,height,depth;};struct pipe_transfer {};
+static unsigned live,mapped,fail;static pipe_transfer one;
+struct pipe_screen {pipe_resource *resource_create(pipe_screen *,const pipe_resource *t){if(fail==1)return nullptr;
+ assert(t->bind==PIPE_BIND_INDEX_BUFFER&&t->target==PIPE_BUFFER);auto *r=new pipe_resource(*t);r->memory=(unsigned char*)malloc(t->width0);memset(r->memory,0xcc,t->width0);++live;return r;}};
+struct pipe_context {void *buffer_map(pipe_context *,pipe_resource *r,int,int usage,const pipe_box *b,pipe_transfer **t){
+  assert(usage==PIPE_MAP_WRITE&&!b->x&&unsigned(b->width)==r->width0);if(fail==2)return nullptr;++mapped;*t=&one;return r->memory;}
+ void buffer_unmap(pipe_context *,pipe_transfer *){--mapped;}};
+static void AgxWin32AsahiResourceRelease(pipe_resource **r){free((*r)->memory);delete *r;*r=nullptr;--live;}
+struct AGX_D3D12_OWNER {pipe_screen *Screen;pipe_context *Context;pipe_resource *ZeroIndices;};
+''' + function(text, 'static struct pipe_resource *zero_indices(') + r'''
+int main(){pipe_screen screen;pipe_context context;AGX_D3D12_OWNER o={&screen,&context,nullptr};
+ pipe_resource *last=nullptr;
+ for(unsigned count:{1u,32768u,32769u,100000u,3u,1u<<24}){auto *r=zero_indices(&o,count);
+  assert(r&&r==o.ZeroIndices&&live==1&&!mapped&&r->width0>=count*2ull&&r->width0>=65536);
+  for(unsigned i=0;i<r->width0;++i)assert(!r->memory[i]);
+  if(count==32768||count==3)assert(r==last);last=r;}
+ assert(o.ZeroIndices->width0==1u<<25);AgxWin32AsahiResourceRelease(&o.ZeroIndices);
+ for(fail=1;fail<3;++fail)assert(!zero_indices(&o,1)&&!o.ZeroIndices&&!live&&!mapped);
+}
+'''
+        with tempfile.TemporaryDirectory() as td:
+            run(self, Path(td), code, True)
+        self.assertIn('if (owner->ZeroIndices) AgxWin32AsahiResourceRelease(&owner->ZeroIndices);',
+                      text[text.index('  owner->Backend.Closing = 1;'):text.index('AgxWin32AsahiScreenDestroy(owner->Screen)')])
+        replay = function((ROOT / 'drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp').read_text(), 'static __declspec(noinline) HRESULT ReplayDraw(')
+        self.assertIn('if (d.index_size && !d.index_heap) { /* zero indices: no strip cut */\n        draw.IndexSize = d.index_size;\n'
+                      '        draw.BaseVertex = d.base_vertex;\n    } else if (d.index_size) {', replay)
+
     def test_recorder_admits_nonzero_index_view(self):
         text = (ROOT / 'drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp').read_text()
         record = function(text, 'static void RecordDraw(')
-        refusal = record[record.index('    UINT refusal ='):record.index('    if (refusal == 6u) {')]
+        refusal = record[record.index('    UINT refusal ='):record.index('    AgxD3d12Dispatch vs_bind = {}')]
         code = r'''
 #include <cassert>
 using UINT=unsigned;
@@ -129,7 +179,7 @@ int main(){List l;Pso p;
  for(unsigned bytes=2;bytes<=4;bytes+=2)for(unsigned count=0;count<=2;++count){
   (void)bytes;(void)count;assert(check(&l,&p,true,true)==0);
  }
- l.index_heap=nullptr;assert(check(&l,&p,true,true)==6);
+ l.index_heap=nullptr;assert(check(&l,&p,true,true)==0); /* zero indices, no error */
  l.index_heap=(void*)1;l.commands=64;assert(check(&l,&p,true,true)==3);
 }
 '''

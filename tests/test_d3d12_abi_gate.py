@@ -711,7 +711,7 @@ class D3d12AbiGate(unittest.TestCase):
         ib = fn('static VOID APIENTRY IASetIndexBuffer(')
         self.assertIn('DXGI_FORMAT_R16_UINT ? 2u : view->Format == DXGI_FORMAT_R32_UINT ? 4u : 0u', ib)
         self.assertIn('AGX_LIST_BIT(pfnIASetIndexBuffer)', ib)
-        self.assertIn('indexed && !list->index_heap ? 6u', fn('static void RecordDraw('))
+        self.assertIn('const bool no_indices = indexed && !list->index_heap;', fn('static void RecordDraw('))
         self.assertIn('d.pso->desc.IBStripCutValue', fn('static __declspec(noinline) HRESULT ReplayDraw('))
         owner = (ROOT / 'drivers/apple-agx/mesa/winsys/agx_d3d12_windows.cpp').read_text()
         draw = owner[owner.index('extern "C" HRESULT AgxD3d12OwnerDraw('):]
