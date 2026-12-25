@@ -112830,3 +112830,14 @@ STEPS: 1 desktop 2 minutes, health. 2 case d3d11-flip-exclusive-1920x1080 --arch
 STOP: a bugcheck, a GPU reset, dwm restarted, a removed device outside a case that names it, a wrong desktop picture: evidence, back to 3123. No GPU reset is provoked, the display stays on.
 Launch: CAND_DIR=AGX-S128-8daf9ee2e-signed/package promo-boot.sh 3310 3309 EXP3309-vis bef3310body.txt, started by chain3310.sh.
 - Launcher launch-kbd3310.sh sha256 628fe049fd747d4a (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 85abcd9f1.
+
+### EXP3310 ACTUAL (2026-12-25, 30.0.3128.0 = 8daf9ee2e, pair 750619fa + 170a91b4)
+
+- Launch 14:12:21Z, desktop 14:15:55Z, chain end 14:18:15Z rc 0. Health OK from 14:18:28Z to 14:27:03Z: no bugcheck, no GPU reset, dwm not restarted. Display, network and storage worked.
+- Band case d3d11-flip-exclusive-1920x1080 x64 with trace, three runs between 14:20:00Z and 14:21:11Z: each ends NOT_PROVABLE by design (exclusive full screen), presents 94, 93 and 94, no reject line in the traces, 0x887a0007 in none of the three. measure-present-primary has value 3 = 1 in 16 of 16 lines of each run; the trace prints only the first 16 presents.
+- The owner's film of the three runs, read by the architect: no band. His row check over about 100 filmed full-screen frames per run: 0 frames at threshold 50; 0, 1 and 0 at threshold 25, the one being the last frame at the mode change. The same method flags 11 and 25 of 40 frames in the earlier film with the band. Limits given by him: about 1.9 s of full screen per run, a phone camera, films of different resolution. The bench did not repeat this reading.
+- Four picture cases in the desktop session (dxv-cases11): overlay-d3d9-bars x86 PASS, 0 of 16 pictures wrong; overlay-d3d9 x86 REFUSED 0x88760868 at stage draw, with measure-d3d12-clear-rect 0x80004001 for the rectangle 20,30 to 160,90 of 640 x 400, the same refusal as the last one before Portal 2 ended in EXP3309; d3d9-x1r5g5b5-games-win x86 REFUSED 0x8876086a in CheckDeviceType, and the reference device gives the same answer; d3d11-discard-fp16-win x64 INVISIBLE, transparent, 46 of 46 presents occluded.
+- Not run on 3128: probes, full picture set, suites, speed. The short sheet was started and stopped on the architect's change of order; nothing of it is used. It runs on 3129.
+- Correction to the sheet script: its D3D9 step ran over SSH, where D3D9 has no adapter, so it said nothing about the driver. It now uses the desktop session. That step was not run in EXP3309.
+- VERDICT: hypothesis 1 CONFIRMED for this case (log and film). Hypothesis 2 not tested beyond the cases above. Next: EXP3311 with 3129 (partial clears).
+- Evidence: .local/experiments/EXP3310-n3128 (local only).
