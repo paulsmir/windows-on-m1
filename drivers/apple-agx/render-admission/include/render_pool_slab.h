@@ -60,6 +60,10 @@ typedef struct _ADMISSION_POOL_SLABS {
   /* Raw private slots are additional to the advertised-segment promise.
    * PrivateCap is fixed before use; zero disables acquisition. */
   unsigned long long PrivateCap, PrivateCount;
+  /* Free slots kept beyond the promise after a refused reservation, so the
+   * memory its caller frees for the retry does not go back to Windows first.
+   * Only ends a return of slabs, never takes one. */
+  unsigned long long HoldSlots;
   /* The sum of Live over List. */
   unsigned long long LiveSlots;
   /* The slab the last slot came from, or 0. While set it is in List, has a
@@ -106,6 +110,9 @@ void AdmissionPoolSlabGive(ADMISSION_POOL_SLABS *Slabs, ADMISSION_POOL_SLAB *Sla
 int AdmissionPoolSlabReserve(ADMISSION_POOL_SLABS *Slabs, unsigned long long Count);
 /* Ends a promise (clamped at zero) and returns empty slabs it no longer needs. */
 void AdmissionPoolSlabUnreserve(ADMISSION_POOL_SLABS *Slabs, unsigned long long Count);
+/* Keeps up to Count freed slots (the largest open request) until a successful
+ * Reserve uses them up; Count 0 ends the hold (the next trim returns them). */
+void AdmissionPoolSlabHold(ADMISSION_POOL_SLABS *Slabs, unsigned long long Count);
 /* rc86: nonzero when more than Keep empty slabs could go back to Windows
  * now (beyond Keep and still covering every promise). */
 int AdmissionPoolSlabHasSurplus(const ADMISSION_POOL_SLABS *Slabs,

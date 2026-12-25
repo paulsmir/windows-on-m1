@@ -104,6 +104,7 @@ typedef struct {
   ADMISSION_POOL_PARALLEL Parallel;
   ADMISSION_POOL_AHEAD Ahead;
   int Timer;
+  ADMISSION_POOL_PRESSURE Pressure; ULONGLONG HoldUntilMs;
 } ADMISSION_POOL_RUNTIME;
 #define ADMISSION_POOL_PREFILL_MIN_BYTES 0x1000000ULL
 
@@ -309,7 +310,7 @@ def types(source):
 
 FUNCS = ('AdmissionPoolAddSlabCost', 'AdmissionPoolAheadBurst', 'AdmissionPoolAheadEvent', 'AdmissionPoolAheadSignals', 'AdmissionPoolAheadRefillDue',
          'AdmissionPoolAheadTake', 'AdmissionPoolNewSlab',
-         'AdmissionPoolMayGrow', 'AdmissionPoolAheadPressureLocked', 'AdmissionPoolStockAllowed',
+         'AdmissionPoolMayGrow', 'AdmissionPoolPressureWaits', 'AdmissionPoolAheadPressureLocked', 'AdmissionPoolStockAllowed',
          'AdmissionPoolStockRun', 'AdmissionPoolStockHelp', 'AdmissionPoolStockLocked', 'AdmissionPoolReadyDrain',
          'AdmissionPoolAheadBlocked', 'AdmissionPoolAheadEndLocked', 'AdmissionPoolAheadDetachLocked', 'AdmissionPoolAheadFree',
          'AdmissionPoolAheadStep', 'AdmissionMemoryPoolTvbStock', 'AdmissionMemoryPoolTvbStockEnd',
