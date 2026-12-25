@@ -33,6 +33,8 @@ static pipe_format FormatTranslate(DXGI_FORMAT f,int) {
         f==DXGI_FORMAT_R32_UINT?PIPE_FORMAT_R32_UINT:PIPE_FORMAT_NONE;
 }
 static bool uav_image(const AGX_D3D12_UAV *,pipe_image_view *) {return false;}
+using LONG=int;static LONG InterlockedExchange(volatile LONG *p,LONG v) {const LONG old=*p;*p=v;return old;}
+#define AdmissionUmdDiagnostic(...) ((void)0)
 /* PRODUCTION */
 static pipe_sampler_view captured;
 static pipe_sampler_view *capture(pipe_context *,pipe_resource *,const pipe_sampler_view *view) {captured=*view;return &captured;}

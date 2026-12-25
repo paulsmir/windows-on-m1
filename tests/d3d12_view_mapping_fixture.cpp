@@ -4,6 +4,7 @@
 #include <climits>
 #include <cstdio>
 #include <limits>
+#include <initializer_list>
 #include "dxbc_resources.h"
 #include <cstring>
 #include "pipe/p_context.h"
@@ -59,6 +60,11 @@ static UINT AgxD3d12FormatBlockBytes(DXGI_FORMAT) {return 4;}
 static UINT AgxD3d12FormatBlock(DXGI_FORMAT,unsigned *w,unsigned *h) {*w=*h=1;return 4;}
 static pipe_format FormatTranslate(DXGI_FORMAT f,int) {return f==DXGI_FORMAT_R32_UINT?PIPE_FORMAT_R32_UINT:f==DXGI_FORMAT_R32_SINT?PIPE_FORMAT_R32_SINT:PIPE_FORMAT_R8G8B8A8_UNORM;}
 static bool uav_image(const AGX_D3D12_UAV *,pipe_image_view *) {return false;}
+using LONG=int;
+static unsigned mismatch_receipts;static UINT mismatch_values[7];
+static LONG InterlockedExchange(volatile LONG *p,LONG v) {const LONG old=*p;*p=v;return old;}
+static void AdmissionUmdDiagnostic(const char *name,HRESULT hr,const UINT *v,UINT n) {
+ assert(!std::strcmp(name,"measure-d3d12-view-mismatch") && hr==S_OK && n==7);++mismatch_receipts;std::memcpy(mismatch_values,v,sizeof(mismatch_values));}
 /* PRODUCTION_VIEW_MAPPING */
 static_assert(sizeof(AgxD3d12Descriptor)<=64,"descriptor stride must fit");
 static pipe_sampler_view captured;
@@ -144,9 +150,20 @@ int main(int argc,char **argv) {
   assert(captured.u.tex.first_level==1 && captured.u.tex.last_level==1 && captured.u.tex.first_layer==6 && captured.u.tex.last_layer==11);
   arg.TexCube={0,UINT_MAX,0,2,0.0f};
   assert(replay_cube());assert(bind(o)==S_OK && captured.u.tex.last_layer==11 && captured.u.tex.last_level==1);
-  o.srvs[7].Texture=0;assert(bind(o)==E_INVALIDARG);o.srvs[7].Texture=1;
-  shader_dimensions[7]=DXBC_SRV_CUBE;assert(bind(o)==E_INVALIDARG);
-  shader_dimensions[7]=DXBC_SRV_OTHER;assert(bind(o)==E_INVALIDARG);
+  /* undefined in D3D12, never an error: a view of another dimension than the shader reads stays unbound */
+  auto unbound=[&]() {const unsigned calls=capture_calls;return bind(o)==S_OK && capture_calls==calls;};
+  assert(!mismatch_receipts);o.srvs[7].Texture=0;assert(unbound());o.srvs[7].Texture=1;
+  assert(mismatch_receipts==1 && mismatch_values[1]==7 && mismatch_values[2]==DXBC_SRV_CUBE_ARRAY);
+  shader_dimensions[7]=DXBC_SRV_CUBE;assert(unbound()); /* two cubes */
+  for(uint8_t other:{DXBC_SRV_3D,DXBC_SRV_1D,DXBC_SRV_1D_ARRAY}) {shader_dimensions[7]=other;assert(unbound());}
+  o.srvs[7].Cube=0;for(uint8_t cube:{DXBC_SRV_CUBE,DXBC_SRV_CUBE_ARRAY}) {shader_dimensions[7]=cube;assert(unbound());}o.srvs[7].Cube=1;
+  AGX_D3D12_BUFFER gone=*o.srvs[7].Buffer;gone.Resource=nullptr;const AGX_D3D12_BUFFER *kept=o.srvs[7].Buffer;
+  o.srvs[7].Buffer=&gone;assert(unbound());o.srvs[7].Buffer=kept;assert(mismatch_receipts==1);
+  o.srvs[7].Levels=3;assert(bind(o)==E_INVALIDARG);o.srvs[7].Levels=2; /* an invalid view stays an error */
+  /* the first draw of a blitter that reads cube faces as Texture2D(Array): the same faces and levels as an array */
+  shader_dimensions[7]=DXBC_SRV_OTHER;arg.TexCube={1,1,6,1,0.0f};
+  assert(replay_cube());assert(bind(o)==S_OK && captured.target==PIPE_TEXTURE_2D_ARRAY);
+  assert(captured.u.tex.first_level==1 && captured.u.tex.last_level==1 && captured.u.tex.first_layer==6 && captured.u.tex.last_layer==11);
   shader_dimensions[7]=DXBC_SRV_UNUSED;unsigned before=capture_calls;assert(bind(o)==S_OK && capture_calls==before);
   shader_dimensions[7]=DXBC_SRV_CUBE_ARRAY;
   arg.TexCube={0,1,1,1,0.0f};assert(replay_cube());assert(bind(o)==S_OK && captured.u.tex.first_layer==1 && captured.u.tex.last_layer==6);

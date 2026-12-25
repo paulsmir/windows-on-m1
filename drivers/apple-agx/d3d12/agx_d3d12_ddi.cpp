@@ -8448,6 +8448,10 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                 hr = ReplayDispatch(owner, command.dispatch);
             }
             if (job_command) AgxD3d12OwnerJobCommand(0);
+            if (FAILED(hr)) { /* the replay stops here: name the command */
+                const UINT refused[] = {i, c, static_cast<UINT>(command.kind), list->commands};
+                AdmissionUmdDiagnostic("reject-d3d12-command", hr, refused, 4);
+            }
             /* OV3: the draw's render batch takes the deferred resolve copies */
             if (SUCCEEDED(hr) && (command.kind == kCommandDraw || command.kind == kCommandIndirectExpand))
                 AgxD3d12OwnerResolveAfterDraw(owner);

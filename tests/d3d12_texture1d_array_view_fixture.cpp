@@ -24,27 +24,27 @@ int main(){
  for(auto stage:{MESA_SHADER_COMPUTE,MESA_SHADER_VERTEX,MESA_SHADER_FRAGMENT}){
   for(unsigned countLayers:{1u,2u}){srvs[0].Layers=countLayers;dims[0]=DXBC_SRV_1D_ARRAY;
    assert(bind_stage(&pipe,stage,cbvs,srvs,uavs,views,&count,dims,uav_dims)==S_OK&&captured.target==PIPE_TEXTURE_1D_ARRAY&&captured.u.tex.first_layer==1&&captured.u.tex.last_layer==countLayers);
-   dims[0]=DXBC_SRV_1D;assert(bind_stage(&pipe,stage,cbvs,srvs,uavs,views,&count,dims,uav_dims)==(countLayers==1?S_OK:E_INVALIDARG));if(countLayers==1)assert(captured.target==PIPE_TEXTURE_1D);
+   dims[0]=DXBC_SRV_1D;views[0]=nullptr;assert(bind_stage(&pipe,stage,cbvs,srvs,uavs,views,&count,dims,uav_dims)==S_OK&&!!views[0]==(countLayers==1));if(countLayers==1)assert(captured.target==PIPE_TEXTURE_1D);
   }
  }
- srvs[0].Layers=1;dims[0]=DXBC_SRV_OTHER;assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&count,dims,uav_dims)==E_INVALIDARG);
+ srvs[0].Layers=1;dims[0]=DXBC_SRV_OTHER;views[0]=nullptr;assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&count,dims,uav_dims)==S_OK&&!views[0]&&!count);
  dims[0]=DXBC_SRV_1D_ARRAY;
  for(auto target:{PIPE_BUFFER,PIPE_TEXTURE_2D,PIPE_TEXTURE_3D}){native.target=target;
-  assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&count,dims,uav_dims)==E_INVALIDARG);}
+  views[0]=nullptr;assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&count,dims,uav_dims)==S_OK&&!views[0]&&!count);}
  native.target=PIPE_TEXTURE_1D_ARRAY;dims[0]=DXBC_SRV_UNUSED;unsigned before=sampler_calls;
  assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&count,dims,uav_dims)==S_OK&&sampler_calls==before);
  srvs[0]={};dims[0]=DXBC_SRV_UNUSED;AGX_D3D12_UAV u={};u.Buffer=&buffer;u.Texture=1;u.Format=resource.format;u.Level=1;u.FirstLayer=1;u.Layers=1;uavs[0]=u;
  for(auto stage:{MESA_SHADER_COMPUTE,MESA_SHADER_VERTEX,MESA_SHADER_FRAGMENT}){
   for(unsigned countLayers:{1u,2u}){uavs[0].Layers=countLayers;uav_dims[0]=DXBC_UAV_1D_ARRAY;
    assert(bind_stage(&pipe,stage,cbvs,srvs,uavs,views,&count,dims,uav_dims)==S_OK&&bound_image==&native&&!image.u.tex.single_layer_view&&image.u.tex.first_layer==1&&image.u.tex.last_layer==countLayers);
-   uav_dims[0]=DXBC_UAV_1D;assert(bind_stage(&pipe,stage,cbvs,srvs,uavs,views,&count,dims,uav_dims)==(countLayers==1?S_OK:E_INVALIDARG));if(countLayers==1)assert(image.u.tex.single_layer_view);
+   uav_dims[0]=DXBC_UAV_1D;bound_image=&native;assert(bind_stage(&pipe,stage,cbvs,srvs,uavs,views,&count,dims,uav_dims)==S_OK&&!!bound_image==(countLayers==1));if(countLayers==1)assert(image.u.tex.single_layer_view);
   }
  }
  uavs[0]=u;uavs[0].Texture=0;uavs[0].Format=0;uav_dims[0]=DXBC_UAV_UNUSED;bound_buffer=bound_image=&native;
  assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&count,dims,uav_dims)==S_OK&&!bound_buffer&&!bound_image);
- uavs[0]=u;uav_dims[0]=DXBC_UAV_OTHER;assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&count,dims,uav_dims)==E_INVALIDARG);
+ uavs[0]=u;uav_dims[0]=DXBC_UAV_OTHER;bound_buffer=bound_image=&native;assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&count,dims,uav_dims)==S_OK&&!bound_image&&!bound_buffer);
  for(auto target:{PIPE_BUFFER,PIPE_TEXTURE_2D,PIPE_TEXTURE_3D}){native.target=target;uav_dims[0]=DXBC_UAV_1D_ARRAY;
-  assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&count,dims,uav_dims)==E_INVALIDARG);}
+  bound_buffer=bound_image=&native;assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&count,dims,uav_dims)==S_OK&&!bound_image&&!bound_buffer);}
  /* Count1 backing still has explicit ARRAY declaration; no count heuristic. */
  native.target=PIPE_TEXTURE_1D_ARRAY;native.array_size=1;uavs[0]=u;uavs[0].FirstLayer=0;uav_dims[0]=DXBC_UAV_1D_ARRAY;
  assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&count,dims,uav_dims)==S_OK&&!image.u.tex.single_layer_view);
