@@ -111950,3 +111950,24 @@ EXP3279 NOTE 2026-12-25T01:36:41Z: DirectX set without the flipex cases on 3120,
 - gl-swapbuffers-borderless       x86 NOT_PROVABLE flip-path-unknown
 - 18 of the 107 results differ from expected-3119.txt, on all three architectures alike: d3d11 flipdiscard, flipdiscard a0, flipsequential and flipdiscard borderless are REFUSED 0x887a0005 where PASS or NOT_PROVABLE was expected (the RGBA flip defect), and d3d10 and d3d11 discard 4x in a window are REFUSED 0x80070057 where INVISIBLE was expected (new, cause not looked at).
 - d3d10 and d3d11 discard exclusive and d3d11 flipdiscard exclusive are REFUSED 0x887a0005; the loop counts that as expected. None of this was run on 3119, so it is not shown to be a change by 3120.
+
+EXP3281 HARDWARE BEFORE 2026-12-25T01:42:18Z:
+First run of 30.0.3121.0 (AGX-S121-080e9a96d-signed, source 080e9a96dcf465dc92130010b8111ccdc312b229, SHA256SUMS sha256 ffc64e8eb338d5d0e32a2b4561d887a61baa6238ec40ceee4ac40976464238aa), own boot, no benchmark (architect order 2026-12-25). Base of the driver line is STANDING 30.0.3119.0; the package before this one is 30.0.3120.0 (EXP3277, score passed, not promoted).
+Pair: m1n1 750619fa + Mu 170a91b4, unchanged. Installed by KIT-VIS3121-080e9a96d: the staging, launch and guard part of the sealed 3120 kit, short steps, no benchmark. Recovery: 3120 (BASE-3120-bench, SHA256SUMS c7475fde), then STANDING 3119, emergency only 3113.
+ATOMIC CONTRACT: none, two separate changes over 3120, each with its own switch and receipt.
+1. Window fix ed4daf74d (KMD): switch Wom1PresentStagingOff, receipt Wom1PresentStaging.
+2. Wait for late page-table entries 080e9a96d (UMD, D1): switch APPLE_AGX_MAP_PUBLISH_WAIT, receipt measure-map-publish.
+HYPOTHESIS 1: with the switch at 1 the boot behaves like 3120. With 0 the blt windows of D3D9, D3D10 and D3D11 become visible in the dxv suite, no other case changes, and Portal 2 in a window is on the composed desktop.
+HYPOTHESIS 2: Portal 2 full screen passes the place of the refusal of EXP3279. measure-map-publish shows hr 0 at about 1 to 40 ms.
+WHY THIS HYPOTHESIS: EXP3279 smoke, all blt windows transparent, and dxgkrnl had no staging surface to copy into. EXP3279 trace: at the refusal none of 124 new reservations had a page-table entry; the first came 0.4 ms later.
+WINDOWS CONTRACT: for a redirected blt dxgkrnl asks for a staging surface, lets the driver blt into it, locks it after the fence and win32k copies it into the window. The paging fence orders residency; entries can be written later.
+AGX/ASAHI CONTRACT: the GPU maps 16 KiB groups; a job may only use addresses with native leaves.
+TRANSLATION: staging surface as linear X8R8G8B8 in the pool segment, one compute job copies or converts; missing entries are waited for up to 2 s.
+WHAT IS STILL UNKNOWN: whether the kernel lock of this surface by dxgkrnl works, and how late the entries of the refused range come.
+RISK: the first windowed present could give bugcheck 0x7E in dxgmms2 VIDMM_GLOBAL::Rotate (class of EXP837-839). Checked before: guest dxgmms2 10.0.26100.9974, kernel dump on, page file 6912 MB, C: 13.9 GB free. Autostart has Steam (silent), OneDrive and Edge without a window; none is known to show a blt window.
+STEPS: 1 switch at 1, health, desktop, dxv smoke. 2 switch at 0, restart, single case d3d9 discard x8, smoke, full. 3 Portal 2 1280x720 window, borderless 2560x1600, then full screen for at least 3 minutes with the recorder. No flipex case in any set: it crashes DWM on 3120 (EXP3279). The smoke set is run from a list without it.
+PASS: the two hypotheses, words 14 and 15 of Wom1PresentStaging near 0, no reset, no device removal. FAIL: a growing word 14, a refusal without the receipt, or 0x8007000E after 2000 ms.
+STOP: first bugcheck, reset or device removal: save the dump, back to 3120 with the switch at 1.
+No GPU reset is provoked, the display stays on. The owner allowed the bench to start Portal 2 through his Steam for this night.
+Run line: CAND_DIR=AGX-S121-080e9a96d-signed/package bash KIT-VIS3121-080e9a96d/promo-boot.sh 3281 3277 EXP3277-std bef3281body.txt (chain3281.sh, gates from chain3277.sh without the Defender step and the quiet loop, because nothing is timed).
+- Launcher launch-kbd3281.sh sha256 5a61c5134f962bed (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 20e499189.
