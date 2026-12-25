@@ -18,12 +18,14 @@ from test_g4_bo_cache import BODY, HDR, SRC, function
 
 
 STUBS = r'''
-static int64_t now, slow, slept; static int retires, stuck, reported; static unsigned report[5];
+static int64_t now, slow, slow_first, slept, ends; static int retires, stuck, reported; static unsigned report[5];
 static int64_t os_time_get_nano(void) { return now; }
 static void os_time_sleep(int64_t us) { slept+=us; now+=us*1000; }
+/* the fence wait of the runtime has no timeout: a submission still running is never retired here */
+static int AgxWin32GpuvaComplete(AGX_WIN32_GPUVA_SPACE *s, uint64_t fence) { (void)s; (void)fence; return !stuck && now>=ends; }
 static void AgxWin32AsahiDrainPendingVa(AGX_WIN32_ASAHI_BACKEND *b) { (void)b; }
 static int AgxWin32GpuvaRetire(AGX_WIN32_GPUVA_SPACE *s, uint64_t fence) {
-  if(stuck) return 0;
+  assert(AgxWin32GpuvaComplete(s,fence));
   ++retires;
   if(s->OlderCount) { assert(fence==s->Older[0].Fence); memmove(s->Older,s->Older+1,--s->OlderCount*sizeof(s->Older[0])); }
   else { assert(s->Held && fence==s->RenderFence); s->Held=NULL; s->HeldCount=0; s->RenderFence=0; }
@@ -44,7 +46,7 @@ class BoPressure(unittest.TestCase):
         transaction = text[start:end]
         prefix = BODY[:BODY.index('@@FUNCS@@')]
         prefix = prefix.replace('int Failed, Closing;',
-                                'int Failed, Closing, Buffers; unsigned LiveBos; void *UnpublishedBo;')
+                                'int Failed, Closing, Buffers; int64_t CreateShortUntil; unsigned LiveBos; void *UnpublishedBo;')
         prefix = prefix.replace('unsigned OlderCount; } AGX_WIN32_GPUVA_SPACE;',
                                 'unsigned OlderCount; uint64_t RenderFence; int Terminal; } AGX_WIN32_GPUVA_SPACE;')
         prefix = prefix.replace('unsigned ClassId; } Buffer; APPLE_AGX_U64 ConstructionSerial; } Backing;',
@@ -54,7 +56,7 @@ class BoPressure(unittest.TestCase):
         prefix = prefix.replace('(void)bo; if(refuse) return 0;',
                                 'if(fail_dispose) bo->Backend->Failed=1; if(refuse) return 0;')
         limits = '\n'.join(l for l in HDR.read_text().splitlines()
-                           if l.startswith(('#define AGX_WIN32_BO_CACHE_', '#define AGX_WIN32_PRESSURE_')))
+                           if l.startswith(('#define AGX_WIN32_BO_CACHE_', '#define AGX_WIN32_PRESSURE_', '#define AGX_WIN32_CREATE_')))
         prefix = prefix.replace('@@LIMITS@@', limits)
         funcs = '\n'.join(function(text, n) for n in (
             'cache_storage_bytes', 'cache_in_flight', 'cache_evict_oldest', 'cache_put', 'cache_take',
@@ -75,7 +77,7 @@ static AGX_WIN32_NATIVE_DEVICE_RESULT AgxWin32NativeDeviceCreateBo(
   (void)device; (void)backing;
   assert(cls==1 && bytes==0x730000 && align==0x10000 && access==0x2c);
   ++calls;
-  now+=slow;
+  now+=calls==1 ? slow_first : slow;
   if(calls==1 || fail_again || calls<late) return first;
   assert(disposed>0 || late); /* Capacity comes from actual destruction, not uncache. */
   return AgxWin32NativeDeviceSuccess;
@@ -83,7 +85,7 @@ static AGX_WIN32_NATIVE_DEVICE_RESULT AgxWin32NativeDeviceCreateBo(
 static struct windows_bo *attempt(AGX_WIN32_ASAHI_BACKEND *b) {
   const unsigned cls=1, align=0x10000, access=0x2c;
   const size_t bytes=0x730000;
-  const int64_t timed_start=now;
+  const int64_t timed_start=now; (void)timed_start;
   struct windows_bo *bo=calloc(1,sizeof(*bo));
   assert(bo); bo->Backend=b; bo->Backing.Live=retained;
 @@TRANSACTION@@
@@ -93,7 +95,7 @@ static struct windows_bo entries[4];
 static void setup(AGX_WIN32_ASAHI_BACKEND *b, unsigned count) {
   memset(b,0,sizeof(*b)); memset(entries,0,sizeof(entries));
   calls=disposed=refuse=fail_dispose=retained=fail_again=late=0;
-  now=slow=slept=0; retires=0; stuck=0; reported=0;
+  now=1; slow=slow_first=slept=0; ends=0; retires=0; stuck=0; reported=0;
   first=AgxWin32NativeDeviceCallback;
   for(unsigned i=0;i<count;++i) {
     entries[i].Backend=b; entries[i].Base.size=0x100000;
@@ -135,12 +137,22 @@ int main(void) {
   newbo=attempt(&b); assert(newbo && calls==2 && retires==1 && disposed==1); free(newbo);
   /* A submission that does not end: bounded, the entry stays, a clean refusal. */
   setup(&b,1); b.Gpuva.Held=&current; b.Gpuva.HeldCount=1; b.Gpuva.RenderFence=7; stuck=fail_again=1;
-  assert(!attempt(&b) && !disposed && b.CacheCount==1 && !b.Failed && calls==1+(int)AGX_WIN32_PRESSURE_ATTEMPTS);
+  assert(!attempt(&b) && !disposed && b.CacheCount==1 && !b.Failed && !retires && calls>1);
+  assert(now<=AGX_WIN32_CREATE_RETRY_NS+70000000ll);
+  /* The refusals after it, within seconds, cost a frame or two each: a list of them must not add up to a hang. */
+  { const int64_t from=now; calls=0; assert(!attempt(&b) && calls>1 && now-from<=AGX_WIN32_CREATE_RETRY_SHORT_NS+70000000ll);
+    now+=AGX_WIN32_CREATE_SHORT_WINDOW_NS; const int64_t again=now; calls=0;
+    assert(!attempt(&b) && now-again>AGX_WIN32_CREATE_RETRY_SHORT_NS+70000000ll); }
+  /* The kernel waited two seconds before it refused: idle memory and own submissions are still tried after it. */
+  setup(&b,2); slow_first=2000000000ll;
+  newbo=attempt(&b); assert(newbo && calls==2 && disposed==2 && !b.Failed); free(newbo);
+  setup(&b,1); b.Gpuva.Held=&current; b.Gpuva.HeldCount=1; b.Gpuva.RenderFence=7; slow_first=2000000000ll; ends=2030000000ll;
+  newbo=attempt(&b); assert(newbo && calls==2 && retires==1 && disposed==1 && now>=ends && now<ends+3000000); free(newbo);
   /* Windows frees what was destroyed only later: a later attempt gets it. */
   setup(&b,1); late=4;
   newbo=attempt(&b); assert(newbo && calls==4 && disposed==1 && slept==4000+8000 && !b.Failed); free(newbo);
-  /* A kernel that takes long to refuse is not asked past a second. */
-  setup(&b,0); fail_again=1; slow=400000000ll;
+  /* A kernel that takes long to refuse again ends it: the time runs from the first refusal. */
+  setup(&b,0); fail_again=1; slow_first=2000000000ll; slow=400000000ll;
   assert(!attempt(&b) && calls==3 && !b.Failed);
   /* Refused dispose leaves refcnt-zero BO collectible, but destroys nothing. */
   setup(&b,2); refuse=1; fail_again=1;

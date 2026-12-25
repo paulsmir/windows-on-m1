@@ -19,6 +19,12 @@
 #define AGX_WIN32_BO_CACHE_LIMIT 128u
 /* tries again after a refused GPU VA map or CPU map (low memory) */
 #define AGX_WIN32_PRESSURE_ATTEMPTS 6u
+/* How long a refused creation is tried again, from its first refusal on; the
+ * short time while an earlier one failed for good a moment ago, so that many
+ * refused creations in a row do not add up to a hang. */
+#define AGX_WIN32_CREATE_RETRY_NS 500000000ll
+#define AGX_WIN32_CREATE_RETRY_SHORT_NS 100000000ll
+#define AGX_WIN32_CREATE_SHORT_WINDOW_NS 5000000000ll
 #define AGX_WIN32_BO_CACHE_BYTES (64ull << 20)
 /* EXP979/RC71: released VAs deferred until their submissions retire */
 #define AGX_WIN32_PENDING_VA_LIMIT 64u
@@ -113,6 +119,7 @@ typedef struct {
   /* RC71: a release was refused for a full PendingVa; its BO waits for a
    * drain that makes room (AgxWin32AsahiDrainPendingVa). */
   int RefusedRelease;
+  int64_t CreateShortUntil; /* AGX_WIN32_CREATE_RETRY_SHORT_NS applies until then */
   /* C53 B1/B4: distinct backing BOs of live virtual BOs -- an upper bound
    * on the references a submission adds by expanding them. */
   APPLE_AGX_U32 VirtualBackingRefs;

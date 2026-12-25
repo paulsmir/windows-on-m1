@@ -494,22 +494,25 @@ static unsigned create_reclaim(AGX_WIN32_ASAHI_BACKEND *b) {
   const unsigned drained=live-b->LiveBos;
   return drained+cache_reclaim(b);
 }
-/* A refused creation: 1 when trying again is worth it. Memory that our own
- * submissions hold comes back when they end, so the oldest is waited for, one
- * at a time, until something could be destroyed. Else a short sleep as in
- * pressure_retry: a destruction may return before Windows has reclaimed the
- * memory (D3DDDICB_DESTROYALLOCATION2FLAGS, SynchronousDestroy FALSE), and
- * the kernel driver sees no destruction of this process while it waits
- * itself. Never after a backend fault; at most a second. */
-static int create_retry(AGX_WIN32_ASAHI_BACKEND *b,unsigned attempt,int64_t started,unsigned *waits) {
+/* A refused creation: 1 when trying again is worth it, until `deadline`.
+ * Memory that our own submissions hold comes back when they end, so the oldest
+ * is waited for, one at a time, until something could be destroyed. The fence
+ * wait of the runtime has no timeout: completion is polled, and a submission
+ * is retired only when it has ended. Else a short sleep as in pressure_retry:
+ * a destruction may return before Windows has reclaimed the memory
+ * (D3DDDICB_DESTROYALLOCATION2FLAGS, SynchronousDestroy FALSE), and the kernel
+ * driver sees no destruction of this process while it waits itself. Never
+ * after a backend fault. */
+static int create_retry(AGX_WIN32_ASAHI_BACKEND *b,unsigned attempt,int64_t deadline,unsigned *waits) {
   if(b->Failed || b->Closing || b->Gpuva.Terminal ||
-     attempt>=AGX_WIN32_PRESSURE_ATTEMPTS ||
-     os_time_get_nano()-started>1000000000ll) return 0;
+     attempt>=AGX_WIN32_PRESSURE_ATTEMPTS || os_time_get_nano()>=deadline) return 0;
   unsigned released=create_reclaim(b);
-  while(!released && !b->Failed && !b->Closing && os_time_get_nano()-started<=1000000000ll) {
+  while(!released && !b->Failed && !b->Closing) {
     const uint64_t oldest=b->Gpuva.OlderCount ? b->Gpuva.Older[0].Fence :
         b->Gpuva.Held ? b->Gpuva.RenderFence : 0u;
-    if(!oldest || !AgxWin32GpuvaRetire(&b->Gpuva,oldest)) break;
+    if(!oldest) break;
+    while(!AgxWin32GpuvaComplete(&b->Gpuva,oldest) && os_time_get_nano()<deadline) os_time_sleep(1000);
+    if(!AgxWin32GpuvaComplete(&b->Gpuva,oldest) || !AgxWin32GpuvaRetire(&b->Gpuva,oldest)) break;
     ++*waits;
     released=create_reclaim(b);
   }
@@ -612,10 +615,17 @@ struct agx_bo *agx_bo_create(struct agx_device *native,size_t bytes,unsigned ali
    * a clean callback refusal (create_retry). A retained rollback resource or
    * backend fault must keep the fail-closed path. */
   unsigned attempts=0,waits=0;
-  while(created==AgxWin32NativeDeviceCallback && !bo->Backing.Live &&
-        create_retry(b,attempts,timed_start,&waits)) {
-    ++attempts;
-    created=AgxWin32NativeDeviceCreateBo(&b->Buffers,cls,bytes,align,access,&bo->Backing);
+  if(created==AgxWin32NativeDeviceCallback && !bo->Backing.Live) {
+    /* From here: the kernel may have waited two seconds before it refused. */
+    const int64_t refused=os_time_get_nano(),deadline=refused+
+        (refused<b->CreateShortUntil ? AGX_WIN32_CREATE_RETRY_SHORT_NS : AGX_WIN32_CREATE_RETRY_NS);
+    while(created==AgxWin32NativeDeviceCallback && !bo->Backing.Live &&
+          create_retry(b,attempts,deadline,&waits)) {
+      ++attempts;
+      created=AgxWin32NativeDeviceCreateBo(&b->Buffers,cls,bytes,align,access,&bo->Backing);
+    }
+    b->CreateShortUntil=created==AgxWin32NativeDeviceSuccess ? 0 :
+        os_time_get_nano()+AGX_WIN32_CREATE_SHORT_WINDOW_NS;
   }
   if(attempts && AgxWin32BoPressureHook)
     AgxWin32BoPressureHook(attempts,waits,(unsigned)((os_time_get_nano()-timed_start)/1000),
