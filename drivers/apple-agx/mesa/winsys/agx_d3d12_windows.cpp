@@ -3440,38 +3440,57 @@ static unsigned texture_layer_extent(const struct pipe_resource *resource,unsign
 /* Asahi has no clear_render_target/clear_depth_stencil (EXP1368: the
  * C6a clear called a NULL entry); like the D3D10 frontend overlay
  * (build-native-asahi-state.py ClearRenderTargetView, D3D-G10a) the view is
- * bound as a one-layer framebuffer per layer and cleared with pipe->clear,
- * D3D rects as the scissor. The submit drops the framebuffer binding.
+ * bound as a one-layer framebuffer per layer and cleared with pipe->clear.
  * EXP1882: the Windows agx_clear refuses a scissor (upstream asserts
- * clear_scissored is unsupported) and faults the context -- D3D9On12's
- * first Clear did that. A rect covering the whole surface clears without a
- * scissor; a partial rect is refused (returns false) before pipe->clear. */
+ * clear_scissored is unsupported), so only a whole level goes there. Part of
+ * a level (EXP3286: one 128x128 tile of a 1024x1024 target) is drawn with
+ * the driver's blitter, whose render pass loads the level first: what the
+ * rects leave out, and the plane the flags leave out, keep their content.
+ * Rects are clipped to the level; empty ones clear nothing. */
 static bool clear_view_layers(AGX_D3D12_OWNER *owner, const struct pipe_surface &surface, bool depth, unsigned buffers,
                               const union pipe_color_union *color, double z, unsigned stencil, const RECT *rects,
                               unsigned rect_count) {
   struct pipe_context *pipe = owner->Context;
   struct pipe_resource *resource = surface.texture;
-  const unsigned width = level_extent(resource->width0, surface.level), height = level_extent(resource->height0, surface.level);
-  bool whole = !rect_count;
+  const LONG width = static_cast<LONG>(level_extent(resource->width0, surface.level));
+  const LONG height = static_cast<LONG>(level_extent(resource->height0, surface.level));
+  bool whole = !rect_count, part = false;
   for (unsigned i = 0; i < rect_count; ++i) {
     const RECT &r = rects[i];
-    if (r.left <= 0 && r.top <= 0 && r.right >= static_cast<LONG>(width) && r.bottom >= static_cast<LONG>(height))
+    if (r.left <= 0 && r.top <= 0 && r.right >= width && r.bottom >= height)
       whole = true;
-    else if (r.right > r.left && r.bottom > r.top && r.left < static_cast<LONG>(width) && r.top < static_cast<LONG>(height) &&
-             r.right > 0 && r.bottom > 0) {
-      const UINT receipt[] = {i, rect_count, static_cast<UINT>(r.left), static_cast<UINT>(r.top),
-                              static_cast<UINT>(r.right), static_cast<UINT>(r.bottom), width, height};
-      AdmissionUmdDiagnostic("measure-d3d12-clear-rect", E_NOTIMPL, receipt, 8u);
-      return false;
-    }
+    else if (r.right > r.left && r.bottom > r.top && r.left < width && r.top < height && r.right > 0 && r.bottom > 0)
+      part = true;
   }
-  if (!whole) return true; /* every rect empty or outside: nothing to clear */
+  if (!whole && !part) return true; /* every rect empty or outside: nothing to clear */
   for (unsigned layer = surface.first_layer; layer <= surface.last_layer; ++layer) {
-    struct pipe_framebuffer_state fb = {};
     struct pipe_surface slice = surface;
     slice.first_layer = slice.last_layer = static_cast<uint16_t>(layer);
-    fb.width = width;
-    fb.height = height;
+    if (!whole) {
+      /* u_blitter binds the slice itself and restores the draw's framebuffer */
+      for (unsigned i = 0; i < rect_count; ++i) {
+        const RECT &r = rects[i];
+        const LONG left = r.left > 0 ? r.left : 0, top = r.top > 0 ? r.top : 0;
+        const LONG right = r.right < width ? r.right : width, bottom = r.bottom < height ? r.bottom : height;
+        if (right <= left || bottom <= top) continue;
+        const unsigned x = static_cast<unsigned>(left), y = static_cast<unsigned>(top);
+        const unsigned w = static_cast<unsigned>(right - left), h = static_cast<unsigned>(bottom - top);
+        const int cleared = depth ? AgxWin32AsahiClearDepthStencilRect(pipe, &slice, buffers, z, stencil, x, y, w, h)
+                                  : AgxWin32AsahiClearRenderTargetRect(pipe, &slice, color, x, y, w, h);
+        static volatile LONG reported;
+        if (!cleared || !InterlockedExchange(&reported, 1)) { /* the first one, and every failure */
+          const UINT receipt[] = {i, rect_count, static_cast<UINT>(r.left), static_cast<UINT>(r.top),
+                                  static_cast<UINT>(r.right), static_cast<UINT>(r.bottom), static_cast<UINT>(width),
+                                  static_cast<UINT>(height), depth ? buffers : 0u, static_cast<UINT>(surface.format)};
+          AdmissionUmdDiagnostic("measure-d3d12-clear-rect", cleared ? S_OK : E_FAIL, receipt, 10u);
+        }
+        if (!cleared) return false;
+      }
+      continue;
+    }
+    struct pipe_framebuffer_state fb = {};
+    fb.width = static_cast<uint16_t>(width);
+    fb.height = static_cast<uint16_t>(height);
     fb.layers = 1;
     if (depth) {
       fb.zsbuf = slice;
@@ -3537,7 +3556,7 @@ extern "C" HRESULT AgxD3d12OwnerClearRenderTarget(AGX_D3D12_OWNER *owner, const 
     else
       value.f[i] = f;
   }
-  return clear_view_layers(owner, surface, false, PIPE_CLEAR_COLOR0, &value, 0.0, 0, rects, rect_count) ? S_OK : E_NOTIMPL;
+  return clear_view_layers(owner, surface, false, PIPE_CLEAR_COLOR0, &value, 0.0, 0, rects, rect_count) ? S_OK : E_FAIL;
 }
 
 /* C7b: the D3D10 frontend's presentation resources for D3D12 swapchain
@@ -4761,7 +4780,7 @@ extern "C" HRESULT AgxD3d12OwnerClearDepthStencil(AGX_D3D12_OWNER *owner, const 
   surface.last_layer = static_cast<uint16_t>(first_layer + layers - 1);
   surface.texture = resource;
   union pipe_color_union none = {};
-  return clear_view_layers(owner, surface, true, buffers, &none, z, stencil, rects, rect_count) ? S_OK : E_NOTIMPL;
+  return clear_view_layers(owner, surface, true, buffers, &none, z, stencil, rects, rect_count) ? S_OK : E_FAIL;
 }
 
 /* rc76: the colour clear_view_layers clears a view of Format with: the
@@ -4787,7 +4806,7 @@ static union pipe_color_union clear_color_value(DXGI_FORMAT format, const float 
  * AgxD3d12OwnerDraw). Gallium's pipe->clear clears the selected buffers over
  * the whole framebuffer area, so each clear must
  * - cover its whole level (no rect, or a rect covering it, as
- *   clear_view_layers decides; a partial rect keeps its refusal),
+ *   clear_view_layers decides; a partial rect is drawn there),
  * - pass the checks of its one-layer path (else that path reports the error),
  * - be one layer of a resource that is exactly one attachment of Fb, in the
  *   draw view's format, level and layer (a second binding of the resource
@@ -4795,8 +4814,8 @@ static union pipe_color_union clear_color_value(DXGI_FORMAT format, const float 
  * - have Fb's size as its level size.
  * Later clears of an attachment override earlier ones, as in order;
  * Color[n] is colour buffer n's final value (rc76b: each attachment keeps
- * its own, AgxWin32AsahiSetFastClearColor). The Windows agx_clear takes
- * stencil only with depth. Returns AGX_D3D12_ABSORB_OK or the first reason
+ * its own, AgxWin32AsahiSetFastClearColor). Stencil without depth keeps
+ * its one-layer path. Returns AGX_D3D12_ABSORB_OK or the first reason
  * against. */
 static unsigned clear_absorb_plan(const AGX_D3D12_DRAW *draw, const struct pipe_framebuffer_state *fb,
                                   const AGX_D3D12_DRAW_CLEAR *clears, unsigned count, unsigned *buffers,

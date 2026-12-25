@@ -154,9 +154,12 @@ class NativeOwner(unittest.TestCase):
         self.assertLess(layers.index('pipe->set_framebuffer_state(pipe, &fb);'), layers.index('pipe->clear(pipe, buffers'))
         self.assertIn('++owner->PendingDraws;', layers)
         # EXP1882: the Windows agx_clear faults the context on a scissor; a
-        # whole-surface rect clears unscissored, a partial one is refused
+        # whole-surface rect clears unscissored, a partial one is drawn by the
+        # blitter (test_d3d12_clear_rects)
         self.assertNotIn('pipe_scissor_state', layers)
-        self.assertIn('AdmissionUmdDiagnostic("measure-d3d12-clear-rect", E_NOTIMPL', layers)
+        self.assertIn('AgxWin32AsahiClearRenderTargetRect(pipe, &slice, color', layers)
+        self.assertIn('AgxWin32AsahiClearDepthStencilRect(pipe, &slice, buffers', layers)
+        self.assertNotIn('E_NOTIMPL', layers)
         # C57: integer views take the FLOAT[4] clear color converted (Asahi
         # reads pipe_color_union.ui/.i for them)
         self.assertIn('const int integer = clear_integer_kind(view_format);', clear)

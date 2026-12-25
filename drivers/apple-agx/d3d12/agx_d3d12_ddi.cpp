@@ -4962,31 +4962,39 @@ static VOID APIENTRY CopyBufferRegion(D3D12DDI_HCOMMANDLIST handle, D3D12DDIARG_
      * heap (EXP1371 C8C: copying from the heap start read the wrong bytes) */
     command.copy = {d->heap, d->gpuva - d->heap->gpuva + dst_offset, r->heap, r->gpuva - r->heap->gpuva + src_offset, bytes};
 }
+/* A clear with more rectangles than a command holds is several clears of the
+ * same view and value; no rectangles is one, the whole view. */
+static UINT ClearPieces(UINT rects) {
+    return rects ? (rects - 1u) / kClearRects + 1u : 1u;
+}
 /* C6a (investigation/analysis/D3D12-C6-graphics.md) */
 static VOID APIENTRY ClearRenderTargetView(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_CPU_DESCRIPTOR_HANDLE view,
                                            const FLOAT color[4], UINT rects, const D3D12DDI_RECT *rect) {
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
     if (!list) return;
     const auto *rtv = reinterpret_cast<const AgxD3d12Descriptor *>(view.ptr);
-    if (!rtv || rtv->kind != kDescriptorRtv || !rtv->heap || !color || rects > kClearRects || (rects && !rect) ||
-        list->commands >= kListCommands) {
+    if (!rtv || rtv->kind != kDescriptorRtv || !rtv->heap || !color || (rects && !rect) ||
+        list->commands + ClearPieces(rects) > kListCommands) {
         const UINT receipt[] = {rtv ? rtv->kind : 0u, rects};
         AdmissionUmdDiagnostic("measure-d3d12-clear-refused", E_INVALIDARG, receipt, 2);
         ListError(list, E_INVALIDARG);
         return;
     }
-    AgxD3d12Command *slot = AppendCommand(list);
-    if (!slot) return;
-    AgxD3d12Command &command = *slot;
-    command.kind = kCommandClear;
-    command.clear.rtv = *rtv;
-    memcpy(command.clear.color, color, sizeof(command.clear.color));
-    command.clear.rects = rects;
-    for (UINT i = 0; i < rects; ++i) {
-        command.clear.rect[i].left = rect[i].left;
-        command.clear.rect[i].top = rect[i].top;
-        command.clear.rect[i].right = rect[i].right;
-        command.clear.rect[i].bottom = rect[i].bottom;
+    for (UINT piece = 0; piece < ClearPieces(rects); ++piece) {
+        const UINT first = piece * kClearRects, count = rects - first < kClearRects ? rects - first : kClearRects;
+        AgxD3d12Command *slot = AppendCommand(list);
+        if (!slot) return;
+        slot->kind = kCommandClear;
+        AgxD3d12Clear &clear = slot->clear;
+        clear.rtv = *rtv;
+        memcpy(clear.color, color, sizeof(clear.color));
+        clear.rects = count;
+        for (UINT i = 0; i < count; ++i) {
+            clear.rect[i].left = rect[first + i].left;
+            clear.rect[i].top = rect[first + i].top;
+            clear.rect[i].right = rect[first + i].right;
+            clear.rect[i].bottom = rect[first + i].bottom;
+        }
     }
 }
 /* C8b: CopyResource -- whole buffers (the smaller size) or whole 2D
@@ -5259,28 +5267,31 @@ static void RecordClearUav(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_CPU_DESCRIPTOR
     const bool uav = view && (view->kind == kDescriptorUavBuffer || view->kind == kDescriptorUavTypedBuffer ||
                               view->kind == kDescriptorUavTexture);
     const UINT refusal = !uav || !view->heap || !values ? 1u
-                       : rects > kClearRects || (rects && !rect) ? 2u
+                       : rects && !rect ? 2u
                        : is_float && view->kind == kDescriptorUavBuffer ? 4u /* float clears need a format */
-                       : list->commands >= kListCommands ? 3u : 0u;
+                       : list->commands + ClearPieces(rects) > kListCommands ? 3u : 0u;
     const UINT receipt[] = {refusal, view ? view->kind : 0u, is_float, rects};
     AdmissionUmdDiagnostic("measure-d3d12-clear-uav", refusal ? E_INVALIDARG : S_OK, receipt, 4);
     if (refusal) {
         ListError(list, E_INVALIDARG);
         return;
     }
-    AgxD3d12Command *slot = AppendCommand(list);
-    if (!slot) return;
-    slot->kind = kCommandClearUav;
-    AgxD3d12ClearUav &clear = slot->clear_uav;
-    clear.view = *view;
-    memcpy(clear.values, values, sizeof(clear.values));
-    clear.is_float = is_float;
-    clear.rects = rects;
-    for (UINT i = 0; i < rects; ++i) {
-        clear.rect[i].left = rect[i].left;
-        clear.rect[i].top = rect[i].top;
-        clear.rect[i].right = rect[i].right;
-        clear.rect[i].bottom = rect[i].bottom;
+    for (UINT piece = 0; piece < ClearPieces(rects); ++piece) {
+        const UINT first = piece * kClearRects, count = rects - first < kClearRects ? rects - first : kClearRects;
+        AgxD3d12Command *slot = AppendCommand(list);
+        if (!slot) return;
+        slot->kind = kCommandClearUav;
+        AgxD3d12ClearUav &clear = slot->clear_uav;
+        clear.view = *view;
+        memcpy(clear.values, values, sizeof(clear.values));
+        clear.is_float = is_float;
+        clear.rects = count;
+        for (UINT i = 0; i < count; ++i) {
+            clear.rect[i].left = rect[first + i].left;
+            clear.rect[i].top = rect[first + i].top;
+            clear.rect[i].right = rect[first + i].right;
+            clear.rect[i].bottom = rect[first + i].bottom;
+        }
     }
 }
 static VOID APIENTRY ClearUnorderedAccessViewUint(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_GPU_DESCRIPTOR_HANDLE,
@@ -5376,27 +5387,31 @@ static VOID APIENTRY ClearDepthStencilView(D3D12DDI_HCOMMANDLIST handle, D3D12DD
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
     if (!list) return;
     const auto *dsv = reinterpret_cast<const AgxD3d12Descriptor *>(view.ptr);
-    if (!dsv || dsv->kind != kDescriptorDsv || !dsv->heap || !(flags & 3u) || rects > kClearRects || (rects && !rect) ||
-        list->commands >= kListCommands) {
+    if (!dsv || dsv->kind != kDescriptorDsv || !dsv->heap || (rects && !rect) ||
+        list->commands + ClearPieces(rects) > kListCommands) {
         const UINT receipt[] = {dsv ? dsv->kind : 0u, flags, rects};
         AdmissionUmdDiagnostic("measure-d3d12-clear-depth-refused", E_INVALIDARG, receipt, 3);
         ListError(list, E_INVALIDARG);
         return;
     }
-    AgxD3d12Command *slot = AppendCommand(list);
-    if (!slot) return;
-    AgxD3d12Command &command = *slot;
-    command.kind = kCommandClearDepth;
-    command.clear_depth.dsv = *dsv;
-    command.clear_depth.flags = flags & 3u;
-    command.clear_depth.depth = depth;
-    command.clear_depth.stencil = stencil;
-    command.clear_depth.rects = rects;
-    for (UINT i = 0; i < rects; ++i) {
-        command.clear_depth.rect[i].left = rect[i].left;
-        command.clear_depth.rect[i].top = rect[i].top;
-        command.clear_depth.rect[i].right = rect[i].right;
-        command.clear_depth.rect[i].bottom = rect[i].bottom;
+    if (!(flags & 3u)) return; /* neither plane named */
+    for (UINT piece = 0; piece < ClearPieces(rects); ++piece) {
+        const UINT first = piece * kClearRects, count = rects - first < kClearRects ? rects - first : kClearRects;
+        AgxD3d12Command *slot = AppendCommand(list);
+        if (!slot) return;
+        slot->kind = kCommandClearDepth;
+        AgxD3d12ClearDepth &clear = slot->clear_depth;
+        clear.dsv = *dsv;
+        clear.flags = flags & 3u;
+        clear.depth = depth;
+        clear.stencil = stencil;
+        clear.rects = count;
+        for (UINT i = 0; i < count; ++i) {
+            clear.rect[i].left = rect[first + i].left;
+            clear.rect[i].top = rect[first + i].top;
+            clear.rect[i].right = rect[first + i].right;
+            clear.rect[i].bottom = rect[first + i].bottom;
+        }
     }
 }
 /* One side of CopyTextureRegion: a texture subresource

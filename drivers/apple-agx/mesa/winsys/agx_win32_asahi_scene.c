@@ -234,7 +234,8 @@ fail:
 /* EXP1330: Asahi has no pipe->clear_render_target (and no scissored
  * clears), so a rectangle of a render-target view is cleared by the
  * driver's blitter with the context's state saved around it, unaffected by
- * any render condition (D3D11.1 ClearView). */
+ * any render condition (D3D11.1 ClearView). The colour is clamped to the
+ * view's format as agx_clear clamps a whole clear's. */
 int AgxWin32AsahiClearRenderTargetRect(
     struct pipe_context *pctx,struct pipe_surface *surface,
     const union pipe_color_union *color,unsigned x,unsigned y,
@@ -244,7 +245,26 @@ int AgxWin32AsahiClearRenderTargetRect(
   struct agx_context *ctx=agx_context(pctx);
   if(!ctx->blitter) return 0;
   agx_blitter_save(ctx,ctx->blitter,ASAHI_CLEAR|ASAHI_SAVE_FRAMEBUFFER);
-  util_blitter_clear_render_target(ctx->blitter,surface,color,x,y,width,height);
+  const union pipe_color_union clamped=util_clamp_color(surface->format,color);
+  util_blitter_clear_render_target(ctx->blitter,surface,&clamped,x,y,width,height);
+  return 1;
+}
+/* The same for a rectangle of the planes Buffers (PIPE_CLEAR_DEPTH and
+ * PIPE_CLEAR_STENCIL) names of a one-layer depth-stencil view; the other
+ * plane is neither tested nor written. */
+int AgxWin32AsahiClearDepthStencilRect(
+    struct pipe_context *pctx,struct pipe_surface *surface,unsigned buffers,
+    double depth,unsigned stencil,unsigned x,unsigned y,
+    unsigned width,unsigned height) {
+  if(!pctx || !surface || !surface->texture || !width || !height ||
+     !(buffers & PIPE_CLEAR_DEPTHSTENCIL) ||
+     (buffers & ~(unsigned)PIPE_CLEAR_DEPTHSTENCIL))
+    return 0;
+  struct agx_context *ctx=agx_context(pctx);
+  if(!ctx->blitter) return 0;
+  agx_blitter_save(ctx,ctx->blitter,ASAHI_CLEAR|ASAHI_SAVE_FRAMEBUFFER);
+  util_blitter_clear_depth_stencil(ctx->blitter,surface,buffers,depth,stencil,
+                                   x,y,width,height);
   return 1;
 }
 void AgxWin32AsahiResourceRelease(struct pipe_resource **resource) {
