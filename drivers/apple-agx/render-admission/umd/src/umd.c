@@ -141,6 +141,21 @@ static BOOLEAN AdmissionUmdSharedFormatStorage(UINT DxgiFormat,
   }
 }
 
+/* A D3D10/11 swap-chain buffer in RGBA8 may be a primary (pPrimaryDesc).
+ * APPLE_AGX_D3D_RGBA_PRIMARY=0 in the application's environment refuses it, as
+ * before; read once per process, only when such a resource is created. */
+static BOOLEAN AdmissionUmdRgbaPrimaryEnabled(void) {
+  static volatile LONG cached = -1;
+  LONG value = InterlockedCompareExchange(&cached, -1, -1);
+  if (value < 0) {
+    WCHAR option[2];
+    value = GetEnvironmentVariableW(L"APPLE_AGX_D3D_RGBA_PRIMARY", option,
+                                    2u) == 1u && option[0] == L'0' ? 0 : 1;
+    InterlockedExchange(&cached, value);
+  }
+  return value != 0 ? TRUE : FALSE;
+}
+
 static BOOLEAN AdmissionUmdDescribePrimary(
     const D3D11DDIARG_CREATERESOURCE *CreateResource,
     ADMISSION_UMD_DIRECT_FLIP_RESOURCE *Description) {
@@ -149,7 +164,12 @@ static BOOLEAN AdmissionUmdDescribePrimary(
    * non-displayable RGBA path into a scanout resource. EXP1038: without the
    * WDDM 3.0 DisplayableSupport cap DXGI marks RGBA8 flip-model buffers
    * displayable too (WinUI); they keep the non-scanout RGBA allocation
-   * (Displayable 0, never direct-flip compatible) instead of failing. */
+   * (Displayable 0, never direct-flip compatible) instead of failing.
+   * EXP3279: with DirectFlip/MPO reported the same buffer also carries
+   * pPrimaryDesc. It is the allocation the D3D12 runtime's RGBA8 PRIMARY
+   * back buffers have had since BP-1: a kernel primary, Displayable 0 here,
+   * and the KMD scans an allocation out only in its own format
+   * (AdmissionScanoutFormatCode) and only when the broker offers it. */
   const UINT allowedMiscFlags = D3D10_DDI_RESOURCE_MISC_SHARED |
       D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT |
       D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE;
@@ -162,7 +182,9 @@ static BOOLEAN AdmissionUmdDescribePrimary(
        CreateResource->Format != DXGI_FORMAT_A8_UNORM) ||
       (CreateResource->Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
        CreateResource->Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB &&
-       CreateResource->pPrimaryDesc != NULL) ||
+       CreateResource->pPrimaryDesc != NULL &&
+       (CreateResource->Format != DXGI_FORMAT_R8G8B8A8_UNORM ||
+        !AdmissionUmdRgbaPrimaryEnabled())) ||
       !CreateResource->pMipInfoList[0].TexelWidth ||
       !CreateResource->pMipInfoList[0].TexelHeight ||
       CreateResource->pMipInfoList[0].TexelWidth > ADMISSION_PRESENTATION_MAX_EXTENT ||
@@ -259,6 +281,24 @@ static BOOLEAN AdmissionUmdResourceIsPresentable(
       a->BytesPerPixel == 4u && a->CpuVisible == 0u &&
       ((a->Format == (UINT)D3DDDIFMT_A8R8G8B8 && r->Displayable == 1u) ||
        (a->Format == (UINT)D3DDDIFMT_A8B8G8R8 && r->Displayable == 0u));
+}
+
+/* SetDisplayMode: the BGRA8 primary above, or an RGBA8 one of an offered mode's
+ * geometry. Whether RGBA8 can be the source mode is the KMD's answer (its mode
+ * list has A8B8G8R8 only while the broker scans RGBA8888 out). */
+static BOOLEAN AdmissionUmdResourceIsModePrimary(
+    const ADMISSION_UMD_RESOURCE *Resource) {
+  const ADMISSION_ALLOCATION_DESCRIPTION *a;
+  if (AdmissionUmdResourceIsExact(Resource))
+    return TRUE;
+  if (!AdmissionUmdResourceIsPresentable(Resource))
+    return FALSE;
+  a = &Resource->DirectFlip.Allocation;
+  return a->Format == (UINT)D3DDDIFMT_A8B8G8R8 &&
+                 AppleAgxFixedPanelPrimaryGeometryOffered(
+                     a->Width, a->Height, a->Pitch, a->Size)
+             ? TRUE
+             : FALSE;
 }
 
 static HRESULT AdmissionUmdSubmitClear(
@@ -1490,10 +1530,21 @@ HRESULT APIENTRY AdmissionUmdSetDisplayMode(
     return E_INVALIDARG;
   device = AdmissionUmdDeviceFromDxgi(Args->hDevice);
   resource = AdmissionUmdResourceFromDxgi(Args->hResource);
-  if (device == NULL || !AdmissionUmdResourceIsExact(resource) ||
+  if (device == NULL || !AdmissionUmdResourceIsModePrimary(resource) ||
       device->KernelCallbacks == NULL ||
-      device->KernelCallbacks->pfnSetDisplayModeCb == NULL)
+      device->KernelCallbacks->pfnSetDisplayModeCb == NULL) {
+    /* {allocation, storage format, width, height} of the refused primary */
+    UINT refused[4] = {0u, 0u, 0u, 0u};
+    if (resource != NULL) {
+      refused[0] = (UINT)resource->KernelAllocation;
+      refused[1] = resource->DirectFlip.Allocation.Format;
+      refused[2] = resource->DirectFlip.Allocation.Width;
+      refused[3] = resource->DirectFlip.Allocation.Height;
+    }
+    AdmissionUmdDiagnostic("reject-dxgi-set-display-mode", E_INVALIDARG,
+                           refused, ARRAYSIZE(refused));
     return E_INVALIDARG;
+  }
   ZeroMemory(&setMode, sizeof(setMode));
   setMode.hPrimaryAllocation = resource->KernelAllocation;
   {

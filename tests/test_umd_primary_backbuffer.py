@@ -93,6 +93,7 @@ extern "C" {
 }
 #include "direct_flip_contract.h"
 #include "umd_primary_backbuffer.h"
+static int RgbaPrimary=1;static int AdmissionUmdRgbaPrimaryEnabled(void){return RgbaPrimary;}
 '''
         main = r'''
 int main() {
