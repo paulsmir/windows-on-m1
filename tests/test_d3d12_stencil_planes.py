@@ -11,6 +11,8 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
   of D32S8X24 (4 byte footprint, 8 byte pair) it was refused. A copy between
   two textures moved both planes.
 - D24 values must come back bit for bit: they are floats in the texture.
+- D32 and D16 without stencil go the same way (EXP3297 VP16E/VP16D: their
+  staging texture had the depth format, and the hardware stored it tiled).
 """
 import os
 import re
@@ -222,7 +224,8 @@ static void blit(pipe_context *, const pipe_blit_info *b) {
     }
     /* the compute blit: the whole colour mask, and a view of the storage's own element size */
     assert(b->mask == PIPE_MASK_RGBA && d->r.nr_samples <= 1 && s->r.nr_samples <= 1);
-    assert((b->src.format == PIPE_FORMAT_R32_FLOAT && s->bytes == 4 && d->bytes == 4) || (b->src.format == PIPE_FORMAT_R8_UINT && s->bytes == 1 && d->bytes == 1));
+    assert((b->src.format == PIPE_FORMAT_R32_FLOAT && s->bytes == 4 && d->bytes == 4) || (b->src.format == PIPE_FORMAT_R8_UINT && s->bytes == 1 && d->bytes == 1) ||
+           (b->src.format == PIPE_FORMAT_R16_UNORM && s->bytes == 2 && d->bytes == 2));
     copy_store(d, b, s);
 }
 static void region(pipe_context *, pipe_resource *, unsigned, unsigned, unsigned, unsigned, pipe_resource *, unsigned, const pipe_box *) { assert(!"both planes"); }
@@ -330,6 +333,33 @@ int main() {
     depth24_to_buffer(got, odd, 6);
     if (got[0] || got[1] || got[2] != 0xffffff || got[3] != 0xffffff || got[4] || got[5]) { puts("D24 clamp"); return 1; }
 #endif
+    /* depth without stencil: a box out and back, no staging texture in a depth format */
+    for (unsigned format : {unsigned(PIPE_FORMAT_Z32_FLOAT), unsigned(PIPE_FORMAT_Z16_UNORM)})
+        for (unsigned at_slice = 0; at_slice < 3; ++at_slice) /* one slice alone (EXP3297), then each of two */
+            for (unsigned mip = 0; mip < LEVELS; ++mip) {
+                const unsigned plane = 0, layers = at_slice ? 2 : 1, slice = at_slice ? at_slice - 1 : 0, n = format == PIPE_FORMAT_Z16_UNORM ? 2 : 4, w = 5, h = 4;
+                Store *t = make(pipe_format(format), W, H, layers, LEVELS, 1), *same = make(pipe_format(format), W, H, layers, LEVELS, 1);
+                Store *buffer = make(PIPE_FORMAT_NONE, 16384, 1, 1, 1, 3);
+                t->r.flags = PIPE_RESOURCE_FLAG_UNMAPPABLE;
+                AGX_D3D12_BUFFER tex = {&t->r}, buf = {&buffer->r, 0, 16384};
+                AGX_D3D12_TEXTURE_COPY c = {};
+                c.Texture = &tex; c.Buffer = &buf; c.Level = mip; c.Layer = slice; c.X = 3; c.Y = 1; c.Width = w; c.Height = h; c.Depth = 1;
+                c.Offset = AT; c.Pitch = PITCH; c.SlicePitch = PITCH * h; c.ToBuffer = 1;
+                AgxWin32AsahiResourceRelease(&owner.DownloadStaging); AgxWin32AsahiResourceRelease(&owner.UploadStaging);
+                CHECK(AgxD3d12OwnerCopyTexture(&owner, &c) == S_OK);
+                CHECK(owner.DownloadStaging && !util_format_is_depth_or_stencil(owner.DownloadStaging->format));
+                for (unsigned y = 0; y < h; ++y) CHECK(!memcmp(buffer->level[0][0].data() + AT + y * PITCH, texel(t, mip, slice, 3, 1 + y), w * n));
+                for (unsigned i = AT; i < AT + h * PITCH; ++i) buffer->level[0][0][i] ^= 0x5a;
+                c.ToBuffer = 0;
+                CHECK(AgxD3d12OwnerCopyTexture(&owner, &c) == S_OK);
+                CHECK(owner.UploadStaging && !util_format_is_depth_or_stencil(owner.UploadStaging->format));
+                for (unsigned z = 0; z < layers; ++z) for (unsigned l = 0; l < LEVELS; ++l)
+                    for (unsigned y = 0; y < unsigned(H >> l); ++y) for (unsigned x = 0; x < unsigned(W >> l); ++x) {
+                        const bool in = z == slice && l == mip && x >= 3 && x < 3 + w && y >= 1 && y < 1 + h;
+                        CHECK(!memcmp(texel(t, l, z, x, y), in ? buffer->level[0][0].data() + AT + (y - 1) * PITCH + (x - 3) * n : texel(same, l, z, x, y), n));
+                    }
+                AGX_D3D12_TEXTURE_COPY bad = c; set_plane(bad, 1, 0); CHECK(AgxD3d12OwnerCopyTexture(&owner, &bad) == E_INVALIDARG);
+            }
     puts("PASS");
 }
 '''
@@ -426,7 +456,7 @@ static UINT AgxD3d12FormatBlock(UINT f, unsigned *w, unsigned *h) { *w = *h = 1;
                      'static unsigned level_extent(unsigned extent, unsigned level) {',
                      'static unsigned texture_layer_extent(const struct pipe_resource *resource,unsigned level) {',
                      'static enum pipe_format bc_staging_format(', 'static void gpu_copy_blocks(',
-                     'static bool combined_depth_stencil(', 'struct COPY_PLANE {', 'static bool copy_plane(',
+                     'static bool combined_depth_stencil(', 'static bool depth_texture(', 'struct COPY_PLANE {', 'static bool copy_plane(',
                      'static void gpu_copy_plane(', 'static void depth24_to_buffer(', 'static void depth24_from_buffer(',
                      'extern "C" HRESULT AgxD3d12OwnerCopyPlane(', 'static HRESULT staged_upload(',
                      'static HRESULT staged_download(', 'extern "C" HRESULT AgxD3d12OwnerCopyTexture(']

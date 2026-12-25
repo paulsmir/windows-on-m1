@@ -4581,6 +4581,11 @@ extern "C" HRESULT AgxD3d12OwnerCopyTextureRegion(AGX_D3D12_OWNER *owner, const 
 static bool combined_depth_stencil(enum pipe_format format) {
   return format == PIPE_FORMAT_Z24_UNORM_S8_UINT || format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
 }
+/* every depth format goes through a colour staging texture: a copy into one
+ * with a depth format is a depth pass, stored tiled (EXP3297) */
+static bool depth_texture(enum pipe_format format) {
+  return combined_depth_stencil(format) || format == PIPE_FORMAT_Z32_FLOAT || format == PIPE_FORMAT_Z16_UNORM;
+}
 struct COPY_PLANE {
   struct pipe_resource *Resource;
   enum pipe_format Format;
@@ -4596,7 +4601,10 @@ static bool copy_plane(struct pipe_resource *resource, unsigned plane, COPY_PLAN
     return out->Resource != NULL;
   }
   const unsigned bytes = resource->target == PIPE_BUFFER ? 0u : block_bytes(resource->format);
-  out->Format = bytes == 4u ? PIPE_FORMAT_R32_FLOAT : bytes == 1u ? PIPE_FORMAT_R8_UINT : PIPE_FORMAT_NONE;
+  out->Format = bytes == 4u                                ? PIPE_FORMAT_R32_FLOAT
+              : bytes == 1u                                ? PIPE_FORMAT_R8_UINT
+              : resource->format == PIPE_FORMAT_Z16_UNORM ? PIPE_FORMAT_R16_UNORM
+                                                           : PIPE_FORMAT_NONE;
   return !plane && out->Format != PIPE_FORMAT_NONE;
 }
 static void gpu_copy_plane(struct pipe_context *pipe, struct pipe_resource *d, unsigned dl, const struct pipe_box &db,
@@ -5296,9 +5304,9 @@ extern "C" HRESULT AgxD3d12OwnerCopyTexture(AGX_D3D12_OWNER *owner, const AGX_D3
   struct pipe_resource *texture = static_cast<struct pipe_resource *>(copy->Texture->Resource);
   if (reserved_texture(texture)) return copy_reserved_texture(owner, copy);
   struct pipe_resource *buffer = static_cast<struct pipe_resource *>(copy->Buffer->Resource);
-  /* a combined depth/stencil texture is copied plane by plane: mapped whole,
-   * its texels hold both */
-  const bool planar = combined_depth_stencil(texture->format);
+  /* a depth/stencil texture is copied plane by plane: mapped whole, the
+   * texels of a combined one hold both */
+  const bool planar = depth_texture(texture->format);
   COPY_PLANE plane = {};
   if (planar ? !copy_plane(texture, copy->Plane, &plane) || copy->Depth != 1 : copy->Plane != 0u) return E_INVALIDARG;
   if (planar) texture = plane.Resource;
