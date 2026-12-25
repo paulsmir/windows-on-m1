@@ -112091,3 +112091,27 @@ EXP3284 NOTE 2026-12-25T03:13:54Z: tool and capability for 3122, same package 31
 - dx-visible bin-cases3 active (arch/dx-visible 78cd755a9, arm64 exe 4e16da2e, dxv.sh unchanged fe12eb1a); the build before it is kept as bin-exclude-active.
 - Reference on 3121 without caps for the three new cases, x86, x64 and arm64: d3d9-discard-x8-4x-small-win PASS, d3d11-discard-4x-small-win REFUSED 0x80070057, d3d11-discard-hdr4x-load-win REFUSED 0x80070057.
 - Scan-out capability RGBA8888 (bit 7): in m1n1 c8caa0c4 it is part of SCANOUT_V1_CAPS and set without a condition; the running file 750619fa was built from that commit (dirty=0). Read from source and build receipt, not from the live register.
+
+EXP3286 HARDWARE BEFORE 2026-12-25T03:31:55Z:
+First run of 30.0.3122.0 (AGX-S122-ecee2865a-signed, source ecee2865aae52d4f1e30cda7fe3e58d913a6d297, SHA256SUMS sha256 22aa316ff74e4ed25f3366c9e4442d77ac3292f7aabd7bb0ddae7f5c5996bf75), own boot, no benchmark (architect order 2026-12-25). Base of the driver line is STANDING 30.0.3119.0; the package before this one is 30.0.3121.0 (EXP3281 to EXP3285).
+Pair: m1n1 750619fa + Mu 170a91b4, unchanged. Installed by KIT-VIS3122-ecee2865a: the sealed 3121 kit with the new candidate. Recovery: 3121 (BASE-3121-bench, SHA256SUMS ffc64e8e), then 3120, STANDING 3119, emergency only 3113.
+ATOMIC CONTRACT: none. Separate changes over 3121, each with its own case and receipt:
+1. The 2 s wait for late page-table entries is taken out again (premise refuted, EXP3283).
+2. 25bd4101b (UMD and KMD): D3D12 render targets without the PRIMARY mark of the runtime go to the pool, SegmentId 3.
+3. 64b8c6e86 (KMD): segment 2 is recorded per process, receipt Wom1LocalCharge, switch Wom1LocalChargeOff.
+4. D3D10/11: RGBA8 flip buffers accepted, X8 views of BGRA8 storage for dwm, 2x and 4x MSAA with LOAD. MSAA is held off in this boot by APPLE_AGX_D3D_MSAA_CAPS=0 machine-wide.
+State that is not a variable: APPLE_AGX_D3D12_GPU_WAIT=1 is set in the environment of the bench user (an old test switch, default off). It was there in the runs of 3119, 3120 and 3121 and stays for this comparison.
+HYPOTHESIS 1: Portal 2 full screen at 2560x1600 lives for at least 5 minutes, because its render targets no longer fill SegmentId 2.
+HYPOTHESIS 2: the RGBA flip cases of the dxv suite pass, and no other case changes against 3121.
+WHY THIS HYPOTHESIS: three traces (EXP3279, EXP3282, EXP3283) show "Unrecoverable page in failure" and MarkDeviceAsError before the refusal, with SegmentId 2 full; borderless used 308 of its 311 MiB. The RGBA flip cases were refused by the UMD itself with 0x887a0005.
+WINDOWS CONTRACT: VidMm must place every page of a resident set in a segment of the allocation's set; only primaries need the scan-out segment. AGX/ASAHI CONTRACT: the GPU reads and writes both segments through the same page tables.
+TRANSLATION: an allocation without the PRIMARY mark is reserved in the pool at creation, and is not scan-out capable.
+WHAT IS STILL UNKNOWN: whether the game's targets all lack the mark, whether dwm uses the X8 view, and how the runtime takes the MSAA caps for dwm.
+STEPS: 1 desktop, dwm, receipts, dxv smoke, then full, both without d3d9ex-flipex*. 2 Portal 2 full screen for 5 minutes or more with the memory events, then borderless 60 s. 3 the 4x cases with APPLE_AGX_D3D_MSAA_CAPS=20 per process. 4 d3d9ex flipex last. 5 if all is good, a second boot without the machine-wide variable, under its own number.
+PASS: the hypotheses; Wom1LocalCharge word 20 above 0, words 18 and 21 at 0; no failed ReserveResource for SegmentId 2, no MarkDeviceAsError of the game; no reset; dwm the same process until step 4.
+STOP: bugcheck, GPU reset or dead desktop: save the evidence, back to 3121.
+No GPU reset is provoked, the display stays on. The owner allowed the bench to start Portal 2 through his Steam for this night.
+GATE RULING (architect, 2026-12-25, for EXP3286 only): in place of lastknown_fresh7 the chain reads the package, all file hashes and appl0002 live from the running guest as the last guest step before arming, and holds on any difference or unreadable field; the output goes into the evidence. Reason: the restart script of EXP3285 wrote no start and end stamps, so fresh7 cannot judge that boot. fresh7 is required again from the next EXP on.
+chainlint: the first draft of the chain gave two lines. "EVIDENCE dir EXP3286-vis not used by the chain watchers" (the 3121 chain had it too) is gone, because the chain now writes the live read into that directory. "LASTKNOWN no lastknown_fresh call in the chain" remains and is covered by this ruling.
+Launch: CAND_DIR=AGX-S122-ecee2865a-signed/package promo-boot.sh 3286 3285 EXP3285-vis bef3286body.txt, started by chain3286.sh.
+- Launcher launch-kbd3286.sh sha256 bf1a4fb18a92c711 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD c4622d4fd.
