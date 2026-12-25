@@ -54,6 +54,10 @@ int AaDartPlanInvalidate(uint32_t sid, struct aa_plan *plan);
 /* Stream teardown: TCR <- 0 (translation off, no bypass), TTBRs invalid, invalidate. */
 int AaDartPlanStreamDisable(uint32_t sid, struct aa_plan *plan);
 int AaDartLocked(uint32_t config_value);
+/* The physical address of a table or page entry's target; 0 when the entry is not valid. */
+uint64_t AaDartEntryPa(uint64_t entry);
+/* The physical address of the L1 table a TTBR value names; 0 when it is not valid. */
+uint64_t AaDartTtbrPa(uint32_t ttbr);
 
 /* True if [pa, pa+len) may be used for audio DMA: inside the identity RAM
  * range, outside the alias backing, 16 KiB aligned. */

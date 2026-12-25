@@ -38,6 +38,7 @@ static NTSTATUS AdPushDescriptor(PAA_DEVICE_CONTEXT Ctx, AA_STREAM_STATE *S, ULO
     if (S->Dir == AA_RT_SPEAKER && Packet < 2u) { /* receipts only: the descriptor pushed (SpkLinkRcpt) */
         AaSpeakerRcptWord(Ctx, AA_SLR_DESC0_IOVA + 2u * Packet, words[0]);
         AaSpeakerRcptWord(Ctx, AA_SLR_DESC0_LEN + 2u * Packet, words[2]);
+        AaSpeakerRcptDesc(Ctx, Packet, words); /* SpkDmaRcpt: all four words */
     }
 #endif
     return STATUS_SUCCESS;

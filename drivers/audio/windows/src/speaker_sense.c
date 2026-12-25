@@ -39,6 +39,7 @@
 C_ASSERT(AA_SENSE_CHUNK_BYTES % 4u == 0u);
 C_ASSERT(AA_SNR_REGS <= 32u); /* read_ok bit per id */
 C_ASSERT(sizeof(((AA_DEVICE_CONTEXT *)0)->SenseRcpt) == AA_SNR_BYTES); /* d0-receipt-decode.ps1 SpkSenseRcpt */
+C_ASSERT(sizeof(((AA_DEVICE_CONTEXT *)0)->SenseRing) == AA_RING_BYTES); /* d0-receipt-decode.ps1 SpkRingRcpt */
 
 static volatile ULONG *SnAd(PAA_DEVICE_CONTEXT Ctx, ULONG Offset)
 {
@@ -286,6 +287,29 @@ VOID AaSenseRcptPublish(_In_ PAA_DEVICE_CONTEXT Ctx)
     ExFreePoolWithTag(r, AA_POOL_TAG);
 }
 
+/* PASSIVE: SpkRingRcpt.  51 KB, so only at the start (empty: nothing of an earlier tone is left to be read) and at the
+ * stop of a capture, not with the once-a-second receipts. */
+static VOID SenseRingPublish(PAA_DEVICE_CONTEXT Ctx)
+{
+    DECLARE_CONST_UNICODE_STRING(vRing, L"SpkRingRcpt");
+    struct aa_ring *g;
+    WDFKEY key;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    g = (struct aa_ring *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*g), AA_POOL_TAG);
+    if (!g)
+        return;
+    WdfSpinLockAcquire(Ctx->StreamLock);
+    RtlCopyMemory(g, &Ctx->SenseRing, sizeof(*g));
+    WdfSpinLockRelease(Ctx->StreamLock);
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        (VOID)AaRcptAssign(key, &vRing, g, (ULONG)sizeof(*g));
+        WdfRegistryClose(key);
+    }
+    ExFreePoolWithTag(g, AA_POOL_TAG);
+}
+
 /* ----------------------------------------------- the speaker model's actions (SpkLock) -- */
 
 static NTSTATUS SensePush(PAA_DEVICE_CONTEXT Ctx, ULONG Buffer)
@@ -353,7 +377,10 @@ NTSTATUS AaSenseStart(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ const struct aa_link_con
             Ctx->SenseCompleted = 0;
             Ctx->SenseFirstQpc = Ctx->SenseLastQpc = 0;
             Ctx->SensePrevActive = FALSE;
-            AaSnrCoherentReset(&Ctx->SenseRcpt); /* a new capture: a new phase of the tone */
+            AaSnrCaptureReset(&Ctx->SenseRcpt); /* a new capture: a new phase, and averages of this tone alone */
+            AaRingReset(&Ctx->SenseRing, AA_RT_RING_PACKETS * Ctx->Strm[AA_RT_SPEAKER].ChunkBytes / AA_FRAME_BYTES,
+                        Ctx->SenseRcpt.v_ch[0], Ctx->SenseRcpt.v_ch[1]);
+            Ctx->SenseRing.capture = Ctx->SenseRcpt.starts;
             /* the protection shadow: its own context, receipt only (apple_audio_spk_shadow.h) */
             AaShdStart(&Ctx->SenseShadow, &Ctx->ShadowRcpt, Ctx->Machine->protection, KeQueryInterruptTime());
 #ifdef AA_SPK_SENSE_EVIDENCE
@@ -389,6 +416,7 @@ out:
     Ctx->SenseRcpt.start_status = (uint32_t)status;
     WdfSpinLockRelease(Ctx->StreamLock);
     AaSenseRcptPublish(Ctx);
+    SenseRingPublish(Ctx);
     return status;
 }
 
@@ -416,6 +444,7 @@ VOID AaSenseStop(_In_ PAA_DEVICE_CONTEXT Ctx)
     if (valid && !AaMcaPlanSenseClocksOff(&l, &plan))
         (VOID)AaRunPlan(Ctx, &plan); /* mca_fe_hw_free: the consumer SYNCGEN off */
     AaSenseRcptPublish(Ctx);
+    SenseRingPublish(Ctx);
 }
 
 /* --------------------------------------------------------------- ISR / DPC -- */
@@ -478,6 +507,8 @@ VOID AaSenseDpc(_In_ PAA_DEVICE_CONTEXT Ctx)
         Ctx->SensePrevEpoch = ep;
         AaSnrChunk(&Ctx->SenseRcpt, (b->Va && b->Bytes >= AA_SENSE_CHUNK_BYTES) ? (const int16_t *)b->Va : NULL,
                    AA_SENSE_CHUNK_FRAMES, tag ? 1 : 0);
+        AaRingChunk(&Ctx->SenseRing, (b->Va && b->Bytes >= AA_SENSE_CHUNK_BYTES) ? (const int16_t *)b->Va : NULL,
+                    AA_SENSE_CHUNK_FRAMES, tag ? 1 : 0);
         AaShdChunk(&Ctx->SenseShadow, &Ctx->ShadowRcpt,
                    (b->Va && b->Bytes >= AA_SENSE_CHUNK_BYTES) ? (const int16_t *)b->Va : NULL, AA_SENSE_CHUNK_FRAMES,
                    tag ? 1 : 0, KeQueryInterruptTime());

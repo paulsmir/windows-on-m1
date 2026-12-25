@@ -1005,6 +1005,7 @@ static void Up(struct ss_ctx *ss, struct fake *f, uint32_t deny)
     FInit(f);
     f->deny = deny;
     CHECK(SsPrepare(ss, g_aa_machines[0], 1, 0, f->now) == 0);
+    (void)SsSetUserVolume(ss, AA_SPK_STAGE_CEILING_CDB); /* the loudest a user may ask for (the start is the floor) */
     CHECK(SdzpAttach(&ss->page, &g_io) == 0);
     Submit(ss, AA_SE_D0_ENTRY, f->now);
     Submit(ss, AA_SE_POST_IRQ, f->now);
@@ -1867,6 +1868,7 @@ static void UpLat(struct ss_ctx *ss, struct fake *f, uint32_t lat1_before)
     g_bus.nak_amp = g_bus.nak_reg = -1;
     FInit(f);
     CHECK(SsPrepare(ss, g_aa_machines[0], 1, 0, f->now) == 0);
+    (void)SsSetUserVolume(ss, AA_SPK_STAGE_CEILING_CDB); /* the loudest a user may ask for (the start is the floor) */
     CHECK(SdzpAttach(&ss->page, &g_io) == 0);
     Submit(ss, AA_SE_D0_ENTRY, f->now);
     Submit(ss, AA_SE_POST_IRQ, f->now);

@@ -99,7 +99,7 @@ struct aa_snr {
     uint16_t v_rsvd;
     uint64_t fund_e[AA_SENSE_CHANNELS];           /* fundamental energy summed over the ACTIVE chunks */
     uint64_t harm_e[2][AA_SNR_HARMONICS - 1u];    /* per V channel, harmonics 2..10, summed over the ACTIVE chunks */
-    /* v3: cosine and sine sums of the ACTIVE chunks of ONE capture (AaSnrCoherentReset at each SENSE_START), in
+    /* v3: cosine and sine sums of the ACTIVE chunks of ONE capture (AaSnrCaptureReset at each SENSE_START), in
      * LSB x 256.  The tone and the capture share one bit clock and a chunk is a whole number of periods, so the tone
      * adds in phase while the noise does not: 60 s resolve ~0.01 LSB, far below the energy sums above.  ACTIVE chunks
      * alternate between two banks; amplitude (LSB peak) = 2 / N / 256 x |mean of both bank means|, its noise = half of
@@ -117,14 +117,46 @@ struct aa_snr {
 
 /* Zeroes the analysis and the glue fields; sets version, bytes, chunk_frames and every register NOT_READ. */
 void AaSnrReset(struct aa_snr *r);
-/* A new capture starts at another phase: only the coherent sums start over. */
-void AaSnrCoherentReset(struct aa_snr *r);
+/* A new capture (one tone) starts: everything analysed starts over, so that a loud tone does not stay in the averages
+ * of the next one; the glue's counters, the FACTS word, the register read-backs and the V channels stay. */
+void AaSnrCaptureReset(struct aa_snr *r);
 /* One completed chunk of interleaved 16-bit frames (AA_SENSE_CHANNELS per frame).  Anything but
  * AA_SENSE_CHUNK_FRAMES frames (or no data) counts in short_chunks and is not analysed.  `active`: the glue's tag -
  * the amps were ACTIVE over the whole chunk; only such chunks feed the act[] lines, fund_e, harm_e and thd_ppm. */
 void AaSnrChunk(struct aa_snr *r, const int16_t *frames, uint32_t nframes, int active);
 /* The voltage channels (machine protection table vs_chan); out-of-range values leave them unchanged. */
 void AaSnrSetVoltageChannels(struct aa_snr *r, uint32_t left, uint32_t right);
+
+/*
+ * SpkRingRcpt v1 (0.1.12.27, after EXP3308): the V words of the ACTIVE chunks of one capture, summed at their place in
+ * the speaker ring.  Capture and playback share one bit clock, so whatever the amplifiers repeat once per ring - or per
+ * any whole part of it - adds up at the same places, while a correct 1 kHz tone cancels (48 frames do not divide the
+ * ring) and the noise averages out: 60 s of a 2560-frame ring = 1125 laps, 8.6 LSB rms -> 0.26 per place.
+ * Two banks, changed every 16 chunks: their product keeps what repeats and drops the noise.  16 chunks are a whole
+ * number of laps of a 2560-frame ring and of tone periods at every place (15 laps), so the tone cancels inside a bank.
+ */
+#define AA_RING_VERSION 1u
+#define AA_RING_FRAMES_MAX 2560u
+#define AA_RING_BANK_CHUNKS 16u
+struct aa_ring {
+    uint32_t version, bytes;
+    uint32_t capture;      /* SENSE_START number (aa_snr.starts) */
+    uint32_t frames;       /* of the ring; 0: none this receipt can hold, nothing summed */
+    uint32_t chunk_frames;
+    uint32_t chunks;       /* of the capture: the place in the ring */
+    uint32_t added;        /* ACTIVE chunks summed */
+    uint32_t short_chunks; /* without data */
+    uint8_t v_ch[2];
+    uint16_t rsvd;
+    uint32_t rsvd2;
+    uint16_t n[2][AA_RING_FRAMES_MAX];       /* per bank: words summed at a place */
+    int32_t sum[2][2][AA_RING_FRAMES_MAX];   /* per bank and V channel, LSB */
+};
+#define AA_RING_BYTES (40u + 2u * AA_RING_FRAMES_MAX * 2u + 4u * AA_RING_FRAMES_MAX * 4u)
+void AaRingReset(struct aa_ring *g, uint32_t ring_frames, uint32_t left, uint32_t right);
+/* One completed chunk, as for AaSnrChunk: every one moves the place, only an ACTIVE one with data is summed. */
+void AaRingChunk(struct aa_ring *g, const int16_t *frames, uint32_t nframes, int active);
+
 /* Where read-back id `id` lives for a sense cluster, the headphone port, the sense ADMAC channel and IRQ index:
  * 0 and *block (AA_BLOCK_*), *unit, *offset as in an aa_op; -1 for an unknown id. */
 int AaSnrRegAddr(uint32_t id, uint32_t sense_cluster, uint32_t hp_port, uint32_t admac_ch, uint32_t irq_index,

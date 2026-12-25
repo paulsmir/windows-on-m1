@@ -114,6 +114,16 @@ int AaDartLocked(uint32_t config_value)
     return (config_value & AA_DART_CONFIG_LOCK) != 0;
 }
 
+uint64_t AaDartEntryPa(uint64_t entry)
+{
+    return (entry & PTE_VALID) ? entry & PTE_OFFSET_MASK : 0;
+}
+
+uint64_t AaDartTtbrPa(uint32_t ttbr)
+{
+    return (ttbr & AA_DART_TTBR_VALID) ? (uint64_t)(ttbr & ~AA_DART_TTBR_VALID) << 12 : 0;
+}
+
 int AaDmaRangeAllowed(uint64_t pa, uint64_t len, uint64_t ram_base, uint64_t ram_end,
                       uint64_t alias_pa, uint64_t alias_size)
 {

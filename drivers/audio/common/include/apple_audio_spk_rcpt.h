@@ -151,6 +151,47 @@ void AaSprReset(struct aa_spk_pcm_rcpt *r, struct aa_spr_state *s);
 void AaSprBoundary(struct aa_spk_pcm_rcpt *r, struct aa_spr_state *s, const volatile uint32_t *done,
                    const volatile uint32_t *next, uint32_t frames, uint32_t completion);
 
+/*
+ * SpkDmaRcpt v1 (0.1.12.27, after EXP3308: the amplifiers repeat data that is not the tone): at every stream start,
+ * for each 4 KiB page of the speaker ring, the physical address the DMA reaches beside the CPU's physical address of
+ * the same byte.  The DMA side starts from the descriptor words really pushed and goes through the DART stream's own
+ * TTBR register and the table entries as they stand in memory.  Reads only; needs no sound.
+ * Its limits: the DART's cached translations cannot be read (a stale one is not seen), and both addresses are the
+ * guest's (the hypervisor maps this RAM one to one).
+ */
+#define AA_SDR_VERSION 1u
+#define AA_SDR_PAGES 8u
+#define AA_SDR_CPU_PAGE 0x1000u
+#define AA_SDR_BYTES 512u
+struct aa_sdr_page {
+    uint32_t ring_off;      /* of the page in the ring */
+    uint32_t iova;          /* pushed descriptor + place in it */
+    uint64_t l1e, l2e;      /* the DART table entries read */
+    uint64_t dma_pa;        /* where they lead; 0: no valid walk */
+    uint64_t cpu_pa;        /* the driver's mapping of the same byte */
+    uint64_t mdl_pa;        /* the page handed to ACX (what the audio engine writes) */
+};
+struct aa_spk_dma_rcpt {
+    uint32_t version, bytes, seq;
+    uint32_t granted;       /* the DMA grant was held: the tables were read */
+    uint64_t dart_pa;       /* the DART instance (its registers) */
+    uint32_t dart_stream, dart_config, dart_enabled, dart_tcr, dart_ttbr0;
+    uint32_t dart_error;    /* bit 31: a fault is recorded (any stream, any time since the last clear) */
+    uint64_t l1_pa_dart;    /* the table TTBR names */
+    uint64_t l1_pa_cpu, l2_pa_cpu; /* the driver's tables */
+    uint32_t admac_ch, acx_packets, packet_bytes, chunk_bytes; /* chunk = one descriptor = one interrupt period */
+    uint32_t ring_bytes, pages;
+    uint32_t desc[2][4];    /* the last words pushed for ring descriptors 0 and 1 */
+    struct aa_sdr_page page[AA_SDR_PAGES];
+};
+/* The 4 KiB pages listed for a ring: all of them, or the first seven and the last. */
+uint32_t AaSdrPageCount(uint32_t ring_bytes);
+uint32_t AaSdrPageOffset(uint32_t ring_bytes, uint32_t i);
+/* Fills iova, l1e, l2e and dma_pa.  -1 (dma_pa 0) when TTBR does not name the table at l1_pa, the L1 entry does not
+ * name the one at l2_pa, or an entry is not valid. */
+int AaDartWalk(uint32_t ttbr, const volatile uint64_t *l1, uint64_t l1_pa, const volatile uint64_t *l2, uint64_t l2_pa,
+               uint32_t iova, struct aa_sdr_page *p);
+
 #ifdef __cplusplus
 }
 #endif

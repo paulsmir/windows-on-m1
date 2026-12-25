@@ -316,3 +316,41 @@ void AaSprBoundary(struct aa_spk_pcm_rcpt *r, struct aa_spr_state *s, const vola
         }
     }
 }
+
+typedef char aa_sdr_size_check[(sizeof(struct aa_spk_dma_rcpt) == AA_SDR_BYTES) ? 1 : -1];
+
+uint32_t AaSdrPageCount(uint32_t ring_bytes)
+{
+    uint32_t n = ring_bytes / AA_SDR_CPU_PAGE + (ring_bytes % AA_SDR_CPU_PAGE ? 1u : 0u);
+
+    return n > AA_SDR_PAGES ? AA_SDR_PAGES : n;
+}
+
+uint32_t AaSdrPageOffset(uint32_t ring_bytes, uint32_t i)
+{
+    if (i == AA_SDR_PAGES - 1u && ring_bytes)
+        return (ring_bytes - 1u) / AA_SDR_CPU_PAGE * AA_SDR_CPU_PAGE; /* the last page, however many there are */
+    return i * AA_SDR_CPU_PAGE;
+}
+
+int AaDartWalk(uint32_t ttbr, const volatile uint64_t *l1, uint64_t l1_pa, const volatile uint64_t *l2, uint64_t l2_pa,
+               uint32_t iova, struct aa_sdr_page *p)
+{
+    uint64_t pa;
+
+    if (!p)
+        return -1;
+    p->iova = iova;
+    p->l1e = p->l2e = p->dma_pa = 0;
+    if (!l1 || !l2 || !l1_pa || AaDartTtbrPa(ttbr) != l1_pa)
+        return -1;
+    p->l1e = l1[AaDartL1Index(iova)];
+    if (!l2_pa || AaDartEntryPa(p->l1e) != l2_pa)
+        return -1;
+    p->l2e = l2[AaDartL2Index(iova)];
+    pa = AaDartEntryPa(p->l2e);
+    if (!pa)
+        return -1;
+    p->dma_pa = pa + (iova & (AA_DART_PAGE - 1u));
+    return 0;
+}

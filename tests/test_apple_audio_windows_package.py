@@ -1736,7 +1736,7 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
         cap = nc[nc.index("static VOID SpkDmaCapture(PAA_DEVICE_CONTEXT Ctx)\n{"):]
         cap = cap[:cap.index("\n}\n")]
         for word in ("AaDartWalk(", "MmGetPhysicalAddress(", "MmGetMdlPfnArray(", "AA_DART_REG_TTBR(", "AA_DART_REG_ERROR",
-                     "Ctx->SpkDmaGranted", "AaSdrPageCount(", "Ctx->SpkDmaDesc["):
+                     "Ctx->SpkDmaGranted", "AaSdrPageCount(", "Ctx->SpkDmaDesc,"):
             self.assertIn(word, cap)
         self.assertNotIn("WRITE_REGISTER", cap)
         self.assertNotIn("AaRunPlan", cap)

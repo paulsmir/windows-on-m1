@@ -16,6 +16,7 @@ static const int32_t kCos48[48] = {
 typedef char aa_snr_size_check[(sizeof(struct aa_snr) == AA_SNR_BYTES && sizeof(struct aa_snr_chan) == 40u) ? 1 : -1];
 typedef char aa_snr_v1_prefix_check[(AA_SNR_V1_BYTES == 1020u) ? 1 : -1]; /* v1 offsets unchanged */
 typedef char aa_snr_v2_prefix_check[(AA_SNR_V2_BYTES == 1288u) ? 1 : -1]; /* v2 offsets unchanged */
+typedef char aa_ring_size_check[(sizeof(struct aa_ring) == AA_RING_BYTES) ? 1 : -1];
 typedef char aa_snr_bin_check[(AA_SENSE_CHUNK_FRAMES % 48u == 0u) ? 1 : -1]; /* whole 1 kHz periods */
 
 static uint64_t ISqrt(uint64_t v)
@@ -60,6 +61,21 @@ static int64_t RoundDiv(int64_t a, int64_t b)
     return a >= 0 ? (a + b / 2) / b : -((-a + b / 2) / b);
 }
 
+/* The start values of what is not zero before the first chunk. */
+static void Extremes(struct aa_snr *r)
+{
+    uint32_t i;
+
+    for (i = 0; i < AA_SENSE_CHANNELS; i++) {
+        r->ch[i].min = 32767;
+        r->ch[i].max = -32768;
+        r->ch[i].ac_rms_q8_min = 0xffffffffu;
+        r->ch[i].thdn_ppm = AA_SNR_THDN_NONE;
+        r->act[i].ac_rms_q8_min = 0xffffffffu;
+    }
+    r->thd_ppm[0] = r->thd_ppm[1] = AA_SNR_THDN_NONE;
+}
+
 void AaSnrReset(struct aa_snr *r)
 {
     uint32_t i, p;
@@ -77,34 +93,78 @@ void AaSnrReset(struct aa_snr *r)
     for (p = 0; p < AA_SNR_POINTS; p++)
         for (i = 0; i < AA_SNR_REGS; i++)
             r->reg[p][i] = AA_SNR_NOT_READ;
-    for (i = 0; i < AA_SENSE_CHANNELS; i++) {
-        r->ch[i].min = 32767;
-        r->ch[i].max = -32768;
-        r->ch[i].ac_rms_q8_min = 0xffffffffu;
-        r->ch[i].thdn_ppm = AA_SNR_THDN_NONE;
-        r->act[i].ac_rms_q8_min = 0xffffffffu;
-    }
-    r->thd_ppm[0] = r->thd_ppm[1] = AA_SNR_THDN_NONE;
+    Extremes(r);
     r->v_ch[0] = 1u;
     r->v_ch[1] = 3u;
 }
 
-void AaSnrCoherentReset(struct aa_snr *r)
+static void Zero(void *p, uint32_t bytes)
 {
-    uint32_t b, c, h, k;
+    unsigned char *b = (unsigned char *)p;
+    while (bytes--)
+        *b++ = 0;
+}
 
+void AaSnrCaptureReset(struct aa_snr *r)
+{
     if (!r)
         return;
-    for (b = 0; b < AA_SNR_COH_BANKS; b++) {
-        r->coh_chunks[b] = 0;
-        for (k = 0; k < 2u; k++) {
-            for (c = 0; c < AA_SENSE_CHANNELS; c++)
-                r->coh_f[b][c][k] = 0;
-            for (c = 0; c < 2u; c++)
-                for (h = 0; h < AA_SNR_HARMONICS - 1u; h++)
-                    r->coh_h[b][c][h][k] = 0;
-        }
+    r->chunks = r->short_chunks = r->elapsed_us = r->max_gap_us = 0;
+    r->active_chunks = r->other_chunks = 0;
+    Zero(r->ch, sizeof(r->ch));
+    Zero(r->raw, sizeof(r->raw));
+    Zero(r->act, sizeof(r->act));
+    Zero(r->fund_e, sizeof(r->fund_e));
+    Zero(r->harm_e, sizeof(r->harm_e));
+    Zero(r->coh_chunks, sizeof(r->coh_chunks));
+    Zero(r->coh_f, sizeof(r->coh_f));
+    Zero(r->coh_h, sizeof(r->coh_h));
+    Extremes(r);
+}
+
+void AaRingReset(struct aa_ring *g, uint32_t ring_frames, uint32_t left, uint32_t right)
+{
+    if (!g)
+        return;
+    Zero(g, sizeof(*g));
+    g->version = AA_RING_VERSION;
+    g->bytes = AA_RING_BYTES;
+    g->chunk_frames = AA_SENSE_CHUNK_FRAMES;
+    if (left >= AA_SENSE_CHANNELS || right >= AA_SENSE_CHANNELS)
+        return;
+    g->frames = ring_frames <= AA_RING_FRAMES_MAX ? ring_frames : 0;
+    g->v_ch[0] = (uint8_t)left;
+    g->v_ch[1] = (uint8_t)right;
+}
+
+void AaRingChunk(struct aa_ring *g, const int16_t *f, uint32_t nframes, int active)
+{
+    uint32_t bank, laps, pos, i;
+
+    if (!g)
+        return;
+    bank = (g->chunks / AA_RING_BANK_CHUNKS) & 1u;
+    pos = g->frames ? (uint32_t)((uint64_t)g->chunks * AA_SENSE_CHUNK_FRAMES % g->frames) : 0;
+    g->chunks++;
+    if (!f || nframes != AA_SENSE_CHUNK_FRAMES) {
+        g->short_chunks++;
+        return;
     }
+    if (!active || !g->frames)
+        return;
+    /* one chunk adds at most `laps` words to a place; 65535 words of 32768 LSB fit the sum */
+    laps = (AA_SENSE_CHUNK_FRAMES + g->frames - 1u) / g->frames;
+    for (i = 0; i < g->frames; i++)
+        if ((uint32_t)g->n[bank][i] + laps > 65535u)
+            return;
+    for (i = 0; i < AA_SENSE_CHUNK_FRAMES; i++) {
+        g->n[bank][pos]++;
+        g->sum[bank][0][pos] += f[i * AA_SENSE_CHANNELS + g->v_ch[0]];
+        g->sum[bank][1][pos] += f[i * AA_SENSE_CHANNELS + g->v_ch[1]];
+        if (++pos == g->frames)
+            pos = 0;
+    }
+    g->added++;
 }
 
 void AaSnrSetVoltageChannels(struct aa_snr *r, uint32_t left, uint32_t right)

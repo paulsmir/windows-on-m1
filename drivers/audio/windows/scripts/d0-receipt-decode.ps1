@@ -517,7 +517,7 @@ $ci = InstOf $CurInst
 'AaInstance ' + $(if ($ci) { '0x' + $ci[0].ToString('x16') + ' boot=' + [DateTime]::FromFileTimeUtc([int64]$ci[1]).ToString('yyyy-MM-ddTHH:mm:ssZ') } else { 'none (a package before 0.1.12.18)' })
 'Receipt instances:'
 foreach ($n in 'StreamRcptTx', 'StreamRcptRx', 'StreamRcptSpk', 'PosRcptTx', 'PosRcptRx', 'PosRcptSpk', 'JackRcpt', 'SdzGuardRcpt',
-               'SpkB3Rcpt', 'SpkAmpRcpt', 'SpkCircuitRcpt', 'SpkVolRcpt', 'SpkLinkRcpt', 'SpkPcmRcpt', 'SpkSenseRcpt', 'SpkShadowRcpt', 'SpkFeedRcpt', 'SpkGuardTestRcpt') {
+               'SpkB3Rcpt', 'SpkAmpRcpt', 'SpkCircuitRcpt', 'SpkVolRcpt', 'SpkLinkRcpt', 'SpkPcmRcpt', 'SpkSenseRcpt', 'SpkRingRcpt', 'SpkDmaRcpt', 'SpkShadowRcpt', 'SpkFeedRcpt', 'SpkGuardTestRcpt') {
     if ($p.$n) { '  ' + $n.PadRight(15) + ' ' + (InstText $p.$n) }
 }
 # SpkGuardTestRcpt (guard test package only): guard checkpoints 2 and 3 (struct ss_gt_rcpt, speaker_supervisor.h).
@@ -949,6 +949,85 @@ if ($sn -and $snSt -eq 'CURRENT' -and (($snVer -eq 2 -and $sn.Length -ge 1288) -
 } elseif ($sn -and $snSt -eq 'CURRENT') { 'SpkSenseRcpt: unknown version or size ' + $sn.Length }
 elseif (-not $sn) { 'SpkSenseRcpt none' }
 'S-SENSE ' + $SenseStep + ' VERDICT: ' + $snVerdict + ' (' + $script:SnPass + ' pass, ' + $script:SnFail + ' fail)'
+
+# SpkRingRcpt v1 (struct aa_ring, 51240 B + trailer; diagnostic, recorded, not judged): the V words of the ACTIVE chunks
+# of one capture summed at their place in the speaker ring.  Layout: 8 u32 (version, bytes, capture, frames, chunk_frames,
+# chunks, added, short_chunks), v_ch[2] u8 at 32, n[2 banks][2560] u16 at 40, sum[2 banks][2 V][2560] i32 at 10280.
+# What the amplifiers repeat once per ring, or per a whole part of it, adds up; a correct 1 kHz tone and the noise do not.
+# Power = mean of the product of the two banks' averages (their noise is independent and drops out).  Folding the ring to
+# a shorter length keeps the power only when the data repeats with that length.
+$rg = $p.SpkRingRcpt
+if ($rg -and (InstState $rg) -ne 'CURRENT') { 'SpkRingRcpt ' + (InstText $rg) + ' - not judged' }
+elseif ($rg -and $rg.Length -ge 51240 -and [BitConverter]::ToUInt32($rg, 0) -eq 1) {
+    $h = 0..7 | ForEach-Object { [int64][BitConverter]::ToUInt32($rg, 4 * $_) }
+    $rf = [int]$h[3]
+    'SpkRingRcpt v1 capture=' + $h[2] + ' (SpkSenseRcpt starts=' + $(if ($sn -and $sn.Length -ge 24) { [BitConverter]::ToUInt32($sn, 20) } else { '--' }) +
+        ') ring=' + $rf + ' frames, chunks=' + $h[5] + ' summed=' + $h[6] + ' short=' + $h[7] + ' = ' + [math]::Round($h[6] * $h[4] / 48000.0, 1) + ' s'
+    $rn = New-Object 'uint16[]' 5120; [Buffer]::BlockCopy($rg, 40, $rn, 0, 10240)
+    $rs = New-Object 'int32[]' 10240; [Buffer]::BlockCopy($rg, 10280, $rs, 0, 40960)
+    $least = 65535
+    for ($i = 0; $i -lt $rf; $i++) { if ($rn[$i] -lt $least) { $least = $rn[$i] }; if ($rn[2560 + $i] -lt $least) { $least = $rn[2560 + $i] } }
+    if ($rf -eq 0 -or $least -eq 0 -or $least -eq 65535) { '  ring sum: not enough data (needs two banks: over 1.6 s of ACTIVE chunks)' }
+    else {
+        for ($v = 0; $v -lt 2; $v++) {
+            $line = @(); $whole = 0.0; $limit = 0.0; $short = 0
+            foreach ($len in 2560, 1280, 640, 512, 256) {
+                if ($len -gt $rf -or $rf % $len) { continue }
+                $a = New-Object 'double[]' $len; $b = New-Object 'double[]' $len
+                for ($i = 0; $i -lt $rf; $i++) { $k = $i % $len; $a[$k] += $rs[2560 * $v + $i] / $rn[$i]; $b[$k] += $rs[5120 + 2560 * $v + $i] / $rn[2560 + $i] }
+                $ma = 0.0; $mb = 0.0; $w = $len / $rf
+                for ($k = 0; $k -lt $len; $k++) { $a[$k] *= $w; $b[$k] *= $w; $ma += $a[$k] / $len; $mb += $b[$k] / $len }
+                $pw = 0.0; $dd = 0.0
+                for ($k = 0; $k -lt $len; $k++) { $x = $a[$k] - $ma; $y = $b[$k] - $mb; $pw += $x * $y / $len; $dd += ($x - $y) * ($x - $y) / 2 / $len }
+                if ($len -eq $rf) { $whole = $pw; $limit = 5 * $dd / [math]::Sqrt($len) }
+                elseif ($whole -gt $limit) { $line += $len.ToString() + '=' + [math]::Round(100 * $pw / $whole) + '%'; if ($pw -ge 0.8 * $whole) { $short = $len } }
+            }
+            '  ring ' + $SnCh[[int]$rg[32 + $v]] + ': repeated words ' + [math]::Round([math]::Sqrt([math]::Max(0.0, $whole)), 3) + ' LSB rms, detection limit ' +
+                [math]::Round([math]::Sqrt($limit), 3) + ': ' + $(if ($whole -le $limit) { 'NOTHING REPEATS WITH THE RING' } else { 'REPEATS every ' + $(if ($short) { $short } else { $rf }) +
+                ' frames; share left when folded to ' + ($line -join ' ') }) + ' (recorded)'
+        }
+    }
+} elseif ($rg) { 'SpkRingRcpt: unknown version or size ' + $rg.Length }
+else { 'SpkRingRcpt none' }
+
+# SpkDmaRcpt v1 (struct aa_spk_dma_rcpt, 512 B + trailer): at a stream start, the physical address the speaker DMA reaches
+# (pushed descriptor -> the DART stream's TTBR -> its tables) beside the CPU's address of the same byte, per 4 KiB page of
+# the ring.  Needs no sound.  Layout: 4 u32 (version, bytes, seq, granted), dart_pa u64 at 16, 6 u32 at 24 (stream, CONFIG,
+# ENABLED_STREAMS, TCR, TTBR0, ERROR), l1_pa_dart, l1_pa_cpu, l2_pa_cpu u64 at 48, 6 u32 at 72 (admac_ch, acx_packets,
+# packet_bytes, chunk_bytes, ring_bytes, pages), desc[2][4] u32 at 96, page[8] x 48 B at 128 (ring_off, iova u32, l1e, l2e,
+# dma_pa, cpu_pa, mdl_pa u64).
+# ADDRESSES DIFFER: the DMA reads other memory than the CPU writes.  ADDRESSES EQUAL clears the tables, not a stale
+# translation held inside the DART and not the hypervisor's own mapping: neither can be read from here.
+$dm = $p.SpkDmaRcpt
+$dmV = 'NO DATA'
+if ($dm -and (InstState $dm) -ne 'CURRENT') { 'SpkDmaRcpt ' + (InstText $dm) + ' - not judged' }
+elseif ($dm -and $dm.Length -ge 512 -and [BitConverter]::ToUInt32($dm, 0) -eq 1) {
+    function DmQ([int]$o) { return [BitConverter]::ToUInt64($dm, $o) }
+    function DmX($v) { return '0x' + ([uint64]$v).ToString('x') }
+    $g = 0..31 | ForEach-Object { [int64][BitConverter]::ToUInt32($dm, 4 * $_) }
+    'SpkDmaRcpt v1 start=' + $g[2] + ' granted=' + $g[3] + ' DART ' + (DmX (DmQ 16)) + ' stream ' + $g[6] + ' CONFIG=' + (H8 $g[7]) + ' ENABLED=' + (H8 $g[8]) +
+        ' TCR=' + (H8 $g[9]) + ' TTBR0=' + (H8 $g[10]) + ' ERROR=' + (H8 $g[11])
+    '  L1 table: DART ' + (DmX (DmQ 48)) + ' driver ' + (DmX (DmQ 56)) + '; L2 table: driver ' + (DmX (DmQ 64))
+    '  ADMAC channel ' + $g[18] + ', packets=' + $g[19] + ' x ' + $g[20] + ' B, period=' + $g[21] + ' B, ring=' + $g[22] + ' B'
+    $dmDesc = ($g[22] -gt 0)
+    for ($d = 0; $d -lt 2; $d++) {
+        '  descriptor ' + $d + ': address ' + (H8 $g[25 + 4 * $d]) + '_' + ([int64]$g[24 + 4 * $d]).ToString('x8') + ' length ' + $g[26 + 4 * $d] + ' flags ' + (H8 $g[27 + 4 * $d])
+        if ($g[26 + 4 * $d] -ne $g[21] -or $g[25 + 4 * $d] -ne 0) { $dmDesc = $false }
+    }
+    $same = 0; $diff = 0; $open = 0
+    for ($i = 0; $i -lt $g[23] -and $i -lt 8; $i++) {
+        $o = 128 + 48 * $i
+        $d = DmQ ($o + 24); $c = DmQ ($o + 32); $m = DmQ ($o + 40)
+        $r = if ($d -eq 0 -or $c -eq 0 -or $m -eq 0) { $open++; 'NOT READ' } elseif ($d -eq $c -and $d -eq $m) { $same++; 'same' } else { $diff++; 'DIFFERENT' }
+        '  ring +' + (DmX ([BitConverter]::ToUInt32($dm, $o))) + ': device ' + (DmX ([BitConverter]::ToUInt32($dm, $o + 4))) + ' L1=' + (DmX (DmQ ($o + 8))) + ' L2=' +
+            (DmX (DmQ ($o + 16))) + ' -> DMA ' + (DmX $d) + ', CPU ' + (DmX $c) + ', ACX ' + (DmX $m) + ': ' + $r
+    }
+    '  descriptors as long as the period, below 4 GiB: ' + $(if ($dmDesc) { 'yes' } else { 'NO' }) + '; translating, no bypass: ' +
+        $(if (($g[9] -band 0x1180) -eq 0x80) { 'yes' } else { 'NO' }) + '; DART fault recorded: ' + $(if ($g[11] -band 0x80000000L) { 'YES (any stream, since the last clear)' } else { 'no' })
+    $dmV = if ($diff) { 'ADDRESSES DIFFER' } elseif ($open -or $same -eq 0 -or -not $dmDesc -or ($g[9] -band 0x1180) -ne 0x80) { 'INCOMPLETE' } else { 'ADDRESSES EQUAL' }
+} elseif ($dm) { 'SpkDmaRcpt: unknown version or size ' + $dm.Length }
+else { 'SpkDmaRcpt none' }
+'S-DMA VERDICT: ' + $dmV
 
 # SpkShadowRcpt v1 (struct aa_shd_rcpt, 112 B + trailer): the protection model on the captured V/I chunks as a shadow.
 # It never drives the volume.  Layout: 10 u32 (version, bytes, starts, chunks, active_chunks, short_chunks, faults,

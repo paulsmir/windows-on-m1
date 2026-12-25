@@ -43,7 +43,12 @@
 C_ASSERT(AA_SPK_FRAME_BYTES == AA_FRAME_BYTES);
 C_ASSERT(AA_SPK_CHANNELS == AA_HP_CHANNELS && AA_SPK_CONTAINER_BYTES == AA_HP_CONTAINER_BYTES);
 
+#define AA_KS_DB (65536L)            /* KS volume units: 1/65536 dB */
+#define AA_SPK_VOL_MIN_LEVEL (-96L * AA_KS_DB) /* the same in KS units, exact (F6: not -9600 x 655) */
+#define AA_SPK_VOL_STEP (AA_KS_DB / 2L) /* 0.5 dB = one TAS2770 PLAY_CFG2 step */
+
 static LONG MaxLevel(VOID);
+static VOID SpkDmaCapture(PAA_DEVICE_CONTEXT Ctx);
 static VOID SpkLinkCapture(PAA_DEVICE_CONTEXT Ctx, ULONG Point);
 C_ASSERT(sizeof(((AA_DEVICE_CONTEXT *)0)->SpkVolRcpt) == 32); /* d0-receipt-decode.ps1 SpkVolRcpt */
 
@@ -63,7 +68,7 @@ VOID AaSpeakerStreamPrepare(_In_ PAA_DEVICE_CONTEXT Ctx)
     Ctx->SpkLinkValid = FALSE;
     WdfSpinLockRelease(Ctx->StreamLock);
     for (i = 0; i < (LONG)AA_SPK_CHANNELS; i++)
-        Ctx->SpkLevel[i] = MaxLevel(); /* the element starts at its maximum (<= the stage ceiling) */
+        Ctx->SpkLevel[i] = AA_SPK_VOL_MIN_LEVEL; /* silent until someone sets a volume (it started at the ceiling) */
     Ctx->SpkVolRcpt.Version = 1;
     Ctx->SpkVolRcpt.CeilingCdb = AA_SPK_STAGE_CEILING_CDB;
     Ctx->SpkVolRcpt.StageId = AA_SPK_STAGE_ID;
@@ -189,8 +194,10 @@ NTSTATUS AaSpeakerLinkAction(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind)
         }
         if (!NT_SUCCESS(status) && built)
             DataStop(Ctx, &l); /* the model records START failed: faulted, stays PREPARED */
-        if (NT_SUCCESS(status))
+        if (NT_SUCCESS(status)) {
             SpkLinkCapture(Ctx, AA_SLR_START); /* receipts only: reads */
+            SpkDmaCapture(Ctx);
+        }
         break;
     case AA_SA_FSM_STOP:
         SpkLinkCapture(Ctx, AA_SLR_STOP); /* receipts only: reads, before the stop */
@@ -317,10 +324,6 @@ NTSTATUS AaSpeakerStreamEvent(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind)
 }
 
 /* ------------------------------------------------------------- user volume -- */
-
-#define AA_KS_DB (65536L)            /* KS volume units: 1/65536 dB */
-#define AA_SPK_VOL_MIN_LEVEL (-96L * AA_KS_DB) /* the same in KS units, exact (F6: not -9600 x 655) */
-#define AA_SPK_VOL_STEP (AA_KS_DB / 2L) /* 0.5 dB = one TAS2770 PLAY_CFG2 step */
 
 typedef struct _AA_SPK_ELEM_CONTEXT {
     PAA_DEVICE_CONTEXT Dev;
@@ -526,6 +529,18 @@ VOID AaSpeakerRcptPte(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG Iova, _In_ ULONGLO
     WdfSpinLockRelease(Ctx->SpkRcptLock);
 }
 
+VOID AaSpeakerRcptDesc(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG Index, _In_reads_(4) const uint32_t *Words)
+{
+    ULONG i;
+
+    if (!Ctx->SpkRcptLock || Index >= 2u)
+        return;
+    WdfSpinLockAcquire(Ctx->SpkRcptLock);
+    for (i = 0; i < 4u; i++)
+        Ctx->SpkDmaDesc[Index][i] = Words[i];
+    WdfSpinLockRelease(Ctx->SpkRcptLock);
+}
+
 static VOID SpkRcptPublish(PAA_DEVICE_CONTEXT Ctx)
 {
     DECLARE_CONST_UNICODE_STRING(vLink, L"SpkLinkRcpt");
@@ -608,6 +623,82 @@ static VOID SpkLinkCapture(PAA_DEVICE_CONTEXT Ctx, ULONG Point)
     Ctx->SpkLinkRcpt.read_ok[1] = ok[1];
     WdfSpinLockRelease(Ctx->SpkRcptLock);
     SpkRcptPublish(Ctx);
+}
+
+static ULONG DartRead(PAA_DEVICE_CONTEXT Ctx, ULONG Offset)
+{
+    const AA_MMIO *mm = &Ctx->Mem[AA_MMIO_DART];
+
+    if (!mm->Virtual || (SIZE_T)Offset + 4u > mm->Length)
+        return AA_SLR_NOT_READ;
+    return READ_REGISTER_ULONG((volatile ULONG *)(mm->Virtual + Offset));
+}
+
+/* SpkDmaRcpt at a stream start (apple_audio_spk_rcpt.h): where the DMA reads and where the CPU writes.  PASSIVE,
+ * SpkLock held, the stream runs; tables and buffers are looked at only under the grant (StreamLock). */
+static VOID SpkDmaCapture(PAA_DEVICE_CONTEXT Ctx)
+{
+    DECLARE_CONST_UNICODE_STRING(vDma, L"SpkDmaRcpt");
+    const AA_STREAM_STATE *s = &Ctx->Strm[AA_RT_SPEAKER];
+    struct aa_spk_dma_rcpt *r;
+    ULONG i, sid = Ctx->Machine->dma.dart_stream;
+    WDFKEY key;
+
+    if (!Ctx->SpkRcptLock || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    r = (struct aa_spk_dma_rcpt *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*r), AA_POOL_TAG); /* zeroed */
+    if (!r)
+        return;
+    r->version = AA_SDR_VERSION;
+    r->bytes = AA_SDR_BYTES;
+    r->seq = ++Ctx->SpkDmaSeq;
+    r->dart_pa = (uint64_t)Ctx->Mem[AA_MMIO_DART].Physical.QuadPart;
+    r->dart_stream = sid;
+    r->dart_config = DartRead(Ctx, AA_DART_REG_CONFIG);
+    r->dart_enabled = DartRead(Ctx, AA_DART_REG_ENABLED_STREAMS);
+    r->dart_tcr = DartRead(Ctx, AA_DART_REG_TCR(sid));
+    r->dart_ttbr0 = DartRead(Ctx, AA_DART_REG_TTBR(sid, 0));
+    r->dart_error = DartRead(Ctx, AA_DART_REG_ERROR);
+    r->l1_pa_dart = AaDartTtbrPa(r->dart_ttbr0);
+    r->admac_ch = s->AdmacChannel;
+    WdfSpinLockAcquire(Ctx->SpkRcptLock);
+    RtlCopyMemory(r->desc, Ctx->SpkDmaDesc, sizeof(r->desc));
+    WdfSpinLockRelease(Ctx->SpkRcptLock);
+    WdfSpinLockAcquire(Ctx->StreamLock);
+    r->acx_packets = s->AcxPackets;
+    r->packet_bytes = (uint32_t)s->PacketBytes;
+    r->chunk_bytes = (uint32_t)s->ChunkBytes;
+    r->ring_bytes = AA_RT_RING_PACKETS * r->chunk_bytes;
+    r->pages = AaSdrPageCount(r->ring_bytes);
+    if (Ctx->SpkDmaGranted && Ctx->Dart.L1 && Ctx->Dart.L2) {
+        r->granted = 1u;
+        r->l1_pa_cpu = (uint64_t)MmGetPhysicalAddress((PVOID)Ctx->Dart.L1).QuadPart;
+        r->l2_pa_cpu = (uint64_t)MmGetPhysicalAddress((PVOID)Ctx->Dart.L2).QuadPart;
+        for (i = 0; i < r->pages; i++) {
+            struct aa_sdr_page *p = &r->page[i];
+            uint32_t ring = AaSdrPageOffset(r->ring_bytes, i), d = ring / r->chunk_bytes, in = ring % r->chunk_bytes;
+            uint32_t buf = 0, off = 0;
+            const AA_RT_BUFFER *b;
+
+            p->ring_off = ring;
+            (VOID)AaDartWalk(r->dart_ttbr0, Ctx->Dart.L1, r->l1_pa_cpu, Ctx->Dart.L2, r->l2_pa_cpu, r->desc[d][0] + in, p);
+            AaRtDescriptor(s->AcxPackets, d, s->PacketBytes, s->ChunkBytes, &buf, &off);
+            if (buf >= AA_RT_PACKETS || (SIZE_T)off + in >= s->Packets[buf].Bytes)
+                continue;
+            b = &s->Packets[buf];
+            if (b->Va)
+                p->cpu_pa = (uint64_t)MmGetPhysicalAddress((PUCHAR)b->Va + off + in).QuadPart;
+            if (b->Mdl && off + in < MmGetMdlByteCount(b->Mdl)) /* the buffer starts on a page */
+                p->mdl_pa = ((uint64_t)MmGetMdlPfnArray(b->Mdl)[(off + in) >> PAGE_SHIFT] << PAGE_SHIFT) +
+                            ((off + in) & (PAGE_SIZE - 1u));
+        }
+    }
+    WdfSpinLockRelease(Ctx->StreamLock);
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        (VOID)AaRcptAssign(key, &vDma, r, (ULONG)sizeof(*r));
+        WdfRegistryClose(key);
+    }
+    ExFreePoolWithTag(r, AA_POOL_TAG);
 }
 
 /* The jack poll's live publish (PASSIVE, at most once a second): a capture only while the speaker model has

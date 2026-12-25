@@ -317,6 +317,8 @@ typedef struct _AA_DEVICE_CONTEXT {
     BOOLEAN SpkRcptReady;      /* AaSlrLayout succeeded for this machine and channel */
     struct aa_spk_link_rcpt SpkLinkRcpt;
     struct aa_slr_src SpkLinkSrc[AA_SLR_N];
+    ULONG SpkDmaDesc[2][4];    /* SpkDmaRcpt: the last descriptor words pushed (SpkRcptLock) */
+    ULONG SpkDmaSeq;           /* SpkDmaRcpt: stream starts captured (SpkLock) */
     struct aa_spk_pcm_rcpt SpkPcm;
     struct aa_spr_state SpkPcmState;
     /* Speaker stage 3 (build flag AA_SPEAKER_PROTECTION, INF switch SpeakerProtection, both
@@ -355,6 +357,7 @@ typedef struct _AA_DEVICE_CONTEXT {
     ULONGLONG SenseFirstQpc;
     ULONGLONG SenseLastQpc;
     struct aa_snr SenseRcpt;
+    struct aa_ring SenseRing;  /* SpkRingRcpt: StreamLock (the DPC sums) */
     /* v2 (after EXP2780): the amp state for the chunk tags.  SenseAmpActive / SenseAmpEpoch: written by the speaker
      * drain (SpkLock), read by the DPC; SensePrev*: the DPC (StreamLock). */
     volatile LONG SenseAmpActive;
@@ -522,6 +525,7 @@ NTSTATUS AaSpeakerAddElements(_In_ ACXCIRCUIT Circuit, _In_ PAA_DEVICE_CONTEXT C
  * descriptors written, the 1 s capture (jack poll, PASSIVE), the DPC's PCM analysis (StreamLock held) */
 VOID AaSpeakerRcptEcho(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ const struct aa_plan *Plan);
 VOID AaSpeakerRcptWord(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG Id, _In_ ULONG Value);
+VOID AaSpeakerRcptDesc(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG Index, _In_reads_(4) const uint32_t *Words);
 VOID AaSpeakerRcptPte(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ ULONG Iova, _In_ ULONGLONG Pte);
 VOID AaSpeakerRcptTick(_In_ PAA_DEVICE_CONTEXT Ctx);
 VOID AaSpeakerPcmChunk(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ AA_STREAM_STATE *S, _In_ ULONG Packet);

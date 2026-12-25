@@ -64,7 +64,7 @@ int SsPrepare(struct ss_ctx *ss, const struct aa_machine *m, int enabled, int co
     page = ss->page;  /* the guard page's counts, hard latch and low time are the device's */
     for (a = 0; a < sizeof(*ss); a++)
         ((unsigned char *)ss)[a] = 0;
-    ss->user_gain_cdb = -2000;
+    ss->user_gain_cdb = SS_LOCK_CDB; /* silent until a volume is asked for */
     ss->held_dvc = 0xffffffffu;
     ss->time_base = now;
     ss->model = keep;
