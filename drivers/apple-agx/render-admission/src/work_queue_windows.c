@@ -79,14 +79,18 @@ _Use_decl_annotations_ NTSTATUS AdmissionCpuQueueSubmit(
   if (gdi && preempted)
     InterlockedIncrement(&Context->GdiJobs[AdmissionGdiJobDeferred]);
   if (gdi && !queued && !preempted) {
-    /* The last resort, not expected: the fence ends with the one before it. */
-    (void)AppleAgxSchedulerRejectFence(scheduler, 0u, 0u,
-                                       Args->SubmissionFenceId);
+    /* The last resort, not expected: the fence ends with the one before it,
+     * or at once. Windows took it for submitted and waits for its own
+     * completion interrupt: AdmissionSchedulerEndLostFence sends it. */
+    if (AppleAgxSchedulerRejectFence(scheduler, 0u, 0u,
+                                     Args->SubmissionFenceId))
+      Context->GdiLostFence = Args->SubmissionFenceId;
     InterlockedIncrement(&Context->GdiJobs[AdmissionGdiJobLost]);
     InterlockedExchange(&Context->GdiJobs[AdmissionGdiJobLostWhy],
                         ADMISSION_GDI_LOST_QUEUE);
     KeReleaseSpinLockFromDpcLevel(&Context->SchedulerLock);
     KeReleaseSpinLock(&Context->PagingLock, oldIrql);
+    AdmissionSchedulerEndLostFence(Context);
     return STATUS_SUCCESS;
   }
   if (preempted) {
