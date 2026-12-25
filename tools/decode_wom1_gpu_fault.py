@@ -540,11 +540,12 @@ def decode_pool(data):
     v14 (rc104) appends the floor wait and the live promised allocations;
     v15 (rc109) appends the graphics policy segment 3 was sized from;
     v16 (POOL-LADDER) appends the opt-in 256 KiB slab rung (removed again);
-    v17 appends the slabs held for a refused creation to v15."""
+    v17 appends the slabs held for a refused creation to v15;
+    v18 appends what Windows paged out of the pool and back."""
     if len(data) < 16:
         raise ValueError('truncated Wom1M2PoolDemand header')
     version, size, granule, last_window = struct.unpack_from('<4I', data)
-    if size != {7: 304, 8: 360, 9: 432, 10: 448, 11: 576, 12: 608, 13: 640, 14: 704, 15: 752, 16: 808, 17: 776}.get(version) or len(data) != size or granule != 65536:
+    if size != {7: 304, 8: 360, 9: 432, 10: 448, 11: 576, 12: 608, 13: 640, 14: 704, 15: 752, 16: 808, 17: 776, 18: 808}.get(version) or len(data) != size or granule != 65536:
         raise ValueError('unsupported Wom1M2PoolDemand version, length or granule')
     names = (
         'segment_bytes', 'committed_granules', 'peak_granules', 'commits',
@@ -568,7 +569,8 @@ def decode_pool(data):
                                 10: 'admission_decision', 11: 'admission_decision',
                                 12: 'admission_decision', 13: 'admission_decision',
                                 14: 'admission_decision', 15: 'admission_decision',
-                                16: 'admission_decision', 17: 'admission_decision'}[version])
+                                16: 'admission_decision', 17: 'admission_decision',
+                                18: 'admission_decision'}[version])
     if version >= 8:
         result['floor_refusals'], = struct.unpack_from('<Q', data, 304)
         fields = ('request_bytes', 'reserved_bytes', 'held_bytes', 'committed_bytes',
@@ -656,13 +658,21 @@ def decode_pool(data):
                      'size (Wom1PoolPercent=0); growth past it needs HighMemoryCondition '
                      '(headroom_refusals)'))
     result['held_slabs'] = None
-    if version == 17:
+    if version >= 17:
         held, window, drops = struct.unpack_from('<3Q', data, 752)
         result['held_slabs'] = dict(
             hold_bytes=held, window_waits=window, drop_retries=drops,
             meaning=('hold_bytes: freed memory kept now for a refused creation; '
                      'window_waits: one-step waits inside the fast-fail window; '
                      'drop_retries: waiting creations that ended promises served'))
+    result['page_flow'] = None
+    if version >= 18:
+        out, back, flight, need = struct.unpack_from('<4Q', data, 776)
+        result['page_flow'] = dict(
+            paged_out_bytes=out, paged_in_bytes=back, in_flight_max=flight, need_max=need,
+            meaning=('completed transfers out of the pool and back; in_flight_max: most bytes '
+                     'coming back at one time; need_max: most bytes that came back before '
+                     'later page-outs completed for as much'))
     result['pool_ladder'] = None
     if version == 16:
         names = ('rung256_calls', 'rung256_ok', 'rung256_us', 'rung256_us_max',

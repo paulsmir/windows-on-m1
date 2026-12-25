@@ -50,7 +50,9 @@ int main(void) {
                    "v15 layout changed");
     _Static_assert(offsetof(ADMISSION_POOL_DEMAND_RECEIPT, HoldBytes) == 752,
                    "v15 prefix changed");
-    _Static_assert(sizeof(r) == 776, "v17 wire ABI changed");
+    _Static_assert(offsetof(ADMISSION_POOL_DEMAND_RECEIPT, PagedOutBytes) == 776,
+                   "v17 prefix changed");
+    _Static_assert(sizeof(r) == 808, "v18 wire ABI changed");
     r.Version = ADMISSION_POOL_DEMAND_RECEIPT_VERSION; r.Bytes = sizeof(r);
     r.GranuleBytes = 65536; r.LastWindowResult = 9;
     r.SegmentBytes = 1409286144ULL;
@@ -92,6 +94,7 @@ int main(void) {
     r.PolicyCpuOnlyMiB = 16384; r.PolicyFlags = 1u | 2u | 8u;
     r.HeadroomRefusals = 6;
     r.HoldBytes = 1441792; r.PressureWindowWaits = 10; r.PressureDropRetries = 3;
+    r.PagedOutBytes = 11; r.PagedInBytes = 12; r.PageInFlightMax = 13; r.PageInNeedMax = 14;
     return fwrite(&r, sizeof(r), 1, stdout) == 1 ? 0 : 1;
 }
 '''
@@ -103,7 +106,13 @@ int main(void) {
                             str(src), '-o', str(exe)], check=True)
             raw = subprocess.check_output([str(exe)])
         got = decoder.decode_pool(raw)
-        self.assertEqual(got['version'], 17)
+        self.assertEqual(got['version'], 18)
+        self.assertEqual({k: v for k, v in got['page_flow'].items() if k != 'meaning'},
+                         dict(paged_out_bytes=11, paged_in_bytes=12, in_flight_max=13, need_max=14))
+        v17 = bytearray(raw[:776])
+        struct.pack_into('<II', v17, 0, 17, 776)
+        self.assertIsNone(decoder.decode_pool(v17)['page_flow'])
+        self.assertEqual(decoder.decode_pool(v17)['held_slabs']['window_waits'], 10)
         self.assertEqual({k: v for k, v in got['held_slabs'].items() if k != 'meaning'},
                          dict(hold_bytes=1441792, window_waits=10, drop_retries=3))
         v15 = bytearray(raw[:752])

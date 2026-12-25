@@ -438,7 +438,8 @@ static VOID AdmissionPagingWorker(_In_ PDEVICE_OBJECT DeviceObject,
   NTSTATUS status = STATUS_SUCCESS;
   ULONG index;
   ULONGLONG copiedBytes = 0ULL;
-  ULONGLONG executedSeq = 0ULL;
+  ULONGLONG executedSeq = 0ULL, pagedOut = 0ULL, pagedIn = 0ULL;
+  int direction;
   KIRQL oldIrql;
 
   LONGLONG workerStart;
@@ -480,6 +481,9 @@ static VOID AdmissionPagingWorker(_In_ PDEVICE_OBJECT DeviceObject,
       break;
     if (context->PagingRecords[index].Seq > executedSeq)
       executedSeq = context->PagingRecords[index].Seq;
+    direction = AdmissionPagingPoolDirection(&context->PagingRecords[index]);
+    if (direction < 0) pagedOut += context->PagingRecords[index].Bytes;
+    if (direction > 0) pagedIn += context->PagingRecords[index].Bytes;
   }
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   if (mutationHeld)
@@ -517,7 +521,8 @@ static VOID AdmissionPagingWorker(_In_ PDEVICE_OBJECT DeviceObject,
       &notification, 0u, &synchronized);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   /* M2-f3: after the fence is signalled; the batch ran in record order. */
-  if (executedSeq != 0ULL) AdmissionMemoryPoolExecuted(context, executedSeq);
+  if (executedSeq != 0ULL) 
+    AdmissionMemoryPoolExecuted(context, executedSeq, pagedOut, pagedIn);
 #endif
   KeAcquireSpinLock(&context->PagingLock, &oldIrql);
   if (!NT_SUCCESS(status) || !synchronized) {

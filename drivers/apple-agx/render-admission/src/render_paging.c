@@ -24,6 +24,14 @@ int AdmissionPagingContiguousRun(const ADMISSION_PAGING_RECORD *Record) {
         ADMISSION_PAGING_MEMORY_SEGMENT(Record->SourceSegment)));
 }
 
+int AdmissionPagingPoolDirection(const ADMISSION_PAGING_RECORD *Record) {
+  if (Record->Kind != AdmissionPagingVirtualTransfer) return 0;
+  if (Record->SourceSegment == ADMISSION_PAGING_POOL_SEGMENT)
+    return ADMISSION_PAGING_MEMORY_SEGMENT(Record->DestinationSegment) ? 0 : -1;
+  return Record->DestinationSegment == ADMISSION_PAGING_POOL_SEGMENT &&
+      !ADMISSION_PAGING_MEMORY_SEGMENT(Record->SourceSegment);
+}
+
 int AdmissionPagingRecordsValid(const ADMISSION_PAGING_RECORD *Records,
                                 unsigned int RecordCount,
                                 unsigned int MaximumRecords,

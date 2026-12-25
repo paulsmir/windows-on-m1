@@ -42,6 +42,7 @@ typedef struct {
     ULONGLONG LeaseZeroCount, LeaseZeroUs, LeaseZeroSkips;
     ULONGLONG LastLargeReserveMs; /* rc88 prefill trigger */
     ADMISSION_POOL_PRESSURE Pressure; /* rc104 floor wait */
+    ADMISSION_POOL_PAGE_FLOW PageFlow;
     ULONGLONG HoldUntilMs;
     ULONGLONG ReservedAllocations;
     BOOLEAN StageExact; /* rc104: the worker asks for an exact receipt */
@@ -210,6 +211,28 @@ static void worker_tick(void) {
 }
 
 /* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * The numbers decide whether paged-out backing may be lent out: page-outs that
+ * have not completed must not lower the need, and earlier page-outs are no
+ * credit for a later burst of page-ins. */
+static void test_page_flow(void) {
+    ADMISSION_POOL_PAGE_FLOW f = {0};
+    AdmissionPoolPageExecuted(&f, 100, 0);
+    assert(f.OutBytes == 100 && !f.Need);
+    AdmissionPoolPageInEncoded(&f, 30);
+    AdmissionPoolPageInEncoded(&f, 30);
+    assert(f.InFlightMax == 60 && f.NeedMax == 60 && !f.InBytes);
+    AdmissionPoolPageExecuted(&f, 0, 30);
+    AdmissionPoolPageInEncoded(&f, 10);
+    assert(f.InFlight == 40 && f.InFlightMax == 60 && f.NeedMax == 70 && f.InBytes == 30);
+    AdmissionPoolPageExecuted(&f, 50, 40);
+    AdmissionPoolPageInEncoded(&f, 40);
+    assert(f.InFlight == 40 && f.Need == 60 && f.NeedMax == 70 && f.InFlightMax == 60);
+    reset();
+    AdmissionMemoryPoolExecuted(&context, 1, 7, 5);
+    assert(pool.PageFlow.OutBytes == 7 && pool.PageFlow.InBytes == 5);
+}
+
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
  * Process graph teardown can remove the final broker hold without executing
  * another paging record. Caching Busy until that unrelated epoch changes
  * leaks the backing forever. A timer wake retries, but only acknowledged
@@ -223,7 +246,7 @@ static void test_idle_worker_after_broker_release(void) {
         assert(AdmissionPoolDemandPlace(&pool.Demand, &dead, 0, 64 * G) == AdmissionPoolPlaced);
         assert(AdmissionPoolDemandPlace(&pool.Demand, &live, 64 * G, 32 * G) == AdmissionPoolPlaced);
         AdmissionPoolDemandRecord(&pool.Demand, 0, 64 * G, 7);
-        AdmissionMemoryPoolExecuted(&context, 7);
+        AdmissionMemoryPoolExecuted(&context, 7, 0, 0);
         AdmissionPoolDemandUnplace(&pool.Demand, &dead);
         AdmissionMemoryPoolUnreserve(&context, 64 * G);
         for (unsigned i = 0; i != 64; ++i) busy[i] = 1;
@@ -384,14 +407,14 @@ static void test_safety_and_promises(void) {
     assert(pool.Demand.Stats.CommittedGranules == 5);
     for (int i = 0; i < 5; ++i) assert(granules[i].Committed);
     assert(pool.Slabs.Stats.Slabs == 2); /* promised backing stays */
-    AdmissionMemoryPoolExecuted(&context, 6);
+    AdmissionMemoryPoolExecuted(&context, 6, 0, 0);
     assert(granules[2].Committed);
-    AdmissionMemoryPoolExecuted(&context, 7);
+    AdmissionMemoryPoolExecuted(&context, 7, 0, 0);
     assert(!granules[2].Committed);
     busy[3] = 0;
     /* A BUSY broker unmap is retried only after paging makes progress.
      * Clearing the fixture's busy flag alone is not a new paging epoch. */
-    AdmissionMemoryPoolExecuted(&context, 8);
+    AdmissionMemoryPoolExecuted(&context, 8, 0, 0);
     AdmissionPoolDemandPagingRef(&pool.Demand, G, -1);
     AdmissionPoolDemandUnplace(&pool.Demand, &active);
     /* Reserve also performs pressure reclaim, even if already backed. */
@@ -891,6 +914,7 @@ int main(void) {
     test_extension_needs_high_memory();
     test_tvb_lease_zero_skip();
     test_high_memory_slab_cache();
+    test_page_flow();
     test_idle_worker_after_broker_release();
     test_idle_worker_keeps_all_release_guards();
     test_event_policy();

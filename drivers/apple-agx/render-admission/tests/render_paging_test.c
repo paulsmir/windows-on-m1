@@ -72,7 +72,29 @@ static void test_pool_segment_runs(void) {
   assert(AdmissionPagingRecordsValid(&r, 1u, 64u, sizeof(ADMISSION_PAGING_MARKER)));
 }
 
+/* The paging-flow receipt: only transfers across the memory boundary count;
+ * a move between the two memory segments, a fill or a fence is no paging. */
+static void test_pool_direction(void) {
+  static const struct { unsigned int Kind, From, To; int Want; } cases[] = {
+      {AdmissionPagingVirtualTransfer, 3u, 0u, -1}, {AdmissionPagingVirtualTransfer, 3u, 1u, -1},
+      {AdmissionPagingVirtualTransfer, 0u, 3u, 1},  {AdmissionPagingVirtualTransfer, 1u, 3u, 1},
+      {AdmissionPagingVirtualTransfer, 3u, 2u, 0},  {AdmissionPagingVirtualTransfer, 2u, 3u, 0},
+      {AdmissionPagingVirtualTransfer, 3u, 3u, 0},  {AdmissionPagingVirtualTransfer, 0u, 2u, 0},
+      {AdmissionPagingVirtualFill, 0u, 3u, 0},      {AdmissionPagingMonitoredFence, 0u, 3u, 0},
+      {AdmissionPagingPhysical, 0u, 3u, 0}};
+  ADMISSION_PAGING_RECORD r;
+  unsigned int i;
+  for (i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    memset(&r, 0, sizeof(r));
+    r.Kind = cases[i].Kind;
+    r.SourceSegment = cases[i].From;
+    r.DestinationSegment = cases[i].To;
+    assert(AdmissionPagingPoolDirection(&r) == cases[i].Want);
+  }
+}
+
 int main(void) {
+  test_pool_direction();
   test_fence_order_and_resubmission();
   test_record_set_validation();
   test_pool_segment_runs();
