@@ -213,6 +213,31 @@ struct OwnerLock {
   OwnerLock &operator=(const OwnerLock &) = delete;
 };
 } // namespace
+/* ASYNC_PSO: a compile outside a replay leaves the owner's lock for the parts
+ * that touch nothing shared (the NIR passes and the compiler itself,
+ * tests/test_compile_threads.py) and holds it again for buffers, statistics
+ * and receipts. The projected agx_state.c brackets those parts with the hook.
+ * Set per thread, by a caller that does not hold the lock: a compile inside a
+ * replay keeps it, whoever asks. */
+static thread_local AGX_D3D12_OWNER *t_compile_outside;
+static bool owner_lock_mine(const AGX_D3D12_OWNER *owner) {
+  return owner->Lock.OwningThread == reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(GetCurrentThreadId()));
+}
+extern "C" void AgxD3d12OwnerCompileOutside(AGX_D3D12_OWNER *owner) {
+  t_compile_outside = owner && !owner_lock_mine(owner) ? owner : NULL;
+}
+static void owner_compile_outside(int leave) {
+  static thread_local LONG depth;
+  AGX_D3D12_OWNER *const owner = t_compile_outside;
+  if (!owner) return;
+  if (leave) {
+    depth = owner_lock_mine(owner) ? owner->Lock.RecursionCount : 0;
+    for (LONG i = 0; i < depth; ++i) LeaveCriticalSection(&owner->Lock);
+  } else {
+    for (; depth; --depth) EnterCriticalSection(&owner->Lock);
+  }
+}
+extern "C" void (*AgxWin32CompileOutsideHook)(int leave);
 extern "C" void AgxD3d12OwnerLock(AGX_D3D12_OWNER *owner) { if (owner) EnterCriticalSection(&owner->Lock); }
 extern "C" void AgxD3d12OwnerUnlock(AGX_D3D12_OWNER *owner) { if (owner) LeaveCriticalSection(&owner->Lock); }
 
@@ -642,6 +667,7 @@ static INIT_ONCE owner_wait_once = INIT_ONCE_STATIC_INIT;
 static BOOL CALLBACK owner_wait_init(PINIT_ONCE, PVOID, PVOID *) {
   AgxWin32WaitBeginHook = AdmissionUmdWaitBegin;
   AgxWin32WaitEndHook = AdmissionUmdWaitEnd;
+  AgxWin32CompileOutsideHook = owner_compile_outside;
   return TRUE;
 }
 static SRWLOCK owner_perf_lock = SRWLOCK_INIT;
@@ -2975,13 +3001,8 @@ extern "C" HRESULT AgxD3d12OwnerCreateComputeRoot(AGX_D3D12_OWNER *owner, const 
   RootViewsScope roots(root);
   return AgxD3d12OwnerCreateComputeFlags(owner, tokens, flags, slot_minmax, compute);
 }
-extern "C" HRESULT AgxD3d12OwnerCreateComputeFlags(AGX_D3D12_OWNER *owner, const UINT *tokens, unsigned flags,
-                                                   const unsigned char *slot_minmax, AGX_D3D12_COMPUTE *compute) {
-  OwnerLock lock(owner);
-  ShaderMinmaxScope minmax(flags, reinterpret_cast<const unsigned char (*)[AGX_D3D12_SAMPLER_SLOTS]>(slot_minmax), true);
-  if (!owner || !owner->Context || !tokens || !compute) return E_INVALIDARG;
-  memset(compute, 0, sizeof(*compute));
-  struct pipe_context *pipe = owner->Context;
+/* A compute program as NIR and the slots of its resources (*compute). */
+static struct nir_shader *translate_compute(struct pipe_context *pipe, const UINT *tokens, AGX_D3D12_COMPUTE *compute) {
   struct dxbc_nir_error error = {};
   struct nir_shader *nir = translate_shader(tokens, MESA_SHADER_COMPUTE, pipe->screen->nir_options[MESA_SHADER_COMPUTE],
                                             &compute->Bindings, 0u, 0u, NULL, &error);
@@ -2990,14 +3011,34 @@ extern "C" HRESULT AgxD3d12OwnerCreateComputeFlags(AGX_D3D12_OWNER *owner, const
   dump_shader_nir(tokens, MESA_SHADER_COMPUTE, nir);
   if (!nir) {
     receipt("measure-d3d12-compute", E_NOTIMPL, 0u, error.opcode, error.offset);
-    return E_NOTIMPL;
+    return NULL;
   }
   if (!dxbc_nir_srv_dimensions(nir, compute->SrvDimensions) ||
       !dxbc_nir_uav_dimensions(nir, compute->UavDimensions)) {
     ralloc_free(nir);
     memset(compute, 0, sizeof(*compute));
-    return E_NOTIMPL;
+    return NULL;
   }
+  return nir;
+}
+extern "C" HRESULT AgxD3d12OwnerMapCompute(AGX_D3D12_OWNER *owner, const UINT *tokens, const AGX_D3D12_ROOT_VIEWS *root,
+                                           AGX_D3D12_COMPUTE *compute) {
+  if (!owner || !owner->Context || !tokens || !compute) return E_INVALIDARG;
+  RootViewsScope roots(root);
+  struct nir_shader *nir = translate_compute(owner->Context, tokens, compute);
+  if (!nir) return E_NOTIMPL;
+  ralloc_free(nir);
+  return S_OK;
+}
+extern "C" HRESULT AgxD3d12OwnerCreateComputeFlags(AGX_D3D12_OWNER *owner, const UINT *tokens, unsigned flags,
+                                                   const unsigned char *slot_minmax, AGX_D3D12_COMPUTE *compute) {
+  OwnerLock lock(owner);
+  ShaderMinmaxScope minmax(flags, reinterpret_cast<const unsigned char (*)[AGX_D3D12_SAMPLER_SLOTS]>(slot_minmax), true);
+  if (!owner || !owner->Context || !tokens || !compute) return E_INVALIDARG;
+  memset(compute, 0, sizeof(*compute));
+  struct pipe_context *pipe = owner->Context;
+  struct nir_shader *nir = translate_compute(pipe, tokens, compute);
+  if (!nir) return E_NOTIMPL;
   unsigned block[3] = {}, shared = 0;
   dxbc_nir_compute_info(nir, block, &shared);
 #ifndef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD /* a replaced binary may store anywhere */
@@ -5588,13 +5629,12 @@ static unsigned stencil_op(unsigned op) {
   default: return PIPE_STENCIL_OP_KEEP;
   }
 }
-static void *create_shader(struct pipe_context *pipe, const UINT *tokens, mesa_shader_stage stage,
-                           struct dxbc_binding_map *bindings, uint8_t dimensions[DXBC_RESOURCE_SLOTS],
-                           uint8_t uav_dimensions[DXBC_UAV_DIMENSION_SLOTS], AGX_D3D12_UNCHECKED *unchecked,
-                           uint32_t passthrough_registers = 0,
-                           uint32_t passthrough_positions = 0, const struct dxbc_nir_xfb *xfb = NULL,
-                           unsigned tir_samples = 0, struct nir_shader **tir_clone = NULL,
-                           const struct nir_shader *tir_wrap_ps = NULL, unsigned *memory_access = NULL) {
+/* A graphics stage as NIR and the slots of its resources; NULL after a receipt. */
+static struct nir_shader *translate_stage(struct pipe_context *pipe, const UINT *tokens, mesa_shader_stage stage,
+                                          struct dxbc_binding_map *bindings, uint8_t dimensions[DXBC_RESOURCE_SLOTS],
+                                          uint8_t uav_dimensions[DXBC_UAV_DIMENSION_SLOTS], AGX_D3D12_UNCHECKED *unchecked,
+                                          uint32_t passthrough_registers, uint32_t passthrough_positions,
+                                          const struct dxbc_nir_xfb *xfb, unsigned *memory_access) {
   struct dxbc_nir_error error = {};
   /* C37: a hull shader also takes its output signature's pass-through
    * registers (the D3D11 frontend's create_tessellation_shader); C39: the
@@ -5622,6 +5662,18 @@ static void *create_shader(struct pipe_context *pipe, const UINT *tokens, mesa_s
     memset(bindings, 0, sizeof(*bindings));
     return NULL;
   }
+  return nir;
+}
+static void *create_shader(struct pipe_context *pipe, const UINT *tokens, mesa_shader_stage stage,
+                           struct dxbc_binding_map *bindings, uint8_t dimensions[DXBC_RESOURCE_SLOTS],
+                           uint8_t uav_dimensions[DXBC_UAV_DIMENSION_SLOTS], AGX_D3D12_UNCHECKED *unchecked,
+                           uint32_t passthrough_registers = 0,
+                           uint32_t passthrough_positions = 0, const struct dxbc_nir_xfb *xfb = NULL,
+                           unsigned tir_samples = 0, struct nir_shader **tir_clone = NULL,
+                           const struct nir_shader *tir_wrap_ps = NULL, unsigned *memory_access = NULL) {
+  struct nir_shader *nir = translate_stage(pipe, tokens, stage, bindings, dimensions, uav_dimensions, unchecked,
+                                           passthrough_registers, passthrough_positions, xfb, memory_access);
+  if (!nir) return NULL;
   /* FL 11_1: the forced-sample-count variant (dxbc_tir_lower_fs); 1 is
    * conservative rasterization (dxbc_cr_lower_fs) */
   if (stage == MESA_SHADER_FRAGMENT && tir_samples &&
@@ -5908,6 +5960,43 @@ extern "C" HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *owner, const AGX
           (graphics->Blend != NULL) | ((graphics->DepthStencil != NULL) << 1) | ((graphics->Rasterizer != NULL) << 2));
   if (FAILED(hr)) AgxD3d12OwnerDestroyGraphics(owner, graphics);
   return hr;
+}
+
+/* ASYNC_PSO: the slots AgxD3d12OwnerCreateGraphics gives the same description,
+ * from the translation alone (the compile then finds it in the store). Reads
+ * nothing of the owner that changes: no lock. */
+extern "C" HRESULT AgxD3d12OwnerMapGraphics(AGX_D3D12_OWNER *owner, const AGX_D3D12_GRAPHICS_DESC *desc,
+                                            AGX_D3D12_GRAPHICS *graphics) {
+  if (!owner || !owner->Context || !desc || !desc->Vs || !graphics || desc->NumElements > AGX_D3D12_MAX_ELEMENTS)
+    return E_INVALIDARG;
+  struct pipe_context *pipe = owner->Context;
+  RootViewsScope roots(desc->Root);
+  struct dxbc_nir_xfb xfb;
+  const bool so = desc->So && so_xfb(desc->So, &xfb);
+  if (desc->So && !so) return E_NOTIMPL;
+  const struct {
+    const UINT *Tokens;
+    mesa_shader_stage Stage;
+    struct dxbc_binding_map *Bindings;
+    uint8_t *Srv, *Uav;
+    unsigned Unchecked;
+  } stages[] = {
+      {desc->Vs, MESA_SHADER_VERTEX, &graphics->VsBindings, graphics->VsSrvDimensions, graphics->VsUavDimensions, AGX_D3D12_HEAP_VS},
+      {desc->Hs, MESA_SHADER_TESS_CTRL, &graphics->HsBindings, graphics->HsSrvDimensions, graphics->HsUavDimensions, AGX_D3D12_HEAP_HS},
+      {desc->Ds, MESA_SHADER_TESS_EVAL, &graphics->DsBindings, graphics->DsSrvDimensions, graphics->DsUavDimensions, AGX_D3D12_HEAP_DS},
+      {desc->Ps, MESA_SHADER_FRAGMENT, &graphics->PsBindings, graphics->PsSrvDimensions, graphics->PsUavDimensions, AGX_D3D12_HEAP_PS},
+      {desc->Gs, MESA_SHADER_GEOMETRY, &graphics->GsBindings, graphics->GsSrvDimensions, graphics->GsUavDimensions, AGX_D3D12_HEAP_GS}};
+  for (const auto &s : stages) {
+    if (!s.Tokens) continue;
+    const bool hull = s.Stage == MESA_SHADER_TESS_CTRL, last = desc->Gs ? s.Tokens == desc->Gs : s.Tokens == desc->Vs;
+    struct nir_shader *nir = translate_stage(pipe, s.Tokens, s.Stage, s.Bindings, s.Srv, s.Uav, &graphics->Unchecked[s.Unchecked],
+                                             hull ? desc->HsPassthroughRegisters : 0u, hull ? desc->HsPassthroughPositions : 0u,
+                                             so && last ? &xfb : NULL,
+                                             s.Stage == MESA_SHADER_VERTEX ? &graphics->VsMemoryAccess : NULL);
+    if (!nir) return E_NOTIMPL;
+    ralloc_free(nir);
+  }
+  return S_OK;
 }
 
 /* C6c: one graphics stage's constant buffers and buffer SRVs (the compute

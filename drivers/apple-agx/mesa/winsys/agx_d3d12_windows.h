@@ -619,6 +619,15 @@ typedef struct {
 HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *Owner, const AGX_D3D12_GRAPHICS_DESC *Desc,
                                     AGX_D3D12_GRAPHICS *Graphics);
 void AgxD3d12OwnerDestroyGraphics(AGX_D3D12_OWNER *Owner, AGX_D3D12_GRAPHICS *Graphics);
+/* ASYNC_PSO (agx_d3d12_async_pso.h), from any thread, without the owner's lock.
+ * Map*: into a zeroed record the slot maps, dimensions, unchecked slots and
+ * memory access that the matching Create* gives the finished pipeline.
+ * CompileOutside(owner)..CompileOutside(NULL): this thread's Create* calls in
+ * between hold the owner's lock only for what needs it. */
+HRESULT AgxD3d12OwnerMapGraphics(AGX_D3D12_OWNER *Owner, const AGX_D3D12_GRAPHICS_DESC *Desc, AGX_D3D12_GRAPHICS *Graphics);
+HRESULT AgxD3d12OwnerMapCompute(AGX_D3D12_OWNER *Owner, const UINT *Tokens, const AGX_D3D12_ROOT_VIEWS *Root,
+                                AGX_D3D12_COMPUTE *Compute);
+void AgxD3d12OwnerCompileOutside(AGX_D3D12_OWNER *Owner);
 #define AGX_D3D12_VB_SLOTS 16
 #define AGX_D3D12_VIEWPORTS 16
 #define AGX_D3D12_ZERO_INDICES_MAX (1u << 24) /* 32 MiB of zeros for one draw */

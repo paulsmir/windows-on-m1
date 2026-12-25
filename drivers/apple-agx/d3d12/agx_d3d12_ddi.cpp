@@ -761,7 +761,9 @@ struct AgxD3d12Device {
      * pipelines the worker compiles; unused and zero without the switch */
     volatile LONG present_thread;
     volatile LONG async_pso_full; /* compiles done at once, queue full */
-    AgxD3d12AsyncPso<AgxD3d12PipelineState, AGX_D3D12_ROOT_VIEWS> async_pso;
+    volatile LONG async_pending;  /* pipelines queued and not compiled yet */
+    volatile LONG async_failed;   /* compiles that failed after the creation */
+    AgxD3d12AsyncPso<AgxD3d12PipelineState> async_pso;
 #endif
 };
 static SRWLOCK identity_registry_lock = SRWLOCK_INIT;
@@ -1681,6 +1683,18 @@ static VOID APIENTRY DestroyElementLayout(D3D12DDI_HDEVICE, D3D12DDI_HELEMENTLAY
  * the blend, rasterizer, depth-stencil and element-layout descriptions, and
  * compiles them on the owner at its first draw. */
 static constexpr UINT kPipelineElements = 16;
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+/* ASYNC_PSO: what recording reads of a pipeline whose programs a worker still
+ * compiles: the slots of its root arguments, from the translation alone. The
+ * members and values of the finished pipeline; no program objects. */
+struct AgxD3d12PipelineMaps {
+    SRWLOCK lock;
+    volatile LONG done;
+    HRESULT result; /* valid once done */
+    AGX_D3D12_COMPUTE compute;
+    AGX_D3D12_GRAPHICS graphics;
+};
+#endif
 struct AgxD3d12PipelineState {
     D3D12DDIARG_CREATE_PIPELINE_STATE_0001 desc;
     AgxD3d12Device *identity_owner;
@@ -1700,12 +1714,17 @@ struct AgxD3d12PipelineState {
     /* RC75: the root descriptors of the root signature the PSO is compiled
      * for (its variants use the same) */
     AGX_D3D12_ROOT_VIEWS root_views;
+    /* root_views, owner_desc and the tags are filled, once: by the creation
+     * for a worker, else by the first compile under compile_lock */
+    UINT prepared;
+    HRESULT prepare_result, async_result;
+    AgxD3d12PipelineMaps *maps; /* ASYNC_PSO: set by the creation when a worker gets the pipeline */
     struct AgxD3d12MinmaxVariant *minmax; /* a chain, oldest first */
     UINT minmax_count;
 #endif
     HRESULT compiled; /* S_FALSE until the first compile */
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
-    /* ASYNC_PSO: 0 never queued, 1 with the worker, 2 the worker is done */
+    /* ASYNC_PSO: 0 never queued, 1 queued, 2 compiled */
     volatile LONG async_state;
 #endif
     D3D12DDI_BLEND_DESC blend;
@@ -6061,22 +6080,14 @@ static void RootViews(const AgxD3d12RootSignature *root, AGX_D3D12_ROOT_VIEWS *o
         v.Stages = stages;
     }
 }
-static HRESULT CompileGraphics(AgxD3d12Device *device, AgxD3d12PipelineState *pso, const AgxD3d12RootSignature *root,
-                               const AGX_D3D12_ROOT_VIEWS *views = nullptr /* ASYNC_PSO: root's, taken at creation */) {
-    AcquireSRWLockExclusive(&pso->compile_lock);
-    if (pso->compiled != S_FALSE) {
-        const HRESULT result = pso->compiled;
-        ReleaseSRWLockExclusive(&pso->compile_lock);
-        return result;
-    }
-    AGX_D3D12_OWNER *owner = EnsureOwner(device);
+/* The owner's description of the pipeline, its root views and its tag. */
+static HRESULT PrepareGraphics(AgxD3d12PipelineState *pso, const AgxD3d12RootSignature *root) {
     if (pso->ps_dwords >= 2)
         pso->ps_tag = static_cast<UINT>(agx_win32_shader_hash(pso->cs + pso->cs_dwords + pso->vs_dwords,
                                                               static_cast<size_t>(pso->ps_dwords) * sizeof(UINT)));
     AGX_D3D12_GRAPHICS_DESC &desc = pso->owner_desc; /* C65V: kept for the min/max variant */
     memset(&desc, 0, sizeof(desc));
-    if (views) pso->root_views = *views;
-    else RootViews(root, &pso->root_views);
+    RootViews(root, &pso->root_views);
     desc.Root = &pso->root_views;
     desc.Vs = pso->vs_dwords ? pso->cs + pso->cs_dwords : nullptr;
     desc.Ps = pso->ps_dwords ? pso->cs + pso->cs_dwords + pso->vs_dwords : nullptr;
@@ -6126,8 +6137,6 @@ static HRESULT CompileGraphics(AgxD3d12Device *device, AgxD3d12PipelineState *ps
     if (!logic_agrees) {
         const UINT receipt[] = {pso->desc.NumRenderTargets, static_cast<UINT>(desc.LogicOpEnable), desc.LogicOp};
         AdmissionUmdDiagnostic("measure-d3d12-logic-op", E_NOTIMPL, receipt, 3);
-        pso->compiled = E_NOTIMPL;
-        ReleaseSRWLockExclusive(&pso->compile_lock);
         return E_NOTIMPL;
     }
     desc.SampleMask = pso->desc.SampleMask;
@@ -6164,7 +6173,35 @@ static HRESULT CompileGraphics(AgxD3d12Device *device, AgxD3d12PipelineState *ps
         desc.Element[i].StepRate = pso->element[i].InstanceDataStepRate;
         desc.Element[i].Format = pso->element[i].Format;
     }
-    pso->compiled = owner && pso->elements <= kPipelineElements ? AgxD3d12OwnerCreateGraphics(owner, &desc, &pso->graphics) : E_FAIL;
+    return S_OK;
+}
+/* ASYNC_PSO: while it lives, this thread's compile leaves the owner's lock
+ * where it touches nothing shared (AgxD3d12OwnerCompileOutside). */
+struct AgxD3d12CompileScope {
+    explicit AgxD3d12CompileScope(AGX_D3D12_OWNER *owner) { AgxD3d12OwnerCompileOutside(AsyncPsoEnabled() ? owner : nullptr); }
+    ~AgxD3d12CompileScope() { AgxD3d12OwnerCompileOutside(nullptr); }
+    AgxD3d12CompileScope(const AgxD3d12CompileScope &) = delete;
+    AgxD3d12CompileScope &operator=(const AgxD3d12CompileScope &) = delete;
+};
+static HRESULT CompileGraphics(AgxD3d12Device *device, AgxD3d12PipelineState *pso, const AgxD3d12RootSignature *root) {
+    AcquireSRWLockExclusive(&pso->compile_lock);
+    if (pso->compiled != S_FALSE) {
+        const HRESULT result = pso->compiled;
+        ReleaseSRWLockExclusive(&pso->compile_lock);
+        return result;
+    }
+    AGX_D3D12_OWNER *owner = EnsureOwner(device);
+    if (!pso->prepared) {
+        pso->prepare_result = PrepareGraphics(pso, root);
+        pso->prepared = 1u;
+    }
+    if (FAILED(pso->prepare_result)) {
+        pso->compiled = pso->prepare_result;
+    } else {
+        AgxD3d12CompileScope outside(owner);
+        pso->compiled = owner && pso->elements <= kPipelineElements
+                            ? AgxD3d12OwnerCreateGraphics(owner, &pso->owner_desc, &pso->graphics) : E_FAIL;
+    }
     const HRESULT result = pso->compiled;
     ReleaseSRWLockExclusive(&pso->compile_lock);
     return result;
@@ -6284,10 +6321,12 @@ static VOID APIENTRY SetGraphicsRootUnorderedAccessView(D3D12DDI_HCOMMANDLIST ha
     if (AgxD3d12CommandList *list = ListOf(handle)) SetRootBufferView(list, index, va, D3D12DDI_ROOT_PARAMETER_TYPE_UAV, true);
 }
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
-static HRESULT CompileCompute(AgxD3d12Device *device, AgxD3d12PipelineState *pso, const AgxD3d12RootSignature *root,
-                              const AGX_D3D12_ROOT_VIEWS *views = nullptr /* ASYNC_PSO: root's, taken at creation */) {
-    (void)root; /* unused by the prepared-NIR owner */
-    (void)views;
+static void PrepareCompute(AgxD3d12PipelineState *pso, const AgxD3d12RootSignature *root) {
+    if (pso->cs_dwords >= 2)
+        pso->cs_tag = static_cast<UINT>(agx_win32_shader_hash(pso->cs, static_cast<size_t>(pso->cs_dwords) * sizeof(UINT)));
+    RootViews(root, &pso->root_views);
+}
+static HRESULT CompileCompute(AgxD3d12Device *device, AgxD3d12PipelineState *pso, const AgxD3d12RootSignature *root) {
     AcquireSRWLockExclusive(&pso->compile_lock);
     if (pso->compiled != S_FALSE) {
         const HRESULT result = pso->compiled;
@@ -6295,8 +6334,10 @@ static HRESULT CompileCompute(AgxD3d12Device *device, AgxD3d12PipelineState *pso
         return result;
     }
     AGX_D3D12_OWNER *owner = EnsureOwner(device);
-    if (pso->cs_dwords >= 2)
-        pso->cs_tag = static_cast<UINT>(agx_win32_shader_hash(pso->cs, static_cast<size_t>(pso->cs_dwords) * sizeof(UINT)));
+    if (!pso->prepared) {
+        PrepareCompute(pso, root);
+        pso->prepared = 1u;
+    }
 #if defined(APPLE_AGX_D3D12_PREPARED_NIR_OWNER) && APPLE_AGX_D3D12_PREPARED_NIR_OWNER
     pso->compiled = E_FAIL;
     if (owner) {
@@ -6321,8 +6362,7 @@ static HRESULT CompileCompute(AgxD3d12Device *device, AgxD3d12PipelineState *pso
         }
     }
 #else
-    if (views) pso->root_views = *views;
-    else RootViews(root, &pso->root_views);
+    AgxD3d12CompileScope outside(owner);
     pso->compiled = owner ? AgxD3d12OwnerCreateComputeRoot(owner, pso->cs, 0u, NULL, &pso->root_views, &pso->compute)
                           : E_FAIL;
 #endif
@@ -6458,13 +6498,12 @@ static bool SplitBeforeTag(UINT tag) {
         if (tags[i] == tag) return true;
     return false;
 }
-static HRESULT EagerCompileNow(AgxD3d12Device *device, AgxD3d12PipelineState *pso, const AgxD3d12RootSignature *root,
-                               const AGX_D3D12_ROOT_VIEWS *views) {
+static HRESULT EagerCompileNow(AgxD3d12Device *device, AgxD3d12PipelineState *pso, const AgxD3d12RootSignature *root) {
     const bool compute = pso->cs_dwords != 0;
     LARGE_INTEGER frequency = {}, start = {}, end = {};
     QueryPerformanceFrequency(&frequency);
     QueryPerformanceCounter(&start);
-    const HRESULT hr = compute ? CompileCompute(device, pso, root, views) : CompileGraphics(device, pso, root, views);
+    const HRESULT hr = compute ? CompileCompute(device, pso, root) : CompileGraphics(device, pso, root);
     QueryPerformanceCounter(&end);
     const LONGLONG hz = frequency.QuadPart ? frequency.QuadPart : 1;
     const UINT receipt[] = {compute ? 1u : 0u, static_cast<UINT>((end.QuadPart - start.QuadPart) * 1000000 / hz),
@@ -6475,13 +6514,17 @@ static HRESULT EagerCompileNow(AgxD3d12Device *device, AgxD3d12PipelineState *ps
 /* APPLE_AGX_D3D12_ASYNC_PSO=1 (agx_d3d12_async_pso.h), read once per process;
  * anything else is off and writes no line. Only the thread that presents
  * gives its compiles away: a loader thread that creates pipelines already
- * runs beside it. Receipts:
- * measure-d3d12-pso-async {1, compute, us from creation to the worker, us of
- * the compile, shader tag, compiles done at once because the queue was full}
- * per pipeline the worker finished;
+ * runs beside it (its compiles leave the owner's lock too). Receipts:
+ * measure-d3d12-pso-async {1, compute, us from creation to the compile, us of
+ * the compile, shader tag, compiles done at once because the queue was full,
+ * 1 by a worker | 0 by the execution that needed it} per queued pipeline;
  * measure-d3d12-pso-async-wait {compute, us, shader tag} when a record came
- * before the worker was done;
- * reject-d3d12-pso-async {1} when there is no worker. */
+ * before the slot maps were there;
+ * measure-d3d12-pso-replay-wait {us, pipelines not compiled, compiled by this
+ * thread, still queued or compiling} per execution that had to wait. The
+ * longest frame is in the times of the measure-d3d12-present lines;
+ * reject-d3d12-pso-async {1 no worker | 2 the compile's slots are not the ones
+ * recording got, shader tag}. */
 static bool AsyncPsoEnabled() {
     static volatile LONG state; /* 0 unread, 1 on, 2 off */
     LONG value = state;
@@ -6502,30 +6545,81 @@ static UINT PsoMicroseconds(UINT64 from, UINT64 to) {
     QueryPerformanceFrequency(&frequency);
     return frequency.QuadPart ? static_cast<UINT>((to - from) * 1000000u / static_cast<UINT64>(frequency.QuadPart)) : 0u;
 }
-static void AsyncPsoRun(void *context, AgxD3d12PipelineState *pso, const AGX_D3D12_ROOT_VIEWS &views, UINT64 queued_at) {
-    auto *device = static_cast<AgxD3d12Device *>(context);
-    const UINT64 start = PsoClock();
-    const HRESULT hr = EagerCompileNow(device, pso, nullptr, &views);
-    const UINT64 end = PsoClock();
-    InterlockedExchange(&pso->async_state, 2);
+/* The slot maps: by a worker, or by the first record that needs them. */
+static HRESULT MapPipeline(AgxD3d12Device *device, AgxD3d12PipelineState *pso) {
+    AgxD3d12PipelineMaps *maps = pso->maps;
+    if (InterlockedCompareExchange(&maps->done, 0, 0)) return maps->result;
+    AcquireSRWLockExclusive(&maps->lock);
+    if (!InterlockedCompareExchange(&maps->done, 0, 0)) {
+        auto *owner = static_cast<AGX_D3D12_OWNER *>(device->owner);
+        maps->result = pso->cs_dwords ? AgxD3d12OwnerMapCompute(owner, pso->cs, &pso->root_views, &maps->compute)
+                                      : AgxD3d12OwnerMapGraphics(owner, &pso->owner_desc, &maps->graphics);
+        InterlockedExchange(&maps->done, 1);
+    }
+    const HRESULT result = maps->result;
+    ReleaseSRWLockExclusive(&maps->lock);
+    return result;
+}
+/* Its compile, by this thread or whoever has it, and that the programs use the
+ * slots recording got. Any thread; never under the owner's lock, which the
+ * compile needs. A program that does not translate is reported at the record. */
+static HRESULT FinishPipeline(AgxD3d12Device *device, AgxD3d12PipelineState *pso, bool own) {
     const bool compute = pso->cs_dwords != 0;
-    const UINT receipt[] = {1u, compute ? 1u : 0u, PsoMicroseconds(queued_at, start), PsoMicroseconds(start, end),
-                            compute ? pso->cs_tag : pso->ps_tag, static_cast<UINT>(device->async_pso_full)};
-    AdmissionUmdDiagnostic("measure-d3d12-pso-async", hr, receipt, 6);
+    HRESULT hr = MapPipeline(device, pso);
+    if (FAILED(hr)) return hr;
+    hr = own ? EagerCompileNow(device, pso, nullptr)
+             : compute ? CompileCompute(device, pso, nullptr) : CompileGraphics(device, pso, nullptr);
+    if (FAILED(hr) || (compute ? SameSlots(pso->compute.Bindings, pso->maps->compute.Bindings)
+                               : SameGraphicsSlots(pso->graphics, pso->maps->graphics))) return hr;
+    const UINT receipt[] = {2u, compute ? pso->cs_tag : pso->ps_tag};
+    AdmissionUmdDiagnostic("reject-d3d12-pso-async", E_FAIL, receipt, 2);
+    return E_FAIL;
+}
+static void AsyncPsoCompile(AgxD3d12Device *device, AgxD3d12PipelineState *pso, UINT64 queued_at, bool worker) {
+    const UINT64 start = PsoClock();
+    const bool compute = pso->cs_dwords != 0;
+    const HRESULT hr = FinishPipeline(device, pso, true);
+    const UINT tag = compute ? pso->cs_tag : pso->ps_tag;
+    pso->async_result = hr;
+    if (FAILED(hr)) InterlockedIncrement(&device->async_failed); /* before the state: PipelinesReady */
+    if (InterlockedExchange(&pso->async_state, 2) == 1) InterlockedDecrement(&device->async_pending);
+    const UINT receipt[] = {1u, compute ? 1u : 0u, PsoMicroseconds(queued_at, start), PsoMicroseconds(start, PsoClock()),
+                            tag, static_cast<UINT>(InterlockedCompareExchange(&device->async_pso_full, 0, 0)), worker ? 1u : 0u};
+    AdmissionUmdDiagnostic("measure-d3d12-pso-async", hr, receipt, 7);
+}
+static void AsyncPsoRun(void *context, AgxD3d12PipelineState *pso, AgxPsoStep step, UINT64 queued_at) {
+    auto *device = static_cast<AgxD3d12Device *>(context);
+    if (step == kAgxPsoMap) (void)MapPipeline(device, pso);
+    else AsyncPsoCompile(device, pso, queued_at, true);
 }
 static bool AsyncPsoSubmit(AgxD3d12Device *device, AgxD3d12PipelineState *pso, const AgxD3d12RootSignature *root) {
     if (!AsyncPsoEnabled() || static_cast<DWORD>(device->present_thread) != GetCurrentThreadId()) return false;
-    AGX_D3D12_ROOT_VIEWS views;
-    RootViews(root, &views);
-    InterlockedExchange(&pso->async_state, 1); /* before the worker can finish it */
-    const int queued = device->async_pso.Submit(AsyncPsoRun, device, pso, views, PsoClock());
+    if (pso->elements > kPipelineElements) return false; /* refused by the compile */
+#if defined(APPLE_AGX_D3D12_PREPARED_NIR_OWNER) && APPLE_AGX_D3D12_PREPARED_NIR_OWNER
+    if (pso->cs_dwords) return false; /* that owner has no separate translation */
+#endif
+    /* nobody else has the pipeline yet */
+    if (pso->cs_dwords) PrepareCompute(pso, root);
+    else pso->prepare_result = PrepareGraphics(pso, root);
+    pso->prepared = 1u;
+    if (FAILED(pso->prepare_result)) return false;
+    auto *maps = static_cast<AgxD3d12PipelineMaps *>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(AgxD3d12PipelineMaps)));
+    if (!maps) return false;
+    InitializeSRWLock(&maps->lock);
+    pso->maps = maps;
+    InterlockedExchange(&pso->async_state, 1); /* before a worker can finish it */
+    InterlockedIncrement(&device->async_pending);
+    const int queued = device->async_pso.Submit(AsyncPsoRun, device, pso, PsoClock());
     if (queued > 0) return true;
+    InterlockedDecrement(&device->async_pending);
     InterlockedExchange(&pso->async_state, 0);
+    pso->maps = nullptr;
+    HeapFree(GetProcessHeap(), 0, maps);
     if (!queued) {
         InterlockedIncrement(&device->async_pso_full);
     } else {
-        const UINT receipt[] = {1u};
-        AdmissionUmdDiagnostic("reject-d3d12-pso-async", E_OUTOFMEMORY, receipt, 1);
+        const UINT receipt[] = {1u, 0u};
+        AdmissionUmdDiagnostic("reject-d3d12-pso-async", E_OUTOFMEMORY, receipt, 2);
     }
     return false;
 }
@@ -6533,20 +6627,26 @@ static void EagerCompilePipeline(AgxD3d12Device *device, AgxD3d12PipelineState *
     if (!device || !pso || !root || !device->owner || !EagerPsoEnabled()) return;
     if (!pso->cs_dwords && !pso->vs_dwords) return;
     if (AsyncPsoSubmit(device, pso, root)) return;
-    (void)EagerCompileNow(device, pso, root, nullptr);
+    (void)EagerCompileNow(device, pso, root);
 }
-/* The compile at a record: the same call as ever, timed while the worker
- * still has the pipeline. */
+/* What a record needs of the pipeline: the compile, as ever, or for a queued
+ * pipeline its slot maps (its programs are waited for by the execution). */
 static HRESULT CompileForRecord(AgxD3d12Device *device, AgxD3d12PipelineState *pso, const AgxD3d12RootSignature *root,
                                 bool compute) {
-    const bool pending = pso->async_state == 1;
-    const UINT64 start = pending ? PsoClock() : 0u;
-    const HRESULT hr = compute ? CompileCompute(device, pso, root) : CompileGraphics(device, pso, root);
-    if (pending) {
-        const UINT receipt[] = {compute ? 1u : 0u, PsoMicroseconds(start, PsoClock()), compute ? pso->cs_tag : pso->ps_tag};
-        AdmissionUmdDiagnostic("measure-d3d12-pso-async-wait", hr, receipt, 3);
-    }
+    if (!pso->maps) return compute ? CompileCompute(device, pso, root) : CompileGraphics(device, pso, root);
+    if (InterlockedCompareExchange(&pso->async_state, 0, 0) == 2) return pso->async_result;
+    if (InterlockedCompareExchange(&pso->maps->done, 0, 0)) return pso->maps->result;
+    const UINT64 start = PsoClock();
+    const HRESULT hr = MapPipeline(device, pso);
+    const UINT receipt[] = {compute ? 1u : 0u, PsoMicroseconds(start, PsoClock()), compute ? pso->cs_tag : pso->ps_tag};
+    AdmissionUmdDiagnostic("measure-d3d12-pso-async-wait", hr, receipt, 3);
     return hr;
+}
+static const AGX_D3D12_COMPUTE &RecordCompute(const AgxD3d12PipelineState *pso) {
+    return pso->maps ? pso->maps->compute : pso->compute;
+}
+static const AGX_D3D12_GRAPHICS &RecordGraphics(const AgxD3d12PipelineState *pso) {
+    return pso->maps ? pso->maps->graphics : pso->graphics;
 }
 #endif
 static VOID APIENTRY DestroyPipelineState(D3D12DDI_HDEVICE handle, D3D12DDI_HPIPELINESTATE pso_handle) {
@@ -6555,7 +6655,12 @@ static VOID APIENTRY DestroyPipelineState(D3D12DDI_HDEVICE handle, D3D12DDI_HPIP
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
     AgxD3d12Device *device = DeviceOf(handle);
     /* the worker must be done with it before anything of it goes */
-    if (device && pso && pso->async_state) device->async_pso.Forget(pso);
+    if (device && pso && pso->maps) {
+        device->async_pso.Forget(pso);
+        if (InterlockedExchange(&pso->async_state, 2) == 1) InterlockedDecrement(&device->async_pending);
+        HeapFree(GetProcessHeap(), 0, pso->maps);
+        pso->maps = nullptr;
+    }
     if (device && device->owner && pso && pso->compiled == S_OK) {
         AgxD3d12OwnerDestroyCompute(static_cast<AGX_D3D12_OWNER *>(device->owner), &pso->compute);
         AgxD3d12OwnerDestroyGraphics(static_cast<AGX_D3D12_OWNER *>(device->owner), &pso->graphics);
@@ -6950,12 +7055,12 @@ static UINT ResolveRoot(AgxD3d12CommandList *list, const AgxD3d12RootSignature *
         if (stage == D3D12DDI_SHADER_VISIBILITY_GEOMETRY && !list->pso->gs_dwords) return 0u;
         if (stage == D3D12DDI_SHADER_VISIBILITY_HULL && !list->pso->hs_dwords) return 0u; /* C37 */
         if (stage == D3D12DDI_SHADER_VISIBILITY_DOMAIN && !list->pso->ds_dwords) return 0u;
-        const struct dxbc_binding_map *map = stage == kAnyStage ? &list->pso->compute.Bindings
-            : stage == D3D12DDI_SHADER_VISIBILITY_VERTEX ? &list->pso->graphics.VsBindings
-            : stage == D3D12DDI_SHADER_VISIBILITY_GEOMETRY ? &list->pso->graphics.GsBindings
-            : stage == D3D12DDI_SHADER_VISIBILITY_HULL ? &list->pso->graphics.HsBindings
-            : stage == D3D12DDI_SHADER_VISIBILITY_DOMAIN ? &list->pso->graphics.DsBindings
-                                                       : &list->pso->graphics.PsBindings;
+        const struct dxbc_binding_map *map = stage == kAnyStage ? &RecordCompute(list->pso).Bindings
+            : stage == D3D12DDI_SHADER_VISIBILITY_VERTEX ? &RecordGraphics(list->pso).VsBindings
+            : stage == D3D12DDI_SHADER_VISIBILITY_GEOMETRY ? &RecordGraphics(list->pso).GsBindings
+            : stage == D3D12DDI_SHADER_VISIBILITY_HULL ? &RecordGraphics(list->pso).HsBindings
+            : stage == D3D12DDI_SHADER_VISIBILITY_DOMAIN ? &RecordGraphics(list->pso).DsBindings
+                                                       : &RecordGraphics(list->pso).PsBindings;
         if (map->active) return ResolveMappedRoot(list, root, va, dwords, stage, *map, out);
     }
     for (UINT i = 0; root && i < root->parameters; ++i) {
@@ -7068,7 +7173,7 @@ static void RecordDispatch(AgxD3d12CommandList *list, UINT x, UINT y, UINT z, co
         ListError(list, refusal == 3u || refusal == 6u ? E_INVALIDARG : E_NOTIMPL);
         return;
     }
-    dispatch.checked = UnboundRoot(AGX_D3D12_HEAP_CS, pso->compute.Unchecked, dispatch, pso->cs_tag);
+    dispatch.checked = UnboundRoot(AGX_D3D12_HEAP_CS, RecordCompute(pso).Unchecked, dispatch, pso->cs_tag);
     dispatch.pso = pso;
     dispatch.groups[0] = x;
     dispatch.groups[1] = y;
@@ -7102,11 +7207,11 @@ static UINT DrawTargets(const AgxD3d12CommandList *list) {
  * every index as 0: each triangle and line is one point and covers no
  * sample. Such a draw may be dropped unless another stage sees the vertices:
  * tessellation, a geometry shader, stream output or the vertex shader's own
- * unordered-access writes. The pipeline must be compiled. */
+ * unordered-access writes. CompileForRecord accepted the pipeline. */
 static bool DegenerateDraw(const AgxD3d12PipelineState *pso, UINT topology) {
     const bool lines_or_triangles = (topology >= 2u && topology <= 5u) || (topology >= 10u && topology <= 13u);
-    return lines_or_triangles && !pso->gs_dwords && !pso->hs_dwords && !pso->so.declared && pso->graphics.Vs &&
-           pso->graphics.VsMemoryAccess < DXBC_NIR_MEMORY_WRITE;
+    return lines_or_triangles && !pso->gs_dwords && !pso->hs_dwords && !pso->so.declared &&
+           RecordGraphics(pso).VsMemoryAccess < DXBC_NIR_MEMORY_WRITE;
 }
 #endif
 /* C6b: DrawInstanced snapshots the graphics state; C6c resolves the
@@ -7137,8 +7242,8 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
     const UINT first_slot = list->commands;
     bool unbound = false;
     if (!refusal) {
-        unbound = UnboundRoot(AGX_D3D12_HEAP_VS, pso->graphics.Unchecked[AGX_D3D12_HEAP_VS], vs_bind, pso->ps_tag);
-        unbound |= UnboundRoot(AGX_D3D12_HEAP_PS, pso->graphics.Unchecked[AGX_D3D12_HEAP_PS], ps_bind, pso->ps_tag);
+        unbound = UnboundRoot(AGX_D3D12_HEAP_VS, RecordGraphics(pso).Unchecked[AGX_D3D12_HEAP_VS], vs_bind, pso->ps_tag);
+        unbound |= UnboundRoot(AGX_D3D12_HEAP_PS, RecordGraphics(pso).Unchecked[AGX_D3D12_HEAP_PS], ps_bind, pso->ps_tag);
     }
     const struct { UINT dwords, kind, visibility, stage; } optional[] = {
         {pso ? pso->gs_dwords : 0u, kCommandGsBind, D3D12DDI_SHADER_VISIBILITY_GEOMETRY, AGX_D3D12_HEAP_GS},
@@ -7152,7 +7257,7 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
         refusal = ResolveRoot(list, list->graphics_root, list->graphics_root_va, list->graphics_root_dwords,
                               stage.visibility, &bind_slot->dispatch);
         if (!refusal)
-            unbound |= UnboundRoot(stage.stage, pso->graphics.Unchecked[stage.stage], bind_slot->dispatch, pso->ps_tag);
+            unbound |= UnboundRoot(stage.stage, RecordGraphics(pso).Unchecked[stage.stage], bind_slot->dispatch, pso->ps_tag);
     }
     const bool no_indices = indexed && !list->index_heap;
     /* reason 6 is no error: the draw changes nothing (or, for more zero
@@ -8700,6 +8805,59 @@ static bool PredicationStep(AGX_D3D12_OWNER *owner, const AgxD3d12Command &comma
     return true;
 }
 #endif
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+/* ASYNC_PSO: every pipeline the lists use is compiled before their replay takes
+ * the owner's lock, which a compile needs for its buffers. No draw is ever left
+ * out: a pipeline nobody has started is compiled here, beside the workers. The
+ * first failure is returned and the lists are not replayed. */
+static HRESULT PipelinesReady(AgxD3d12Device *device, UINT count, const D3D12DDI_HCOMMANDLIST *lists) {
+    /* pending first and with a barrier: none pending makes every result of the workers visible */
+    if (!InterlockedCompareExchange(&device->async_pending, 0, 0) &&
+        !InterlockedCompareExchange(&device->async_failed, 0, 0)) return S_OK;
+    const auto each = [&](const auto &visit) {
+        for (UINT i = 0; i < count; ++i) {
+            const auto *list = static_cast<const AgxD3d12CommandList *>(lists[i].pDrvPrivate);
+            for (UINT c = 0; list && c < list->commands; ++c) {
+                const AgxD3d12Command &command = list->command[c];
+                AgxD3d12PipelineState *pso =
+                    command.kind == kCommandDraw ? command.draw.pso
+                    : command.kind == kCommandDispatch ? command.dispatch.pso
+                    : command.kind == kCommandIndirectExpand
+                        ? list->indirect_states[command.indirect_expand.state].list.pso : nullptr;
+                if (pso && pso->maps) visit(pso);
+            }
+        }
+    };
+    const auto waiting = [](AgxD3d12PipelineState *pso) { return InterlockedCompareExchange(&pso->async_state, 0, 0) == 1; };
+    UINT needed = 0, own = 0;
+    const UINT64 start = PsoClock();
+    AgxD3d12PipelineState *previous = nullptr;
+    each([&](AgxD3d12PipelineState *pso) {
+        if (pso == previous || !waiting(pso)) return;
+        previous = pso;
+        ++needed;
+        device->async_pso.Front(pso);
+    });
+    if (needed) {
+        each([&](AgxD3d12PipelineState *pso) {
+            if (!waiting(pso) || !device->async_pso.Take(pso)) return;
+            ++own;
+            AsyncPsoCompile(device, pso, start, false);
+        });
+    }
+    HRESULT hr = S_OK;
+    each([&](AgxD3d12PipelineState *pso) {
+        const HRESULT result = waiting(pso) ? FinishPipeline(device, pso, false) : pso->async_result;
+        if (SUCCEEDED(hr)) hr = result;
+    });
+    if (needed || FAILED(hr)) {
+        const UINT receipt[] = {PsoMicroseconds(start, PsoClock()), needed, own,
+                                static_cast<UINT>(InterlockedCompareExchange(&device->async_pending, 0, 0))};
+        AdmissionUmdDiagnostic("measure-d3d12-pso-replay-wait", hr, receipt, 4);
+    }
+    return hr;
+}
+#endif
 /* wait_context: where the wait for the submission goes, the queue's own context without one */
 static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3D12DDI_HCOMMANDLIST *lists,
                                HANDLE wait_context = nullptr) {
@@ -9216,6 +9374,14 @@ static HRESULT IngressReplay(AgxD3d12CommandQueue *queue, const AgxC2Entry &e) {
     auto *owner = static_cast<AGX_D3D12_OWNER *>(queue->device->owner);
     if (!owner) return E_INVALIDARG;
     HRESULT hr = S_OK;
+    if (e.kind == AGX_C2_KIND_EXECUTE) {
+        const auto *lists = static_cast<const AgxD3d12IngressLists *>(e.payload);
+        hr = PipelinesReady(queue->device, lists->count, lists->handle);
+        if (FAILED(hr)) {
+            ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE{queue}, hr);
+            return hr;
+        }
+    }
     const int wait_profile = AdmissionUmdWaitExecuteBegin();
     {
         AgxUmdWaitScope lock_timing(AgxWaitOwnerLock);
@@ -9541,6 +9707,10 @@ static VOID APIENTRY ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE handle, UINT cou
 #ifdef APPLE_AGX_GPUVA_WINSYS
     if (IngressWanted(queue) && IngressGate(queue, AGX_C2_KIND_EXECUTE, count, lists, nullptr) != S_FALSE) return; /* C84 */
 #endif
+    if (const HRESULT ready = PipelinesReady(queue->device, count, lists); FAILED(ready)) {
+        ReportRejectedQueueError(handle, ready);
+        return;
+    }
     auto *owner = static_cast<AGX_D3D12_OWNER *>(queue->device->owner);
     const int wait_profile = AdmissionUmdWaitExecuteBegin();
     {
