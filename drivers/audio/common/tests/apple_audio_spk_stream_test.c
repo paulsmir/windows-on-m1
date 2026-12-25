@@ -97,6 +97,25 @@ static void TestRtSlots(void)
         }
     CHECK(AaRtIovaOffset((enum aa_rt_dir)(AA_RT_SENSE + 1), 0u, win, &off[0][0]) != 0); /* 3 = sense: apple_audio_sense_test.c */
     CHECK(AaRtIovaOffset(AA_RT_SPEAKER, 2u, win, &off[0][0]) != 0);
+    /* S-RING test package: the speaker ring at another device address.  0 = as always, 1 = the first slots nobody uses,
+     * 2 = the headphones' slots (proven by sound); anything else is no address at all. */
+    for (p = 0; p < AA_RT_RING_PACKETS; p++) {
+        uint64_t o = 1u, n = 0;
+        CHECK(AaRtIovaOffset(AA_RT_SPEAKER, p, win, &n) == 0);
+        CHECK(AaRtSpeakerTestOffset(AA_SPK_PLACE_NORMAL, p, win, &o) == 0 && o == n);
+        CHECK(AaRtSpeakerTestOffset(AA_SPK_PLACE_FREE, p, win, &o) == 0 && base + o == 0x300000u + p * 0x40000u);
+        for (d = 0; d <= AA_RT_SENSE; d++)
+            for (q = 0; q < AA_RT_RING_PACKETS; q++)
+                CHECK(AaRtIovaOffset((enum aa_rt_dir)d, q, win, &n) == 0 && n + AaRtSlotBytes(win) <= o);
+        CHECK(AaDartL1Index(base + o + AaRtSlotBytes(win) - 1u) == AaDartL1Index(base));
+        CHECK(AaRtSpeakerTestOffset(AA_SPK_PLACE_HEADPHONE, p, win, &o) == 0 && base + o == 0x100000u + p * 0x40000u);
+    }
+    {
+        uint64_t o;
+        CHECK(AaRtSpeakerTestOffset(3u, 0u, win, &o) != 0 && AaRtSpeakerTestOffset(0xffffffffu, 0u, win, &o) != 0);
+        CHECK(AaRtSpeakerTestOffset(AA_SPK_PLACE_FREE, 2u, win, &o) != 0);
+        CHECK(AaRtSpeakerTestOffset(AA_SPK_PLACE_FREE, 0u, win, NULL) != 0);
+    }
     /* Packet validation is per slot, the same for every direction. */
     CHECK(AaRtPacketValid(3840u, AA_HP_FRAME_BYTES, win) && !AaRtPacketValid(0x40008u, AA_HP_FRAME_BYTES, win));
 }

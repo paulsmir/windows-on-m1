@@ -527,7 +527,7 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertIn("<AaSpkStageDefines Condition=\"'$(AaSpeakerProtection)' == 'true' And '$(AaSpkStage)' == 'S'\">"
                       "AA_SPK_STAGE_S=1;</AaSpkStageDefines>", proj)
         self.assertEqual(proj.count("AA_SPK_STAGE_S=1"), 1)
-        self.assertIn("$(AaSpeakerDefines)$(AaSdzL7Defines)$(AaSpkStageDefines)$(AaSpkSenseDefines)$(AaSpkGuardTestDefines)%(PreprocessorDefinitions)", proj)
+        self.assertIn("$(AaSpeakerDefines)$(AaSdzL7Defines)$(AaSpkStageDefines)$(AaSpkSenseDefines)$(AaSpkGuardTestDefines)$(AaSpkDartTestDefines)%(PreprocessorDefinitions)", proj)
         self.assertNotIn("AA_SPK_STAGE_TEST_UNCAPPED", proj)
         # the silent stage: unattended checks with the amps on; the volume cannot leave the lowest step
         self.assertIn("<AaSpkStageDefines Condition=\"'$(AaSpeakerProtection)' == 'true' And '$(AaSpkStage)' == 'silent'\">"
@@ -581,6 +581,44 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertIn("-band 0x0e", ps[ps.index("$p.SpkGuardTestRcpt"):])
         self.assertIn("'AMP_FAULT', 'LOOK_LOST'", ps)
         self.assertNotIn("SpeakerGuardTest", (WIN / "AppleAudio.inf").read_text())
+
+    def test_dart_test_switches(self):
+        # S-RING test package: a build property, off by default, only with the silent ceiling.  Two registry values in
+        # the service Parameters, read at every speaker mapping: SpeakerDartPlace and SpeakerDartFlushAll.
+        proj = (WIN / "AppleAudio.vcxproj").read_text()
+        self.assertIn("<AaSpkDartTest Condition=\"'$(AaSpkDartTest)' == ''\">false</AaSpkDartTest>", proj)
+        self.assertIn("<AaSpkDartTestDefines Condition=\"'$(AaSpeakerProtection)' == 'true' And '$(AaSpkStage)' == "
+                      "'silent' And '$(AaSpkDartTest)' == 'true'\">AA_SPK_DART_TEST=1;</AaSpkDartTestDefines>", proj)
+        self.assertEqual(proj.count("AA_SPK_DART_TEST=1"), 1)
+        self.assertEqual(proj.count("$(AaSpkDartTestDefines)"), 1)
+        text = _src("dart.c")
+        for word in ("SpeakerDartPlace", "SpeakerDartFlushAll", "SpkDartTestRcpt", "AaRtSpeakerTestOffset(",
+                     "AaDartRangeBusy(", "AaDartPlanInvalidateAll("):
+            self.assertIn(word, text)
+        for src in SOURCES:
+            inside = []
+            for line in src.read_text().splitlines():
+                if line.startswith("#if"):
+                    inside.append("AA_SPK_DART_TEST" in line)
+                elif line.startswith("#endif"):
+                    inside.pop()
+                elif re.search(r"SpeakerDartPlace|SpeakerDartFlushAll|SpkDartTest|DartTest|AaRtSpeakerTestOffset|"
+                               r"AaDartRangeBusy|AaDartPlanInvalidateAll", line):
+                    self.assertTrue(any(inside), src.name + ": " + line)
+        nc = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+        fn = nc[nc.index("NTSTATUS AaDmaMap("):nc.index("VOID AaDmaUnmap(")]
+        # refused before a table entry changes; the full invalidate comes after the stream's own one
+        self.assertLess(fn.index("AaDartRangeBusy("), fn.index("Ctx->Dart.L2[AaDartL2Index(iova + off)] = pte;"))
+        self.assertLess(fn.index("AaDartPlanInvalidate(Ctx->Machine"), fn.index("AaDartPlanInvalidateAll("))
+        self.assertLess(fn.index("AaDartEnable(Ctx)"), fn.index("DartTestLook("))   # the DART is reachable
+        rd = nc[nc.index("static VOID DartTestRead("):]
+        rd = rd[:rd.index("\n}\n")]
+        self.assertIn("STATUS_OBJECT_NAME_NOT_FOUND", rd)   # absent = 0; any other failure = no address, no stream
+        self.assertIn("WdfDriverOpenParametersRegistryKey", rd)
+        ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
+        for word in ("$p.SpkDartTestRcpt", "DART TEST: ", "'SpkGuardTestRcpt', 'SpkDartTestRcpt'"):
+            self.assertIn(word, ps)
+        self.assertNotIn("SpeakerDart", (WIN / "AppleAudio.inf").read_text())
 
     def test_speaker_lock_bound_never_looser_than_asahi(self):
         # Architect 2026-11-17: lock_timeout + the driver protection timer <= 250 ms (Asahi's lock).
@@ -1856,7 +1894,7 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
         # AddDevice; the decoder compares each receipt's trailer with AaInstance and does not judge a STALE one.
         names = {"StreamRcpt", "PosRcpt", "JackRcpt", "SdzGuardRcpt", "SpkB3Rcpt", "SpkAmpRcpt", "SpkCircuitRcpt",
                  "SpkVolRcpt", "SpkLinkRcpt", "SpkPcmRcpt", "SpkSenseRcpt", "SpkShadowRcpt", "SpkFeedRcpt",
-                 "SpkRingRcpt", "SpkDmaRcpt", "SpkDartRcpt"}
+                 "SpkRingRcpt", "SpkDmaRcpt", "SpkDartRcpt", "SpkDartTestRcpt"}
         seen = set()
         for src in SOURCES:
             text = src.read_text()

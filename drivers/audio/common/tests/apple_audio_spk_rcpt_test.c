@@ -309,6 +309,12 @@ static void TestDmaWalk(void)
     CHECK((size_t)((const char *)&e.sample[0][0] - (const char *)&e) == 16u);
     CHECK((size_t)((const char *)&e.points - (const char *)&e) == 52u);
     CHECK(AA_SDE_START == 0u && AA_SDE_BEFORE_STOP == 1u && AA_SDE_AFTER_STOP == 2u);
+    {   /* SpkDartTestRcpt: what the test switches did, and the state of all 16 streams before they did it */
+        struct aa_spk_dart_test_rcpt t;
+        CHECK(sizeof(t) == 352u && AA_SDT_BYTES == 352u);
+        CHECK((size_t)((const char *)&t.tcr[0] - (const char *)&t) == 32u);
+        CHECK((size_t)((const char *)&t.ttbr[0][0] - (const char *)&t) == 96u);
+    }
     /* the 4 KiB pages of the ring: all of them, or the first ones and the last */
     CHECK(AaSdrPageCount(20480u) == 5u && AaSdrPageOffset(20480u, 4u) == 0x4000u);
     CHECK(AaSdrPageCount(4096u) == 1u && AaSdrPageOffset(4096u, 0u) == 0u);

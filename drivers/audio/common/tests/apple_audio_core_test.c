@@ -394,6 +394,21 @@ static void TestDart(void)
     CHECK(AaDartPlanStreamEnable(16, 0x830000000ull, &plan) != 0);
     CHECK(AaDartPlanStreamDisable(2, &plan) == 0 && plan.ops[0].offset == 0x108u && plan.ops[0].value == 0);
     CHECK(AaDartPlanInvalidate(2, &plan) == 0 && plan.count == 4);
+    /* every stream at once (Linux apple_dart_hw_reset: all streams selected): cached translations only, no TCR or TTBR */
+    CHECK(AaDartPlanInvalidateAll(&plan) == 0 && plan.count == 4 && AaDartPlanInvalidateAll(NULL) != 0);
+    CHECK(plan.ops[0].offset == 0x34u && plan.ops[0].value == 0xffffu && plan.ops[1].offset == 0x20u &&
+          plan.ops[1].value == 0x100000u && plan.ops[3].kind == AA_OP_EXPECT_CLEAR && plan.ops[3].offset == 0x20u);
+    {   /* a device address already used by another buffer; the same buffer mapped again is not another one */
+        static uint64_t l2[AA_DART_TABLE_ENTRIES];
+        l2[AaDartL2Index(0x104000u)] = AaDartPte(0x830008000ull);
+        CHECK(AaDartRangeBusy(l2, 0x100000u, 0x840000000ull, 0x8000u) == 1);
+        CHECK(AaDartRangeBusy(l2, 0x100000u, 0x830004000ull, 0x8000u) == 0); /* its own second page */
+        CHECK(AaDartRangeBusy(l2, 0x100000u, 0x840000000ull, 0x4000u) == 0);
+        CHECK(AaDartRangeBusy(l2, 0x300000u, 0x840000000ull, 0x8000u) == 0);
+        CHECK(AaDartRangeBusy(NULL, 0x300000u, 0x840000000ull, 0x4000u) == 1);
+        CHECK(AaDartRangeBusy(l2, 0x1ffc000u, 0x840000000ull, 0x8000u) == 1); /* never past the one table */
+        CHECK(AaDartRangeBusy(l2, 0x300000u, 0x840000000ull, 0u) == 1);
+    }
     CHECK(AaDartLocked(0x8000u) && !AaDartLocked(0x7fffu));
 
     /* DMA range: identity RAM, outside the alias backing, 16 KiB aligned. */
