@@ -15,9 +15,10 @@ param(
   [ValidateSet('x86', 'x64', 'arm64')][string]$Architecture = 'x86'
 )
 $builderRoot = if ($env:APPLE_AGX_BUILDER_ROOT) { $env:APPLE_AGX_BUILDER_ROOT } else { 'C:\Users\pauls\APB12E~1\active' }  # builder root: APPLE AGX\active (8.3 alias, no space)
-if (!$MesaBuild) { $MesaBuild = "$builderRoot\AD04-fullcompiler-001\$(@{x86='nir-x86';x64='nir-x64-gl-ndebug';arm64='nir-arm64-gl-ndebug'}[$Architecture])" }
+if (!$MesaBuild) { $MesaBuild = "$builderRoot\AD04-fullcompiler-001\nir-$Architecture-gl-unsigned-ndebug" }
 $ErrorActionPreference = 'Stop'
-$mesa = "$builderRoot\AD04-d3d10-frontend-build\mesa"
+$mesa = "$builderRoot\EXP1811-x64-mesa-projected-source\mesa"
+if((Get-FileHash "$mesa\src\compiler\shader_info.h").Hash -ne '551fc36c52943b400bca9a1c7df094f0972609a1c7ba538ce9d3205bc80188ee'){throw "shader_info.h of $mesa is not the output of project-shader-info-abi.py"}
 $build = $MesaBuild
 $tool = 'C:\VS2022Community\VC\Tools\MSVC\14.44.35207'
 $kit = 'C:\Program Files (x86)\Windows Kits\10'

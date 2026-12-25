@@ -1,12 +1,14 @@
-# Builds the x64 or ARM64 OpenGL ICD from one source archive (source.zip and
+# Builds the x86, x64 or ARM64 OpenGL ICD from one source archive (source.zip and
 # source-manifest.json in -Inputs): compiler evidence, native Asahi state and
-# runtime closure against configure-gl64-nir.ps1's Mesa build, then
+# runtime closure against the Mesa build of configure-x86-nir.ps1 -NDebug or configure-gl64-nir.ps1, then
 # build-icd-x86.ps1 -Architecture and the gates of a packaged binary. -Out must not exist.
 param([Parameter(Mandatory=$true)][string]$Inputs,[Parameter(Mandatory=$true)][string]$Out,
- [ValidateSet('x64','arm64')][string]$Architecture='x64')
+ [ValidateSet('x86','x64','arm64')][string]$Architecture='x64')
 $builderRoot=if($env:APPLE_AGX_BUILDER_ROOT){$env:APPLE_AGX_BUILDER_ROOT}else{'C:\Users\pauls\APB12E~1\active'}  # builder root: APPLE AGX\active (8.3 alias, no space)
 $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'
-$mesa="$builderRoot\AD04-d3d10-frontend-build\mesa";$build="$builderRoot\AD04-fullcompiler-001\nir-$Architecture-gl-ndebug"
+# the pinned Mesa tree with the unsigned bit-fields of project-shader-info-abi.py in shader_info.h: the one of the D3D drivers
+$mesa="$builderRoot\EXP1811-x64-mesa-projected-source\mesa";$build="$builderRoot\AD04-fullcompiler-001\nir-$Architecture-gl-unsigned-ndebug"
+if((Get-FileHash "$mesa\src\compiler\shader_info.h").Hash -ne '551fc36c52943b400bca9a1c7df094f0972609a1c7ba538ce9d3205bc80188ee'){throw "shader_info.h of $mesa is not the output of project-shader-info-abi.py"}
 $venv="$builderRoot\AD04-fullcompiler-001\venv\Scripts\python.exe"
 $py='C:\Users\pauls\AppData\Local\Programs\Python\Python313\python.exe'
 $clang="$builderRoot\AD04-asahi-windows-compiler\llvm20\bin"
@@ -25,7 +27,7 @@ function Run([string]$exe,[string]$label,[string[]]$argv,[int]$seconds){
 }
 $identity=Join-Path $build 'source-root.json'
 if(!(Test-Path $identity)){[ordered]@{mesa_source=$mesa;mesa_build=$build;shader_info_sha256=(Get-FileHash (Join-Path $mesa 'src\compiler\shader_info.h')).Hash.ToLower()}|ConvertTo-Json|Set-Content -LiteralPath $identity -Encoding UTF8}
-$env:PATH="$clang;$tool\bin\HostX64\x64;"+$env:PATH
+$env:PATH="$clang;$tool\bin\HostX64\$Architecture;$tool\bin\HostX64\x64;"+$env:PATH
 $env:INCLUDE="$tool\include;$kit\Include\10.0.26100.0\ucrt;$kit\Include\10.0.26100.0\shared;$kit\Include\10.0.26100.0\um"
 $env:LIB="$tool\lib\$Architecture;$kit\Lib\10.0.26100.0\ucrt\$Architecture;$kit\Lib\10.0.26100.0\um\$Architecture"
 $scripts=Join-Path $src 'drivers\apple-agx\mesa\scripts'

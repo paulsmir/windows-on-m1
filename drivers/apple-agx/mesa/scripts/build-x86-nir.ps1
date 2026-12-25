@@ -1,7 +1,7 @@
 # Build the x86 Mesa tree configured by configure-x86-nir.ps1 (all targets,
 # including libgallium_wgl/opengl32 softpipe controls and the static GL/NIR
 # libraries the x86 ICD links). Writes ninja output beside the build.
-param([string]$Name='nir-x86')
+param([string]$Name='nir-x86-gl-unsigned-ndebug',[int]$Jobs=4)
 $builderRoot = if ($env:APPLE_AGX_BUILDER_ROOT) { $env:APPLE_AGX_BUILDER_ROOT } else { 'C:\Users\pauls\APB12E~1\active' }  # builder root: APPLE AGX\active (8.3 alias, no space)
 $ErrorActionPreference='Stop'
 $root="$builderRoot\AD04-fullcompiler-001"
@@ -12,7 +12,9 @@ $env:PATH="$root\winflex;$root\venv\Scripts;$clang;$tool\bin\HostX64\x86;$tool\b
 $env:INCLUDE="$tool\include;$kit\Include\10.0.26100.0\ucrt;$kit\Include\10.0.26100.0\shared;$kit\Include\10.0.26100.0\um"
 $env:LIB="$tool\lib\x86;$kit\Lib\10.0.26100.0\ucrt\x86;$kit\Lib\10.0.26100.0\um\x86"
 $log="$root\$Name\ninja-build.log"
-& "$root\venv\Scripts\ninja.exe" -C "$root\$Name" -k 0 *> $log
+# clang's warnings on stderr are no error, the exit code is
+$ErrorActionPreference='Continue'
+& "$root\venv\Scripts\python.exe" -m ninja -C "$root\$Name" -k 0 -j $Jobs *> $log
 $code=$LASTEXITCODE
 "NINJA_EXIT=$code"
 Select-String -Path $log -Pattern 'error:|FAILED:' | Select -First 20 | %{ $_.Line.Substring(0,[Math]::Min(300,$_.Line.Length)) }
