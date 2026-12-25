@@ -468,5 +468,89 @@ class J313AudioContractTests(unittest.TestCase):
                 self.assertIn(self.c["interrupts"][name]["guest_vintid"].to_bytes(4, "little"), aml)
 
 
+    # The guarded build (Mu flag J313_AUDIO_STA_GUARD): _STA from the PMGR words m1n1 powers.
+    PS_ON, PS_OFF = 0x2FF, 0x200  # read live on J313 (EXP2691): ADMAC on, MCA0/MCA2 off
+
+    def _iasl(self, body, d, *flags, methods=""):
+        iasl = shutil.which("iasl")
+        if not iasl:
+            self.skipTest("iasl not installed")
+        src = Path(d) / "dsdt.asl"
+        src.write_text('DefinitionBlock ("", "DSDT", 2, "TEST", "AUDIO", 1)\n{\n    Scope (\\_SB)\n    {\n'
+                       + body + methods + '    }\n}\n')
+        out = subprocess.run([iasl, *flags, "-p", str(Path(d) / "dsdt"), str(src)], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        return (Path(d) / "dsdt.aml").read_bytes()
+
+    def test_sta_guard_names_the_power_words(self):
+        regs = self.c["m1n1_platform_init"]["sta_guard_ps"]
+        self.assertEqual(regs, {"ps_i2c3": "0x23b700208", "ps_sio_adma": "0x23b700230",
+                                "ps_mca0": "0x23b7002b8", "ps_mca2": "0x23b7002c8"})
+        self.assertLessEqual(set(regs), set(self.c["m1n1_platform_init"]["power_domains"]))
+        dt = _dt_dir()
+        if dt is None:
+            self.skipTest("Asahi DT reference not present")
+        pmgr = (dt / "t8103-pmgr.dtsi").read_text()
+        for name, addr in regs.items():
+            offset = re.search(name + r": power-controller@[0-9a-f]+ \{[^}]*?reg = <0x([0-9a-f]+) 4>", pmgr)
+            self.assertEqual(int(addr, 16), 0x23B700000 + int(offset.group(1), 16), name)
+
+    def test_sta_guard_is_off_by_default(self):
+        # Without the define every table is the unguarded one: a constant _STA and no PMGR access.
+        for variant in ("", "SpeakerPrereq"):
+            body = (gen.ACPI_DIR / f"J313AppleAudio{variant}.asl.inc").read_text()
+            self.assertIn("#ifdef J313_AUDIO_STA_GUARD", body)
+            plain = re.sub(r"(?s)#ifdef J313_AUDIO_STA_GUARD\n.*?#else\n(.*?)#endif\n", r"\1", body)
+            self.assertEqual(plain.count("Name (_STA, 0x0F)"), 1)
+            self.assertNotIn("OperationRegion", plain)
+            with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as e:
+                self.assertEqual(self._iasl(body, d), self._iasl(plain, e))
+
+    def test_sta_guard_decides_from_the_power_words(self):
+        acpiexec = shutil.which("acpiexec")
+        if not acpiexec:
+            self.skipTest("acpiexec not installed")
+        regs = [int(v, 16) for v in self.c["m1n1_platform_init"]["sta_guard_ps"].values()]
+        on, off = self.PS_ON, self.PS_OFF
+        cases = [([on] * 4, 0x0F), ([0xFF] * 4, 0x0F),       # m1n1 with the audio platform
+                 ([off] * 4, 0), ([0] * 4, 0),                # nothing powered
+                 ([0xFF, on, off, off], 0),                   # the standing image: I2C3 and ADMAC only
+                 ([0xFFFFFFFF] * 4, 0),                       # unmapped read
+                 ([on, on, on, 0x20F], 0), ([on, on, on, 0x2F0], 0),    # target or actual state alone
+                 ([on, on, on, 0x800002FF], 0), ([on, on, on, 0x6FF], 0)]  # in reset; device disabled
+        cases += [([off if i == k else on for i in range(4)], 0) for k in range(4)]
+        fields = "".join(f"        OperationRegion (TR{i}, SystemMemory, 0x{a:X}, 4)\n"
+                         f"        Field (TR{i}, DWordAcc, NoLock, Preserve) {{ TV{i}, 32 }}\n"
+                         for i, a in enumerate(regs))
+        calls = "".join("        Method (T%03d, 0, Serialized) { %s Return (\\_SB.AUDI._STA ()) }\n"
+                        % (n, " ".join(f"Store (0x{v:X}, TV{i})" for i, v in enumerate(vals)))
+                        for n, (vals, _) in enumerate(cases))
+        for variant in ("", "SpeakerPrereq"):
+            body = (gen.ACPI_DIR / f"J313AppleAudio{variant}.asl.inc").read_text()
+            with tempfile.TemporaryDirectory() as d:
+                self._iasl(body, d, "-DJ313_AUDIO_STA_GUARD", methods=fields + calls)
+                batch = ",".join("execute \\_SB.T%03d" % n for n in range(len(cases)))
+                out = subprocess.run([acpiexec, "-b", batch, str(Path(d) / "dsdt.aml")],
+                                     capture_output=True, text=True, cwd=d, timeout=60).stdout
+            got = [int(x, 16) for x in re.findall(r"\[Integer\] = ([0-9A-F]{16})", out)]
+            self.assertEqual(got, [want for _, want in cases], out[-3000:])
+
+    def test_sta_guard_contract_is_validated(self):
+        def broken(mutate):
+            data = json.loads(self.path.read_text())
+            mutate(data["m1n1_platform_init"])
+            with tempfile.TemporaryDirectory() as d:
+                p = Path(d) / "j313-audio.json"
+                p.write_text(json.dumps(data))
+                with self.assertRaises(ValueError):
+                    gen.load_contract(p)
+
+        broken(lambda i: i.pop("sta_guard_ps"))
+        broken(lambda i: i.__setitem__("sta_guard_ps", {}))
+        broken(lambda i: i.pop("sta_guard_source"))
+        broken(lambda i: i["sta_guard_ps"].__setitem__("ps_other", "0x23b700300"))  # not a domain m1n1 powers
+        broken(lambda i: i["sta_guard_ps"].__setitem__("ps_mca0", "0x23b7002ba"))   # not a 32-bit word
+
+
 if __name__ == "__main__":
     unittest.main()
