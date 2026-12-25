@@ -311,6 +311,23 @@ VOID AdmissionUmdSetError(ADMISSION_UMD_DEVICE *Device, HRESULT Error) {
     Device->SetErrorCallback(Device->RuntimeCoreLayer, Error);
 }
 
+/* For CreateResource and OpenResource. The runtime takes only E_OUTOFMEMORY or
+ * a removed device from them; any other code is a critical error and removes
+ * the device (WDK "Handling Errors", AllowOutOfMemory). The frontend's own
+ * report comes after this one, so its AgxCreateRefusal is too late. The receipt
+ * keeps the first code; its second value is the code the runtime gets. */
+VOID AdmissionUmdSetCreateError(ADMISSION_UMD_DEVICE *Device, HRESULT Error) {
+  const HRESULT reported =
+      Error == E_INVALIDARG || Error == E_FAIL || Error == E_NOTIMPL
+          ? E_OUTOFMEMORY : Error;
+  UINT values[2] = {
+      (UINT)((ULONG_PTR)_ReturnAddress() - (ULONG_PTR)&__ImageBase),
+      (UINT)reported};
+  AdmissionUmdDiagnostic("runtime-set-error", Error, values, 2u);
+  if (Device != NULL && Device->SetErrorCallback != NULL)
+    Device->SetErrorCallback(Device->RuntimeCoreLayer, reported);
+}
+
 BOOL AdmissionUmdNextRenderSequence(
     ADMISSION_UMD_DEVICE *Device, UINT *Sequence) {
   LONG next;

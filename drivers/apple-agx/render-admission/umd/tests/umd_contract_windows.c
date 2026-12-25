@@ -3803,7 +3803,7 @@ static void test_mesa_d3d10_frontend_open(void) {
             if(bad==4) privateBytes.Format=D3DDDIFMT_D16;
             before=FrontendErrors;unsigned allocations=PoolCreates,submits=RuntimeRenders;
             sharedFunctions.pfnOpenResource(sharedDevice,&op,b,br);
-            CHECK(FrontendErrors==before+2 && FrontendLastError==E_INVALIDARG &&
+            CHECK(FrontendErrors==before+2 && FrontendLastError==E_OUTOFMEMORY &&
                   PoolCreates==allocations && RuntimeRenders==submits);
             privateBytes=saved;oi.PrivateDriverDataSize=sizeof(privateBytes);
           }

@@ -128,18 +128,22 @@ planar_sharing(void)
 }
 
 /* Presentable and mipmapped planar textures are not implemented, nor shared
- * arrays; a decoder needs a decoder.  D3D11_BIND_VIDEO_ENCODER only announces that
- * an encoder may read the texture: Media Foundation sets it on the frames a
- * software decoder uploads. */
+ * arrays, nor shared sizes above the kernel driver's limit; a decoder needs a
+ * decoder.  D3D11_BIND_VIDEO_ENCODER only announces that an encoder may read
+ * the texture: Media Foundation sets it on the frames a software decoder
+ * uploads. */
 bool
-planar_supported(const D3D11DDIARG_CREATERESOURCE *args)
+planar_supported(D3D10DDI_HDEVICE hDevice, const D3D11DDIARG_CREATERESOURCE *args)
 {
    const UINT binds = D3D10_DDI_BIND_SHADER_RESOURCE | D3D10_DDI_BIND_RENDER_TARGET |
                       D3D11_DDI_BIND_UNORDERED_ACCESS | D3D11_DDI_BIND_VIDEO_ENCODER;
    struct agx_video_planes layout;
    const bool shared = args->MiscFlags == D3D10_DDI_RESOURCE_MISC_SHARED;
    if (shared && (args->ArraySize != 1 || args->Usage != D3D10_DDI_USAGE_DEFAULT || args->MapFlags ||
-                  !planar_sharing()))
+                  !planar_sharing() || !args->pMipInfoList ||
+                  !AgxD3d10WindowsPlanarShareable(CastDevice(hDevice)->windows, args->Format,
+                                                  args->pMipInfoList[0].TexelWidth,
+                                                  args->pMipInfoList[0].TexelHeight)))
       return false;
    return AgxD3d11PlanarEnabled() && args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
           args->pMipInfoList && args->MipLevels == 1 && args->ArraySize >= 1 &&
@@ -299,7 +303,7 @@ CreateResourcePlanar(D3D10DDI_HDEVICE hDevice, const D3D11DDIARG_CREATERESOURCE 
    }
    AgxPlanar *planar = static_cast<AgxPlanar *>(hResource.pDrvPrivate);
    memset(planar, 0, sizeof(*planar));
-   if (!planar_supported(args)) {
+   if (!planar_supported(hDevice, args)) {
       UINT values[8] = {(UINT)args->Format, args->BindFlags, args->MiscFlags, (UINT)args->Usage,
                         args->MipLevels, args->ArraySize,
                         args->pMipInfoList ? args->pMipInfoList[0].TexelWidth : 0u,

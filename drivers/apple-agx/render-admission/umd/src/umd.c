@@ -1041,7 +1041,7 @@ VOID AdmissionUmdCreateResourceWithMetadata(
       AdmissionUmdDiagnostic("reject-primary", E_INVALIDARG, values,
                              ARRAYSIZE(values));
     }
-    AdmissionUmdSetError(device, E_INVALIDARG);
+    AdmissionUmdSetCreateError(device, E_INVALIDARG);
     return;
   }
   /* PITCH-2: the size every open path admits (render_allocation.h), so a
@@ -1057,13 +1057,13 @@ VOID AdmissionUmdCreateResourceWithMetadata(
                         (UINT)(description.Allocation.Size >> 16)};
       AdmissionUmdDiagnostic("reject-primary-size", E_INVALIDARG, values,
                              ARRAYSIZE(values));
-      AdmissionUmdSetError(device, E_INVALIDARG);
+      AdmissionUmdSetCreateError(device, E_INVALIDARG);
       return;
     }
   }
   retirement = AdmissionUmdRetirementCreate();
   if (retirement == NULL) {
-    AdmissionUmdSetError(device, E_OUTOFMEMORY);
+    AdmissionUmdSetCreateError(device, E_OUTOFMEMORY);
     return;
   }
   ZeroMemory(resource, sizeof(*resource));
@@ -1159,7 +1159,7 @@ VOID AdmissionUmdCreateResourceWithMetadata(
   }
   if (FAILED(result) || allocationInfo.hAllocation == 0u) {
     AdmissionUmdRetirementFree(retirement);
-    AdmissionUmdSetError(device, FAILED(result) ? result : E_FAIL);
+    AdmissionUmdSetCreateError(device, FAILED(result) ? result : E_FAIL);
     return;
   }
   resource->Magic = ADMISSION_UMD_RESOURCE_MAGIC;
@@ -1217,7 +1217,7 @@ VOID APIENTRY AdmissionUmdOpenResource(
       RuntimeResource.handle == NULL ||
       OpenResource->NumAllocations != 1u ||
       OpenResource->pOpenAllocationInfo == NULL) {
-    AdmissionUmdSetError(device, E_INVALIDARG);
+    AdmissionUmdSetCreateError(device, E_INVALIDARG);
     return;
   }
   if (OpenResource->PrivateDriverDataSize != 0u ||
@@ -1227,7 +1227,7 @@ VOID APIENTRY AdmissionUmdOpenResource(
         !AdmissionPresentResourceDataValid(
             (const ADMISSION_PRESENT_RESOURCE_DATA *)
                 OpenResource->pPrivateDriverData)) {
-      AdmissionUmdSetError(device, E_INVALIDARG);
+      AdmissionUmdSetCreateError(device, E_INVALIDARG);
       return;
     }
     resourceData = (const ADMISSION_PRESENT_RESOURCE_DATA *)
@@ -1235,7 +1235,7 @@ VOID APIENTRY AdmissionUmdOpenResource(
   }
   retirement = AdmissionUmdRetirementCreate();
   if (retirement == NULL) {
-    AdmissionUmdSetError(device, E_OUTOFMEMORY);
+    AdmissionUmdSetCreateError(device, E_OUTOFMEMORY);
     return;
   }
   info = &OpenResource->pOpenAllocationInfo[0];
@@ -1253,7 +1253,7 @@ VOID APIENTRY AdmissionUmdOpenResource(
           ADMISSION_PRESENTATION_SIZE_OK ||
       info->hAllocation == 0u) {
     AdmissionUmdRetirementFree(retirement);
-    AdmissionUmdSetError(device, E_INVALIDARG);
+    AdmissionUmdSetCreateError(device, E_INVALIDARG);
     return;
   }
   ZeroMemory(resource, sizeof(*resource));
