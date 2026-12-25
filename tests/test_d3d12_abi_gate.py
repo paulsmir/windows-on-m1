@@ -693,7 +693,7 @@ class D3d12AbiGate(unittest.TestCase):
         self.assertIn('ReplayDraw(owner, command.draw, DrawOptionalBinds(command.draw, pending), draw_scratch);', replay_loop)
         self.assertIn('pending = {};', replay_loop)
         self.assertIn('"measure-d3d12-draw"', draw)
-        self.assertIn('memcpy(draw.vb, list->vb, sizeof(draw.vb));', draw)
+        self.assertIn('if (!pso->vb_packed) memcpy(draw.vb, list->vb, sizeof(draw.vb));', draw)
         self.assertIn('AgxD3d12OwnerDraw(', fn('static __declspec(noinline) HRESULT ReplayDraw('))
         # recorded commands share storage
         self.assertIn('    union {\n        AgxD3d12Copy copy;', source)
