@@ -429,6 +429,7 @@ typedef struct {
   unsigned long long Offset;
   unsigned Pitch, SlicePitch;
   int ToBuffer; /* 1: texture -> buffer, 0: buffer -> texture */
+  unsigned Plane; /* of a combined depth/stencil texture: 0 depth (4 bytes a texel), 1 stencil (1 byte) */
 } AGX_D3D12_TEXTURE_COPY;
 HRESULT AgxD3d12OwnerCopyTexture(AGX_D3D12_OWNER *Owner, const AGX_D3D12_TEXTURE_COPY *Copy);
 /* C10 (D3D12-C10-uav-clears.md): ClearUnorderedAccessView{Uint,Float} of
@@ -490,6 +491,14 @@ HRESULT AgxD3d12OwnerCopyTextureRegion(AGX_D3D12_OWNER *Owner, const AGX_D3D12_B
                                        unsigned DstLayer, unsigned DstX, unsigned DstY, const AGX_D3D12_BUFFER *Src,
                                        unsigned SrcLevel, unsigned SrcLayer, unsigned SrcX, unsigned SrcY,
                                        unsigned Width, unsigned Height, unsigned Layers);
+/* One plane of a combined depth/stencil texture to or from a plane of
+ * another one, or a colour or depth texture of the same element (R32, R8). */
+typedef struct {
+  const AGX_D3D12_BUFFER *Texture;
+  unsigned Level, Layer, X, Y, Plane;
+} AGX_D3D12_PLANE_POINT;
+HRESULT AgxD3d12OwnerCopyPlane(AGX_D3D12_OWNER *Owner, const AGX_D3D12_PLANE_POINT *Dst, const AGX_D3D12_PLANE_POINT *Src,
+                               unsigned Width, unsigned Height);
 /* C6f: clears depth (Flags bit 0) and/or stencil (bit 1) of a depth view */
 HRESULT AgxD3d12OwnerClearDepthStencil(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Texture, DXGI_FORMAT ViewFormat,
                                        unsigned Level, unsigned FirstLayer, unsigned Layers, unsigned Flags,

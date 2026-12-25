@@ -24,7 +24,7 @@ PRELUDE = r'''
 #define PIPE_BUFFER 1
 struct pipe_context { void *screen; };
 struct pipe_resource { void *screen; unsigned target, width0, last_level; };
-struct agx_resource { struct pipe_resource base; };
+struct agx_resource { struct pipe_resource base; struct agx_resource *separate_stencil; };
 struct agx_bo { unsigned size; };
 struct agx_encoder { struct agx_bo *bo; unsigned char *current, *end; };
 struct pipe_framebuffer_state { unsigned width; };
@@ -211,12 +211,13 @@ int main(int argc,char **argv) {
  assert(argc==2);unsigned test=atoi(argv[1]); mode=test%7;
  bool write=(test/7)%2,compute=test/14;
  struct agx_context ctx={0};ctx.base.screen=&ctx;
- struct pipe_resource a={&ctx,PIPE_BUFFER,64,0}, b={&ctx,2,64,2},foreign={0};
- struct pipe_resource *r[]={NULL,&foreign,&a,&b};
+ struct agx_resource s={{&ctx,2,64,2}}; /* b keeps its stencil plane in s */
+ struct agx_resource a={{&ctx,PIPE_BUFFER,64,0}}, b={{&ctx,2,64,2},&s},foreign={{0}};
+ struct pipe_resource *r[]={NULL,&foreign.base,&a.base,&b.base};
  if(mode==6) ctx.any_faults=true;
  if(write) AgxWin32AsahiBatchWriteResources(&ctx.base,r,4,compute);
  else AgxWin32AsahiBatchReadResources(&ctx.base,r,4,compute);
- if(mode==0) assert(initializations==1 && reads==(write?0u:2u) && writes==(write?4u:0u));
+ if(mode==0) assert(initializations==1 && reads==(write?0u:3u) && writes==(write?4u:0u));
  else if(mode==5) assert(ctx.any_faults && reads+writes==1);
  else assert(!initializations && !reads && !writes);
 }

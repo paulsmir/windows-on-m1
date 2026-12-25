@@ -57,7 +57,8 @@ static UINT last_reason;
 static void ViewReceipt(const char *,UINT reason,UINT,UINT) {last_reason=reason;}
 static UINT AgxD3d12FormatBlockBytes(DXGI_FORMAT) {return 4;}
 static UINT AgxD3d12FormatBlock(DXGI_FORMAT,unsigned *w,unsigned *h) {*w=*h=1;return 4;}
-static pipe_format FormatTranslate(DXGI_FORMAT f,int) {return f==DXGI_FORMAT_R32_UINT?PIPE_FORMAT_R32_UINT:f==DXGI_FORMAT_R32_SINT?PIPE_FORMAT_R32_SINT:PIPE_FORMAT_R8G8B8A8_UNORM;}
+static pipe_format FormatTranslate(DXGI_FORMAT f,int) {if(f==46)return PIPE_FORMAT_Z24X8_UNORM;if(f==21)return PIPE_FORMAT_Z32_FLOAT;if(f==47)return PIPE_FORMAT_Z24_UNORM_S8_UINT;if(f==22)return PIPE_FORMAT_Z32_FLOAT_S8X24_UINT; /* Format.cpp */
+ return f==DXGI_FORMAT_R32_UINT?PIPE_FORMAT_R32_UINT:f==DXGI_FORMAT_R32_SINT?PIPE_FORMAT_R32_SINT:PIPE_FORMAT_R8G8B8A8_UNORM;}
 static bool uav_image(const AGX_D3D12_UAV *,pipe_image_view *) {return false;}
 /* PRODUCTION_VIEW_MAPPING */
 static_assert(sizeof(AgxD3d12Descriptor)<=64,"descriptor stride must fit");
@@ -113,6 +114,25 @@ int main(int argc,char **argv) {
     }
    }
   }
+ } else if(!std::strcmp(argv[1],"planes")) {
+  struct {DXGI_FORMAT resource,depth,stencil;pipe_format z,s;} f[2]={{44,46,47,PIPE_FORMAT_Z24X8_UNORM,PIPE_FORMAT_X24S8_UINT},
+    {19,21,22,PIPE_FORMAT_Z32_FLOAT,PIPE_FORMAT_X32_S8X24_UINT}};
+  for(auto &t:f) for(unsigned plane=0;plane<2;++plane) {
+   r.format=t.resource;arg.Format=plane?t.stencil:t.depth;arg.Tex2D.PlaneSlice=plane;arg.Shader4ComponentMapping=encode(0,1,2,3);
+   CreateShaderResourceView(nullptr,&arg,{reinterpret_cast<uintptr_t>(&descriptor)});assert(!last_reason);
+   b.srv_descriptor[7]=&descriptor;o={};Replay(b,&o);assert(bind(o)==S_OK && captured.format==(plane?t.s:t.z));
+   assert(captured.swizzle_r==(plane?PIPE_SWIZZLE_0:PIPE_SWIZZLE_X) && captured.swizzle_g==(plane?PIPE_SWIZZLE_X:PIPE_SWIZZLE_0));
+   assert(captured.swizzle_b==PIPE_SWIZZLE_0 && captured.swizzle_a==PIPE_SWIZZLE_1);
+   arg.Shader4ComponentMapping=encode(1,0,5,4); /* the mapping picks from those channels */
+   CreateShaderResourceView(nullptr,&arg,{reinterpret_cast<uintptr_t>(&descriptor)});assert(!last_reason);
+   o={};Replay(b,&o);assert(bind(o)==S_OK && captured.swizzle_r==(plane?PIPE_SWIZZLE_X:PIPE_SWIZZLE_0));
+   assert(captured.swizzle_g==(plane?PIPE_SWIZZLE_0:PIPE_SWIZZLE_X) && captured.swizzle_b==PIPE_SWIZZLE_1 && captured.swizzle_a==PIPE_SWIZZLE_0);
+   arg.Shader4ComponentMapping=encode(0,1,2,3);
+   arg.Tex2D.PlaneSlice=2;CreateShaderResourceView(nullptr,&arg,{reinterpret_cast<uintptr_t>(&descriptor)});assert(last_reason==4);
+   arg.Tex2D.PlaneSlice=1;arg.Format=t.depth;CreateShaderResourceView(nullptr,&arg,{reinterpret_cast<uintptr_t>(&descriptor)});assert(last_reason==4);
+  }
+  r.format=arg.Format=DXGI_FORMAT_R8G8B8A8_UNORM;arg.Tex2D.PlaneSlice=1;
+  CreateShaderResourceView(nullptr,&arg,{reinterpret_cast<uintptr_t>(&descriptor)});assert(last_reason==4);
  } else if(!std::strcmp(argv[1],"refusal")) {
   UINT bad[]={0,encode(6,1,2,3),encode(0,7,2,3),encode(0,1,2,3)|0x2000u};
   for(UINT mapping:bad) {arg.Shader4ComponentMapping=mapping;CreateShaderResourceView(nullptr,&arg,{reinterpret_cast<uintptr_t>(&descriptor)});assert(last_reason && !descriptor.kind);}

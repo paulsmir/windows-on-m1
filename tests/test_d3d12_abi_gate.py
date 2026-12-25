@@ -554,8 +554,8 @@ class D3d12AbiGate(unittest.TestCase):
         self.assertIn('dst.footprint && src.footprint ? 4u /* buffer <-> buffer footprints */', copy)
         # C8b: texture <-> texture regions record a GPU region copy
         self.assertIn('slot->kind = kCommandTextureRegionCopy;', copy)
-        self.assertIn('copy.level = sub % texture.resource->levels;', copy)
-        self.assertIn('copy.layer = sub / texture.resource->levels;', copy)
+        # test_d3d12_stencil_planes runs the subresource arithmetic (mip, slice, plane)
+        self.assertIn('TextureSubresource(texture.resource, texture.offset, &copy.level, &copy.layer, &copy.plane)', copy)
         self.assertIn('"measure-d3d12-copy-texture"', copy)
         side = fn('static bool CopySide(')
         self.assertIn('D3D12DDI_RL_SELECT_SUBRESOURCE', side)

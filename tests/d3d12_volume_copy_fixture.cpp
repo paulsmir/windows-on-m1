@@ -29,9 +29,10 @@ static HRESULT copy_reserved_texture(AGX_D3D12_OWNER *, const AGX_D3D12_TEXTURE_
 static bool compressed_texture(AGX_D3D12_OWNER *, struct pipe_resource *) { return false; }
 /* C86: the owner's cached upload staging (C70), counted here */
 static unsigned staged_uploads=0;
+struct COPY_PLANE; /* a depth/stencil plane; none here */
 static HRESULT staged_upload(AGX_D3D12_OWNER *, const AGX_D3D12_TEXTURE_COPY *, struct pipe_resource *,
                              struct pipe_resource *, const struct pipe_box &, const struct pipe_box &, unsigned,
-                             unsigned long long) { ++staged_uploads; return S_OK; }
+                             unsigned long long, const COPY_PLANE * = nullptr) { ++staged_uploads; return S_OK; }
 static unsigned char volume[2][2048],buffer_bytes[8192];
 static pipe_transfer tex_transfer,buf_transfer;
 static unsigned maps=0, unmaps=0, map_failure=0, unmappable_maps=0;
