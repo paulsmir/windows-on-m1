@@ -564,8 +564,21 @@ class LeanCdmBarrier(unittest.TestCase):
         self.assertEqual(precomp.count('windows_cdm'), 2, 'only the LAUNCH-KINDS program tag')
         self.assertEqual(self.state.count('agx_cdm_barrier(out, dev->chip)'), 0,
                          'every launch barrier goes through agx_win32_cdm_after_launch')
-        shader = function(self.state, 'static void\nagx_shader_initialize(')
-        self.assertIn('so->info.windows_cdm_class = agx_win32_cdm_shader_class(nir);', shader)
+        # The passes are in a function of their own since the pass store. A hit
+        # runs none of them: the class must come back with info from the record.
+        line = 'so->info.windows_cdm_class = agx_win32_cdm_shader_class(nir);'
+        shader = function(self.state, 'static void\nagx_win32_shader_passes(')
+        self.assertEqual((shader.count(line), self.state.count(line)), (1, 1))
+        uncompiled = self.header[self.header.index('\nstruct agx_uncompiled_shader {'):]
+        info = uncompiled[:uncompiled.index('} info;')]
+        self.assertIn('unsigned windows_cdm_class;', info[info.rindex('struct'):])
+        for name, copy in (('fill', 'memcpy(record->info, &so->info, sizeof(record->info));'),
+                           ('apply', 'memcpy(&so->info, record->info, sizeof(so->info));')):
+            body = function(self.state, 'static void\nagx_win32_pass_record_%s(' % name)
+            self.assertEqual(body.count(copy), 1, name)
+        self.assertIn('uint8_t info[sizeof(((struct agx_uncompiled_shader *)0)->info)];', self.state)
+        create = function(self.state, 'static void\nagx_shader_initialize(')
+        self.assertIn('agx_win32_pass_record_apply(so, &record);', create)
         init = function(self.batch, 'void\nagx_batch_init(')
         self.assertIn('batch->windows_cdm_lean = NULL;', init)
         for field in ('launches', 'apps', 'omitted'):
