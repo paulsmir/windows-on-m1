@@ -61,7 +61,8 @@ class RingPatternTests(unittest.TestCase):
             for side in rp.folds(rp.read(raw(block(3, period=period)))):
                 self.assertTrue(side["repeats"])
                 self.assertEqual(side["period"], period)
-                self.assertAlmostEqual(side["rms"], math.sqrt(sum(x * x for x in block(3, period=period)[side["v"]]) / F), delta=0.25)
+                b = block(3, period=period)[side["v"]]  # a constant offset is no pattern: the tool removes it
+                self.assertAlmostEqual(side["rms"], math.sqrt(sum(x * x for x in b) / F - (sum(b) / F) ** 2), delta=0.1)
         for side in rp.folds(rp.read(raw(ZERO))):
             self.assertFalse(side["repeats"])
 
