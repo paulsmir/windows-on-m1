@@ -58,6 +58,10 @@ class PrimaryBackBufferTests(unittest.TestCase):
                      'retirement->Primary = primary.RetirementPrimary != 0u;',
                      'retirement->DeviceAssociated = allocate.hResource == NULL;'):
             self.assertIn(line, create)
+        # D1: create and open report the segment the KMD chose for the flags
+        segment = re.search(r'static UINT AdmissionUmdPresentationSegment\(.*?^}', umd, re.S | re.M).group()
+        self.assertIn('AdmissionUmdPresentationSegment(resourceData.Flags);', create)
+        self.assertIn('AdmissionUmdPresentationSegment(\n      resourceData != NULL ? resourceData->Flags : 0u);', opened)
         shim = r'''
 #include <cassert>
 #include <cstring>
@@ -98,7 +102,9 @@ extern "C" {
 int main() {
  static_assert(ADMISSION_UMD_STORAGE_A8R8G8B8 == D3DDDIFMT_A8R8G8B8, "storage");
  for (unsigned format : {87u,91u,28u}) for (UINT CreateFlags : {0u,ADMISSION_UMD_CREATE_RUNTIME_PRIMARY})
- for (UINT MetadataFlags : {0u,ADMISSION_PRESENT_RESOURCE_CONVERTED}) {
+ for (UINT Converted : {0u,ADMISSION_PRESENT_RESOURCE_CONVERTED}) {
+  // the D3D12 owner's rule: the pool unless the runtime marked a primary
+  const UINT MetadataFlags = Converted | (CreateFlags ? 0u : ADMISSION_PRESENT_RESOURCE_POOL);
   Mip mip={1280,720,1}; D3D11DDIARG_CREATERESOURCE create={};
   create.pMipInfoList=&mip; create.ResourceDimension=3; create.Format=format;
   create.MipLevels=create.ArraySize=create.SampleDesc.Count=1;
@@ -116,8 +122,10 @@ int main() {
 SERIALIZE
   // the request is UMD-local: the KMD's resource-data validator accepts the result
   assert(AdmissionPresentResourceDataValid(&resourceData));
-  assert((resourceData.Flags&~(ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY|ADMISSION_PRESENT_RESOURCE_CONVERTED))==0u);
-  assert((resourceData.Flags&ADMISSION_PRESENT_RESOURCE_CONVERTED)==MetadataFlags);
+  assert((resourceData.Flags&~(ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY|ADMISSION_PRESENT_RESOURCE_CONVERTED|
+                               ADMISSION_PRESENT_RESOURCE_POOL))==0u);
+  assert((resourceData.Flags&~ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY)==MetadataFlags);
+  assert(AdmissionUmdPresentationSegment(resourceData.Flags)==(CreateFlags?2u:3u));
   const bool written=(resourceData.Flags&ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY)!=0u;
   assert(written==(bgra && CreateFlags!=0u));
   assert(primary.AllocationPrimary==(CreateFlags?1u:0u) && primary.VidPnSourceId==0u);
@@ -129,7 +137,7 @@ SERIALIZE
 '''.replace('SERIALIZE', serialize)
         with tempfile.TemporaryDirectory(prefix='bp1-serialize-') as tmp:
             src = Path(tmp) / 'test.cpp'; exe = Path(tmp) / 'test'; obj = Path(tmp) / 'allocation.o'
-            src.write_text(shim + describe + main)
+            src.write_text(shim + describe + '\n' + segment + main)
             subprocess.run(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
                             '-I' + str(AGX / 'render-admission/include'), '-c',
                             str(AGX / 'render-admission/src/render_allocation.c'), '-o', str(obj)], check=True)
@@ -152,7 +160,9 @@ SERIALIZE
         present = owner[start:owner.index('\n}\n', start)]
         self.assertIn('runtime_primary ? ADMISSION_UMD_CREATE_RUNTIME_PRIMARY : 0u', present)
         # the request is passed only as CreateFlags, never as wire metadata
-        self.assertIn('record->Converted ? ADMISSION_PRESENT_RESOURCE_CONVERTED : 0u,', present)
+        self.assertIn('(record->Converted ? ADMISSION_PRESENT_RESOURCE_CONVERTED : 0u) |', present)
+        # D1: every target the runtime did not mark leaves the scan-out reserve
+        self.assertIn('(runtime_primary ? 0u : ADMISSION_PRESENT_RESOURCE_POOL),', present)
         self.assertEqual(owner.count('ADMISSION_UMD_CREATE_RUNTIME_PRIMARY'), 1)
 
 

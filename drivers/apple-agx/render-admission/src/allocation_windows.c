@@ -453,6 +453,7 @@ static NTSTATUS AdmissionCreateAllocationImpl(
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   BOOLEAN localPlacement = FALSE; /* MP-2 measurement switch */
   BOOLEAN presentStaging = FALSE; /* a redirected present's staging surface */
+  BOOLEAN poolTarget = FALSE; /* a render target that is no back buffer */
 #endif
   APPLE_AGX_U32 classId = 0u;
   APPLE_AGX_U32 flags = 0u;
@@ -675,7 +676,22 @@ static NTSTATUS AdmissionCreateAllocationImpl(
     const ULONGLONG local_min = AdmissionLocalPlacementMinBytes(context);
     localPlacement = local_min != 0ULL && aligned >= local_min;
   }
-  if ((classId != 0u || presentStaging) && !localPlacement &&
+  /* D1 (EXP3282, EXP3279, EXP3283): a D3D9On12 game keeps 13 full-screen
+   * render targets, all of them presentation allocations. In segment 2 they
+   * filled the fixed reserve, VidMm found no place for a page of a running
+   * device ("Unrecoverable page in failure") and marked the device in error.
+   * User mode asks for the pool when the runtime did not mark the heap as a
+   * primary. Such a surface is reached through GPU VAs only (render, the
+   * present blt of a virtual-addressing context, DWM's shared open), as the
+   * class BOs and the staging surface already there. Segment 2 alone is what
+   * a flip may scan out (scanout_windows.c, mpo_windows.c), so it is not
+   * ScanoutCapable, not even in the no-pool fallback: user mode answers "no
+   * direct flip" for it either way. */
+  poolTarget = classId == 0u && !r105Enabled && resourceData != NULL &&
+      (resourceData->Flags & ADMISSION_PRESENT_RESOURCE_POOL) != 0u &&
+      description->CpuVisible == 0u;
+  if (poolTarget) allocation->ScanoutCapable = 0u;
+  if ((classId != 0u || presentStaging || poolTarget) && !localPlacement &&
 #ifdef APPLE_AGX_NATIVE_STAGING
       info->PrivateDriverDataSize != sizeof(ADMISSION_NATIVE_STAGING_ALLOCATION) &&
 #endif
@@ -754,6 +770,7 @@ static NTSTATUS AdmissionCreateAllocationImpl(
    * clear. Class0 surfaces (CDD/GDI staging, primaries) keep it. */
   info->FlagsWddm2.AccessedPhysically = classId == 0u;
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  if (poolTarget) info->FlagsWddm2.AccessedPhysically = 0u;
   /* The present blt addresses its staging surface through the GPU VA. */
   if (presentStaging) {
     info->FlagsWddm2.AccessedPhysically = 0u;

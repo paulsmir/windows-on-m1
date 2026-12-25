@@ -23,7 +23,17 @@ static void test_displayable_resource_metadata(void) {
   assert(!AdmissionPresentResourceDataValid(&opened));
   opened.Flags = 0u;
   assert(AdmissionPresentResourceDataValid(&opened));
-  opened = data;opened.Flags = 4u;
+  /* D1: a pool placement is a v4 request and contradicts a scan-out
+   * primary, whose place is segment 2. */
+  opened = data;opened.Flags = ADMISSION_PRESENT_RESOURCE_POOL;
+  assert(AdmissionPresentResourceDataValid(&opened));
+  opened.Flags |= ADMISSION_PRESENT_RESOURCE_CONVERTED;
+  assert(AdmissionPresentResourceDataValid(&opened));
+  opened.Flags |= ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY;
+  assert(!AdmissionPresentResourceDataValid(&opened));
+  opened.Flags = ADMISSION_PRESENT_RESOURCE_POOL;opened.Version = 3u;
+  assert(!AdmissionPresentResourceDataValid(&opened));
+  opened = data;opened.Flags = 8u;
   assert(!AdmissionPresentResourceDataValid(&opened));
   opened = data;opened.Format = 65u; /* the creator's DXGI format: opaque */
   assert(AdmissionPresentResourceDataValid(&opened));

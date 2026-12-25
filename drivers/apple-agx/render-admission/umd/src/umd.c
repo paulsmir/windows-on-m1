@@ -232,6 +232,14 @@ static BOOLEAN AdmissionUmdDescribePrimary(
   return TRUE;
 }
 
+/* Where the KMD places a presentation allocation (ADMISSION_PRESENT_RESOURCE_
+ * POOL). Direct flip and identity rotation admit segment 2 only
+ * (direct_flip_contract.c), so a pool surface answers "no" there; a blt
+ * present and a shared open take either. */
+static UINT AdmissionUmdPresentationSegment(UINT ResourceDataFlags) {
+  return (ResourceDataFlags & ADMISSION_PRESENT_RESOURCE_POOL) != 0u ? 3u : 2u;
+}
+
 static BOOLEAN AdmissionUmdResourceIsExact(
     const ADMISSION_UMD_RESOURCE *Resource) {
   return Resource != NULL && Resource->KernelAllocation != 0u &&
@@ -254,7 +262,8 @@ static BOOLEAN AdmissionUmdResourceIsPresentable(
   a = &r->Allocation;
   return r->Magic == ADMISSION_UMD_DIRECT_FLIP_RESOURCE_MAGIC &&
       r->Version == ADMISSION_UMD_DIRECT_FLIP_RESOURCE_VERSION &&
-      r->SegmentId == 2u && r->Linear == 1u && r->Reserved == 0u &&
+      (r->SegmentId == 2u || r->SegmentId == 3u) && r->Linear == 1u &&
+      r->Reserved == 0u &&
       AdmissionAllocationDescriptionValid(a) &&
       a->BytesPerPixel == 4u && a->CpuVisible == 0u &&
       ((a->Format == (UINT)D3DDDIFMT_A8R8G8B8 && r->Displayable == 1u) ||
@@ -1047,6 +1056,8 @@ VOID AdmissionUmdCreateResourceWithMetadata(
   resource->RuntimeResource = RuntimeResource;
   resource->KernelAllocation = allocationInfo.hAllocation;
   resource->DirectFlip = description;
+  resource->DirectFlip.SegmentId =
+      AdmissionUmdPresentationSegment(resourceData.Flags);
   resource->WrittenPrimary =
       (resourceData.Flags & ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY) != 0u;
   resource->DxgiFormat = resourceData.Format;
@@ -1147,7 +1158,8 @@ VOID APIENTRY AdmissionUmdOpenResource(
   resource->DirectFlip.Magic = ADMISSION_UMD_DIRECT_FLIP_RESOURCE_MAGIC;
   resource->DirectFlip.Version = ADMISSION_UMD_DIRECT_FLIP_RESOURCE_VERSION;
   resource->DirectFlip.Allocation = *description;
-  resource->DirectFlip.SegmentId = 2u;
+  resource->DirectFlip.SegmentId = AdmissionUmdPresentationSegment(
+      resourceData != NULL ? resourceData->Flags : 0u);
   resource->DirectFlip.Linear = 1u;
   /* BP-1: the create rule (AdmissionUmdDescribePrimary) by storage format */
   resource->DirectFlip.Displayable =
@@ -1366,7 +1378,7 @@ HRESULT AdmissionUmdSubmitPresent(ADMISSION_UMD_DEVICE *Device,
         ((UINT)(resource && resource->KernelAllocation!=0u)<<3) |
         ((UINT)(flip && flip->Magic==ADMISSION_UMD_DIRECT_FLIP_RESOURCE_MAGIC)<<4) |
         ((UINT)(flip && flip->Version==ADMISSION_UMD_DIRECT_FLIP_RESOURCE_VERSION)<<5) |
-        ((UINT)(flip && flip->SegmentId==2u)<<6) |
+        ((UINT)(flip && (flip->SegmentId==2u || flip->SegmentId==3u))<<6) |
         ((UINT)(flip && flip->Linear==1u)<<7) |
         ((UINT)(flip && flip->Reserved==0u)<<8) |
         ((UINT)(allocation && AdmissionAllocationDescriptionValid(allocation))<<9) |

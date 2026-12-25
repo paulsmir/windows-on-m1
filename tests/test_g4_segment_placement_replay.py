@@ -66,6 +66,7 @@ typedef struct { ALLOCATION_OBJECT Object; unsigned Win32ClassId, Win32Flags;
                  ULONGLONG PoolReserved; }
     ADMISSION_ALLOCATION_HANDLE;
 #define ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY 1u
+#define ADMISSION_PRESENT_RESOURCE_POOL 4u
 typedef struct { unsigned Magic, Version, Bytes, Flags, Reserved,
                  RefreshNumerator, RefreshDenominator; } ADMISSION_PRESENT_RESOURCE_DATA;
 static int replay_resource_valid;
@@ -191,6 +192,9 @@ static ADMISSION_WIN32_TRANSPORT_RESULT AdmissionWin32AllocationCreateValidate(
     unsigned *class_id, unsigned *flags) {
   const INPUT *input = data;
   assert(bytes == sizeof(*input));
+  desc->Type = D3DKMDT_GDISURFACE_TEXTURE;
+  desc->Format = D3DDDIFMT_A8R8G8B8;
+  desc->BytesPerPixel = 4u;
   desc->Size = input->Size;
   desc->CpuVisible = input->CpuVisible;
   desc->Reserved = 0;
@@ -371,6 +375,68 @@ int main(void) {
   assert(AdmissionCreateAllocationImpl(&context, &args) == STATUS_SUCCESS);
   assert(info.SupportedWriteSegmentSet == ADMISSION_APERTURE_SEGMENT_SET);
   ExFreePoolWithTag(info.hAllocation, ADMISSION_POOL_TAG);
+  /* D1 (EXP3282): segment 2 is a fixed reserve shared by every process and
+   * the scan-out pool. A D3D12 render target the runtime did not mark as a
+   * primary asks for the pool; it is reserved there, never lists segment 2,
+   * is addressed by GPU VA only and is never offered for scan-out. */
+  {
+    INPUT target = {0, 0, 0xfa0000};
+    ADMISSION_PRESENT_RESOURCE_DATA resource = {0};
+    const ULONGLONG before = replay_reserved;
+    replay_resource_valid = 1;
+    args.pPrivateDriverData = &resource;
+    args.PrivateDriverDataSize = sizeof(resource);
+    resource.Flags = ADMISSION_PRESENT_RESOURCE_POOL;
+    memset(&info, 0, sizeof(info));
+    info.pPrivateDriverData = &target;
+    info.PrivateDriverDataSize = sizeof(target);
+    assert(AdmissionCreateAllocationImpl(&context, &args) == STATUS_SUCCESS);
+    assert(info.SupportedReadSegmentSet == ADMISSION_POOL_SEGMENT_SET);
+    assert(info.SupportedWriteSegmentSet == ADMISSION_POOL_SEGMENT_SET);
+    assert(info.PreferredSegment.SegmentId0 == ADMISSION_MEMORY_POOL_SEGMENT);
+    assert(info.PreferredSegment.SegmentId1 == 0u);
+    assert(info.FlagsWddm2.AccessedPhysically == 0u);
+    assert(replay_reserved == before + 0xfa0000u);
+    {
+      const ADMISSION_ALLOCATION_HANDLE *made = info.hAllocation;
+      assert(made->PoolReserved == 0xfa0000u && made->Presentation == 1 &&
+             made->WrittenPrimary == 0 && made->ScanoutCapable == 0);
+    }
+    ExFreePoolWithTag(info.hAllocation, ADMISSION_POOL_TAG);
+    /* Full pool: an ordinary out-of-memory at creation. */
+    replay_reserve_fail = 1;
+    memset(&info, 0, sizeof(info));
+    info.pPrivateDriverData = &target;
+    info.PrivateDriverDataSize = sizeof(target);
+    assert(AdmissionCreateAllocationImpl(&context, &args) == STATUS_NO_MEMORY);
+    assert(info.hAllocation == NULL);
+    replay_reserve_fail = 0;
+    /* Back buffers (written primary or not) keep segment 2. */
+    for (unsigned flags = 0; flags <= 1u; ++flags) {
+      resource.Flags = flags;
+      memset(&info, 0, sizeof(info));
+      info.pPrivateDriverData = &target;
+      info.PrivateDriverDataSize = sizeof(target);
+      assert(AdmissionCreateAllocationImpl(&context, &args) == STATUS_SUCCESS);
+      assert(info.SupportedWriteSegmentSet == ADMISSION_LOCAL_SEGMENT_SET);
+      assert(info.FlagsWddm2.AccessedPhysically == 1u);
+      assert(((ADMISSION_ALLOCATION_HANDLE *)info.hAllocation)->ScanoutCapable == 1);
+      ExFreePoolWithTag(info.hAllocation, ADMISSION_POOL_TAG);
+    }
+    /* Without a pool the request falls back to segment 2, still no scan-out
+     * (user mode answers "no direct flip" for the resource). */
+    replay_pool_present = 0;
+    resource.Flags = ADMISSION_PRESENT_RESOURCE_POOL;
+    memset(&info, 0, sizeof(info));
+    info.pPrivateDriverData = &target;
+    info.PrivateDriverDataSize = sizeof(target);
+    assert(AdmissionCreateAllocationImpl(&context, &args) == STATUS_SUCCESS);
+    assert(info.SupportedWriteSegmentSet == ADMISSION_LOCAL_SEGMENT_SET);
+    assert(((ADMISSION_ALLOCATION_HANDLE *)info.hAllocation)->ScanoutCapable == 0);
+    ExFreePoolWithTag(info.hAllocation, ADMISSION_POOL_TAG);
+    args.pPrivateDriverData = NULL;
+    args.PrivateDriverDataSize = 0;
+  }
   replay_pool_present = 0;
   return 0;
 }

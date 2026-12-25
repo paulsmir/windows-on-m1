@@ -61,6 +61,13 @@ typedef struct _ADMISSION_ALLOCATION_DESCRIPTION {
 /* Auxiliary presentation storage is not the original D3D12 resource.
  * D3D11/DWM can still consume it as the described linear display surface. */
 #define ADMISSION_PRESENT_RESOURCE_CONVERTED 2u
+/* D1 (EXP3282): place this GPU-only surface in the KMD-populated pool
+ * (segment 3), not in segment 2, the fixed 384 MiB reserve that also holds
+ * the scan-out surfaces of every process. The D3D12 owner sets it for a
+ * render target whose heap the runtime did not mark D3D12DDI_HEAP_FLAG_PRIMARY:
+ * never by size, format or name. Such a surface is linear and shareable as
+ * before, but never scanned out. A v4 flag; a written primary has none. */
+#define ADMISSION_PRESENT_RESOURCE_POOL 4u
 typedef struct _ADMISSION_PRESENT_RESOURCE_DATA {
   unsigned int Magic, Version, Bytes, Flags, Format;
   /* DXGI_DDI_PRIMARY_DESC.ModeDesc.RefreshRate of a primary; 0/0 otherwise. */

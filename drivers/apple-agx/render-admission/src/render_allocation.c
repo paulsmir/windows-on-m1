@@ -11,8 +11,15 @@ int AdmissionPresentResourceDataValid(
       (Data->Version == ADMISSION_PRESENT_RESOURCE_VERSION || Data->Version == 3u) &&
       Data->Bytes == sizeof(*Data) &&
       (Data->Flags & ~(ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY |
-                       ADMISSION_PRESENT_RESOURCE_CONVERTED)) == 0u &&
-      (Data->Version != 3u || (Data->Flags & ADMISSION_PRESENT_RESOURCE_CONVERTED) == 0u) &&
+                       ADMISSION_PRESENT_RESOURCE_CONVERTED |
+                       ADMISSION_PRESENT_RESOURCE_POOL)) == 0u &&
+      (Data->Version != 3u ||
+       (Data->Flags & (ADMISSION_PRESENT_RESOURCE_CONVERTED |
+                       ADMISSION_PRESENT_RESOURCE_POOL)) == 0u) &&
+      (Data->Flags & (ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY |
+                      ADMISSION_PRESENT_RESOURCE_POOL)) !=
+          (ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY |
+           ADMISSION_PRESENT_RESOURCE_POOL) &&
       (Data->RefreshDenominator != 0u || Data->RefreshNumerator == 0u);
 }
 

@@ -3509,8 +3509,13 @@ extern "C" HRESULT AgxD3d12OwnerCreatePresentationTexture(AGX_D3D12_OWNER *owner
   /* BP-1: the runtime's HEAP_FLAG_PRIMARY reaches the allocation as a kernel
    * primary; nothing changes for other heaps (CreateFlags 0 is exactly
    * AdmissionUmdCreateResource). */
+  /* D1: only the runtime's mark makes a back buffer. Any other render target
+   * of a shareable shape (D3D9On12 and D3D11On12 application targets) keeps
+   * its linear kernel allocation, since the DDI does not say which one is
+   * shared or blt-presented later, but leaves the scan-out reserve. */
   AdmissionUmdCreateResourceWithMetadata(device, &create, resource, runtime,
-                                         record->Converted ? ADMISSION_PRESENT_RESOURCE_CONVERTED : 0u,
+                                         (record->Converted ? ADMISSION_PRESENT_RESOURCE_CONVERTED : 0u) |
+                                             (runtime_primary ? 0u : ADMISSION_PRESENT_RESOURCE_POOL),
                                          runtime_primary ? ADMISSION_UMD_CREATE_RUNTIME_PRIMARY : 0u);
   HRESULT hr = record->Resource.Magic == ADMISSION_UMD_RESOURCE_MAGIC && record->Resource.Retirement
                    ? S_OK : (FAILED(owner->Runtime.LastScreenError) ? owner->Runtime.LastScreenError : E_INVALIDARG);
