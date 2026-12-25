@@ -76,6 +76,35 @@ def _int(v):
     return int(v, 0) if isinstance(v, str) else int(v)
 
 
+DART_PAGE = 0x4000
+DART_L2_SPAN = 0x2000000  # the driver has one L2 table: 2048 pages of 16 KiB
+IOVA_SLOTS_PER_WINDOW = 2  # window_bytes holds the headphone link's 4 slots; the speaker ring and the sense chunks have 4 more
+
+
+def iova_span(dma):
+    """Device address space of every audio buffer from iova_base on (AaRtIovaOffset, four directions)."""
+    return IOVA_SLOTS_PER_WINDOW * _int(dma["window_bytes"])
+
+
+def lowest_iova_base(vm_base, firmware, span):
+    """The lowest window on a multiple of its own size that the OS may use and no firmware segment (base, size) reaches."""
+    end = max([vm_base] + [base + size for base, size in firmware])
+    return (end + span - 1) // span * span
+
+
+def iova_window_problem(iova_base, span, vm_base, firmware):
+    """Why the audio buffers may not lie at iova_base, or None.  vm-base is the first device address the ADT leaves to the
+    OS; a coprocessor's firmware segment has its device address for every user of that DART (EXP3314)."""
+    if iova_base % DART_PAGE or iova_base // DART_L2_SPAN != (iova_base + span - 1) // DART_L2_SPAN:
+        return "not whole pages inside one L2 table"
+    if iova_base < vm_base:
+        return f"below the DART's vm-base 0x{vm_base:x}"
+    for base, size in firmware:
+        if iova_base < base + size and base < iova_base + span:
+            return f"on the firmware segment 0x{base:x}..0x{base + size:x}"
+    return None
+
+
 def contract_paths():
     return sorted(CONFIG_DIR.glob("*-audio.json"))
 
@@ -123,6 +152,13 @@ def load_contract(path):
     if not guard or not init.get("sta_guard_source") or not set(guard) <= set(init["power_domains"]) \
             or any(_int(v) % 4 for v in guard.values()):
         raise ValueError(f"{path}: sta_guard_ps names PMGR words of domains m1n1 powers (with sta_guard_source)")
+    dma = c["dma"]
+    if not dma["dart_firmware"] or not dma["dart_firmware_source"]:
+        raise ValueError(f"{path}: dma.dart_firmware lists the firmware segments of the DART's users (with its source)")
+    problem = iova_window_problem(_int(dma["iova_base"]), iova_span(dma), _int(dma["dart_vm_base"]),
+                                  [(_int(s["base"]), _int(s["size"])) for s in dma["dart_firmware"]])
+    if problem:
+        raise ValueError(f"{path}: the audio window at {dma['iova_base']} lies {problem}")
     soc = c["soc"]
     if len(soc["nco_for_cluster"]) != soc["mca_nclusters"]:
         raise ValueError(f"{path}: nco_for_cluster must list every MCA cluster")

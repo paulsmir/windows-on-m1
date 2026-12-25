@@ -242,8 +242,12 @@ no EL2 broker in the data path):
   -> fail closed), enable the stream bit, TTBR[0] <- L1, TTBR[1..3] cleared,
   TCR <- translate; TLB invalidate selects only this stream.  Bypass is never
   set; teardown writes TCR 0 (faults, not bypass).  D0Exit tears down.
-- Packets are mapped at IOVA `dma.iova_base + index * 512 KiB` inside the
-  1 MiB window; ADMAC descriptors carry those IOVAs.
+- Packets are mapped at IOVA `dma.iova_base + AaRtIovaOffset` (8 slots of 256 KiB: headphones, microphone,
+  speakers, V/I sense); ADMAC descriptors carry those IOVAs.  The window must lie at or above the DART's `vm-base` and
+  beside every firmware segment of the DART's other users (ADT `segment-ranges`, remap address): on J313 the SIO
+  coprocessor's code owns 0x200000..0x21bfff, and a speaker ring there never reached the amplifiers (EXP3314).  The machine
+  contract carries these ADT facts and `tools/generate_audio_contract.py` refuses a window that breaks the rule;
+  `tools/audio/adt_dma_window.py` prints the facts and the lowest good window from an ADT dump of any machine.
 - Encodings (`apple_dart.c`) are host-tested against the m1n1 dart.c (MIT)
   first-generation definitions.  The DART generation is a machine-table field
   (`soc.dart_type`); a later DART layout adds a backend, not a condition.

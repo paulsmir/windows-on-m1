@@ -15,7 +15,7 @@
  * speaker link's first port (SYNCGEN_MCLK_SEL = port + 7), its RXB SERDES records 16 x 16-bit slots from ports 0/1
  * (RX_SERDES_PORT = 0x3) and keeps slots 0..3 = L I, L V, R I, R V; DMA adapter B; ADMAC channel 4 x cluster + 3
  * (machine table) in RX SRAM block 1; two chunk buffers of 2400 frames in the DART slots after the speaker's (IOVA
- * 0x280000 / 0x2c0000).  No port register, no NCO, no other cluster is written (apple_audio_sense_test.c).
+ * AaRtIovaOffset).  No port register, no NCO, no other cluster is written (apple_audio_sense_test.c).
  *
  * Power proof before the first cluster-2 write: SENSE_START reads the SDZ guard page's FACTS (0xcc) and refuses
  * unless the page answers (ID 'SDZG') and FACTS bit 1 (platform ok) is set.  Bit 1 is m1n1's A1 plan executed with

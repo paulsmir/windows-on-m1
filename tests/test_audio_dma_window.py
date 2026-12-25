@@ -88,8 +88,8 @@ class AudioDmaWindowTests(unittest.TestCase):
     def test_no_scattered_device_addresses(self):
         # The window is one value of the machine table (and one of the decoder, pinned to it).
         base = int(json.loads(CONFIG.read_text())["dma"]["iova_base"], 16)
-        old = re.compile(r"0x0*(100000|140000|180000|1c0000|200000|240000|280000|2c0000|300000)(?![0-9a-f])", re.I)
-        allowed = {"AA_DART_STREAM_COMMAND_INVALIDATE", "window"}
+        old = re.compile(r"0x0*(?:[12][0-9a-f]{2}|30[0-9a-f])000(?![0-9a-f])", re.I)
+        allowed = ("AA_DART_STREAM_COMMAND_INVALIDATE", "AA_I2C_SMSTA_MTN", "-band 0x00200000")  # register bits
         audio = ROOT / "drivers" / "audio"
         for f in [*audio.glob("common/src/*.c"), *audio.glob("common/include/*.h"), *audio.glob("windows/src/*.c"),
                   *audio.glob("windows/include/*.h"), *audio.glob("windows/scripts/*.ps1")]:

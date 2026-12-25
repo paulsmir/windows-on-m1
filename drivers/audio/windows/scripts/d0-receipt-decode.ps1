@@ -386,6 +386,8 @@ if ($sc) {
 # slots; DLEN written length a whole number of frames, > 0, <= 0x40000.  When: ANY, LINK (flag 1), RUN (flag 4).
 # W1C = a write-1-to-clear register: its written value is not compared.
 # BEGIN S-RCPT LINK TABLE
+# Device address of the speaker ring's first slot: the audio window of the machine table (dma.iova_base) + 1 MiB.
+$SpkIova = 0x500000L
 $SlrTable = @(
     @(0, 'FE.STATUS', 0x38404000L, 'MASK', 'LINK', 0x1L, 0x1L, ''),
     @(1, 'FE.MCLK_CONF', 0x38404004L, 'EQ', 'LINK', 0xffffffffL, 0x100L, ''),
@@ -437,16 +439,16 @@ $SlrTable = @(
     @(47, 'DART.TCR2', 0x35004108L, 'EQ', 'ANY', 0xffffffffL, 0x80L, 'translate, no bypass'),
     @(48, 'DART.TTBR2_0', 0x35004220L, 'MASK', 'ANY', 0x80000000L, 0x80000000L, ''),
     @(49, 'DART.CONFIG', 0x35004060L, 'MASK', 'ANY', 0x8000L, 0x0L, 'not locked'),
-    @(50, 'PTE.SLOT4.LO', 0x200000L, 'PTE', 'RUN', 0x0L, 0x0L, ''),
-    @(51, 'PTE.SLOT4.HI', 0x200000L, 'PTEHI', 'RUN', 0x0L, 0x0L, ''),
-    @(52, 'PTE.SLOT5.LO', 0x240000L, 'PTE', 'RUN', 0x0L, 0x0L, 'second ACX packet only (event-driven); unwritten = 0'),
-    @(53, 'PTE.SLOT5.HI', 0x240000L, 'PTEHI', 'RUN', 0x0L, 0x0L, 'second ACX packet only (event-driven); unwritten = 0'),
+    @(50, 'PTE.SLOT4.LO', $SpkIova, 'PTE', 'RUN', 0x0L, 0x0L, ''),
+    @(51, 'PTE.SLOT4.HI', $SpkIova, 'PTEHI', 'RUN', 0x0L, 0x0L, ''),
+    @(52, 'PTE.SLOT5.LO', ($SpkIova + 0x40000), 'PTE', 'RUN', 0x0L, 0x0L, 'second ACX packet only (event-driven); unwritten = 0'),
+    @(53, 'PTE.SLOT5.HI', ($SpkIova + 0x40000), 'PTEHI', 'RUN', 0x0L, 0x0L, 'second ACX packet only (event-driven); unwritten = 0'),
     @(54, 'DESC0.IOVA', 0x0L, 'DESC', 'RUN', 0x0L, 0x0L, ''),
     @(55, 'DESC0.LEN', 0x0L, 'DLEN', 'RUN', 0x0L, 0x0L, ''),
     @(56, 'DESC1.IOVA', 0x0L, 'DESC', 'RUN', 0x0L, 0x0L, ''),
     @(57, 'DESC1.LEN', 0x0L, 'DLEN', 'RUN', 0x0L, 0x0L, ''),
-    @(58, 'PTE.SLOT4B.LO', 0x204000L, 'PTE', 'RUN', 0x0L, 0x0L, 'second 16 KiB page of slot 4 (a one-packet ring > 16 KiB)'),
-    @(59, 'PTE.SLOT4B.HI', 0x204000L, 'PTEHI', 'RUN', 0x0L, 0x0L, 'second 16 KiB page of slot 4'),
+    @(58, 'PTE.SLOT4B.LO', ($SpkIova + 0x4000), 'PTE', 'RUN', 0x0L, 0x0L, 'second 16 KiB page of slot 4 (a one-packet ring > 16 KiB)'),
+    @(59, 'PTE.SLOT4B.HI', ($SpkIova + 0x4000), 'PTEHI', 'RUN', 0x0L, 0x0L, 'second 16 KiB page of slot 4'),
     @(60, 'NCO0.CTRL', 0x3b044000L, 'REC', 'ANY', 0x0L, 0x0L, 'headphone NCO (contrast for bits 20-21)')
 )
 # END S-RCPT LINK TABLE
@@ -598,7 +600,7 @@ if ($lr -and $lr.Length -ge 40 + 61 * 16 -and [BitConverter]::ToUInt32($lr, 0) -
                 'GE' { $ok = ($rd -ge $v) }
                 'PTE' { $ok = $(if ($wm -eq 0) { $rd -eq 0 } else { (($rd -band 3) -eq 3) -and ($rd -eq $wr) }) }
                 'PTEHI' { $ok = $(if ($wm -eq 0) { $rd -eq 0 } else { (($rd -band 0xfff00) -eq 0xfff00) -and ($rd -eq $wr) }) }
-                'DESC' { $ok = ($wm -ne 0) -and ($wr -ge 0x200000) -and ($wr -lt 0x280000) }
+                'DESC' { $ok = ($wm -ne 0) -and ($wr -ge $SpkIova) -and ($wr -lt $SpkIova + 0x80000) }
                 'DLEN' { $ok = ($wm -ne 0) -and ($wr -gt 0) -and (($wr % 8) -eq 0) -and ($wr -le 0x40000) }
                 default { $ok = $false }
             }
@@ -951,11 +953,8 @@ elseif (-not $sn) { 'SpkSenseRcpt none' }
 'S-SENSE ' + $SenseStep + ' VERDICT: ' + $snVerdict + ' (' + $script:SnPass + ' pass, ' + $script:SnFail + ' fail)'
 
 # SpkRingRcpt v1 (struct aa_ring, 51240 B + trailer; diagnostic, recorded, not judged): the V words of the ACTIVE chunks
-# of one capture summed at their place in the speaker ring.  Layout: 8 u32 (version, bytes, capture, frames, chunk_frames,
-# chunks, added, short_chunks), v_ch[2] u8 at 32, n[2 banks][2560] u16 at 40, sum[2 banks][2 V][2560] i32 at 10280.
-# What the amplifiers repeat once per ring, or per a whole part of it, adds up; a correct 1 kHz tone and the noise do not.
-# Power = mean of the product of the two banks' averages (their noise is independent and drops out).  Folding the ring to
-# a shorter length keeps the power only when the data repeats with that length.
+# of one capture summed at their place in the speaker ring.  This script only says that they are there: hum near the ring's
+# period needs a look at the spectrum, and one judge is enough (tools/audio/ring_pattern.py; EXP3314).
 $rg = $p.SpkRingRcpt
 if ($rg -and (InstState $rg) -ne 'CURRENT') { 'SpkRingRcpt ' + (InstText $rg) + ' - not judged' }
 elseif ($rg -and $rg.Length -ge 51240 -and [BitConverter]::ToUInt32($rg, 0) -eq 1) {
@@ -963,30 +962,7 @@ elseif ($rg -and $rg.Length -ge 51240 -and [BitConverter]::ToUInt32($rg, 0) -eq 
     $rf = [int]$h[3]
     'SpkRingRcpt v1 capture=' + $h[2] + ' (SpkSenseRcpt starts=' + $(if ($sn -and $sn.Length -ge 24) { [BitConverter]::ToUInt32($sn, 20) } else { '--' }) +
         ') ring=' + $rf + ' frames, chunks=' + $h[5] + ' summed=' + $h[6] + ' short=' + $h[7] + ' = ' + [math]::Round($h[6] * $h[4] / 48000.0, 1) + ' s'
-    $rn = New-Object 'uint16[]' 5120; [Buffer]::BlockCopy($rg, 40, $rn, 0, 10240)
-    $rs = New-Object 'int32[]' 10240; [Buffer]::BlockCopy($rg, 10280, $rs, 0, 40960)
-    $least = 65535
-    for ($i = 0; $i -lt $rf; $i++) { if ($rn[$i] -lt $least) { $least = $rn[$i] }; if ($rn[2560 + $i] -lt $least) { $least = $rn[2560 + $i] } }
-    if ($rf -eq 0 -or $least -eq 0 -or $least -eq 65535) { '  ring sum: not enough data (needs two banks: over 1.6 s of ACTIVE chunks)' }
-    else {
-        for ($v = 0; $v -lt 2; $v++) {
-            $line = @(); $whole = 0.0; $limit = 0.0; $short = 0
-            foreach ($len in 2560, 1280, 640, 512, 256) {
-                if ($len -gt $rf -or $rf % $len) { continue }
-                $a = New-Object 'double[]' $len; $b = New-Object 'double[]' $len
-                for ($i = 0; $i -lt $rf; $i++) { $k = $i % $len; $a[$k] += $rs[2560 * $v + $i] / $rn[$i]; $b[$k] += $rs[5120 + 2560 * $v + $i] / $rn[2560 + $i] }
-                $ma = 0.0; $mb = 0.0; $w = $len / $rf
-                for ($k = 0; $k -lt $len; $k++) { $a[$k] *= $w; $b[$k] *= $w; $ma += $a[$k] / $len; $mb += $b[$k] / $len }
-                $pw = 0.0; $dd = 0.0
-                for ($k = 0; $k -lt $len; $k++) { $x = $a[$k] - $ma; $y = $b[$k] - $mb; $pw += $x * $y / $len; $dd += ($x - $y) * ($x - $y) / 2 / $len }
-                if ($len -eq $rf) { $whole = $pw; $limit = 5 * $dd / [math]::Sqrt($len) }
-                elseif ($whole -gt $limit) { $line += $len.ToString() + '=' + [math]::Round(100 * $pw / $whole) + '%'; if ($pw -ge 0.8 * $whole) { $short = $len } }
-            }
-            '  ring ' + $SnCh[[int]$rg[32 + $v]] + ': repeated words ' + [math]::Round([math]::Sqrt([math]::Max(0.0, $whole)), 3) + ' LSB rms, detection limit ' +
-                [math]::Round([math]::Sqrt($limit), 3) + ': ' + $(if ($whole -le $limit) { 'NOTHING REPEATS WITH THE RING' } else { 'REPEATS every ' + $(if ($short) { $short } else { $rf }) +
-                ' frames; share left when folded to ' + ($line -join ' ') }) + ' (recorded)'
-        }
-    }
+    '  recorded, not judged here; judge: tools/audio/ring_pattern.py <raw receipts> [<raw receipts of the reference run>]'
 } elseif ($rg) { 'SpkRingRcpt: unknown version or size ' + $rg.Length }
 else { 'SpkRingRcpt none' }
 

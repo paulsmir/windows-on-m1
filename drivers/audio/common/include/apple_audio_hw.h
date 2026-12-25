@@ -304,7 +304,7 @@ int AaAdmacDescriptor(uint64_t iova, uint32_t len, uint32_t words[4]);
  * size comes from the machine's DMA window split for the two headphone-link
  * directions (render slots 0..1, capture 2..3: the hardware-proven layout,
  * EXP2743-2748, unchanged); the speaker direction's slots 4..5 follow the
- * window directly (IOVA base 0x100000: 0x200000 and 0x240000), inside the same DART L2
+ * window directly, the sense chunks' slots 6..7 follow those, all inside the same DART L2
  * table (one L1 entry covers 32 MiB, apple_dart.h).  The ADMAC
  * descriptor length is the ACX packet size, never the 16 KiB-rounded
  * allocation; positions count completed packets.

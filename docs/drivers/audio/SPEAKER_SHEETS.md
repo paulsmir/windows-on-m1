@@ -230,16 +230,16 @@ the machine for S2 and later.
   | 47 | DART.TCR2 | 0x35004108 | = 0x00000080 | ANY | translate, no bypass |
   | 48 | DART.TTBR2_0 | 0x35004220 | & 0x80000000 = 0x80000000 | ANY | same |
   | 49 | DART.CONFIG | 0x35004060 | & 0x8000 = 0x0 | ANY | not locked |
-  | 50 | PTE.SLOT4.LO | 0x00200000 | written: valid and = written; unwritten: 0 | RUN | same |
-  | 51 | PTE.SLOT4.HI | 0x00200000 | written: SP_END set and = written; unwritten: 0 | RUN | same |
-  | 52 | PTE.SLOT5.LO | 0x00240000 | written: valid and = written; unwritten: 0 | RUN | second ACX packet only (event-driven); unwritten = 0 |
-  | 53 | PTE.SLOT5.HI | 0x00240000 | written: SP_END set and = written; unwritten: 0 | RUN | second ACX packet only (event-driven); unwritten = 0 |
-  | 54 | DESC0.IOVA | 0x00000000 | IOVA in 0x200000..0x27ffff | RUN | same |
+  | 50 | PTE.SLOT4.LO | 0x00500000 | written: valid and = written; unwritten: 0 | RUN | same |
+  | 51 | PTE.SLOT4.HI | 0x00500000 | written: SP_END set and = written; unwritten: 0 | RUN | same |
+  | 52 | PTE.SLOT5.LO | 0x00540000 | written: valid and = written; unwritten: 0 | RUN | second ACX packet only (event-driven); unwritten = 0 |
+  | 53 | PTE.SLOT5.HI | 0x00540000 | written: SP_END set and = written; unwritten: 0 | RUN | second ACX packet only (event-driven); unwritten = 0 |
+  | 54 | DESC0.IOVA | 0x00000000 | IOVA in 0x500000..0x57ffff | RUN | same |
   | 55 | DESC0.LEN | 0x00000000 | whole frames, <= 0x40000 | RUN | same |
-  | 56 | DESC1.IOVA | 0x00000000 | IOVA in 0x200000..0x27ffff | RUN | same |
+  | 56 | DESC1.IOVA | 0x00000000 | IOVA in 0x500000..0x57ffff | RUN | same |
   | 57 | DESC1.LEN | 0x00000000 | whole frames, <= 0x40000 | RUN | same |
-  | 58 | PTE.SLOT4B.LO | 0x00204000 | written: valid and = written; unwritten: 0 | RUN | second 16 KiB page of slot 4 (a one-packet ring > 16 KiB) |
-  | 59 | PTE.SLOT4B.HI | 0x00204000 | written: SP_END set and = written; unwritten: 0 | RUN | second 16 KiB page of slot 4 |
+  | 58 | PTE.SLOT4B.LO | 0x00504000 | written: valid and = written; unwritten: 0 | RUN | second 16 KiB page of slot 4 (a one-packet ring > 16 KiB) |
+  | 59 | PTE.SLOT4B.HI | 0x00504000 | written: SP_END set and = written; unwritten: 0 | RUN | second 16 KiB page of slot 4 |
   | 60 | NCO0.CTRL | 0x3b044000 | recorded | ANY | headphone NCO (contrast for bits 20-21) |
 
   SpkAmpRcpt v2 (each amp, left / right where they differ; every slot read; the written byte where a plan writes;
@@ -316,7 +316,7 @@ the machine for S2 and later.
   - its RXB SERDES records 16 x 16-bit slots from ports 0 and 1 (RX_SERDES_PORT 0x3), slots 0..3 = L I, L V, R I, R V;
   - DMA adapter B(2) 0x238314000;
   - ADMAC channel 11 (rx2b) in RX SRAM block 1;
-  - two 2400-frame chunk buffers at DART IOVA 0x280000 / 0x2c0000.
+  - two 2400-frame chunk buffers in the DART slots after the speaker's (0x580000 / 0x5c0000 from 0.1.12.29 on, 0x280000 / 0x2c0000 before).
 - **What it does not write:** no port register, no NCO, no other cluster. Cluster 2's port registers (the jack's)
   are read at three points and judged unchanged.
 - **Profile:** EXP2774's m1n1 and Mu MUAUDSPK001, unchanged. Every sense address is passed through today: both launch

@@ -21,7 +21,7 @@
  *     link before the amps are shut down.  F2 (first-sound review): SDZ is held only while the stream is
  *     meant to stream - Pause = floor, shutdown, SDZ low, then FSM_STOP (m1n1's LINK_OFF rule never sees
  *     the link stop under a grant); Run = a fresh grant and the amp init before FSM_START;
- *   - the device model (LinkLock, headphone.c): packet memory, the DART slots (IOVA 0x200000/0x240000)
+ *   - the device model (LinkLock, headphone.c): packet memory, the DART slots (AaRtIovaOffset)
  *     and the DMA grant (AaSpeakerDmaAction: its FSM_START grants, its FSM_STOP revokes and stops the
  *     data if a misordered FreeRtPackets/Dx found it running);
  *   - SpkDmaGranted / SpkLinkValid / SpkLink / Running under StreamLock are the only shared state.

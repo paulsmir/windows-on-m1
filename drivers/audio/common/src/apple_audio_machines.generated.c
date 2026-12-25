@@ -28,7 +28,7 @@ static const struct aa_machine g_machine_j313 = {
     &g_prot_j313,
     0u, /* speakers_enabled: never set by the generator */
     0x100000u,
-    {2u, 0x100000ull, 0x818000000ull, 0xa00000000ull, 0x8a0100000ull, 0x3ff00000ull},
+    {2u, 0x400000ull, 0x818000000ull, 0xa00000000ull, 0x8a0100000ull, 0x3ff00000ull},
     {1u, 2u, 0x3u, 0u, 11u, 16u, 16u, 256u, 24576000u}, /* sense */
 };
 

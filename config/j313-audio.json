@@ -220,7 +220,13 @@
     "dart": "/arm-io/dart-sio",
     "dart_stream": 2,
     "owner": "AppleAudio driver owns stream 2 of the SIO DART (tables in identity guest RAM); m1n1 maps the DART MMIO only. Same model as AppleAns (ANS-DIRECT, no EL2 broker in the data path).",
-    "iova_base": "0x100000",
+    "iova_base": "0x400000",
+    "dart_vm_base": "0x21c000",
+    "dart_firmware": [
+      {"name": "/arm-io/sio __TEXT", "base": "0x200000", "size": "0x1c000"},
+      {"name": "/arm-io/sio __DATA", "base": "0x220000", "size": "0xf8000"}
+    ],
+    "dart_firmware_source": "J313 ADT: /arm-io/dart-sio vm-base; /arm-io/sio segment-ranges, remap address and size (tools/audio/adt_dma_window.py). EXP3314: the speaker ring at 0x200000 never reached the amplifiers, at 0x300000 it did.",
     "window_bytes": "0x100000",
     "guest_ram_identity_base": "0x818000000",
     "guest_ram_identity_end": "0xa00000000",

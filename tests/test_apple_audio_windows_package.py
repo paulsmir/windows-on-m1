@@ -1426,6 +1426,9 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
         ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
         link = ps[ps.index("# BEGIN S-RCPT LINK TABLE"):ps.index("# END S-RCPT LINK TABLE")]
         amp = ps[ps.index("# BEGIN S-RCPT AMP TABLE"):ps.index("# END S-RCPT AMP TABLE")]
+        iova = int(re.search(r"(?m)^\$SpkIova = (0x[0-9a-f]+)L$", link).group(1), 16)  # the one address the script knows
+        link = re.sub(r"\(\$SpkIova \+ (0x[0-9a-f]+)\),", lambda m: hex(iova + int(m.group(1), 16)) + "L,", link)
+        link = link.replace("$SpkIova,", hex(iova) + "L,")
         return self.LINK_ROW.findall(link), self.AMP_ROW.findall(amp)
 
     def test_tables_pinned_to_the_c_plans(self):
@@ -1790,7 +1793,7 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
     def test_ring_and_address_decoder(self):
         ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
         for word in ("$p.SpkRingRcpt", "51240", "$p.SpkDmaRcpt", "S-DMA VERDICT: ", "ADDRESSES EQUAL", "ADDRESSES DIFFER",
-                     "'SpkRingRcpt', 'SpkDmaRcpt'", "2560, 1280, 640, 512, 256"):
+                     "'SpkRingRcpt', 'SpkDmaRcpt'"):
             self.assertIn(word, ps)
 
     def test_sense_silent_waveform_check(self):

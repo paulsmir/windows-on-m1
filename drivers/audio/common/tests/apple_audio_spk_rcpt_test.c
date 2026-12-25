@@ -82,7 +82,7 @@ static void TestLayout(void)
     CHECK(src[AA_SLR_PTE1_HI].kind == AA_SLR_K_PTE_HI && src[AA_SLR_PTE1_HI].index == 1u);
     /* EXP2772: the second 16 KiB page of slot 4 (a one-packet buffer of 20480 B spans two pages) and NCO 0's
      * control word beside NCO 1's (bits 20-21) */
-    CHECK(r.e[AA_SLR_PTE0B_LO].addr == 0x204000u && r.e[AA_SLR_PTE0B_HI].addr == 0x204000u);
+    CHECK(r.e[AA_SLR_PTE0B_LO].addr == 0x504000u && r.e[AA_SLR_PTE0B_HI].addr == 0x504000u);
     CHECK(src[AA_SLR_PTE0B_LO].kind == AA_SLR_K_PTE_LO && src[AA_SLR_PTE0B_HI].kind == AA_SLR_K_PTE_HI);
     CHECK(r.e[AA_SLR_NCO0_CTRL].addr == 0x3b044000u && src[AA_SLR_NCO0_CTRL].kind == AA_SLR_K_MMIO);
     CHECK(src[AA_SLR_DESC1_LEN].kind == AA_SLR_K_DESC && src[AA_SLR_DESC1_LEN].index == 3u);
@@ -168,8 +168,8 @@ static void TestEcho(void)
     AaSlrEchoWord(&r, AA_SLR_N, 1u); /* out of range: ignored */
     /* page entries by IOVA: each 16 KiB page of the speaker slots that has an entry */
     AaSlrEchoPte(&r, src, 0x500000u, 0x000fff0918004003ull);
-    AaSlrEchoPte(&r, src, 0x204000u, 0x000fff0918008003ull);
-    AaSlrEchoPte(&r, src, 0x208000u, 0x000fff091800c003ull); /* no entry for the third page: ignored */
+    AaSlrEchoPte(&r, src, 0x504000u, 0x000fff0918008003ull);
+    AaSlrEchoPte(&r, src, 0x508000u, 0x000fff091800c003ull); /* no entry for the third page: ignored */
     CHECK(r.e[AA_SLR_PTE0_LO].written == 0x18004003u && r.e[AA_SLR_PTE0_HI].written == 0x000fff09u);
     CHECK(r.e[AA_SLR_PTE0B_LO].written == 0x18008003u && r.e[AA_SLR_PTE0B_HI].mask == 0xffffffffu);
     CHECK(r.e[AA_SLR_PTE1_LO].mask == 0u);
@@ -284,13 +284,13 @@ static void TestDmaWalk(void)
     CHECK(ttbr == 0x809df3d0u); /* EXP3308's TTBR2_0 */
     l1[0] = AaDartL1Entry(l2_pa);
     l2[AaDartL2Index(0x500000u)] = AaDartPte(0x9df3f4000ull);
-    l2[AaDartL2Index(0x204000u)] = AaDartPte(0x9df3f8000ull);
+    l2[AaDartL2Index(0x504000u)] = AaDartPte(0x9df3f8000ull);
     memset(&p, 0x5a, sizeof(p));
-    CHECK(AaDartWalk(ttbr, l1, l1_pa, l2, l2_pa, 0x201000u, &p) == 0);
-    CHECK(p.iova == 0x201000u && p.dma_pa == 0x9df3f5000ull && p.l1e == l1[0] && p.l2e == 0x000fff09df3f4003ull);
-    CHECK(AaDartWalk(ttbr, l1, l1_pa, l2, l2_pa, 0x204000u, &p) == 0 && p.dma_pa == 0x9df3f8000ull);
+    CHECK(AaDartWalk(ttbr, l1, l1_pa, l2, l2_pa, 0x501000u, &p) == 0);
+    CHECK(p.iova == 0x501000u && p.dma_pa == 0x9df3f5000ull && p.l1e == l1[0] && p.l2e == 0x000fff09df3f4003ull);
+    CHECK(AaDartWalk(ttbr, l1, l1_pa, l2, l2_pa, 0x504000u, &p) == 0 && p.dma_pa == 0x9df3f8000ull);
     /* what cannot be walked is never reported as an address */
-    CHECK(AaDartWalk(ttbr, l1, l1_pa, l2, l2_pa, 0x208000u, &p) != 0 && p.dma_pa == 0u && p.l2e == 0u);
+    CHECK(AaDartWalk(ttbr, l1, l1_pa, l2, l2_pa, 0x508000u, &p) != 0 && p.dma_pa == 0u && p.l2e == 0u);
     CHECK(AaDartWalk(ttbr & 0x7fffffffu, l1, l1_pa, l2, l2_pa, 0x500000u, &p) != 0 && p.dma_pa == 0u);
     CHECK(AaDartWalk(ttbr + 4u, l1, l1_pa, l2, l2_pa, 0x500000u, &p) != 0 && p.dma_pa == 0u); /* another table */
     CHECK(AaDartWalk(ttbr, l1, l1_pa, l2, l2_pa + 0x4000u, 0x500000u, &p) != 0 && p.dma_pa == 0u);
