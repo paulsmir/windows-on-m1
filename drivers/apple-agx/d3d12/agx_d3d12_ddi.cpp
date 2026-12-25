@@ -6921,6 +6921,7 @@ static UINT ResolveRoot(AgxD3d12CommandList *list, const AgxD3d12RootSignature *
  * root CBV reads zeros: AgxD3d12OwnerDraw/Dispatch bind 64 KiB of them.) */
 static bool UnboundRoot(UINT stage, const AGX_D3D12_UNCHECKED &unchecked, const AgxD3d12Dispatch &bound, UINT tag) {
     UINT missing = unchecked.Buffers;
+    if (!missing) return false; /* one test for a stage without unchecked root buffers */
     for (UINT u = 0; u < kUavSlots; ++u)
         if (bound.uav_heap[u] && bound.uav_heap[u]->native) missing &= ~(1u << u);
     for (UINT s = 0; s < DXBC_NIR_MAX_SRV_SSBOS; ++s)
