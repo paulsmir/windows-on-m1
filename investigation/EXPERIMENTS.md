@@ -113182,3 +113182,11 @@ EXP3323 HARDWARE ACTUAL 2026-12-25T22:56:57Z: start on the standing pair 750619f
 - The time stamps of the first events after the start (21:30Z) come from the guest clock before its time sync.
 - Saved: kernel dump (compressed, checked against the original), minidump, receipts, output of draw 1. No measurement on this boot so far.
 - Evidence: experiments/EXP3323-std/evidence, experiments/EXP3322-vk4/evidence/d1/guest.
+
+EXP3324 HARDWARE BEFORE 2026-12-25T22:59:25Z: OpenGL for 64-bit programs, step A of bench-tools/opengl64/SHEET-guest-check.md: loader test only, architect order. Same boot as EXP3323 (750619fa + 170a91b4, 30.0.3131.0). No install, no registry change, CPU only, loose files in one own guest folder.
+- HYPOTHESIS: the ARM64X forwarder AppleAgxOpenGL64.dll sends an ARM64 process to AppleAgxOpenGLArm64.dll and an x64 process to AppleAgxOpenGLX64.dll.
+- WHY THIS HYPOTHESIS: EXP1161 showed that opengl32.dll of an ARM64 process asks for AppleAgxOpenGL64.dll; EXP1805 showed that such a forwarder works for the D3D drivers of this Windows.
+- SINGLE VARIABLE: the process architecture, ARM64 and then x64, same forwarder.
+- Files (sha256): forwarder e42ed424810c7f07f43ba316119bc67c0d790c5caa94f7d0b00b333a5af33388, ARM64 ICD e4f3e18ecf0c42f2c034a3b1214de87546a1432b75afdb85adfdf55a98e2eea1, x64 ICD a969efa332414654a3f47ab00839b056175534075e737f4e89339d1314e1bca9, test ARM64 edbad8c9b6a7eb8ff4041840cb897c295d02fd798176bae8b7ef28bc3371ff9d, test x64 ee7e7fd077cdea9e5a1e1478a0d8a1038cb805f1625a5a9a29c95ca859d44016.
+- EXPECTED for each: ANSWERS names the ICD of its own architecture, then ICD_LOAD_PASS, pointer 64 bit, 19 exports, 0 wrong. FAILURE: any FAIL line or a load error; then step B is not worth a run.
+- RECOVERY: delete the folder. Evidence .local/experiments/EXP3324-gl64/.
