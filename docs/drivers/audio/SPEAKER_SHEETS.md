@@ -593,8 +593,8 @@ A driver fault after the test is possible (the periodic read-back sees the latch
 
 ## S-RING: what do the amplifiers repeat? (package 0.1.12.27; part A silent, part B with Pavel)
 
-**State (2026-12-25): the 60 s tone of part A ran in EXP3312, its second short tone did not. Part A2 (silent) is proposed and needs the
-architect's order. Part B needs the architect's line, the gap reading of gate 1 and a new yes from Pavel.** The ladder below stays closed. The question comes from step 1s of EXP3308: at -80 dB there is no 1 kHz tone, but lines at 3, 6 and 9 kHz.
+**State (2026-12-25): parts A and A2 ran in EXP3312: the amplifiers get one fixed block that is not our buffer. Part A3 (silent) is
+proposed and needs the architect's order. Part B needs the architect's line, the gap reading of gate 1 and a new yes from Pavel.** The ladder below stays closed. The question comes from step 1s of EXP3308: at -80 dB there is no 1 kHz tone, but lines at 3, 6 and 9 kHz.
 
 New in 0.1.12.27 on the 0.1.12.26 source, and nothing else (ceiling -30 dB and protection unchanged):
 
@@ -662,7 +662,7 @@ the 3, 6 and 9 kHz lines were seen at -80 dB. The length speaks against one desc
 and distortion (16). Open: whether the block depends on what we write. The decoder's own line for the right side (0.167 LSB,
 512=61%) contains the noise at 8.7 kHz: use `ring_pattern.py`, not the decoder, for the ring sum.
 
-### Part A2: silent, nobody needed (proposed)
+### Part A2: silent, nobody needed (done in EXP3312)
 
 One boot and **one device start** for both runs, endpoint muted as in part A, gates 2 to 5 and the waiver as for part A. The kit sends
 `sdzg clear` before each stream.
@@ -680,6 +680,40 @@ One boot and **one device start** for both runs, endpoint muted as in part A, ga
 
 The start of step 2 also reads the DART ERROR left by step 1; this replaces the short tone of part A. In simulation, at the strength
 and noise of the right side, 25 of 25 same and 25 of 25 different blocks were told apart, and zeros never gave a repeat.
+
+**Result (EXP3312): SAME.** Files `raw-a60` (part A), `raw-b60` (tone) and `raw-z60` (zeros); all three runs VALID, addresses EQUAL.
+
+| Compared | right | left | shift, frames |
+|---|---|---|---|
+| tone and zeros, one device start | 16.5 sigma | 8.2 sigma | 2034 |
+| part A and the tone, **across a device restart** | 16.8 sigma | 7.2 sigma | 264 |
+| part A and zeros | 17.3 sigma | 7.6 sigma | 2298 = 264 + 2034 |
+
+Both sides find the same shifts. In the zeros run our ring held only zeros. Across the restart the ring moved from physical 0x9df3f0000 to
+0x9df374000 and had new tables. So the block follows neither our data nor our buffer. A frozen old state of our ring is excluded:
+2 to 4 % of the block on the right lies at 750 to 1256 Hz, a frozen 1 kHz tone keeps at least 86 % there.
+Unchanged in all runs: device address 0x200000, ADMAC channel 4, MCA cluster 1. A translation of 0x200000 that survives our invalidate
+fits best; it is **not proven**.
+
+### Part A3: does the device address decide? Silent, nobody needed (proposed)
+
+Same package 0.1.12.27. An exclusive event-driven stream has two packets of 480 frames, and the driver maps them at **two device
+addresses**: 0x200000 (as before) and 0x240000 (not used by the shared engine so far). Endpoint muted, gates as for part A2.
+
+1. Player `next/spk.exe`, sha256 `ed844de912b626e04678556b90b8a94739c68a58b5da79d4c14d16cb5455454f`, checked on the bench.
+   Its mode `evtone` has never run. If it prints `SPK FAIL`, stop and report.
+2. `spk.exe evtone 60`. During it PLAY_CFG2 must be 0xc8 on both amplifiers; the player must report `frames=480`.
+3. Save the receipts. `SpkDmaRcpt` must show `packets=2`, descriptor 0 at 0x00200000 and descriptor 1 at 0x00240000.
+4. `ring_pattern.py <evtone.txt> <raw-a60.txt>`: the second file is the known block.
+
+| `RING HALVES` | Reading | Then |
+|---|---|---|
+| TONE IN ONE HALF, the other half found in the known block | the device address 0x200000 leads to foreign memory; channel, MCA and amplifiers are right | package with the speaker ring at another device address |
+| TONE IN BOTH HALVES | the address is not it: the one-packet ring is | compare descriptors and lengths of both kinds of stream |
+| NO TONE | the new address does not help: the fault is behind the address, in the channel or the path to MCA, or 0x240000 is stale too | speaker ring on the headphone's proven address, test package |
+| UNCLEAR | no conclusion | report |
+
+Right data gives 0.209 LSB at 1 kHz, one sigma is about 0.01. This also shows a repair **without sound**.
 
 ### Part B: -80 dB, Pavel at the machine
 
