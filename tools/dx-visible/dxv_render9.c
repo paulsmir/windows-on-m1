@@ -7,6 +7,7 @@
 #include <dxgi1_4.h>
 #include <d3d9.h>
 #include <d3d9on12.h>
+#include <stdio.h>
 #include <string.h>
 
 #define RELEASE(p) do { if (p) { IUnknown_Release((IUnknown *)(p)); (p) = NULL; } } while (0)
@@ -14,7 +15,7 @@
 typedef struct { float x, y, z, rhw; D3DCOLOR color; float u, v; } vertex9;
 static vertex9 vertices[MAX_V];
 
-HRESULT warp_d3d(HMODULE dll, IDirect3D9 **d3d) {
+static HRESULT on_twelve(dxv_context *x, HMODULE dll, BOOL warp, IDirect3D9 **d3d) {
     typedef HRESULT (WINAPI *create_factory)(REFIID, void **);
     HMODULE dxgi = dxv_load(L"dxgi.dll"), twelve = dxv_load(L"d3d12.dll");
     create_factory factory_of = dxgi ? (create_factory)(void *)GetProcAddress(dxgi, "CreateDXGIFactory1") : NULL;
@@ -27,7 +28,15 @@ HRESULT warp_d3d(HMODULE dll, IDirect3D9 **d3d) {
     HRESULT hr = E_NOINTERFACE;
     if (!factory_of || !device_of || !create) return hr;
     CHECK(factory_of(&IID_IDXGIFactory4, (void **)&factory));
-    CHECK(IDXGIFactory4_EnumWarpAdapter(factory, &IID_IDXGIAdapter1, (void **)&adapter));
+    if (warp) CHECK(IDXGIFactory4_EnumWarpAdapter(factory, &IID_IDXGIAdapter1, (void **)&adapter));
+    else {
+        DXGI_ADAPTER_DESC1 desc;
+        char name[128];
+        CHECK(IDXGIFactory4_EnumAdapters1(factory, 0, &adapter));
+        CHECK(IDXGIAdapter1_GetDesc1(adapter, &desc));
+        snprintf(name, sizeof(name), "%ls (9on12, no display)", desc.Description);
+        dxv_adapter(x, name, desc.VendorId, desc.DeviceId, (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0);
+    }
     CHECK(device_of((IUnknown *)adapter, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&device));
     args.Enable9On12 = TRUE;
     args.pD3D12Device = (IUnknown *)device;
@@ -38,12 +47,27 @@ done:
     return hr;
 }
 
+HRESULT open_nine(dxv_context *x, HMODULE dll, BOOL warp, IDirect3D9 **d3d) {
+    typedef IDirect3D9 *(WINAPI *create9)(UINT);
+    create9 create = (create9)(void *)GetProcAddress(dll, "Direct3DCreate9");
+    D3DADAPTER_IDENTIFIER9 id;
+    HRESULT hr;
+    if (warp) return on_twelve(x, dll, TRUE, d3d);
+    *d3d = create ? create(D3D_SDK_VERSION) : NULL;
+    if (!*d3d) return E_NOINTERFACE;
+    if (!IDirect3D9_GetAdapterCount(*d3d)) { /* a session without a display, as a service has it */
+        RELEASE(*d3d);
+        return on_twelve(x, dll, FALSE, d3d);
+    }
+    hr = IDirect3D9_GetAdapterIdentifier(*d3d, 0, 0, &id);
+    if (SUCCEEDED(hr)) dxv_adapter(x, id.Description, id.VendorId, id.DeviceId, 0);
+    return hr;
+}
+
 HRESULT render9(dxv_context *x, const scene *s, BOOL warp, uint8_t *out) {
     static const D3DFORMAT formats[TEX_COUNT] = {D3DFMT_A8R8G8B8, D3DFMT_A8R8G8B8, D3DFMT_A8R8G8B8, D3DFMT_DXT1, D3DFMT_DXT3, D3DFMT_DXT5,
         D3DFMT_UNKNOWN, D3DFMT_UNKNOWN, D3DFMT_UNKNOWN, D3DFMT_UNKNOWN, D3DFMT_R5G6B5, D3DFMT_A1R5G5B5, D3DFMT_A4R4G4B4, D3DFMT_L8};
-    typedef IDirect3D9 *(WINAPI *create9)(UINT);
     HMODULE dll = dxv_load(L"d3d9.dll");
-    create9 create = dll ? (create9)(void *)GetProcAddress(dll, "Direct3DCreate9") : NULL;
     HWND hwnd = NULL;
     IDirect3D9 *d3d = NULL;
     IDirect3DDevice9 *d = NULL;
@@ -55,16 +79,9 @@ HRESULT render9(dxv_context *x, const scene *s, BOOL warp, uint8_t *out) {
     D3DLOCKED_RECT lock;
     void *p = NULL;
     HRESULT hr = E_NOINTERFACE;
-    if (!create) return hr;
+    if (!dll) return hr;
     hwnd = CreateWindowExW(0, L"STATIC", L"dx-visible", WS_POPUP, 0, 0, TILE, TILE, NULL, NULL, GetModuleHandleW(NULL), NULL);
-    if (warp) CHECK(warp_d3d(dll, &d3d));
-    else {
-        D3DADAPTER_IDENTIFIER9 id;
-        d3d = create(D3D_SDK_VERSION);
-        if (!d3d) goto done;
-        CHECK(IDirect3D9_GetAdapterIdentifier(d3d, 0, 0, &id));
-        dxv_adapter(x, id.Description, id.VendorId, id.DeviceId, 0);
-    }
+    CHECK(open_nine(x, dll, warp, &d3d));
     pp.BackBufferWidth = pp.BackBufferHeight = TILE;
     pp.BackBufferFormat = D3DFMT_X8R8G8B8;
     pp.SwapEffect = D3DSWAPEFFECT_DISCARD;

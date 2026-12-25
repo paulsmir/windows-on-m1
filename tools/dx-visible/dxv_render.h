@@ -48,8 +48,8 @@ typedef struct {
 const scene *build_scene(unsigned tiles, int nine);
 /* out: CANVAS x CANVAS, R G B A bytes */
 struct IDirect3D9;
-/* Direct3D 9 on Microsoft's software renderer */
-HRESULT warp_d3d(HMODULE dll, struct IDirect3D9 **d3d);
+/* Direct3D 9 on the first adapter, or on Microsoft's software renderer */
+HRESULT open_nine(dxv_context *x, HMODULE dll, BOOL warp, struct IDirect3D9 **d3d);
 HRESULT render9(dxv_context *x, const scene *s, BOOL warp, uint8_t *out);
 unsigned level_pitch(const scene_texture *t, unsigned level);
 unsigned level_rows(const scene_texture *t, unsigned level);

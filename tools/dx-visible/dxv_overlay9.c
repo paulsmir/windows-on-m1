@@ -9,7 +9,6 @@
 #define COBJMACROS
 #include "dxv_render.h"
 #include <d3d9.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,7 +18,7 @@
 #define FVF (D3DFVF_XYZRHW | D3DFVF_TEX1)
 
 enum { BY_DISCARD, BY_MANAGED, BY_SURFACE, BY_TEXTURE, BACKGROUND, LAYERS }; /* how the texture is changed */
-enum { MAX_W = 960, MAX_H = 600, FRAMES = 12, RING = 7 /* strips; not a divisor of a frame's six */ };
+enum { MAX_W = 960, MAX_H = 600, FRAMES = 12, RING = 7 /* strips; a frame takes three or five, so DISCARD falls anywhere in it */ };
 static const char *const layer_name[LAYERS + 1] = {"dynamic", "managed", "updatesurface", "updatetexture", "background", "clear"};
 
 typedef struct { float x, y, z, rhw, u, v; } vertex9;
@@ -242,23 +241,14 @@ done:
 
 static HRESULT run9(dxv_context *x, BOOL warp, rig9 *g) {
     static const UINT sizes[3][2] = {{640, 400}, {MAX_W, MAX_H}, {640, 400}};
-    typedef IDirect3D9 *(WINAPI *create9)(UINT);
     HMODULE dll = dxv_load(L"d3d9.dll");
-    create9 create = dll ? (create9)(void *)GetProcAddress(dll, "Direct3DCreate9") : NULL;
     HWND hwnd = NULL;
     IDirect3D9 *d3d = NULL;
     D3DPRESENT_PARAMETERS pp = {0};
     HRESULT hr = E_NOINTERFACE;
-    if (!create) return hr;
+    if (!dll) return hr;
     hwnd = CreateWindowExW(0, L"STATIC", L"dx-visible", WS_POPUP, 0, 0, 640, 400, NULL, NULL, GetModuleHandleW(NULL), NULL); /* never shown */
-    if (warp) CHECK(warp_d3d(dll, &d3d));
-    else {
-        D3DADAPTER_IDENTIFIER9 id;
-        d3d = create(D3D_SDK_VERSION);
-        if (!d3d) goto done;
-        CHECK(IDirect3D9_GetAdapterIdentifier(d3d, 0, 0, &id));
-        dxv_adapter(x, id.Description, id.VendorId, id.DeviceId, 0);
-    }
+    CHECK(open_nine(x, dll, warp, &d3d));
     pp.BackBufferFormat = D3DFMT_A8R8G8B8;
     pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
     pp.hDeviceWindow = hwnd;
