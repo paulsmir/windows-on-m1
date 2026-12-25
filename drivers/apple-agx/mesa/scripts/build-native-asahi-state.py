@@ -4008,6 +4008,13 @@ AGX_D3D11_STAGE_SETTERS(Ds, MESA_SHADER_TESS_EVAL)
       pCreateSRView->Format==DXGI_FORMAT_R10G10B10A2_UNORM &&
       (windowsResource->Format==DXGI_FORMAT_R8G8B8A8_UNORM ||
        windowsResource->Format==DXGI_FORMAT_B8G8R8A8_UNORM);
+   /* The same for an R16G16B16A16_FLOAT swapchain buffer, whose storage is
+    * sRGB-encoded: DWM expects linear values, so the view decodes. */
+   const bool windowsLinearStorage=windowsResource && windowsResource->presentation &&
+      pCreateSRView->ResourceDimension==D3D10DDIRESOURCE_TEXTURE2D &&
+      pCreateSRView->Format==DXGI_FORMAT_R16G16B16A16_FLOAT &&
+      (windowsResource->Format==DXGI_FORMAT_R8G8B8A8_UNORM ||
+       windowsResource->Format==DXGI_FORMAT_B8G8R8A8_UNORM);
    /* EXP3280: an X8R8G8B8 FLIPEX swapchain buffer (B8G8R8X8, on D3D12) is
     * presented from BGRA8 storage; DWM opens and views it as B8G8R8X8.
     * Refused, the runtime removed DWM's device on every frame until DWM
@@ -4024,7 +4031,7 @@ AGX_D3D11_STAGE_SETTERS(Ds, MESA_SHADER_TESS_EVAL)
       (!windowsResource->presentation&&
        !(windowsResource->bind_flags&D3D10_DDI_BIND_SHADER_RESOURCE))||
       (pCreateSRView->ResourceDimension!=D3D10DDIRESOURCE_BUFFER && !windowsPresentedStorage &&
-       !windowsX8Storage &&
+       !windowsX8Storage && !windowsLinearStorage &&
        !AgxD3d10FormatViewCompatible(windowsResource->Format,
            pCreateSRView->Format,FALSE,
            windowsResource->presentation &&
@@ -4055,6 +4062,12 @@ AGX_D3D11_STAGE_SETTERS(Ds, MESA_SHADER_TESS_EVAL)
    enum pipe_format lowered=AgxD3d10LoweredTextureFormat(pCreateSRView->Format);
    if(lowered!=PIPE_FORMAT_NONE) format=lowered;
    if(windowsPresentedStorage) format=resource->format;
+   if(windowsLinearStorage) {
+      const UINT opened[2]={resource->width0,resource->height0};
+      AgxD3d10WindowsDiagnostic("measure-linear-presented-view",S_OK,opened,2u);
+      format=windowsResource->Format==DXGI_FORMAT_R8G8B8A8_UNORM?
+         PIPE_FORMAT_R8G8B8A8_SRGB:PIPE_FORMAT_B8G8R8A8_SRGB;
+   }
    u_sampler_view_default_template(&desc, resource, format);
    if(pCreateSRView->ResourceDimension==D3D10DDIRESOURCE_BUFFER) {
       UINT element=util_format_get_blocksize(format);

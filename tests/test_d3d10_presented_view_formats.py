@@ -6,7 +6,8 @@ refused that view with E_NOTIMPL, the runtime removed DWM's device on every
 composed frame and DWM crashed. Same class as C40 (R10G10B10A2 view, EXP1841).
 Executes the shipped view checks and format choice of CreateShaderResourceView:
 which view formats presentation storage admits, that an X8 view keeps its X8
-format (alpha reads 1), and that ordinary typed textures still refuse casts.
+format (alpha reads 1), that a half-float view of 8-bit storage decodes it to the
+linear values DWM expects, and that ordinary typed textures still refuse casts.
 """
 import unittest
 
@@ -21,12 +22,12 @@ using UINT=unsigned; using UINT64=unsigned long long; using BOOL=int; using HRES
 #define FALSE 0
 #define S_OK 0
 #define E_NOTIMPL ((int)0x80004001)
-enum DXGI_FORMAT : int {DXGI_FORMAT_UNKNOWN=0,DXGI_FORMAT_R10G10B10A2_UNORM=24,DXGI_FORMAT_R8G8B8A8_TYPELESS=27,
+enum DXGI_FORMAT : int {DXGI_FORMAT_UNKNOWN=0,DXGI_FORMAT_R16G16B16A16_FLOAT=10,DXGI_FORMAT_R10G10B10A2_UNORM=24,DXGI_FORMAT_R8G8B8A8_TYPELESS=27,
  DXGI_FORMAT_R8G8B8A8_UNORM=28,DXGI_FORMAT_R8G8B8A8_UNORM_SRGB=29,DXGI_FORMAT_A8_UNORM=65,
  DXGI_FORMAT_B8G8R8A8_UNORM=87,DXGI_FORMAT_B8G8R8X8_UNORM=88,DXGI_FORMAT_B8G8R8A8_TYPELESS=90,
  DXGI_FORMAT_B8G8R8A8_UNORM_SRGB=91,DXGI_FORMAT_B8G8R8X8_TYPELESS=92,DXGI_FORMAT_B8G8R8X8_UNORM_SRGB=93};
 /* A pipe format is its DXGI number here; only identity matters. */
-enum pipe_format : int {PIPE_FORMAT_NONE=0};
+enum pipe_format : int {PIPE_FORMAT_NONE=0,PIPE_FORMAT_R8G8B8A8_SRGB=29,PIPE_FORMAT_B8G8R8A8_SRGB=91};
 enum {PIPE_BUFFER,PIPE_TEXTURE_1D,PIPE_TEXTURE_1D_ARRAY,PIPE_TEXTURE_2D,PIPE_TEXTURE_2D_ARRAY,
  PIPE_TEXTURE_3D,PIPE_TEXTURE_CUBE,PIPE_TEXTURE_CUBE_ARRAY};
 enum {D3D10DDIRESOURCE_BUFFER=1,D3D10DDIRESOURCE_TEXTURE1D,D3D10DDIRESOURCE_TEXTURE2D,
@@ -62,7 +63,7 @@ static HRESULT Error; static unsigned Receipts;
 static void SetError(Device *,HRESULT hr){Error=hr;}
 static void AgxD3d10WindowsDiagnostic(const char *stage,HRESULT,const UINT *v,UINT n){
  if(!strcmp(stage,"measure-x8-presented-view")){assert(n==4&&v[2]==1280&&v[3]==720);++Receipts;}
- else assert(!strcmp(stage,"reject-d3d10-srv"));}
+ else assert(!strcmp(stage,"reject-d3d10-srv")||!strcmp(stage,"measure-linear-presented-view"));}
 '''
 
 MAIN = r'''
@@ -86,6 +87,10 @@ int main(){
  assert(view(DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_FORMAT_B8G8R8A8_UNORM)==DXGI_FORMAT_B8G8R8A8_UNORM);
  /* C40: a 10-bit view reads the 8-bit storage */
  assert(view(DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_R10G10B10A2_UNORM)==DXGI_FORMAT_R8G8B8A8_UNORM);
+ /* a half-float swap chain: linear for DWM, sRGB-encoded in the storage */
+ assert(view(DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_R16G16B16A16_FLOAT)==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+ assert(view(DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_FORMAT_R16G16B16A16_FLOAT)==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+ assert(!view(DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_R16G16B16A16_FLOAT,false));
  /* red and blue are never swapped by a view, and typed textures refuse casts */
  assert(!view(DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_B8G8R8X8_UNORM));
  assert(!view(DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_FORMAT_R8G8B8A8_UNORM));
@@ -102,7 +107,7 @@ class PresentedViewFormats(unittest.TestCase):
         text = SCRIPT.read_text()
         start = text.index('   Device *windowsDevice=CastDevice(hDevice);\n'
                            '   Resource *windowsResource=CastResource(pCreateSRView->hDrvResource);')
-        last = '   if(windowsPresentedStorage) format=resource->format;\n'
+        last = '         PIPE_FORMAT_R8G8B8A8_SRGB:PIPE_FORMAT_B8G8R8A8_SRGB;\n   }\n'
         body = text[start:text.index(last, start) + len(last)]
         self.assertEqual(body.count('SetError(hDevice,E_NOTIMPL);return;'), 1)
         body = body.replace('SetError(hDevice,E_NOTIMPL);return;', 'SetError(hDevice,E_NOTIMPL);return 0;')
