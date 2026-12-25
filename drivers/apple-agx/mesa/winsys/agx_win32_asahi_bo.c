@@ -686,6 +686,12 @@ struct agx_bo *AgxWin32AsahiImportBo(
   bo->Base.handle=(uint32_t)buffer->Transport.Token;
   bo->Base.align=(unsigned)buffer->Alignment;bo->Base.prime_fd=-1;
   bo->Base.refcnt=1;bo->Base.label=label;
+  /* Other devices and processes name this storage: a CPU write while a batch
+   * uses it must wait, never move the texture to new storage (agx_shadow).
+   * Not AGX_BO_SHARED: that also makes the contents always valid, so a back
+   * buffer nobody has drawn yet would be loaded; AgxWin32AsahiImportLinearColor32
+   * decides that. */
+  bo->Base.flags=AGX_BO_SHAREABLE;
 #ifdef APPLE_AGX_GPUVA_WINSYS
   if(!b->GpuvaReady ||
      !gpuva_bind_pressure(b,bo,buffer->Transport.Bytes,0,AGX_GPUVA_MAP_WRITE)) {

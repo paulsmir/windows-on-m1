@@ -3630,6 +3630,10 @@ extern "C" HRESULT AgxD3d12OwnerCreatePresentationTexture(AGX_D3D12_OWNER *owner
                                                                                           : AgxWin32AsahiLinearFormatRgba8Unorm;
     const APPLE_AGX_U32 access = AppleAgxWin32BufferCpuRead | AppleAgxWin32BufferCpuWrite | AppleAgxWin32BufferGpuRead |
                                  AppleAgxWin32BufferGpuWrite;
+    /* The DDI does not say which target is shared: another device may write any
+     * but a back buffer first. Converted storage is only written whole, at a
+     * present. */
+    const int contents = !runtime_primary && !record->Converted;
     if (desc->Format != (UINT)D3DDDIFMT_A8R8G8B8 && desc->Format != (UINT)D3DDDIFMT_A8B8G8R8) hr = E_INVALIDARG;
     if (SUCCEEDED(hr))
       hr = AdmissionUmdScreenAdoptAllocation(&owner->Runtime, record->Resource.KernelAllocation, desc->Size, 0x10000ULL,
@@ -3637,7 +3641,7 @@ extern "C" HRESULT AgxD3d12OwnerCreatePresentationTexture(AGX_D3D12_OWNER *owner
                                              desc->CpuVisible == 0u, &record->RenderBuffer);
     if (SUCCEEDED(hr)) {
       record->RenderResource = AgxWin32AsahiImportLinearColor32(owner->Screen, &record->RenderBuffer, desc->Width,
-                                                                desc->Height, desc->Pitch, desc->Size, linear);
+                                                                desc->Height, desc->Pitch, desc->Size, linear, contents);
       if (!record->RenderResource) {
         (void)AgxWin32ScreenDestroyBuffer(&owner->Runtime.Screen, &record->RenderBuffer);
         memset(&record->RenderBuffer, 0, sizeof(record->RenderBuffer));
@@ -3715,7 +3719,7 @@ extern "C" HRESULT AgxD3d12OwnerOpenSharedTexture(AGX_D3D12_OWNER *owner, UINT k
       const auto linear = decoded.Format == DXGI_FORMAT_R8G8B8A8_UNORM
                               ? AgxWin32AsahiLinearFormatRgba8Unorm : AgxWin32AsahiLinearFormatBgra8Unorm;
       record->RenderResource = AgxWin32AsahiImportLinearColor32(owner->Screen, &record->RenderBuffer,
-          decoded.Width, decoded.Height, decoded.Pitch, decoded.Bytes, linear);
+          decoded.Width, decoded.Height, decoded.Pitch, decoded.Bytes, linear, 1);
       if (!record->RenderResource) {
         (void)AgxWin32ScreenDestroyBuffer(&owner->Runtime.Screen, &record->RenderBuffer);
         memset(&record->RenderBuffer, 0, sizeof(record->RenderBuffer));
