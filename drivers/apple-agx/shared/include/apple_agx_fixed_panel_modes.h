@@ -14,14 +14,23 @@
  * both the 16-byte allocation pitch and DCP's 64-byte stride rule (m1n1
  * dcp_iomfb_present_build_v13_5: stride & 63 must be zero); 1366x768 is
  * therefore not offered.  Every height is even, so Stride * Height is a
- * multiple of 128 and the cache-line padded UMD allocation size equals it. */
-#define APPLE_AGX_FIXED_PANEL_MODE_COUNT 11u
+ * multiple of 128 and the cache-line padded UMD allocation size equals it.
+ *
+ * From index APPLE_AGX_FIXED_PANEL_BASE_MODE_COUNT on: the sizes which older
+ * full-screen games ask for by number and give up without (1360x768 is the
+ * drivable neighbour of 1366x768).  DCP enlarges up to 4x (Asahi plane.c), so
+ * 640x480, 4 x 3.33 when stretched, is the smallest size of the table. */
+#define APPLE_AGX_FIXED_PANEL_BASE_MODE_COUNT 11u
+#define APPLE_AGX_FIXED_PANEL_MODE_COUNT 17u
+#define APPLE_AGX_FIXED_PANEL_MAX_ENLARGE 4u
 
 static const unsigned int
     AppleAgxFixedPanelModeSizes[APPLE_AGX_FIXED_PANEL_MODE_COUNT][2] = {
         {2560u, 1600u}, {2048u, 1280u}, {1920u, 1200u}, {1920u, 1080u},
         {1680u, 1050u}, {1600u, 900u},  {1440u, 900u},  {1280u, 800u},
-        {1280u, 720u},  {1024u, 768u},  {800u, 600u},
+        {1280u, 720u},  {1024u, 768u},  {800u, 600u},   {1600u, 1200u},
+        {1360u, 768u},  {1280u, 1024u}, {1280u, 960u},  {1152u, 864u},
+        {640u, 480u},
 };
 
 /* Index of Width x Height in the table, or APPLE_AGX_FIXED_PANEL_MODE_COUNT

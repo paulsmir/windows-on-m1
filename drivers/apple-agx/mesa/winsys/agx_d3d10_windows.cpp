@@ -415,11 +415,45 @@ static BOOL presentation_formats_enabled(VOID) {
   return value!=0;
 }
 
+/* A blt-model swap chain in a window presents into the window's surface, a
+ * shared texture the creating process never renders into (EXP1226: BGRA8, bind
+ * shader resource only, for opengl32). DXGI asks for it in the swap chain's own
+ * format (dxgi.dll passes that format to DwmpDxGetWindowSharedSurface). Such a
+ * surface gets 8-bit storage, which its views and copies translate as for an
+ * opened back buffer. sRGB and X8 storage is lossless, so there a render target
+ * binding is admitted too; a 10-bit or half-float texture which an application
+ * renders into and shares would lose data and stays refused.
+ * DXGI_FORMAT_UNKNOWN: not such a surface. */
+static DXGI_FORMAT presentation_window_surface_format(
+    const D3D10DDIARG_CREATERESOURCE *r) {
+  const UINT views=D3D10_DDI_BIND_SHADER_RESOURCE|D3D10_DDI_BIND_RENDER_TARGET;
+  DXGI_FORMAT storage;
+  if(r->MiscFlags!=D3D10_DDI_RESOURCE_MISC_SHARED || r->pPrimaryDesc ||
+     !(r->BindFlags & views) || (r->BindFlags & ~views)) return DXGI_FORMAT_UNKNOWN;
+  switch(r->Format) {
+  case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: storage=DXGI_FORMAT_R8G8B8A8_UNORM;break;
+  case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+  case DXGI_FORMAT_B8G8R8X8_UNORM:
+  case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: storage=DXGI_FORMAT_B8G8R8A8_UNORM;break;
+  case DXGI_FORMAT_R10G10B10A2_UNORM:
+  case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    if(r->BindFlags!=D3D10_DDI_BIND_SHADER_RESOURCE) return DXGI_FORMAT_UNKNOWN;
+    storage=DXGI_FORMAT_B8G8R8A8_UNORM;break;
+  default: return DXGI_FORMAT_UNKNOWN;
+  }
+  if(!presentation_formats_enabled()) return DXGI_FORMAT_UNKNOWN;
+  const UINT values[3]={(UINT)r->Format,r->BindFlags,(UINT)storage};
+  AdmissionUmdDiagnostic("measure-window-surface",S_OK,values,3u);
+  return storage;
+}
+
 /* The storage of an sRGB back buffer (blt model; DXGI refuses sRGB in the flip
  * model) is the UNORM one, as BGRA8's already is: its render target views
  * encode and a present copies the bytes. */
 static DXGI_FORMAT presentation_storage_format(
     const D3D10DDIARG_CREATERESOURCE *r) {
+  const DXGI_FORMAT surface=presentation_window_surface_format(r);
+  if(surface!=DXGI_FORMAT_UNKNOWN) return surface;
   if(r->Format!=DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
      !(r->BindFlags & D3D10_DDI_BIND_PRESENT) || !presentation_formats_enabled())
     return r->Format;
@@ -454,7 +488,8 @@ static BOOL presentation_private_format(
   if((!single && r->SampleDesc.Count!=2u && r->SampleDesc.Count!=4u) ||
      r->SampleDesc.Quality!=0u || r->pInitialDataUP ||
      !(r->BindFlags & D3D10_DDI_BIND_PRESENT) ||
-     !(r->BindFlags & D3D10_DDI_BIND_RENDER_TARGET))
+     /* a compute shader or a copy can fill a single-sampled one */
+     (!single && !(r->BindFlags & D3D10_DDI_BIND_RENDER_TARGET)))
     return FALSE;
   if(r->SampleDesc.Count!=1u &&
      ((r->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) ||

@@ -2590,21 +2590,37 @@ SetRenderTargets(D3D10DDI_HDEVICE hDevice,'''),
       view->buffer_first_element=first;view->buffer_num_elements=count;
       return;
    }
+   /* An opened swap chain buffer, viewed in the swap chain's format. */
+   const enum pipe_format windowsPresented=windowsResource &&
+      windowsResource->presentation &&
+      !(windowsResource->bind_flags&D3D10_DDI_BIND_PRESENT) ?
+      AgxD3d10PresentedStorageFormat(windowsResource->Format,
+         pCreateRenderTargetView->Format) : PIPE_FORMAT_NONE;
    if(!windowsDevice||!windowsResource||windowsResource->owner_device!=windowsDevice||
       (!windowsResource->presentation&&
        !(windowsResource->bind_flags&D3D10_DDI_BIND_RENDER_TARGET))||
-      !AgxD3d10FormatViewCompatible(windowsResource->Format,
+      (windowsPresented==PIPE_FORMAT_NONE && !AgxD3d10FormatViewCompatible(windowsResource->Format,
           pCreateRenderTargetView->Format,FALSE,
           windowsResource->presentation &&
-          (windowsResource->bind_flags & D3D10_DDI_BIND_PRESENT))) {
+          (windowsResource->bind_flags & D3D10_DDI_BIND_PRESENT)))) {
+      const UINT refused[4]={windowsResource?(UINT)windowsResource->Format:~0u,
+         (UINT)pCreateRenderTargetView->Format,
+         windowsResource?(UINT)(windowsResource->presentation!=NULL):~0u,
+         windowsResource?(UINT)windowsResource->bind_flags:~0u};
+      AgxD3d10WindowsDiagnostic("reject-d3d10-rtv",E_NOTIMPL,refused,4u);
       SetError(hDevice,E_NOTIMPL);return;
+   }
+   if(windowsPresented!=PIPE_FORMAT_NONE) {
+      const UINT accepted[2]={(UINT)windowsResource->Format,(UINT)pCreateRenderTargetView->Format};
+      AgxD3d10WindowsDiagnostic("measure-presented-target",S_OK,accepted,2u);
    }
    struct pipe_resource *resource = windowsResource->resource;'''),
         ('''   desc.format = FormatTranslate(pCreateRenderTargetView->Format, false);''',
          '''   desc.format = FormatTranslate(pCreateRenderTargetView->Format, false);
    enum pipe_format lowered=AgxD3d10LoweredTextureFormat(
       pCreateRenderTargetView->Format);
-   if(lowered!=PIPE_FORMAT_NONE) desc.format=lowered;'''),
+   if(lowered!=PIPE_FORMAT_NONE) desc.format=lowered;
+   if(windowsPresented!=PIPE_FORMAT_NONE) desc.format=windowsPresented;'''),
         ('''   pRTView->surface = desc;
 }''','''   pRTView->surface = desc;
    pRTView->owner_resource=NULL;
@@ -4059,11 +4075,18 @@ AGX_D3D11_STAGE_SETTERS(Ds, MESA_SHADER_TESS_EVAL)
       (windowsResource->Format==DXGI_FORMAT_B8G8R8A8_UNORM ||
        windowsResource->Format==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) &&
       AgxD3d10WindowsX8ViewEnabled();
+   /* An sRGB view of an opened window surface (UNORM storage). */
+   const bool windowsEncodedStorage=windowsResource && windowsResource->presentation &&
+      pCreateSRView->ResourceDimension==D3D10DDIRESOURCE_TEXTURE2D &&
+      ((pCreateSRView->Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB &&
+        windowsResource->Format==DXGI_FORMAT_R8G8B8A8_UNORM) ||
+       (pCreateSRView->Format==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB &&
+        windowsResource->Format==DXGI_FORMAT_B8G8R8A8_UNORM));
    if(!windowsDevice||!windowsResource||windowsResource->owner_device!=windowsDevice||
       (!windowsResource->presentation&&
        !(windowsResource->bind_flags&D3D10_DDI_BIND_SHADER_RESOURCE))||
       (pCreateSRView->ResourceDimension!=D3D10DDIRESOURCE_BUFFER && !windowsPresentedStorage &&
-       !windowsX8Storage && !windowsLinearStorage &&
+       !windowsX8Storage && !windowsLinearStorage && !windowsEncodedStorage &&
        !AgxD3d10FormatViewCompatible(windowsResource->Format,
            pCreateSRView->Format,FALSE,
            windowsResource->presentation &&
@@ -4597,6 +4620,11 @@ BOOL AgxD3d10FormatViewCompatible(
 #ifdef __cplusplus
 extern "C"
 #endif
+enum pipe_format AgxD3d10PresentedStorageFormat(DXGI_FORMAT Storage, DXGI_FORMAT View);
+
+#ifdef __cplusplus
+extern "C"
+#endif
 enum pipe_format AgxD3d10LoweredTextureFormat(DXGI_FORMAT Format);''')])
     change('src/gallium/frontends/d3d10umd/Format.cpp',
         '26215278ae7e566dc5973fb932daaa9142b7b11bd5dcfff8c574f37991e8fdf0',[
@@ -4645,6 +4673,35 @@ extern "C" BOOL AgxD3d10FormatViewCompatible(
        AgxD3d10WindowsCastParent(view, NULL) == resource)
       return FormatTranslate(view, depth) != PIPE_FORMAT_NONE;
    return FALSE;
+}
+
+/* An opened swap chain buffer (DWM's) is 8-bit storage, while the runtime
+ * knows it in the swap chain's format. How storage is accessed in such a
+ * format: half float decodes and encodes sRGB (DWM's values are linear),
+ * 10-bit takes the 8-bit values, X8 is the same bytes. PIPE_FORMAT_NONE: the
+ * storage cannot stand for that format. */
+extern "C" enum pipe_format
+AgxD3d10PresentedStorageFormat(DXGI_FORMAT storage, DXGI_FORMAT view)
+{
+   const bool bgra = storage == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                     storage == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+   if (!bgra && storage != DXGI_FORMAT_R8G8B8A8_UNORM)
+      return PIPE_FORMAT_NONE;
+   switch (view) {
+   case DXGI_FORMAT_R16G16B16A16_FLOAT:
+      return bgra ? PIPE_FORMAT_B8G8R8A8_SRGB : PIPE_FORMAT_R8G8B8A8_SRGB;
+   case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+      return bgra ? PIPE_FORMAT_B8G8R8A8_SRGB : PIPE_FORMAT_NONE;
+   case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+      return bgra ? PIPE_FORMAT_NONE : PIPE_FORMAT_R8G8B8A8_SRGB;
+   case DXGI_FORMAT_R10G10B10A2_UNORM:
+      return bgra ? PIPE_FORMAT_B8G8R8A8_UNORM : PIPE_FORMAT_R8G8B8A8_UNORM;
+   case DXGI_FORMAT_B8G8R8X8_UNORM:
+   case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+      return bgra ? FormatTranslate(view, false) : PIPE_FORMAT_NONE;
+   default:
+      return PIPE_FORMAT_NONE;
+   }
 }
 
 extern "C" enum pipe_format
@@ -5209,6 +5266,55 @@ AgxD3d10CopyRawFormat(const Resource *source, const Resource *destination,
    }
 }
 
+/* A copy between an opened swap chain buffer (8-bit storage, see
+ * AgxD3d10PresentedStorageFormat) and a resource of the swap chain's own
+ * format. The runtime admits only copies inside one cast family, so a pair
+ * that differs here is such a buffer. Copying the stored bits is impossible
+ * and refusing the copy costs the opener (DWM) its device: convert. */
+static bool
+AgxD3d10PresentedCopyFormats(const Resource *source, const Resource *destination,
+                             enum pipe_format *read, enum pipe_format *write)
+{
+   const bool sourceOpened = source->presentation &&
+      !(source->bind_flags & D3D10_DDI_BIND_PRESENT);
+   const bool destinationOpened = destination->presentation &&
+      !(destination->bind_flags & D3D10_DDI_BIND_PRESENT);
+   if (sourceOpened == destinationOpened) return false;
+   const Resource *other = sourceOpened ? destination : source;
+   enum pipe_format otherFormat;
+   DXGI_FORMAT view;
+   switch (AgxD3d10WindowsCastParent(other->Format, NULL)) {
+   case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+      view = DXGI_FORMAT_R16G16B16A16_FLOAT;
+      otherFormat = PIPE_FORMAT_R16G16B16A16_FLOAT; break;
+   case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+      view = DXGI_FORMAT_R10G10B10A2_UNORM;
+      otherFormat = PIPE_FORMAT_R10G10B10A2_UNORM; break;
+   case DXGI_FORMAT_B8G8R8X8_TYPELESS: /* the bytes, the X byte included */
+      view = DXGI_FORMAT_B8G8R8X8_UNORM;
+      otherFormat = PIPE_FORMAT_B8G8R8A8_UNORM; break;
+   default: return false;
+   }
+   enum pipe_format storage = AgxD3d10PresentedStorageFormat(
+      sourceOpened ? source->Format : destination->Format, view);
+   if (storage == PIPE_FORMAT_NONE) return false;
+   if (view == DXGI_FORMAT_B8G8R8X8_UNORM) storage = PIPE_FORMAT_B8G8R8A8_UNORM;
+   *read = sourceOpened ? storage : otherFormat;
+   *write = sourceOpened ? otherFormat : storage;
+   return true;
+}
+
+/* The first copies of a process only: DWM can copy on every frame. */
+static void
+AgxD3d10PresentedCopyReceipt(const Resource *source, const Resource *destination,
+                             UINT width, UINT height)
+{
+   static volatile LONG receipts;
+   if (receipts >= 16 || InterlockedIncrement(&receipts) > 16) return;
+   const UINT values[4] = {(UINT)source->Format, (UINT)destination->Format, width, height};
+   AgxD3d10WindowsDiagnostic("measure-presented-copy", S_OK, values, 4u);
+}
+
 /* EXP1030: CPU Map/Unmap of a texture needs only a known texel layout.
  * EXP1029 text probe: Map of a dynamic A8 glyph texture returned
  * E_INVALIDARG, so Direct2D/DirectWrite text never reached the GPU.
@@ -5430,7 +5536,11 @@ AgxD3d10ResourceWithinRequiredLimits(
          SetError(hDevice, E_FAIL);
          return;
       }
-      pResource->Format = pCreateResource->Format;
+      /* A shared surface without PRESENT is viewed like an opened one, by its
+       * storage format (presentation_window_surface_format). */
+      pResource->Format = (pCreateResource->BindFlags & D3D10_DDI_BIND_PRESENT) ?
+         pCreateResource->Format : (DXGI_FORMAT)AgxD3d10WindowsPresentationFormat(
+            pResource->presentation);
       pResource->MipLevels = 1;
       pResource->NumSubResources = 1;
       return;
@@ -5734,12 +5844,15 @@ AgxD3d10ResourceWithinRequiredLimits(
     * and sample count; formats of one copy group. Copy every subresource. */
    enum pipe_format raw = dst && src ?
       AgxD3d10CopyRawFormat(source, destination, src, dst) : PIPE_FORMAT_NONE;
+   enum pipe_format readFormat = raw, writeFormat = raw;
+   bool convert = raw == PIPE_FORMAT_NONE && dst && src &&
+      AgxD3d10PresentedCopyFormats(source, destination, &readFormat, &writeFormat);
    bool compressed = dst && src && src->format == dst->format &&
       util_format_is_compressed(src->format);
    bool blockCopy = dst && src &&
       AgxD3d10BlockCopyCompatible(source->Format, destination->Format) &&
       util_format_get_blocksize(src->format) == util_format_get_blocksize(dst->format);
-   if (!dst || !src || (raw==PIPE_FORMAT_NONE && !compressed && !blockCopy) ||
+   if (!dst || !src || (raw==PIPE_FORMAT_NONE && !convert && !compressed && !blockCopy) ||
        dst->target!=src->target || dst->target==PIPE_BUFFER ||
        (blockCopy ? !AgxD3d10WholeBlockCopy(src, dst) :
         (dst->width0!=src->width0 || dst->height0!=src->height0)) ||
@@ -5758,7 +5871,8 @@ AgxD3d10ResourceWithinRequiredLimits(
       SetError(hDevice, E_NOTIMPL); return;
    }
    HRESULT result;
-   if (destination->presentation && source->presentation) {
+   if (convert) AgxD3d10PresentedCopyReceipt(source, destination, src->width0, src->height0);
+   if (destination->presentation && source->presentation && !convert) {
       /* Whole subresource to whole subresource; the sizes are equal here. */
       result=AgxD3d10WindowsPresentationBlt(device->windows,
          destination->presentation,NULL,source->presentation,NULL);
@@ -5791,14 +5905,14 @@ AgxD3d10ResourceWithinRequiredLimits(
                continue;
             }
             struct pipe_blit_info info={};
-            info.src.resource=src;info.src.format=raw;info.src.level=level;
-            info.dst.resource=dst;info.dst.format=raw;info.dst.level=level;
+            info.src.resource=src;info.src.format=readFormat;info.src.level=level;
+            info.dst.resource=dst;info.dst.format=writeFormat;info.dst.level=level;
             info.src.box.z=info.dst.box.z=(int)layer;
             info.src.box.width=info.dst.box.width=u_minify(src->width0,level);
             info.src.box.height=info.dst.box.height=u_minify(src->height0,level);
             info.src.box.depth=info.dst.box.depth=
                dst->target==PIPE_TEXTURE_3D ? u_minify(src->depth0,level) : 1;
-            info.mask=util_format_get_mask(raw);info.filter=PIPE_TEX_FILTER_NEAREST;
+            info.mask=util_format_get_mask(writeFormat);info.filter=PIPE_TEX_FILTER_NEAREST;
             device->pipe->blit(device->pipe,&info);
          }
       }
@@ -5851,6 +5965,9 @@ AgxD3d10ResourceWithinRequiredLimits(
    unsigned dstLevel = DstSubResource % destination->MipLevels;
    unsigned dstLayer = DstSubResource / destination->MipLevels;
    enum pipe_format raw = AgxD3d10CopyRawFormat(source, destination, src, dst);
+   enum pipe_format readFormat = raw, writeFormat = raw;
+   bool convert = raw == PIPE_FORMAT_NONE &&
+      AgxD3d10PresentedCopyFormats(source, destination, &readFormat, &writeFormat);
    bool compressed = src->format == dst->format && util_format_is_compressed(src->format);
    bool blockCopy = AgxD3d10BlockCopyCompatible(source->Format, destination->Format) &&
       util_format_get_blocksize(src->format) == util_format_get_blocksize(dst->format);
@@ -5875,7 +5992,7 @@ AgxD3d10ResourceWithinRequiredLimits(
       AgxD3d10CopyBlockAxis(srcH, dstH,
          util_format_get_blockheight(src->format), util_format_get_blockheight(dst->format),
          top, bottom, DstY, &copyH, &dstCopyH);
-   bool valid = (raw != PIPE_FORMAT_NONE || compressed || blockCopy) &&
+   bool valid = (raw != PIPE_FORMAT_NONE || convert || compressed || blockCopy) &&
       AgxD3d10CopyTargetFamily(src->target) &&
       AgxD3d10CopyTargetFamily(src->target) == AgxD3d10CopyTargetFamily(dst->target) &&
       /* a multisampled subresource is only copied whole, at its count */
@@ -5918,8 +6035,9 @@ AgxD3d10ResourceWithinRequiredLimits(
          dst->target==PIPE_TEXTURE_3D ? DstZ : dstLayer,src,srcLevel,&box);
    } else {
    struct pipe_blit_info info={};
-   info.src.resource=src;info.src.format=raw;info.src.level=srcLevel;
-   info.dst.resource=dst;info.dst.format=raw;info.dst.level=dstLevel;
+   if (convert) AgxD3d10PresentedCopyReceipt(source, destination, right-left, bottom-top);
+   info.src.resource=src;info.src.format=readFormat;info.src.level=srcLevel;
+   info.dst.resource=dst;info.dst.format=writeFormat;info.dst.level=dstLevel;
    info.src.box.x=(int)left;info.src.box.y=(int)top;
    info.src.box.z=(int)(src->target==PIPE_TEXTURE_3D ? front : srcLayer);
    info.dst.box.x=(int)DstX;info.dst.box.y=(int)DstY;
@@ -5927,7 +6045,7 @@ AgxD3d10ResourceWithinRequiredLimits(
    info.src.box.width=info.dst.box.width=(int)(right-left);
    info.src.box.height=info.dst.box.height=(int)(bottom-top);
    info.src.box.depth=info.dst.box.depth=(int)(back-front);
-   info.mask=util_format_get_mask(raw);info.filter=PIPE_TEX_FILTER_NEAREST;
+   info.mask=util_format_get_mask(writeFormat);info.filter=PIPE_TEX_FILTER_NEAREST;
    device->pipe->blit(device->pipe,&info);
    }
    device->pipe->flush(device->pipe,NULL,0);

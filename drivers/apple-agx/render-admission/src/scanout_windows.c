@@ -1,4 +1,5 @@
 #include "render_admission.h"
+#include "apple_agx_fixed_panel_modes.h"
 #include "apple_agx_vsync.h"
 
 #define ADMISSION_SCANOUT_TAG 'sRGA'
@@ -19,6 +20,7 @@ static VOID AdmissionScanoutMpoRetireSlot1(ADMISSION_CONTEXT *Context,
 typedef struct _ADMISSION_SCANOUT_RUNTIME {
   ADMISSION_CONTEXT *Adapter;
   APPLE_AGX_FIXED_PANEL Panel;
+  BOOLEAN GameModes; /* REG_DWORD Wom1GameModes, absent = on */
   volatile LONG PresentGate;
   volatile LONG PendingValid;
   volatile LONG IrqEnabled;
@@ -754,6 +756,11 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStart(
    * capability behaves as with the switch off. */
   two_planes_requested =
       AdmissionScanoutSwitchValue(Context, L"Wom1MpoTwoPlanes", 1u) != 0u;
+  /* The sizes older games ask for (absent or nonzero = offered).  Read before
+   * dxgkrnl asks for the monitor modes; what it took is in the receipt
+   * Wom1DisplayModesReceipt (LastEnumTargetModes, LastCommitWidth/Height). */
+  runtime->GameModes =
+      AdmissionScanoutSwitchValue(Context, L"Wom1GameModes", 1u) != 0u;
   runtime->Panel.RequestTwoLayers =
       two_planes_requested ? APPLE_AGX_SCANOUT_TRUE : APPLE_AGX_SCANOUT_FALSE;
   result = AppleAgxFixedPanelStart(
@@ -1246,6 +1253,19 @@ _Use_decl_annotations_ BOOLEAN AdmissionScanoutScaledModes(
 #endif
 }
 
+/* Whether the table entry is offered; the panel code bounds the index. */
+static BOOLEAN AdmissionScanoutModeSwitchedOn(ADMISSION_CONTEXT *Context,
+                                              ULONG Index) {
+  const ADMISSION_SCANOUT_RUNTIME *runtime =
+      Context != NULL
+          ? (const ADMISSION_SCANOUT_RUNTIME *)Context->ScanoutRuntime
+          : NULL;
+  return Index < APPLE_AGX_FIXED_PANEL_BASE_MODE_COUNT ||
+                 (runtime != NULL && runtime->GameModes)
+             ? TRUE
+             : FALSE;
+}
+
 _Use_decl_annotations_ BOOLEAN AdmissionScanoutSourceModeAt(
     ADMISSION_CONTEXT *Context, ULONG Index, ULONG *Width, ULONG *Height,
     ULONG *Stride) {
@@ -1254,7 +1274,8 @@ _Use_decl_annotations_ BOOLEAN AdmissionScanoutSourceModeAt(
   *Height = 0u;
   *Stride = 0u;
   RtlZeroMemory(&mode, sizeof(mode));
-  if (!AppleAgxFixedPanelSourceModeAt(
+  if (!AdmissionScanoutModeSwitchedOn(Context, Index) ||
+      !AppleAgxFixedPanelSourceModeAt(
           Index,
           AdmissionScanoutScaledModes(Context) ? APPLE_AGX_SCANOUT_TRUE
                                                : APPLE_AGX_SCANOUT_FALSE,
@@ -1268,7 +1289,9 @@ _Use_decl_annotations_ BOOLEAN AdmissionScanoutSourceModeAt(
 
 _Use_decl_annotations_ BOOLEAN AdmissionScanoutSourceModeSupported(
     ADMISSION_CONTEXT *Context, ULONG Width, ULONG Height, ULONG Stride) {
-  return AppleAgxFixedPanelSourceModeFind(
+  return AdmissionScanoutModeSwitchedOn(
+             Context, AppleAgxFixedPanelModeIndex(Width, Height)) &&
+                 AppleAgxFixedPanelSourceModeFind(
              Width, Height, Stride,
              AdmissionScanoutScaledModes(Context) ? APPLE_AGX_SCANOUT_TRUE
                                                   : APPLE_AGX_SCANOUT_FALSE,
