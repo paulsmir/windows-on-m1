@@ -623,6 +623,13 @@ static void owner_batch_refusal(unsigned kind, unsigned site, unsigned detail0, 
   const UINT values[] = {kind, site, detail0, detail1};
   AdmissionUmdDiagnostic("reject-batch", E_FAIL, values, 4u);
 }
+/* Private scenes in use: agx_win32_gpuva_batch.c AgxWin32SceneUseHook names
+ * the words. A wait's time is this line's qpc minus the qpc of the
+ * reject-private-escape line before it on the same thread. */
+extern "C" void (*AgxWin32SceneUseHook)(const unsigned *values, unsigned count);
+static void owner_scene_use(const unsigned *values, unsigned count) {
+  AdmissionUmdDiagnostic("measure-d3d12-scene-wait", S_OK, values, count);
+}
 static void owner_backend_fail(unsigned site) { owner_batch_refusal(4u, site, 0u, 0u); }
 /* C82 (EXP1899N Night Raid: ~50-80 ms of draw_vbo per frame in ~540
  * GBuffer draws, 1.2 us per draw elsewhere): the Asahi perf_debug reasons
@@ -2227,6 +2234,7 @@ extern "C" HRESULT AgxD3d12OwnerCreate(const AGX_D3D12_OWNER_ARGS *args, AGX_D3D
 #endif
     AgxWin32BatchRefusalHook = owner_batch_refusal;
     AgxWin32BackendFailHook = owner_backend_fail;
+    AgxWin32SceneUseHook = AdmissionUmdMeasureEnabled() ? owner_scene_use : NULL;
     AgxWin32FirstFaultHook = owner_first_fault;
     AgxWin32PerfHook = AdmissionUmdMeasureEnabled() ? owner_perf_note : NULL;
     AgxWin32VariantCacheHook = AdmissionUmdMeasureEnabled() ? owner_variant_cache : NULL;

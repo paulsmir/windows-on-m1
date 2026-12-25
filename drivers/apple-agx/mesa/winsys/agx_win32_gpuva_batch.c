@@ -398,6 +398,12 @@ void (*AgxWin32VdmTraceHook)(uint64_t va, const uint32_t *words,
  * sample while clears and copies reach them): the render fields that carry
  * the sample count, for every multisampled render, as submitted. */
 void (*AgxWin32RenderTraceHook)(const uint32_t *values, unsigned count);
+/* Receipt: the private scenes this process's submissions hold, after an
+ * ACQUIRE that had to wait and at each new peak: {fence of the last wait (0:
+ * a peak, no wait), newest older fence, waits, scenes held before (at the
+ * wait), their 64 KiB units, units of the new scene (0: refused), width |
+ * height << 16, utile width << 8 | height}. */
+void (*AgxWin32SceneUseHook)(const unsigned *values, unsigned count);
 /* rc110 receipt-only: the tile-buffer configuration of every distinct
  * render layout this process submits (sample bytes, samples, utile width and
  * height, render width and height), once each: the hardware proof of the
@@ -905,6 +911,17 @@ static int release_lease(AGX_WIN32_ASAHI_BACKEND *b,AGX_G4_BATCH *g) {
   memset(&g->Lease,0,sizeof(g->Lease));
   return 1;
 }
+static void lease_held(AGX_WIN32_LEASE_RECLAIM_BINDING *x) {
+  AGX_WIN32_ASAHI_BACKEND *b=(AGX_WIN32_ASAHI_BACKEND *)x->backend;
+  x->held=x->units=0;
+  for(unsigned i=0;i<b->Gpuva.OlderCount;++i) {
+    struct agx_batch *old=submitted_at((struct agx_batch *)x->batch,b->Gpuva.Older[i].Fence);
+    AGX_G4_BATCH *og=old ? capsule(old) : NULL;
+    if(!og || !og->Lease.SceneId) continue;
+    ++x->held;
+    x->units+=agx_win32_scene_units(og->Lease.SceneId,0);
+  }
+}
 static int lease_release(void *c,unsigned index,unsigned timeout) {
   /* 3079: return only the scene lease of older submission `index`. The batch is
    * not marked Retired and its residency set stays in the space (no Evict here);
@@ -921,6 +938,8 @@ static int lease_release(void *c,unsigned index,unsigned timeout) {
   if(!timeout) {
     if(!AgxWin32GpuvaComplete(&b->Gpuva,fence)) return AGX_WIN32_LEASE_FAILED;
   } else {
+    if(AgxWin32SceneUseHook) lease_held(x);
+    x->waited=fence; ++x->waits;
     unsigned wait_token=AgxWin32WaitBegin(AgxWaitBatchPoll);
     const int done=!b->Gpuva.Terminal && b->Gpuva.Ops.WaitRender &&
         b->Gpuva.Ops.WaitRender(b->Gpuva.Context,fence);
@@ -937,12 +956,28 @@ static int lease_acquire(void *c) {
 static int lease_reclaim_prepare(struct agx_batch *batch,AGX_WIN32_ASAHI_BACKEND *b,AGX_G4_BATCH *g,
     const APPLE_AGX_G4_NATIVE_RENDER *render,
     APPLE_AGX_G4_PROCESS_RANGE ranges[APPLE_AGX_G4_PROCESS_RANGE_COUNT]) {
-  AGX_WIN32_LEASE_RECLAIM_BINDING x={batch,b,g,render,ranges};
+  AGX_WIN32_LEASE_RECLAIM_BINDING x={batch,b,g,render,ranges,0,0,0,0};
   const AGX_WIN32_LEASE_RECLAIM_OPS ops={&x,lease_older_count,lease_older_fence,
       lease_complete,lease_release,lease_acquire};
   unsigned words[4]={0};
   const int ok=agx_win32_lease_acquire(&ops,agx_win32_lease_reclaim_enabled(),words);
   (void)AgxWin32AsahiLeaseReclaimWords(words,NULL);
+  if(AgxWin32SceneUseHook) {
+    unsigned units=0;
+    if(ok) {
+      for(unsigned i=3;i<APPLE_AGX_G4_PROCESS_RANGE_COUNT;++i)
+        units+=(unsigned)((ranges[i].Bytes+0xffffu)>>16);
+      (void)agx_win32_scene_units(g->Lease.SceneId,units);
+    }
+    if(!x.waits) lease_held(&x);
+    if(x.waits || !ok || agx_win32_scene_peak(x.held+1u,x.units+units)) {
+      const unsigned values[AGX_WIN32_SCENE_USE_WORDS]={(unsigned)x.waited,
+          b->Gpuva.OlderCount ? (unsigned)b->Gpuva.Older[b->Gpuva.OlderCount-1u].Fence : 0u,
+          x.waits,x.held,x.units,units,render->WidthPx|((unsigned)render->HeightPx<<16),
+          ((unsigned)render->UtileWidthPx<<8)|render->UtileHeightPx};
+      AgxWin32SceneUseHook(values,AGX_WIN32_SCENE_USE_WORDS);
+    }
+  }
   return ok;
 }
 
