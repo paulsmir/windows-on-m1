@@ -112649,3 +112649,14 @@ EXP3303 HARDWARE ACTUAL 2026-12-25T10:38:07Z: Portal 2 played by the owner on 30
 - No GPU reset, same dwm process 1392, no event 4101, video memory far from its limits. SSH, network and desktop alive the whole time.
 - Evidence: .local/experiments/EXP3286-games/evidence/o3303 and o3303b; full process dump on the guest in EXP3276/o3303b (1608 MB, made without a debugger).
 - Next: the GPU line looks for the owner of that address; the wake test EXP3304 follows now.
+
+EXP3304 HARDWARE BEFORE 2026-12-25T11:13:31Z:
+Wake test PWR12 U2b, cycle 1, the owner is at the machine (architect order P2, 2026-12-25; sheet and tools ce97d92f5). Standing pair m1n1 750619fa + Mu 170a91b4, GPU package 30.0.3123.0 (0bc88ffac) stays bound. STANDING stays 3119; 3113 only the emergency fallback.
+SINGLE VARIABLE: Wom1BlackOnHide 0, set before this boot; Wom1ShowAfterFlipMs and Wom1DisplayPower stay absent. The pair change ends the speaker guard boot EXP3301: the audio package and the device APPL0006 are removed first and read back. It is a return to a proven pair, not a second question.
+HYPOTHESIS: the display goes off and comes back twice with a clean picture, no GPU reset, the same dwm process. The old picture may stay on the panel while off.
+WHY THIS HYPOTHESIS: EXP3273 failed on 3119 because the driver accepted a flip while the source was hidden and never reported it done; 3123 holds that flip and shows the source by itself 500 ms after it if Windows sends no visibility call.
+WINDOWS CONTRACT: a hidden source is not scanned; every accepted flip is reported done. AGX/ASAHI CONTRACT: a swap is done when the display controller latched it. TRANSLATION: the flip is held while the source is hidden and completed when the source is shown.
+WHAT IS STILL UNKNOWN: whether Windows sends the visibility call at a wake on this machine.
+STEPS: display-cycle.ps1 off, the owner presses a key after 60 s, uses the desktop, a second off and wake; the gate --step off --black off after each. If both pass: lid A1, observe only (ButtonsEnabled 4), closed for 5 s twice.
+STOP: ForcedShows grows while the display is off, GPU reset, a new dwm.exe, bugcheck, black panel for 5 s after the wake. RECOVERY: receipts, delete the value, ordered restart, same pair; then 3119.
+- Launcher launch-kbd3304.sh sha256 052bda0a1ea8317d (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 1da23cc16.
