@@ -11299,11 +11299,216 @@ static int n24_resolve_depth(ID3D12Device *device, ID3D12CommandQueue *queue, ID
     return n24_close(&t, bad);
 }
 
+/* ---- PLANES: depth and stencil of one texture as D3D12 planes: subresource = mip + slice * mips + plane * mips * slices.
+ * D24S8 and D32S8X24, 40 x 24, 3 slices, 3 mips. After its operation every step reads back all 18 subresources, so that a
+ * change of another plane, slice or mip fails it too. The high byte of a D24 texel in a buffer must be zero. */
+enum { PL_W = 40, PL_H = 24, PL_LAYERS = 3, PL_MIPS = 3, PL_SLICES = PL_LAYERS * PL_MIPS, PL_SUBS = 2 * PL_SLICES };
+enum { PL_UPLOAD, PL_COPY, PL_RESOURCE, PL_CLEAR, PL_VIEW, PL_BOX };
+static const struct { DXGI_FORMAT typed, typeless, depth, stencil; const char *name; } pl_formats[2] = {
+    {DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R24_UNORM_X8_TYPELESS, DXGI_FORMAT_X24_TYPELESS_G8_UINT, "D24S8"},
+    {DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT, "D32S8X24"}};
+/* what a subresource must hold: pattern (seed, from), or one cleared value */
+typedef struct { UINT seed, from; int cleared; UINT value; } PlWant;
+static UINT pl_pattern(UINT format, UINT seed, UINT sub, UINT x, UINT y) {
+    const UINT mix = x * 2654435u + y * 1000003u + sub * 700001u + seed * 5000011u;
+    float depth;
+    UINT word;
+    if (sub >= PL_SLICES) return (x * 7 + y * 29 + sub * 53 + seed * 101 + 3) & 255;
+    if (!format) return mix % 0xfffffeu;
+    depth = (float)(mix % 0xfffffeu) / 16777216.0f;
+    memcpy(&word, &depth, 4);
+    return word;
+}
+/* records the upload of subresources [first, first + count) with the pattern of seed */
+static void pl_fill(N24 *t, const N24Texture *texture, UINT format, UINT seed, UINT first, UINT count, UINT box) {
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT at[PL_SUBS];
+    UINT64 bytes = 0;
+    unsigned char *data = NULL;
+    if (FAILED(t->hr)) return;
+    ID3D12Device_GetCopyableFootprints(t->device, &texture->desc, first, count, 0, at, NULL, NULL, &bytes);
+    ID3D12Resource *buffer = n24_buffer(t, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+    if (!buffer || !n24_ok(t, ID3D12Resource_Map(buffer, 0, NULL, (void **)&data), "map upload")) return;
+    for (UINT i = 0; i < count; ++i) {
+        const UINT sub = first + i, size = sub >= PL_SLICES ? 1u : 4u;
+        for (UINT y = 0; y < at[i].Footprint.Height; ++y)
+            for (UINT x = 0; x < at[i].Footprint.Width; ++x) {
+                const UINT v = pl_pattern(format, seed, sub, x, y);
+                memcpy(data + at[i].Offset + (SIZE_T)y * at[i].Footprint.RowPitch + x * size, &v, size);
+            }
+    }
+    ID3D12Resource_Unmap(buffer, 0, NULL);
+    for (UINT i = 0; i < count; ++i) {
+        const D3D12_BOX part = {4, 2, 0, 4 + 16, 2 + 8, 1};
+        D3D12_TEXTURE_COPY_LOCATION from = {0}, to = {0};
+        from.pResource = buffer; from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; from.PlacedFootprint = at[i];
+        to.pResource = texture->resource; to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; to.SubresourceIndex = first + i;
+        ID3D12GraphicsCommandList_CopyTextureRegion(t->list, &to, box ? 4 : 0, box ? 2 : 0, 0, &from, box ? &part : NULL);
+    }
+}
+static D3D12_CPU_DESCRIPTOR_HANDLE pl_dsv(N24 *t, const N24Texture *texture, DXGI_FORMAT format, UINT slice, UINT mip) {
+    const D3D12_CPU_DESCRIPTOR_HANDLE dsv = n24_handle(t, n24_heap(t, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1), D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 0);
+    D3D12_DEPTH_STENCIL_VIEW_DESC view = {0};
+    view.Format = format; view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+    view.Texture2DArray.MipSlice = mip; view.Texture2DArray.FirstArraySlice = slice; view.Texture2DArray.ArraySize = 1;
+    if (SUCCEEDED(t->hr)) ID3D12Device_CreateDepthStencilView(t->device, texture->resource, &view, dsv);
+    return dsv;
+}
+/* every mip, slice and channel through shader views of both planes */
+static void pl_views(N24 *t, const N24Texture *texture, UINT format, unsigned *bad) {
+    static const N24Code cs[2][2] = {N24_CODE(cs_plane_depth), N24_CODE(cs_plane_stencil)};
+    ID3D12RootSignature *root = n24_root(t, N24_ROOT_TEXTURE);
+    const UINT slice_bytes = PL_W * PL_H * 16, bytes = slice_bytes * PL_SUBS;
+    for (UINT f = 0; f < 2; ++f) {
+        ID3D12PipelineState *pso[2];
+        ID3D12DescriptorHeap *heap = n24_heap(t, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2 * PL_MIPS);
+        ID3D12Resource *words = n24_buffer(t, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        N24Read read = {0};
+        read.bytes = bytes;
+        read.buffer = n24_buffer(t, D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        for (UINT p = 0; p < 2; ++p) pso[p] = n24_compute(t, root, cs[p][f], p ? "stencil view pipeline" : "depth view pipeline");
+        if (!n24_begin(t)) return;
+        ID3D12GraphicsCommandList_SetDescriptorHeaps(t->list, 1, &heap);
+        ID3D12GraphicsCommandList_SetComputeRootSignature(t->list, root);
+        ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(t->list, 1, ID3D12Resource_GetGPUVirtualAddress(words));
+        for (UINT p = 0; p < 2; ++p) {
+            ID3D12GraphicsCommandList_SetPipelineState(t->list, pso[p]);
+            for (UINT m = 0; m < PL_MIPS; ++m) {
+                D3D12_SHADER_RESOURCE_VIEW_DESC view = {0};
+                D3D12_GPU_DESCRIPTOR_HANDLE table;
+                view.Format = p ? pl_formats[format].stencil : pl_formats[format].depth;
+                view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                view.Texture2DArray.MostDetailedMip = m; view.Texture2DArray.MipLevels = 1;
+                view.Texture2DArray.ArraySize = PL_LAYERS; view.Texture2DArray.PlaneSlice = p;
+                ID3D12Device_CreateShaderResourceView(t->device, texture->resource, &view,
+                                                      n24_handle(t, heap, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, p * PL_MIPS + m));
+                ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(heap, &table);
+                table.ptr += (UINT64)(p * PL_MIPS + m) *
+                             ID3D12Device_GetDescriptorHandleIncrementSize(t->device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(t->list, 2, table);
+                for (UINT z = 0; z < PL_LAYERS; ++z) {
+                    const UINT g[4] = {PL_W >> m, PL_H >> m, z, slice_bytes * (m + z * PL_MIPS + p * PL_SLICES)};
+                    ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(t->list, 0, 4, g, 0);
+                    ID3D12GraphicsCommandList_Dispatch(t->list, (g[0] + 7) / 8, (g[1] + 7) / 8, 1);
+                }
+            }
+        }
+        transition(t->list, words, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        ID3D12GraphicsCommandList_CopyResource(t->list, read.buffer, words);
+        if (!n24_run(t) || !n24_map(t, &read)) return;
+        for (UINT sub = 0; sub < PL_SUBS; ++sub) {
+            const UINT m = sub % PL_MIPS, w = PL_W >> m, stencil = sub >= PL_SLICES;
+            for (UINT y = 0; y < (UINT)PL_H >> m; ++y)
+                for (UINT x = 0; x < w; ++x) {
+                    UINT got[4], pattern = pl_pattern(format, 1, sub, x, y);
+                    memcpy(got, read.data + (SIZE_T)slice_bytes * sub + (y * w + x) * 16, 16);
+                    if (g_plant && sub == 4 && x == 9 && y == 7) pattern ^= 0x40;
+                    if (!stencil && !format) { /* the 24-bit value the float stands for */
+                        float depth;
+                        memcpy(&depth, &got[0], 4);
+                        got[0] = depth >= 0.0f && depth <= 1.0f ? (UINT)((double)depth * 16777215.0 + 0.5) : ~0u;
+                    }
+                    if (got[stencil] != pattern) n24_wrong(t, bad, stencil ? "stencil view" : "depth view", n24_flavour[f], sub, x, y, got[stencil], pattern);
+                    /* alpha of a stencil view: WARP reads 1, an AMD driver (32.0.21045) 0; not documented */
+                    if (got[!stencil] || got[2] || (stencil ? got[3] > 1u : got[3] != 0x3f800000u))
+                        n24_wrong(t, bad, "constant channels (0, 0, 1)", n24_flavour[f], sub, x, y, got[!stencil] ? got[!stencil] : got[2] ? got[2] : got[3],
+                                  stencil ? 1u : 0x3f800000u);
+                }
+        }
+    }
+}
+static int pl_step(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 base, int mode) {
+    static const char *const steps[] = {"PLUP", "PLCOPY", "PLRES", "PLCLEAR", "PLVIEW", "PLBOX"};
+    unsigned bad = 0;
+    N24 t;
+    n24_open(&t, steps[mode], device, queue, fence, base);
+    for (UINT f = 0; f < 2 && SUCCEEDED(t.hr); ++f) {
+        const D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        const DXGI_FORMAT format = mode == PL_VIEW ? pl_formats[f].typeless : pl_formats[f].typed;
+        const int two = mode == PL_COPY || mode == PL_RESOURCE;
+        const N24Texture a = n24_texture(&t, format, PL_W, PL_H, PL_LAYERS, PL_MIPS, 1, flags, D3D12_RESOURCE_STATE_COPY_DEST, NULL);
+        const N24Texture b = two ? n24_texture(&t, format, PL_W, PL_H, PL_LAYERS, PL_MIPS, 1, flags, D3D12_RESOURCE_STATE_COPY_DEST, NULL) : a;
+        PlWant want[PL_SUBS] = {0};
+        N24Read read[PL_SUBS];
+        D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COPY_DEST;
+        if (!n24_begin(&t)) break;
+        for (UINT s = 0; s < PL_SUBS; ++s) { want[s].seed = 1; want[s].from = s; }
+        pl_fill(&t, &a, f, 1, 0, PL_SUBS, 0);
+        if (mode == PL_UPLOAD) { /* then one subresource of each plane alone: depth slice 2 mip 0, stencil slice 1 mip 1 */
+            const UINT only[2] = {2 * PL_MIPS, PL_SLICES + PL_MIPS + 1};
+            for (UINT i = 0; i < 2; ++i) { pl_fill(&t, &a, f, 2, only[i], 1, 0); want[only[i]].seed = 2; }
+        } else if (mode == PL_BOX) {
+            pl_fill(&t, &a, f, 2, 0, 1, 1);
+            pl_fill(&t, &a, f, 2, PL_SLICES, 1, 1);
+        } else if (two) {
+            for (UINT s = 0; s < PL_SUBS && mode == PL_COPY; ++s) want[s].seed = 2;
+            pl_fill(&t, &b, f, 2, 0, PL_SUBS, 0);
+            if (FAILED(t.hr)) break;
+            transition(t.list, a.resource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            if (mode == PL_RESOURCE) ID3D12GraphicsCommandList_CopyResource(t.list, b.resource, a.resource);
+            else { /* depth: slice 0 to 1, mip 0; stencil: slice 2 to 0, mip 1 */
+                const UINT pairs[2][2] = {{0, PL_MIPS}, {PL_SLICES + 2 * PL_MIPS + 1, PL_SLICES + 1}};
+                for (UINT i = 0; i < 2; ++i) {
+                    D3D12_TEXTURE_COPY_LOCATION from = {0}, to = {0};
+                    from.pResource = a.resource; from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; from.SubresourceIndex = pairs[i][0];
+                    to.pResource = b.resource; to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; to.SubresourceIndex = pairs[i][1];
+                    ID3D12GraphicsCommandList_CopyTextureRegion(t.list, &to, 0, 0, 0, &from, NULL);
+                    want[pairs[i][1]].seed = 1; want[pairs[i][1]].from = pairs[i][0];
+                }
+            }
+        } else if (mode == PL_CLEAR && SUCCEEDED(t.hr)) { /* depth of slice 1 mip 1, stencil of slice 2 mip 0 */
+            const D3D12_CPU_DESCRIPTOR_HANDLE depth = pl_dsv(&t, &a, format, 1, 1), stencil = pl_dsv(&t, &a, format, 2, 0);
+            const UINT one[2] = {0xffffff, 0x3f800000};
+            transition(t.list, a.resource, state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+            state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+            ID3D12GraphicsCommandList_ClearDepthStencilView(t.list, depth, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0x11, 0, NULL);
+            ID3D12GraphicsCommandList_ClearDepthStencilView(t.list, stencil, D3D12_CLEAR_FLAG_STENCIL, 0.0f, 0xA7, 0, NULL);
+            want[PL_MIPS + 1].cleared = want[PL_SLICES + 2 * PL_MIPS].cleared = 1;
+            want[PL_MIPS + 1].value = one[f]; want[PL_SLICES + 2 * PL_MIPS].value = 0xA7;
+        }
+        if (FAILED(t.hr)) break;
+        if (mode == PL_VIEW) {
+            transition(t.list, a.resource, state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            if (n24_run(&t)) pl_views(&t, &a, f, &bad);
+        } else {
+            transition(t.list, b.resource, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            for (UINT s = 0; s < PL_SUBS; ++s) read[s] = n24_copy_out(&t, &b, s);
+            if (!n24_run(&t)) break;
+            for (UINT s = 0; s < PL_SUBS && n24_map(&t, &read[s]); ++s) {
+                const UINT m = s % PL_MIPS, stencil = s >= PL_SLICES;
+                for (UINT y = 0; y < (UINT)PL_H >> m; ++y)
+                    for (UINT x = 0; x < (UINT)PL_W >> m; ++x) {
+                        const int boxed = mode == PL_BOX && s % PL_SLICES == 0 && x >= 4 && x < 20 && y >= 2 && y < 10;
+                        const UINT got = stencil ? read[s].data[(SIZE_T)y * read[s].pitch + x] : n24_word(&read[s], x, y);
+                        UINT expected = want[s].cleared ? want[s].value : pl_pattern(f, boxed ? 2 : want[s].seed, want[s].from, x, y);
+                        if (g_plant && s == 4 && x == 9 && y == 7) expected ^= 0x40;
+                        if (got != expected) n24_wrong(&t, &bad, stencil ? "stencil plane, subresource" : "depth plane, subresource", pl_formats[f].name, s, x, y, got, expected);
+                    }
+            }
+        }
+        if (mode == PL_UPLOAD) {
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT at[2];
+            for (UINT p = 0; p < 2; ++p) ID3D12Device_GetCopyableFootprints(device, &a.desc, p * PL_SLICES, 1, 0, &at[p], NULL, NULL, NULL);
+            printf("N3124 PLUP %s footprint formats %u %u (R32_TYPELESS 39, R8_TYPELESS 60), row pitches %u %u\n", pl_formats[f].name,
+                   (unsigned)at[0].Footprint.Format, (unsigned)at[1].Footprint.Format, at[0].Footprint.RowPitch, at[1].Footprint.RowPitch);
+        }
+        printf("N3124 %s %s checked, wrong so far %u\n", t.step, pl_formats[f].name, bad);
+    }
+    return n24_close(&t, bad);
+}
+static int pl_upload(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) { return pl_step(d, q, f, b, PL_UPLOAD); }
+static int pl_copy(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) { return pl_step(d, q, f, b, PL_COPY); }
+static int pl_resource(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) { return pl_step(d, q, f, b, PL_RESOURCE); }
+static int pl_clear(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) { return pl_step(d, q, f, b, PL_CLEAR); }
+static int pl_view(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) { return pl_step(d, q, f, b, PL_VIEW); }
+static int pl_box(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) { return pl_step(d, q, f, b, PL_BOX); }
+
 static const struct { const char *name; probe_step step; } named_steps[] = {
-    /* the N3124 group: these eight first, run_named counts on it */
+    /* the groups N3124 (eight) and PLANES (six) first, run_named counts on it */
     {"INT64", n24_int64}, {"VPRTVS", n24_layer_vs}, {"VPRTDS", n24_layer_ds}, {"SREF", n24_sref},
     {"VP16E", n24_viewports_equal}, {"VP16D", n24_viewports_different}, {"RRGN", n24_resolve}, {"RRGNDEP", n24_resolve_depth},
-    {"SREFCOPY", n24_sref_copy},
+    {"SREFCOPY", n24_sref_copy}, {"PLUP", pl_upload}, {"PLCOPY", pl_copy}, {"PLRES", pl_resource}, {"PLCLEAR", pl_clear}, {"PLVIEW", pl_view},
+    {"PLBOX", pl_box}, /* part of a depth-stencil subresource: outside the documented API */
     {"OVPAIR", ov_pair},
     {"OVPAIRH", ov_pair_heavy},
     {"MEMBW", mem_bw},
@@ -11337,19 +11542,19 @@ static const struct { const char *name; probe_step step; } named_steps[] = {
     {"C44A", step_c44a}, {"C44B", step_c44b}, {"C48A", step_c48a}, {"C49A", c49_typed_uav_loads}, {"C50A", step_c50a}, {"C51A", step_c51a}, {"C52A", step_c52a}, {"C53A", step_c53a}, {"C57A", step_c57a}, {"C58A", step_c58a}, {"C59A", step_c59a}, {"C59B", step_c59b}, {"C60A", step_c60a}, {"C61A", step_c61a}, {"C61B", step_c61b}, {"C61C", step_c61c}, {"C61D", step_c61d}, {"C62A", step_c62a}};
 /* the steps named by argv[from...]; the word N3124 stands for its group */
 static void run_named(IDXGIAdapter1 *adapter, int argc, char **argv, int from) {
-    enum { GROUP = 8 };
+    static const struct { const char *name; unsigned first, count; } groups[] = {{"N3124", 0, 8}, {"PLANES", 8, 6}};
     for (int b = from; b < argc; ++b)
         if (!strcmp(argv[b], "plant")) g_plant = 1;
     for (int b = from; b < argc; ++b) {
-        if (!strcmp(argv[b], "N3124")) {
+        for (unsigned g = 0; g < 2; ++g) {
             unsigned count[3] = {0};
-            for (unsigned i = 0; i < GROUP; ++i) {
+            if (strcmp(argv[b], groups[g].name)) continue;
+            for (unsigned i = groups[g].first; i < groups[g].first + groups[g].count; ++i) {
                 const int result = run_isolated(adapter, named_steps[i].name, named_steps[i].step);
                 ++count[result == N24_PASS || result == N24_NOT_OFFERED ? result : N24_FAIL];
             }
-            printf("AGX_D3D12_N3124: %s pass=%u fail=%u not_offered=%u of %u\n", count[N24_FAIL] ? "FAIL" : count[N24_NOT_OFFERED] ? "INCOMPLETE" : "PASS",
-                   count[N24_PASS], count[N24_FAIL], count[N24_NOT_OFFERED], (unsigned)GROUP);
-            continue;
+            printf("AGX_D3D12_%s: %s pass=%u fail=%u not_offered=%u of %u\n", groups[g].name, count[N24_FAIL] ? "FAIL" : count[N24_NOT_OFFERED] ? "INCOMPLETE" : "PASS",
+                   count[N24_PASS], count[N24_FAIL], count[N24_NOT_OFFERED], groups[g].count);
         }
         for (unsigned i = 0; i < sizeof(named_steps) / sizeof(named_steps[0]); ++i)
             if (!strcmp(argv[b], named_steps[i].name)) (void)run_isolated(adapter, named_steps[i].name, named_steps[i].step);

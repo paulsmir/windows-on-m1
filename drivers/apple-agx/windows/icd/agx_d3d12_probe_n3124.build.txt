@@ -28,5 +28,9 @@ dxc.exe /nologo -T ps_6_0 -E ps_depth -O3 -Vn g_n3124_ps_depth -Fh one.h agx_d3d
 fxc.exe /nologo -T ps_5_1 -E ps_depth -O3 -Vn g_n3124_ps_depth_bc -Fh one.h agx_d3d12_probe_n3124.hlsl
 dxc.exe /nologo -T cs_6_0 -E cs_samples -O3 -Vn g_n3124_cs_samples -Fh one.h agx_d3d12_probe_n3124.hlsl
 fxc.exe /nologo -T cs_5_1 -E cs_samples -O3 -Vn g_n3124_cs_samples_bc -Fh one.h agx_d3d12_probe_n3124.hlsl
+dxc.exe /nologo -T cs_6_0 -E cs_plane_depth -O3 -Vn g_n3124_cs_plane_depth -Fh one.h agx_d3d12_probe_n3124.hlsl
+fxc.exe /nologo -T cs_5_1 -E cs_plane_depth -O3 -Vn g_n3124_cs_plane_depth_bc -Fh one.h agx_d3d12_probe_n3124.hlsl
+dxc.exe /nologo -T cs_6_0 -E cs_plane_stencil -O3 -Vn g_n3124_cs_plane_stencil -Fh one.h agx_d3d12_probe_n3124.hlsl
+fxc.exe /nologo -T cs_5_1 -E cs_plane_stencil -O3 -Vn g_n3124_cs_plane_stencil_bc -Fh one.h agx_d3d12_probe_n3124.hlsl
 dxc.exe /nologo -T cs_6_0 -E cs_arith -O3 -Vn g_n3124_cs_arith -Fh one.h agx_d3d12_probe_n3124_int64.hlsl
 dxc.exe /nologo -T cs_6_0 -E cs_divide -O3 -Vn g_n3124_cs_divide -Fh one.h agx_d3d12_probe_n3124_int64.hlsl

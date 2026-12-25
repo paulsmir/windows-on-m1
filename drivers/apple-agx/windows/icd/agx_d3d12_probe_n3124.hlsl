@@ -117,3 +117,19 @@ void cs_samples(uint3 id : SV_DispatchThreadID)
 {
     for (uint s = 0; s < 4; ++s) sample_words.Store((s * 1024 + id.y * 32 + id.x) * 4, asuint(samples.Load(int2(id.xy), s)));
 }
+
+// PLVIEW: one slice of a depth or stencil view, all four channels. g: width, height, slice, first byte of the output
+Texture2DArray<float4> plane_depth : register(t0);
+Texture2DArray<uint4> plane_stencil : register(t0);
+[numthreads(8, 8, 1)]
+void cs_plane_depth(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < g.x && id.y < g.y)
+        sample_words.Store4(g.w + (id.y * g.x + id.x) * 16, asuint(plane_depth.Load(int4(id.xy, g.z, 0))));
+}
+[numthreads(8, 8, 1)]
+void cs_plane_stencil(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < g.x && id.y < g.y)
+        sample_words.Store4(g.w + (id.y * g.x + id.x) * 16, plane_stencil.Load(int4(id.xy, g.z, 0)));
+}
