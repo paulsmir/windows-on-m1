@@ -20,6 +20,7 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 - Tier 3 in an interface 0076 process is on request only, and SM 6.6 (whose
   ResourceDescriptorHeap needs it) never without interface 0094 and tier 3:
   a wrong pair of caps lets an application create shaders that are refused.
+- The probe's own shaders (agx_d3d12_probe_bindless_cs.h) translate.
 """
 import os
 from pathlib import Path
@@ -107,6 +108,19 @@ class BindlessShaders(unittest.TestCase):
         self.assertIn('TRANSLATED', out)
         constants = dict(re.findall(r'(%\d+) = load_const \((0x[0-9a-f]+)', out))
         self.assertEqual({int(constants[b], 16) for b in re.findall(r'@load_ubo \((%\d+) ', out)}, {0, 14})
+
+    def test_probe_shaders_translate(self):
+        header = (base.ROOT / 'drivers/apple-agx/windows/icd/agx_d3d12_probe_bindless_cs.h').read_text()
+        arrays = re.findall(r'g_bindless_(\w+)\[\] = \{(.*?)\};', header, re.S)
+        self.assertEqual([n for n, _ in arrays], ['ranges', 'heapcbv', 'wide', 'direct', 'ranges_bc', 'heapcbv_bc'])
+        for name, text in arrays:
+            path = Path(self.tmp.name) / name
+            path.write_bytes(bytes(int(v, 16) for v in re.findall(r'0x[0-9a-f]{2}', text)))
+            dxbc = name.endswith('_bc')
+            binary, tier3 = (self.dxbc, ['--d3d12-tier3']) if dxbc else (self.dxil, ['--srv-ssbo', '--sm66'])
+            self.assertIn('TRANSLATED', self.run_fixture(binary, path, *tier3), name)
+            below = self.run_fixture(binary, path, *(['--d3d12-heap'] if dxbc else ['--srv-ssbo']))
+            self.assertIn('TRANSLATED' if name.startswith('ranges') else 'REFUSED', below, name)
 
 
 class BindingTierSwitch(unittest.TestCase):
