@@ -111877,3 +111877,10 @@ EXP3279 HARDWARE ACTUAL 2026-12-25T01:15:37Z: package 3120, same boot. VERDICT: 
 - reject-private-escape did not occur in this start, so its question stays open.
 - Evidence: .local/handoff/dx-visible/runs/20261225T010205Z-smoke and ...010146Z-case and ...010407Z-case; .local/experiments/EXP3278-games/evidence: ev-9280.txt 7ec22776a67f5638, umd-p9280.txt 9356df6eeebb468a, timeline-9280.txt 2838f8ff9623cf0a; the trace dxg-9280.etl stays in the guest under EXP3276/p2a.
 - Next: 3121 (080e9a96d) in its own boot and record.
+
+EXP3279 HARDWARE NOTE 2026-12-25T01:16:25Z: exact time of the Portal 2 refusal, from the same evidence, no new run.
+- The driver log and the trace were aligned on the two memory releases after the refusal (log +17.181 and +19.562 ms, trace 57.952066 and 57.954446). Refusal at 01:09:57.9349Z.
+- The refused range was reserved at 57.8963, 38.5 ms before the refusal. All 124 reservations were made before the refusal, and none of them had an entry at that moment. The first entry of the new ones was written at 57.9353, 0.4 ms after the refusal.
+- In between, from 57.8984, the system worker wrote other tables of the same process.
+- The log shows one touch, 0.16 ms before the refusal. The runtime reported the device removal 105 ms after it.
+- Correction to the budget line of the ACTUAL: budget records exist only at 56.747, 1.2 s before the refusal, for this process unchanged.
