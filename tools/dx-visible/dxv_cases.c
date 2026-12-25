@@ -177,6 +177,14 @@ const dxv_case dxv_cases[] = {
     {"render-d3d10", DXV_D3D10, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X86, 0, 0, DXV_RENDER, 0, 0, DXV_X86},
     {"render-d3d11", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64, 0, 0, DXV_RENDER, 0, 0, DXV_X64},
     {"render-d3d12", DXV_D3D12, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64, 0, 0, DXV_RENDER, 0, 0, DXV_X64},
+    /* newer engines (dxv_next.c): binding tier 3, enhanced barriers; Shader Model 6.6: the heap in a kernel and in a drawing,
+     * derivatives in a kernel, for groups of two dimensions and of one. In the set "extra" while drivers need not report them. */
+    {"next-d3d12-tier3", DXV_D3D12, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64, 0, 1, DXV_RENDER, 0, 0, 0},
+    {"next-d3d12-barriers", DXV_D3D12, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64, 0, 1, DXV_RENDER, 0, 0, 0},
+    {"next-d3d12-heap", DXV_D3D12, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64, 0, 1, DXV_RENDER, 0, 0, 0},
+    {"next-d3d12-draw", DXV_D3D12, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64, 0, 1, DXV_RENDER, 0, 0, 0},
+    {"next-d3d12-quads", DXV_D3D12, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64, 0, 1, DXV_RENDER, 0, 0, 0},
+    {"next-d3d12-row", DXV_D3D12, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64, 0, 1, DXV_RENDER, 0, 0, 0},
 };
 const unsigned dxv_case_count = sizeof(dxv_cases) / sizeof(dxv_cases[0]);
 
