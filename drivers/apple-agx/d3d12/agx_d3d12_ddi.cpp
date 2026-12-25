@@ -2916,6 +2916,9 @@ static HRESULT APIENTRY CreateHeapAndResource(D3D12DDI_HDEVICE handle, const D3D
          * C32A: never the single-sampled allocation itself). */
         const bool presentable = !placed && (bind & AGX_D3D12_BIND_RENDER_TARGET) && runtime_resource.handle &&
                                  resource_arg->MipLevels == 1 && resource_arg->DepthOrArraySize == 1 &&
+                                 /* a larger target is an ordinary texture: the presentation contract ends here */
+                                 resource_arg->Width <= AGX_D3D12_PRESENTATION_MAX_EXTENT &&
+                                 resource_arg->Height <= AGX_D3D12_PRESENTATION_MAX_EXTENT &&
                                  (resource_arg->Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
                                   resource_arg->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
                                   /* C66b: D3D9On12's X8R8G8B8 back buffers, converted at present */

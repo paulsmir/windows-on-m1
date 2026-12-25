@@ -3542,6 +3542,7 @@ extern "C" HRESULT AgxD3d12OwnerClearRenderTarget(AGX_D3D12_OWNER *owner, const 
 
 /* C7b: the D3D10 frontend's presentation resources for D3D12 swapchain
  * buffers (AgxD3d10WindowsPresentationCreate + attach_presentation_render_resource) */
+static_assert(AGX_D3D12_PRESENTATION_MAX_EXTENT == ADMISSION_PRESENTATION_MAX_EXTENT, "one presentation contract");
 extern "C" HRESULT AgxD3d12OwnerCreatePresentationTexture(AGX_D3D12_OWNER *owner, DXGI_FORMAT format, unsigned width,
                                                           unsigned height, int shader_resource, unsigned samples,
                                                           unsigned long long bytes, HANDLE runtime_resource,
