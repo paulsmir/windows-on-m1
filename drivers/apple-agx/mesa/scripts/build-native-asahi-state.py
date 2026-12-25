@@ -2150,7 +2150,9 @@ AgxResolveSharedResource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *args)
    Device *device=args?CastDevice(args->hDevice):NULL;
    Resource *resource=args?CastResource(args->hResource):NULL;
    HRESULT result=E_INVALIDARG;
-   if(device && resource && resource->owner_device==device && resource->resource)
+   /* a shared planar texture is a presentation resource without a texture of its own */
+   if(device && resource && resource->owner_device==device &&
+      (resource->resource || resource->presentation))
       result=AgxD3d10WindowsFlushRetire(device->windows);
    if(FAILED(result)) {
       UINT values[3]={args?(UINT)(UINT_PTR)args->hResource:0,

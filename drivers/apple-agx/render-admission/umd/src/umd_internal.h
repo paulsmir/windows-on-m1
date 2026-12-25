@@ -10,6 +10,7 @@
 #include "umd_resource_lifetime.h"
 #include "umd_primary_retention.h"
 #include "umd_primary_backbuffer.h"
+#include "umd_planar_share.h"
 #include "agx_win32_transport.h"
 #include "agx_win32_screen.h"
 #include "agx_win32_construction_address.h"

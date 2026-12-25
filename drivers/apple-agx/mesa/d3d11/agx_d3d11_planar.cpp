@@ -14,6 +14,11 @@
  * runs the frontend's implementation for each plane or for the plane the
  * view format names.
  *
+ * A shared one (D3D11_RESOURCE_MISC_SHARED, with a keyed mutex or an NT handle
+ * too: the runtime keeps those to itself) has both planes in one linear
+ * allocation (umd_planar_share.h), which `outer` owns; the planes are ordinary
+ * textures over it, in the creating device and in every device that opens it.
+ *
  * SPDX-License-Identifier: MIT
  */
 #include "gallium/frontends/d3d10umd/Device.h"
@@ -114,8 +119,16 @@ planar_targets(void)
    return AgxD3d10WindowsDiagnosticSwitch("APPLE_AGX_D3D11_PLANAR_TARGET") != FALSE;
 }
 
-/* Shared, presentable and mipmapped planar textures are not implemented;
- * a decoder needs a decoder.  D3D11_BIND_VIDEO_ENCODER only announces that
+/* On by default; APPLE_AGX_D3D11_PLANAR_SHARED=0 refuses to create and to open
+ * shared planar textures. */
+bool
+planar_sharing(void)
+{
+   return AgxD3d11SwitchOn("APPLE_AGX_D3D11_PLANAR_SHARED");
+}
+
+/* Presentable and mipmapped planar textures are not implemented, nor shared
+ * arrays; a decoder needs a decoder.  D3D11_BIND_VIDEO_ENCODER only announces that
  * an encoder may read the texture: Media Foundation sets it on the frames a
  * software decoder uploads. */
 bool
@@ -124,10 +137,14 @@ planar_supported(const D3D11DDIARG_CREATERESOURCE *args)
    const UINT binds = D3D10_DDI_BIND_SHADER_RESOURCE | D3D10_DDI_BIND_RENDER_TARGET |
                       D3D11_DDI_BIND_UNORDERED_ACCESS | D3D11_DDI_BIND_VIDEO_ENCODER;
    struct agx_video_planes layout;
+   const bool shared = args->MiscFlags == D3D10_DDI_RESOURCE_MISC_SHARED;
+   if (shared && (args->ArraySize != 1 || args->Usage != D3D10_DDI_USAGE_DEFAULT || args->MapFlags ||
+                  !planar_sharing()))
+      return false;
    return AgxD3d11PlanarEnabled() && args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
           args->pMipInfoList && args->MipLevels == 1 && args->ArraySize >= 1 &&
           args->SampleDesc.Count == 1 && args->SampleDesc.Quality == 0 &&
-          !args->MiscFlags && !args->pPrimaryDesc && !args->ByteStride &&
+          (!args->MiscFlags || shared) && !args->pPrimaryDesc && !args->ByteStride &&
           !(args->BindFlags & ~binds) &&
           (!(args->BindFlags & D3D10_DDI_BIND_RENDER_TARGET) || planar_targets()) &&
           agx_video_plane_layout(planar_component(args->Format), args->pMipInfoList[0].TexelWidth,
@@ -147,10 +164,128 @@ planar_release(D3D10DDI_HDEVICE hDevice, AgxPlanar *planar)
    for (UINT p = 0; p < 2; ++p)
       if (planar->plane[p].resource)
          inner.pfnDestroyResource(hDevice, plane_handle(planar, p));
+   if (planar->outer.presentation) {
+      const HRESULT hr = AgxD3d10WindowsPresentationDestroy(CastDevice(hDevice)->windows,
+                                                            &planar->outer.presentation);
+      if (FAILED(hr))
+         SetError(hDevice, hr);
+   }
    for (UINT i = 0; planar->maps && i < planar->outer.NumSubResources; ++i)
       free(planar->maps[i].client);
    free(planar->maps);
    memset(planar, 0, sizeof(*planar));
+}
+
+/* The planes' formats, by the bytes of a luma texel. */
+const DXGI_FORMAT plane_formats[2][2] = {{DXGI_FORMAT_R8_TYPELESS, DXGI_FORMAT_R8G8_TYPELESS},
+                                         {DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16G16_TYPELESS}};
+
+/* Makes the planes of `outer.presentation` two resources of the frontend. */
+bool
+planar_attach(D3D10DDI_HDEVICE hDevice, AgxPlanar *planar, DXGI_FORMAT format, UINT binds)
+{
+   Device *device = CastDevice(hDevice);
+   struct pipe_resource *luma = AgxD3d10WindowsPlanarPlane(planar->outer.presentation, 0u);
+   const UINT component = planar_component(format);
+   ULONGLONG cookie = 0;
+   ULONG generation = 0;
+   planar->maps = static_cast<AgxPlanarMap *>(calloc(1, sizeof(AgxPlanarMap)));
+   if (!planar->maps || !luma || !AgxD3d10WindowsIdentity(device->windows, &cookie, &generation) ||
+       !agx_video_plane_layout(component, luma->width0, luma->height0, &planar->layout))
+      return false;
+   planar->outer.Format = format;
+   planar->outer.usage = D3D10_DDI_USAGE_DEFAULT;
+   planar->outer.bind_flags = binds;
+   planar->outer.MipLevels = planar->outer.NumSubResources = 1;
+   planar->outer.owner_device = device;
+   for (UINT p = 0; p < 2; ++p) {
+      Resource *plane = &planar->plane[p];
+      /* DestroyResource reads them */
+      plane->transfers = static_cast<struct pipe_transfer **>(calloc(1, sizeof(*plane->transfers)));
+      if (!plane->transfers)
+         return false;
+      pipe_resource_reference(&plane->resource,
+                              AgxD3d10WindowsPlanarPlane(planar->outer.presentation, p));
+      plane->Format = plane_formats[component - 1u][p];
+      plane->usage = D3D10_DDI_USAGE_DEFAULT;
+      plane->bind_flags = (binds & ~(UINT)D3D11_DDI_BIND_VIDEO_ENCODER) | D3D10_DDI_BIND_SHADER_RESOURCE;
+      plane->MipLevels = plane->NumSubResources = 1;
+      plane->owner_device = device;
+      plane->owner_cookie = cookie;
+      plane->device_generation = generation;
+   }
+   planar->outer.agx_planar = planar;
+   return true;
+}
+
+void APIENTRY UpdateSubresourcePlanar(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst, UINT sub,
+                             const D3D10_DDI_BOX *box, const VOID *data, UINT row, UINT depth);
+
+void
+create_shared_planar(D3D10DDI_HDEVICE hDevice, const D3D11DDIARG_CREATERESOURCE *args,
+                     D3D10DDI_HRESOURCE hResource, D3D10DDI_HRTRESOURCE hRTResource)
+{
+   AgxPlanar *planar = static_cast<AgxPlanar *>(hResource.pDrvPrivate);
+   D3D11DDIARG_CREATERESOURCE storage = *args;
+   storage.pInitialDataUP = NULL;
+   HRESULT hr = AgxD3d10WindowsPlanarCreate(CastDevice(hDevice)->windows, &storage, hRTResource,
+                                            &planar->outer.presentation);
+   if (SUCCEEDED(hr) && !planar_attach(hDevice, planar, args->Format, args->BindFlags))
+      hr = E_OUTOFMEMORY;
+   UINT values[6] = {(UINT)args->Format, args->pMipInfoList[0].TexelWidth,
+                     args->pMipInfoList[0].TexelHeight, args->BindFlags, args->pInitialDataUP != NULL,
+                     (UINT)(ULONG_PTR)planar};
+   if (FAILED(hr)) {
+      AgxD3d10WindowsDiagnostic("reject-d3d11-planar-shared", hr, values, 6u);
+      SetError(hDevice, hr);
+      planar_release(hDevice, planar);
+      return;
+   }
+   if (args->pInitialDataUP)
+      UpdateSubresourcePlanar(hDevice, hResource, 0, NULL, args->pInitialDataUP[0].pSysMem,
+                              args->pInitialDataUP[0].SysMemPitch, 0);
+   static volatile LONG count;
+   AgxD3d11Receipt(&count, "measure-d3d11-planar-shared", values, 6u);
+}
+
+SIZE_T APIENTRY
+CalcPrivateOpenedResourceSizePlanar(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_OPENRESOURCE *args)
+{
+   return AgxD3d10WindowsPlanarOpened(args) != DXGI_FORMAT_UNKNOWN ?
+      sizeof(AgxPlanar) : inner.pfnCalcPrivateOpenedResourceSize(hDevice, args);
+}
+
+void APIENTRY
+OpenResourcePlanar(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_OPENRESOURCE *args,
+                   D3D10DDI_HRESOURCE hResource, D3D10DDI_HRTRESOURCE hRTResource)
+{
+   const DXGI_FORMAT format = AgxD3d10WindowsPlanarOpened(args);
+   if (format == DXGI_FORMAT_UNKNOWN) {
+      inner.pfnOpenResource(hDevice, args, hResource, hRTResource);
+      return;
+   }
+   AgxPlanar *planar = static_cast<AgxPlanar *>(hResource.pDrvPrivate);
+   memset(planar, 0, sizeof(*planar));
+   HRESULT hr = E_NOTIMPL;
+   if (AgxD3d11PlanarEnabled() && planar_sharing())
+      hr = AgxD3d10WindowsPlanarOpen(CastDevice(hDevice)->windows, args, hRTResource,
+                                     &planar->outer.presentation);
+   /* The DDI does not repeat the creator's bind flags; the runtime, which
+    * keeps them, admits the views. */
+   if (SUCCEEDED(hr) && !planar_attach(hDevice, planar, format, D3D10_DDI_BIND_SHADER_RESOURCE |
+                                       D3D10_DDI_BIND_RENDER_TARGET | D3D11_DDI_BIND_UNORDERED_ACCESS))
+      hr = E_OUTOFMEMORY;
+   if (FAILED(hr)) {
+      /* the DDI's name: only under it does a refusal leave the device alive */
+      refuse_from("OpenResource", hDevice, "reject-d3d11-planar-open", hr, (UINT)format,
+                  args->NumAllocations);
+      planar_release(hDevice, planar);
+      return;
+   }
+   static volatile LONG count;
+   UINT values[4] = {(UINT)format, planar->layout.width[0], planar->layout.height[0],
+                     (UINT)(ULONG_PTR)planar};
+   AgxD3d11Receipt(&count, "measure-d3d11-planar-opened", values, 4u);
 }
 
 void APIENTRY
@@ -173,6 +308,10 @@ CreateResourcePlanar(D3D10DDI_HDEVICE hDevice, const D3D11DDIARG_CREATERESOURCE 
       SetError(hDevice, E_NOTIMPL);
       return;
    }
+   if (args->MiscFlags) {
+      create_shared_planar(hDevice, args, hResource, hRTResource);
+      return;
+   }
    agx_video_plane_layout(component, args->pMipInfoList[0].TexelWidth,
                           args->pMipInfoList[0].TexelHeight, &planar->layout);
    planar->outer.Format = args->Format;
@@ -189,14 +328,12 @@ CreateResourcePlanar(D3D10DDI_HDEVICE hDevice, const D3D11DDIARG_CREATERESOURCE 
    if (!created)
       SetError(hDevice, E_OUTOFMEMORY);
    for (UINT p = 0; created && p < 2; ++p) {
-      static const DXGI_FORMAT formats[2][2] = {{DXGI_FORMAT_R8_TYPELESS, DXGI_FORMAT_R8G8_TYPELESS},
-                                                {DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16G16_TYPELESS}};
       D3D11DDIARG_CREATERESOURCE plane = *args;
       D3D10DDI_MIPINFO mip = args->pMipInfoList[0];
       mip.TexelWidth = mip.PhysicalWidth = planar->layout.width[p];
       mip.TexelHeight = mip.PhysicalHeight = planar->layout.height[p];
       plane.pMipInfoList = &mip;
-      plane.Format = formats[component - 1u][p];
+      plane.Format = plane_formats[component - 1u][p];
       plane.BindFlags &= ~(UINT)D3D11_DDI_BIND_VIDEO_ENCODER;
       /* the video processor samples textures created without bind flags */
       if (args->Usage == D3D10_DDI_USAGE_DEFAULT)
@@ -537,6 +674,8 @@ AgxD3d11PlanarHook(D3D11DDI_DEVICEFUNCS *f)
    f->pfnCheckFormatSupport = CheckFormatSupportPlanar;
    f->pfnCalcPrivateResourceSize = CalcPrivateResourceSizePlanar;
    f->pfnCreateResource = CreateResourcePlanar;
+   f->pfnCalcPrivateOpenedResourceSize = CalcPrivateOpenedResourceSizePlanar;
+   f->pfnOpenResource = OpenResourcePlanar;
    f->pfnDestroyResource = DestroyResourcePlanar;
    f->pfnResourceMap = MapPlanar<&D3D11DDI_DEVICEFUNCS::pfnResourceMap>;
    f->pfnResourceUnmap = UnmapPlanar<&D3D11DDI_DEVICEFUNCS::pfnResourceUnmap>;

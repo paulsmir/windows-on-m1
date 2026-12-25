@@ -172,6 +172,64 @@ struct pipe_resource *AgxWin32AsahiImportLinearColor32(
   }
   return &resource->base;
 }
+int AgxWin32AsahiImportLinearPlanes(
+    struct pipe_screen *screen,const AGX_WIN32_SCREEN_BUFFER *buffer,
+    APPLE_AGX_U32 width,APPLE_AGX_U32 height,APPLE_AGX_U32 pitch,
+    APPLE_AGX_U64 bytes,APPLE_AGX_U32 luma_bytes,struct pipe_resource *planes[2]) {
+  static const enum pipe_format formats[2][2]={
+      {PIPE_FORMAT_R8_UNORM,PIPE_FORMAT_R8G8_UNORM},
+      {PIPE_FORMAT_R16_UNORM,PIPE_FORMAT_R16G16_UNORM}};
+  AGX_WIN32_ASAHI_BACKEND *backend=screen?
+      agx_device(screen)->windows_private:NULL;
+  if(!planes) return 0;
+  planes[0]=planes[1]=NULL;
+  if(!backend || !buffer || !width || !height || (width&1u) || (height&1u) ||
+     (luma_bytes!=1u && luma_bytes!=2u) ||
+     pitch<(APPLE_AGX_U64)width*luma_bytes || (pitch&15u) ||
+     buffer->Transport.Bytes!=bytes ||
+     buffer->Transport.Generation!=backend->Buffers.Generation) return 0;
+  struct agx_resource *made[2]={NULL,NULL};
+  for(unsigned p=0;p<2;++p) {
+    const APPLE_AGX_U64 offset=p?(APPLE_AGX_U64)pitch*height:0;
+    const enum pipe_format format=formats[luma_bytes-1u][p];
+    struct agx_resource *plane=made[p]=calloc(1,sizeof(*plane));
+    if(!plane) goto fail;
+    plane->base=(struct pipe_resource){.target=PIPE_TEXTURE_2D,.format=format,
+        .width0=width>>p,.height0=height>>p,.depth0=1,.array_size=1,
+        .nr_samples=1,.nr_storage_samples=1,.usage=PIPE_USAGE_DEFAULT,
+        .bind=PIPE_BIND_RENDER_TARGET|PIPE_BIND_SAMPLER_VIEW|
+              PIPE_BIND_SHADER_IMAGE|PIPE_BIND_SHARED,
+        .flags=PIPE_RESOURCE_FLAG_UNMAPPABLE};
+    plane->base.screen=screen;
+    plane->modifier=DRM_FORMAT_MOD_LINEAR;
+    plane->layout=(struct ail_layout){
+        .tiling=AIL_TILING_LINEAR,.format=format,
+        .width_px=width>>p,.height_px=height>>p,.depth_px=1,.sample_count_sa=1,
+        .levels=1,.renderable=true,.linear_stride_B=pitch};
+    plane->layout.level_offsets_B[0]=offset;
+    pipe_reference_init(&plane->base.reference,1);
+    ail_make_miptree(&plane->layout);
+    if(plane->layout.size_B>bytes ||
+       ail_get_linear_stride_B(&plane->layout,0)!=pitch ||
+       plane->layout.level_offsets_B[0]!=offset) goto fail;
+    /* as for the imported primary: image writes must not reallocate it */
+    plane->layout.writeable_image=true;
+    BITSET_SET(plane->data_valid,0);
+  }
+  struct agx_bo *imported=AgxWin32AsahiImportBo(backend,buffer,"Shared planes");
+  if(!imported) goto fail;
+  if(backend->Failed) {
+    agx_bo_unreference(agx_device(screen),imported);goto fail;
+  }
+  made[0]->bo=imported;
+  agx_bo_reference(imported);
+  made[1]->bo=imported;
+  planes[0]=&made[0]->base;planes[1]=&made[1]->base;
+  return 1;
+fail:
+  free(made[0]);free(made[1]);
+  return 0;
+}
 /* EXP1330: Asahi has no pipe->clear_render_target (and no scissored
  * clears), so a rectangle of a render-target view is cleared by the
  * driver's blitter with the context's state saved around it, unaffected by
