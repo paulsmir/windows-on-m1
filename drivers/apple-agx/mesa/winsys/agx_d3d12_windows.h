@@ -612,6 +612,9 @@ typedef struct {
    * when Vs is set; a zeroed struct (not compiled) is treated as writing. */
   unsigned VsMemoryAccess;
   AGX_D3D12_UNCHECKED Unchecked[5]; /* per stage (AGX_D3D12_HEAP_VS..DS) */
+  /* receipt-only: bit 0 depth test, 1 depth write, 2 stencil, from bit 4 the
+   * D3D12 comparison */
+  unsigned DepthReceipt;
 } AGX_D3D12_GRAPHICS;
 HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *Owner, const AGX_D3D12_GRAPHICS_DESC *Desc,
                                     AGX_D3D12_GRAPHICS *Graphics);

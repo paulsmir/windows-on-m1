@@ -145,6 +145,7 @@ struct AGX_D3D12_OWNER {
   struct pipe_resource *ZeroIndices, *ZeroConstants; /* zero_buffer */
   /* depth and stencil tests off: every draw without a depth-stencil view */
   void *NoDepthDsa;
+  UINT StripReceipts; /* strip_receipt lines since the last present */
   struct AGX_D3D12_PRESENTATION *PendingPresentations; /* C7b: released, kernel allocation still registered */
   /* C70 (EXP1905/1906 GravityMark D3D12): the linear texture every upload
    * into a compressed texture stages through. Asahi's texture_map made a
@@ -4363,6 +4364,7 @@ extern "C" HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *owner, void *pre
   auto *record = static_cast<struct AGX_D3D12_PRESENTATION *>(presentation);
   if (allocation) *allocation = 0;
   if (!owner || !owner->Context || !record || !allocation || !record->Resource.KernelAllocation) return E_INVALIDARG;
+  owner->StripReceipts = 0;
   if (record->Converted && record->RenderResource) {
     /* C40: the rendered 10-bit texture into the RGBA8 presentation storage;
      * C66: the multisampled one resolved into it; C66b: BGRX into BGRA;
@@ -5777,6 +5779,8 @@ extern "C" HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *owner, const AGX
   dsa.depth_enabled = desc->DepthEnable ? 1 : 0;
   dsa.depth_writemask = desc->DepthEnable && desc->DepthWrite ? 1 : 0;
   dsa.depth_func = comparison(desc->DepthFunc);
+  graphics->DepthReceipt = (desc->DepthEnable ? 1u : 0u) | (desc->DepthWrite ? 2u : 0u) | (desc->StencilEnable ? 4u : 0u) |
+                           desc->DepthFunc << 4;
   if (desc->StencilEnable) {
     for (unsigned f = 0; f < 2; ++f) {
       const auto &face = f ? desc->Back : desc->Front;
@@ -6830,6 +6834,25 @@ static void *draw_depth_stencil(AGX_D3D12_OWNER *owner, void *pipeline_state, bo
   }
   return owner->NoDepthDsa;
 }
+/* EXP3303: half of an overlay's message was missing in a windowed game, and
+ * the trace could not say whether its draws were cut. Receipt
+ * measure-d3d12-strip, only in a full trace, for the first 64 triangle strips
+ * of four vertices after a present:
+ * {number, width | height << 16, samples, viewport x, y, width, height (the
+ * bits of the floats), scissor left, top, right, bottom, DepthReceipt with
+ * bit 3 = a depth buffer is bound, first pixel shader hash word}. */
+static void strip_receipt(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRAW *draw, const struct pipe_framebuffer_state *fb) {
+  if (draw->Topology != 5u || draw->VertexCount != 4u || draw->Indirect.Buffer || owner->StripReceipts >= 64u ||
+      !AdmissionUmdDiagnosticEnabled())
+    return;
+  const struct pipe_resource *target = draw->NumRtvs && fb->cbufs[0].texture ? fb->cbufs[0].texture : fb->zsbuf.texture;
+  UINT values[13] = {owner->StripReceipts++, fb->width | (static_cast<UINT>(fb->height) << 16), target ? target->nr_samples : 0u};
+  memcpy(values + 3, draw->Viewport, 4 * sizeof(UINT));
+  memcpy(values + 7, &draw->Scissor, 4 * sizeof(UINT));
+  values[11] = draw->Pipeline->DepthReceipt | (fb->zsbuf.texture ? 8u : 0u);
+  values[12] = static_cast<UINT>(draw->Pipeline->StatsHash[4]);
+  AdmissionUmdDiagnostic("measure-d3d12-strip", S_OK, values, 13u);
+}
 
 extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRAW *draw) {
   OwnerLock lock(owner);
@@ -6892,6 +6915,7 @@ extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRA
   fb.width = width;
   fb.height = height;
   fb.layers = 1;
+  strip_receipt(owner, draw, &fb);
   /* vertex elements with this draw's strides (cached per pipeline) */
   struct pipe_vertex_element elements[AGX_D3D12_MAX_ELEMENTS] = {};
   unsigned count = 0, vb_count = 0;
