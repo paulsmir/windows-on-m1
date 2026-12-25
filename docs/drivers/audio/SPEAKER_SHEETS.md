@@ -379,11 +379,11 @@ the machine for S2 and later.
 
 ## S-SENSE v2: one sitting with Pavel - 1a again, 1a', 1b (package 0.1.12.21; architect order after EXP2780)
 
-**0.1.12.23 is withdrawn (2026-12-25)**, it can lose a short amplifier fault. **0.1.12.25** replaces it, once its review is done
+**0.1.12.23 and 0.1.12.25 are withdrawn (2026-12-25).** **0.1.12.26** replaces them, once its review is done
 (entry gates of S-LADDER).
 
-**Update 2026-12-25:** S-SILENT (below) runs first. The sitting then uses package **0.1.12.25** (stage S), which is 0.1.12.21
-plus the coherent sums of S-SILENT and the latched-fault fix. All lines of this sheet stay as they are. 0.1.12.21 was never run.
+**Update 2026-12-25:** S-SILENT (below) runs first. The sitting then uses package **0.1.12.26** (stage S), which is 0.1.12.21
+plus the coherent sums of S-SILENT, the latched-fault fix and the volume compare. All lines of this sheet stay as they are. 0.1.12.21 was never run.
 
 - **WHY THIS HYPOTHESIS:**
   1. EXP2780 (0.1.12.19, 1a) proved that the capture works: 203 chunks, 48000.1 frames/s, ADMAC errors 0,
@@ -586,16 +586,20 @@ A driver fault after the test is possible (the periodic read-back sees the latch
 - **After:** `SpeakerProtection` = 0, `Remove-ItemProperty $k SpeakerGuardTest -ErrorAction SilentlyContinue`, restart the device, pin
   low in the m1n1 report, then the package of the next step.
 
-## S-LADDER: the attended part after S-SILENT, on one page (package 0.1.12.25; Pavel at the machine)
+## S-LADDER: the attended part after S-SILENT, on one page (package 0.1.12.26; Pavel at the machine)
 
 Condensed 2026-12-25 from S-SENSE v2, S-FS and `SOUND_HOUR_BENCH.md` 5.3. **Where they differ, this page counts.** No new
-limit: it collects the old ones and names who mutes. Nothing here has run with 0.1.12.25.
+limit: it collects the old ones and names who mutes. Nothing here has run with 0.1.12.26.
 
 ### What protects the speakers, and what does not
 
 - **Protects:** the volume ceiling compiled into the driver (-30 dB, code 0x3c, 16 dBV gain step), whatever Windows asks; the
   m1n1 lease, which mutes about 300 ms after the driver stops renewing; the amplifier's own fault shutdown; the person who mutes.
-- **Does not protect yet:** the temperature model. In 0.1.12.25 it is a **shadow**: it calculates, but lowers and stops nothing.
+- **New in 0.1.12.26:** the driver compares the volume and gain it reads back with what it set, on both amplifiers: right before
+  ACTIVE, right after it, once a second, and at the stop. Louder than set, or another gain, takes the amplifiers down
+  (`LEVEL` in the decoder). This is the only fault that could really harm: a volume that does not attenuate. During play
+  it can take up to about 1 s until the next compare.
+- **Does not protect yet:** the temperature model. In 0.1.12.26 it is a **shadow**: it calculates, but lowers and stops nothing.
   Its temperatures are calculated, not measured, and start at the worst case of 120 C. So **-30 dB is the end of the ladder**,
   and somebody must read the numbers after every step.
 - The highest power at the ceiling is 8.1 mW for a sine and 16.25 mW for any signal, per speaker (SPEAKER_STAGE3 4.9). That is
@@ -605,24 +609,30 @@ limit: it collects the old ones and names who mutes. Nothing here has run with 0
 
 1. Checkpoint 1 on b016a77a and checkpoints 2 and 3 on 86cda775 passed (`SPEAKER_GUARD_DEEP_IDLE.md` section 6), with the
    graphics package that is installed now. 2 and 3: sheet S-GTEST with 0.1.12.24, not run yet.
-   **This ladder stays closed until the independent review of 0.1.12.25 is done and the architect opens it.**
-   **0.1.12.23 is withdrawn (architect, 2026-12-25); never install it for sound.** Once a second it checks the amplifiers' latched
-   faults, then reads the same registers again for the receipt and ignores that second answer. Reading clears them, so a short
-   over-current or over-temperature fault between the two reads is lost. 0.1.12.25 is the same source plus only this fix: every
-   read of the two registers is judged and its bits are kept. An over-temperature, over-current or supply fault mutes the
-   amplifiers, and they stay muted until the audio device restarts. A fault bit already set before the start prevents the start.
+   **This ladder stays closed until the independent review of 0.1.12.26 is done and the architect opens it.**
+   **0.1.12.23 and 0.1.12.25 are withdrawn (architect, 2026-12-25); never install them for sound.**
+   0.1.12.23 reads the amplifiers' latched faults a second time for the receipt and ignores that answer. Reading clears them, so
+   a short over-current or over-temperature fault between the two reads is lost. 0.1.12.25 fixed only that. 0.1.12.26 also
+   compares volume and gain, and masks no latched bit by the reading before ACTIVE. An over-temperature, over-current or
+   supply fault, or a wrong level, mutes the amplifiers, and they stay muted until the audio device restarts. A fault
+   already present before the start prevents the start.
 2. S-SILENT: **WORDS CORRECT on both sides**, and the muted control fell by 4.5 +-1.5 dB. WORD ERROR, HALF LEVEL or
    INCONCLUSIVE: nobody listens; report.
 3. Pavel at the Mac, headset out, stop word "Стоп" / "Stop" agreed, each step announced with a clock time.
 4. Steam, games, browser and players closed: only `spk.exe` may play. The endpoint also carries game and system sounds.
-5. **0.1.12.25** (sys 119f6ff0..., **not** 0.1.12.23, see gate 1) installed, `SpeakerProtection` = 1, device restarted. The endpoint comes up at **-30 dB** by default,
+5. **0.1.12.26** installed, pinned by the hash of the installed file, not by its version: `AppleAudio.sys` sha256
+   `234fa36406b1c7fe8fe9307b825caedf17d456237064cab9c1d9b84f8b239f91`. The file must **not** contain the text
+   `SpeakerGuardTest` (UTF-16; 0.1.12.24 does), and the service's Parameters must have no such value.
+   `SpeakerProtection` = 1, device restarted. Decoder of the same package, sha256
+   `042b34c5302acfcbd1a2a1041bea076b1639ff98660ea3bb101792babd692650`. The endpoint comes up at **-30 dB** by default,
    so the ARMLOW step of EXP2770 must lower it at once. Then `SpkVolRcpt`: `stage=1`, `ceilingCdB=-3000`, `appliedCdB` <= -9000.
-   Any other value: play nothing.
+   Any other value, hash or text found: play nothing.
 
 ### The steps
 
 Tone = `spk.exe tone <s>`: 1 kHz, full scale, both speakers, 48 kHz, shared mode. Set the volume, read `appliedCdB`, **then**
 play. One stream per step. Mute after each step; the next one starts only after the reading. **Never skip a step.**
+**"No sound" is a reading, not a reason to go louder:** read the receipt; never repeat at, or go to, a louder step to hear something.
 
 | # | Level | Play | `appliedCdB` | PLAY_CFG2 | Voltage, current per speaker | Decoder | Next step only if |
 |---|---|---|---|---|---|---|---|
@@ -630,8 +640,11 @@ play. One stream per step. Mute after each step; the next one starts only after 
 | 2 | -60 dB | tone 10 s | -6000 | 0x78 | 6.3 mV, 1.3 mA | `1a1` | "not distorted"; Pavel: no buzz |
 | 3 | -40 dB | tone 10 s | -4000 | 0x50 | 63 mV, 13 mA | `1b`, level -40 | CLEAN on both sides, all `1b` lines pass; Pavel: even tone |
 | 4 | **-30 dB, the end** | tone **5 s** | -3000 | 0x3c | 200 mV, 41 mA | `1b`, level -30 | CLEAN on both sides; Pavel accepts the sound |
-| 5 | -30 dB | `spk.exe music 30` | -3000 | 0x3c | - | receipts only | end |
+| 5 | -30 dB | `spk.exe music 10` | -3000 | 0x3c | - | receipts, full stop table | no stop value |
+| 6 | -30 dB | `spk.exe music 20` | -3000 | 0x3c | - | receipts, full stop table | end |
 
+- **Music only if the volume really works:** the measured voltage must rise from step 3 (-40 dB) to step 4 (-30 dB) by **10 dB
+  +-1 dB, on each side**. Otherwise no step 5. If step 3 ran at another level, there is no music.
 - `1b` "BETWEEN" (1 to 5 %): repeat the same step once. A second BETWEEN ends the ladder as inconclusive.
 - If step 1 prints a 1b level below -40 dB, step 3 uses that level; the ladder then ends after step 3.
 - Left and right alone are not in this ladder: `spk.exe` has no recorded option for it (S2 stays open).
@@ -641,17 +654,23 @@ play. One stream per step. Mute after each step; the next one starts only after 
 | What | Good | **Stop** |
 |---|---|---|
 | Volume: `appliedCdB`, PLAY_CFG2, both amplifiers | as in the table | louder than the table (a **smaller** code) |
-| PLAY_CFG0, PWR_CTRL while playing | 0x0a, 0x00 | anything else |
-| Amplifier faults: `SpkAmpRcpt` | faults 0, readFail 0, LAT_INT0/1 as before the step | any fault or new latched bit |
+| **Read during the tone**, both amplifiers: PLAY_CFG2, PLAY_CFG0, PWR_CTRL (`SpkAmpRcpt`, slot PERIODIC) | as in the table, 0x0a, 0x00 | anything else, or no new PERIODIC reading in this step |
+| Amplifier faults: `SpkAmpRcpt` | faults 0, readFail 0, LAT_INT0/1 0x00 | any fault (`FAULT`, `LEVEL`) or latched bit |
+| Baseline before ACTIVE, both amplifiers | **0x00/0x00** | anything else |
 | Guard: `SdzGuardRcpt` | grants = drops after the stop, hard false, clamped 0, refused 0 | hard, REVOKE, EXPIRED, clamped or refused above 0 |
 | Guard line of m1n1 | attached, mute low after the stop | pin high after the stop; an uncovered gap above 40 ms since clear |
 | Voltage (steps 3, 4) | within +-3 dB | outside **+-6 dB**; 3 to 6 dB off: no next step |
 | Current (steps 3, 4) = voltage / impedance line | 2.45 to 7.35 ohm | outside that range |
 | Distortion | step 2 below 30 %, steps 3 and 4 below 1 % | step 2 above **30 %**, steps 3 and 4 above **5 %** |
-| Power (`S-SHADOW`) | at most about 8 mW, steps 3 and 4 | max above **30 mW** (16.25 mW plus noise) or min below **-10 mW** |
+| Power (`S-SHADOW`) | at most about 8 mW in steps 3 and 4, 16 mW with music | max above **30 mW** (16.25 mW plus noise) or min below **-10 mW** |
 | Temperature (`S-SHADOW`, calculated) | coil and magnet end below their start; coil max 120 C | coil max above **121 C**, or any model fault |
 | Sense | no rail hit, ADMAC errors 0 | rail hit in an ACTIVE chunk, any ADMAC error |
 | Pavel | what the step says | "Стоп", louder than announced, harsh, rattling, a smell |
+
+**Steps 5 and 6 use this whole table too**, power and calculated temperature included. Only three rows need a sine and cannot be
+read with music: voltage, current, distortion. For these, steps 3 and 4 and the 10 dB rule stand in.
+
+**m1n1 report only while muted and with no stream open**, so after the mute, never during a tone or music.
 
 Counters count from the reading **before** the step: checkpoint 2 leaves an EXPIRED on purpose in the same boot.
 
@@ -663,7 +682,7 @@ Counters count from the reading **before** the step: checkpoint 2 leaves an EXPI
    2 s too long. Prepared **before** each tone in a second open SSH session: end `spk.exe`, endpoint mute, then
    `SpeakerProtection` = 0 and device restart (the EXP2770 rollback).
 2. **Pavel can always mute on the spot:** speaker icon in the taskbar, mute.
-3. **If SSH is gone while sound plays:** the tone ends by itself (10 s at most, music 30 s). If it does not, Pavel holds the power
+3. **If SSH is gone while sound plays:** the tone ends by itself (10 s at most, music 20 s). If it does not, Pavel holds the power
    button for 10 s. Tell Pavel this before step 1.
 4. **If Windows hangs,** m1n1 mutes within about 300 ms. Checkpoint 2 must have proved that in this session.
 
