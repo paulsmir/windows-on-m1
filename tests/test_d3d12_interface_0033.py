@@ -95,14 +95,28 @@ class D3d12Interface0033(unittest.TestCase):
         new = [m for _, m in typed_members(self.header, 'D3D12DDI_DEVICE_FUNCS_CORE_0075')]
         self.assertEqual(old[:115], new[:115])
 
+    def test_every_retyped_or_added_0094_member_is_assigned(self):
+        # CORE_0088 reuses the CORE_0075 fill and 3D_0094 the 3D_0074 fill: a
+        # slot left behind would read a CREATERESOURCE_0088 as a _0075
+        expected = self.changed('D3D12DDI_DEVICE_FUNCS_CORE_0075', 'D3D12DDI_DEVICE_FUNCS_CORE_0088')
+        self.assertEqual(len(expected), 4)
+        assigned = self.reassigned('D3D12DDI_DEVICE_FUNCS_CORE_0088')
+        self.assertEqual(set(assigned), expected)
+        self.assertEqual(len(assigned), len(expected))
+        expected = self.changed('D3D12DDI_COMMAND_LIST_FUNCS_3D_0074', 'D3D12DDI_COMMAND_LIST_FUNCS_3D_0094')
+        self.assertEqual(expected, {'pfnBarrier', 'pfnOmSetAlphaBlendFactor'})
+        self.assertEqual(set(self.reassigned('D3D12DDI_COMMAND_LIST_FUNCS_3D_0094')), expected)
+
     def test_interface_0076_is_the_sm6_default_with_opt_outs(self):
         versions = self.source[self.source.index('static HRESULT APIENTRY GetVersions('):]
         versions = versions[:versions.index('\n}\n')]
         self.assertIn(': InterfaceOptIn() == D3D12DDI_SUPPORTED_0076 ? 6u', versions)
-        self.assertIn('if (offered == 6u) versions[n++] = D3D12DDI_SUPPORTED_0076;', versions)
+        self.assertIn('if (!scanned && offered >= 6u) versions[n++] = D3D12DDI_SUPPORTED_0076;', versions)
+        self.assertIn(': InterfaceOptIn() == D3D12DDI_SUPPORTED_0094 ? 7u', versions)
+        self.assertIn('if (!scanned && offered == 7u) versions[n++] = D3D12DDI_SUPPORTED_0094;', versions)
         self.assertIn('if (offered >= 5u) versions[n++] = D3D12DDI_SUPPORTED_0042;', versions)
         self.assertIn('if (offered >= 4u) versions[n++] = D3D12DDI_SUPPORTED_0033;', versions)
-        self.assertIn('const UINT offered = Negotiated0076() ? 7u : Negotiated0042() ? 4u : Negotiated0033() ? 3u : 2u;',
+        self.assertIn('const UINT offered = ShaderModel66() ? 8u : Negotiated0094() || Negotiated0076() ? 7u : Negotiated0042() ? 4u : Negotiated0033() ? 3u : 2u;',
                       self.source)
         # C55 (EXP1872): an SM6 process negotiates 0076 unless APPLE_AGX_D3D12_DDI
         # names 0012 (R1 build 2), 0033 or 0042; APPLE_AGX_D3D12_SM6=0 keeps 0003
@@ -144,7 +158,7 @@ class D3d12Interface0033(unittest.TestCase):
         # tables here may fill one (a CORE_0012 fill of a larger table would
         # hand the runtime wrongly typed entries)
         fill = self.source[self.source.index('static HRESULT APIENTRY FillDDITable(D3D12DDI_HADAPTER, D3D12DDI_TABLE_TYPE type'):]
-        self.assertIn('const bool tabled = !NegotiatedR2() || Negotiated0033() || Negotiated0042() || Negotiated0076();', fill)
+        self.assertIn('const bool tabled = !NegotiatedR2() || Negotiated0033() || Negotiated0042() || Negotiated0076() || Negotiated0094();', fill)
         self.assertIn('switch (tabled ? type : static_cast<D3D12DDI_TABLE_TYPE>(~0u)) {', fill)
 
     def test_scan_bound_numbers_every_wdk_build(self):
@@ -181,12 +195,21 @@ class D3d12Interface0033(unittest.TestCase):
         self.assertIn('adapter_object.negotiated = (static_cast<UINT64>(arg->Interface) << 32) | arg->Version;',
                       self.source)
         fill = self.source[self.source.index('static HRESULT APIENTRY FillDDITable('):]
+        for table in ('DEVICE_FUNCS_CORE_0088', 'COMMAND_LIST_FUNCS_3D_0094'):
+            self.assertIn('hr = Negotiated0094()\n                 ? FillTable<D3D12DDI_%s>' % table, fill)
         for table in ('DEVICE_FUNCS_CORE_0075', 'COMMAND_LIST_FUNCS_3D_0074'):
-            self.assertIn('hr = Negotiated0076()\n                 ? FillTable<D3D12DDI_%s>' % table, fill)
+            self.assertIn(': Negotiated0076()\n                 ? FillTable<D3D12DDI_%s>' % table, fill)
         for table in ('DEVICE_FUNCS_CORE_0040', 'COMMAND_LIST_FUNCS_3D_0040'):
             self.assertIn(': Negotiated0042()\n                 ? FillTable<D3D12DDI_%s>' % table, fill)
         for table in ('DEVICE_FUNCS_CORE_0033', 'COMMAND_LIST_FUNCS_3D_0033'):
             self.assertIn(': Negotiated0033()\n                 ? FillTable<D3D12DDI_%s>' % table, fill)
+
+    def test_sm66_never_comes_with_64_bit_integers(self):
+        # WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? Int64Ops at shader
+        # model 6.6 obliges 64-bit atomics on raw and structured buffers, which
+        # this GPU lacks: whoever reports Int64Ops must leave SM 6.6 out.
+        for line in re.findall(r'.*[.>]Int64Ops = .*', self.source):
+            self.assertIn('!ShaderModel66()', line)
 
 
 if __name__ == '__main__':

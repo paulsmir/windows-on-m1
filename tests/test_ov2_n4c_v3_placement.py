@@ -456,7 +456,9 @@ class N4cV3Placement(unittest.TestCase):
         draw = ddi[ddi.index('static __declspec(noinline) HRESULT ReplayDraw('):]
         draw = draw[:draw.index('\n}\n')]
         self.assertIn('AgxD3d12OwnerJobTableSink() ? AgxD3d12OwnerJobDrawTableRange : nullptr;', draw)
-        self.assertEqual(draw.count('AgxD3d12OwnerJobUnplaced(0u);'), 2)
+        # no sink, a failed walk, and a table so wide that the whole heap is held
+        self.assertEqual(draw.count('AgxD3d12OwnerJobUnplaced(0u);'), 3)
+        self.assertIn('if (job && WideHeapTable(dispatch)) AgxD3d12OwnerJobUnplaced(1u);', dispatch)
         self.assertNotIn('AgxD3d12OwnerJobUnplaced', ddi[ddi.index('static void JobDrawRanges('):
                                                          ddi.index('static __declspec(noinline) HRESULT ReplayDraw(')])
         # C: the mask receipt next to the copy receipt, summary in the same writer
