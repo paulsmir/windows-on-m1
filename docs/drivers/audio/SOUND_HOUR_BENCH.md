@@ -116,9 +116,12 @@ correction. The next step separates the first from the other two, without a soun
 |---|---|---|---|---|
 | 1 | m1n1 b016a77a + MUAUDSPK002, no speaker driver | mute guard with deep idle; this image **cannot** switch the amplifiers on | `SPEAKER_GUARD_DEEP_IDLE.md` section 6, checkpoint 1; budget as in November (64/15), another number is a stop | 25 min |
 | 2 | m1n1 86cda775 + MUAUDSPK002, driver 0.1.12.15 (`A/handoff/night-20261117/drv-audio-pkg-8d360d0a`) | amplifiers on, volume at the floor, no data | S1/B3 of `SPEAKER_SHEETS.md`. **Not** checkpoints 2 and 3: this package cannot trigger them (corrected 2026-12-25) | 25 min |
-| 2b | the same boot, driver **0.1.12.24 (test package)** | checkpoints 2 and 3: automatic mute without the driver, clock loss | sheet S-GTEST; needs the independent review and the architect's order | 10 min |
 | 3 | the same boot, driver **0.1.12.22 (stage silent)** | **S-SILENT:** do the amplifiers read the right words? | sheet S-SILENT: WORDS CORRECT on both sides | 15 min |
+| 4 | the same boot, driver **0.1.12.24 (test package)** | checkpoints 2 and 3: automatic mute without the driver, clock loss | sheet S-GTEST; needs the independent review and the architect's order | 10 min |
 
+- **Order in one boot: 0.1.12.15, 0.1.12.22, 0.1.12.24** (versions only go up; a lower one needs delete-driver first). Between them:
+  `SpeakerProtection` = 0 and a device restart, one-shot values absent, pin low, new baseline of the guard counters, old receipts
+  saved. Old receipts stay in the registry: accept only lines marked CURRENT; read B3 before the swap (0.1.12.15 has no mark).
 - Line 3 plays a tone at -95.5 dB. The volume limit is compiled in, so it stays there even with Windows at 100 %. In November
   Pavel heard nothing at -68 dB.
 - It is still a powered amplifier with nobody in the room. **Pavel has allowed this -95.5 dB test** (2026-12-25, passed on by the
