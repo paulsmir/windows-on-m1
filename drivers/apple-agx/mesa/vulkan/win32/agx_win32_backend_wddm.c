@@ -37,7 +37,8 @@ struct agx_win32_device {
    D3DKMT_HANDLE sync; /* the monitored fence, from the first queue */
    const volatile LONG64 *fence;
    D3DKMT_HANDLE context; /* only with the submit switch */
-   uint64_t value;        /* the last value the GPU was told to signal */
+   uint64_t value;        /* the signal of the last job */
+   bool unsignalled;      /* Windows may have a job without its signal */
    enum agx_win32_submit_mode mode;
    unsigned reserved; /* how many of agx_win32_va_ranges are ours */
 };
@@ -383,15 +384,37 @@ wddm_fence_finish(struct agx_win32_device *device, uint64_t value)
    return finish_within(device, value, FINISH_MS);
 }
 
+static int
+signal_job(struct agx_win32_device *device)
+{
+   const UINT64 value = device->value;
+   D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 signal = {
+      .ObjectCount = 1,
+      .ObjectHandleArray = &device->sync,
+      .BroadcastContextCount = 1,
+      .BroadcastContextArray = &device->context,
+      .MonitoredFenceValueArray = &value,
+   };
+   NTSTATUS status = kmt_submit.SignalSynchronizationObjectFromGpu2(&signal);
+   if (status < 0)
+      return fail("SignalSynchronizationObjectFromGpu2", status, EIO);
+   device->unsignalled = false;
+   return 0;
+}
+
 static void
 wddm_queue_close(struct agx_win32_device *device)
 {
-   if (device->context)
+   if (device->context) {
+      if (device->unsignalled)
+         (void)signal_job(device);
       (void)finish_within(device, device->value, CLOSE_MS);
+   }
    destroy_queue(device);
 }
 
-/* From here on Windows may have the job, so every failure is EIO. */
+/* From here on Windows may have the job, so every failure is EIO, and closing the
+ * queue waits for its value. */
 static int
 submit_and_signal(struct agx_win32_device *device, uint64_t va, uint32_t size,
                   const void *private_data, uint32_t private_size)
@@ -404,23 +427,12 @@ submit_and_signal(struct agx_win32_device *device, uint64_t va, uint32_t size,
       .pPrivateDriverData = (void *)private_data,
       .PrivateDriverDataSize = private_size,
    };
+   ++device->value;
+   device->unsignalled = true;
    NTSTATUS status = kmt_submit.SubmitCommand(&submit);
    if (status < 0)
       return fail("SubmitCommand", status, EIO);
-
-   const UINT64 value = device->value + 1;
-   D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 signal = {
-      .ObjectCount = 1,
-      .ObjectHandleArray = &device->sync,
-      .BroadcastContextCount = 1,
-      .BroadcastContextArray = &device->context,
-      .MonitoredFenceValueArray = &value,
-   };
-   status = kmt_submit.SignalSynchronizationObjectFromGpu2(&signal);
-   if (status < 0)
-      return fail("SignalSynchronizationObjectFromGpu2", status, EIO);
-   device->value = value;
-   return 0;
+   return signal_job(device);
 }
 
 /* A read-only question to the KMD about this context. */

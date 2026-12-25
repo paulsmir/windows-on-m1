@@ -505,6 +505,10 @@ DestroyContext(const D3DKMT_DESTROYCONTEXT *args)
 {
    CHECK(args->hContext == 0x500 && model.contexts == 1 && model.fences == 1);
    no_job_runs();
+   /* A job without its signal still runs: the close waits for it too. */
+   if (!strcmp(failed, "SignalSynchronizationObjectFromGpu2"))
+      for (unsigned i = 0; i < model.job_count; ++i)
+         CHECK(model.jobs[i].touch);
    INJECT("DestroyContext", true);
    --model.contexts;
    return 0;
@@ -695,9 +699,13 @@ SignalFromGpu2(const D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 *args)
    INJECT("SignalSynchronizationObjectFromGpu2", false);
    CHECK(args->ObjectCount == 1 && args->ObjectHandleArray[0] == 0x302 &&
          !*(const UINT *)&args->Flags && args->BroadcastContextCount == 1 &&
-         args->BroadcastContextArray[0] == 0x500 && model.unsignalled &&
+         args->BroadcastContextArray[0] == 0x500 &&
          args->MonitoredFenceValueArray[0] == model.signalled + 1);
-   model.jobs[model.job_count - 1].value = ++model.signalled;
+   /* without a job only after a SubmitCommand that failed */
+   CHECK(model.unsignalled || !strcmp(failed, "SubmitCommand"));
+   ++model.signalled;
+   if (model.unsignalled)
+      model.jobs[model.job_count - 1].value = model.signalled;
    model.unsignalled = false;
    return 0;
 }
