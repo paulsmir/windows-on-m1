@@ -92,6 +92,13 @@ class PackageFileLists(unittest.TestCase):
         self.assertLess(REMOVE.index('/delete-driver $Expected'), REMOVE.index('foreach ($file in @($sys) + $copies)'))
         self.assertIn('-or $result.Copies.Count', REMOVE)
 
+    def test_the_forwarder_and_the_arm64_icd_are_told_apart_before_the_output_is_touched(self):
+        # Swapped arguments: render-admission/scripts/test-repackage-opengl.ps1 (Windows).
+        target = re.search(r"\$OpenGLForwarder, 0xaa64, '([^']+)'\)", REPACK).group(1)
+        native = read(AGX / 'windows/icd/forwarder/native.def')
+        self.assertRegex(native, r'(?m)^\s*DrvValidateVersion=%s\s*$' % re.escape(target))
+        self.assertLess(REPACK.index('if ($forwarder -cne $check[3])'), REPACK.index('$sys = Join-Path'))
+
     def test_the_forwarder_passes_on_every_driver_export(self):
         icd = re.findall(r'(?m)^\s*(Drv\w+)', read(AGX / 'windows/icd/agx_wgl_icd.def'))
         self.assertEqual(len(icd), 19)

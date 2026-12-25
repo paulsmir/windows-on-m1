@@ -38,6 +38,65 @@ param(
 $builderRoot = if ($env:APPLE_AGX_BUILDER_ROOT) { $env:APPLE_AGX_BUILDER_ROOT } else { 'C:\Users\pauls\APB12E~1\active' }  # builder root: APPLE AGX\active (8.3 alias, no space)
 if (!$SignTool) { $SignTool = "$builderRoot\packages\Microsoft.Windows.SDK.CPP.10.0.28000.2526\c\bin\10.0.28000.0\x86\signtool.exe" }
 $ErrorActionPreference = 'Stop'
+function Get-ExportForwarder([byte[]]$Image, [string]$Name) {
+    # The forwarder string of a named export ('' for code of the DLL itself), or
+    # $null without that export. The export directory is data directory 0 of the
+    # PE header; an address inside that directory is a forwarder.
+    $u16 = { param($at) [int][BitConverter]::ToUInt16($Image, $at) }
+    $u32 = { param($at) [long][BitConverter]::ToUInt32($Image, $at) }
+    $text = { param($at) $end = $at; while ($Image[$end]) { ++$end }; [Text.Encoding]::ASCII.GetString($Image, $at, $end - $at) }
+    $pe = & $u32 0x3c
+    $optional = $pe + 24
+    if ((& $u32 $pe) -ne 0x4550 -or (& $u16 $optional) -ne 0x20b) { throw 'not a 64-bit PE image' }
+    $table = $optional + (& $u16 ($pe + 20))
+    $sections = & $u16 ($pe + 6)
+    $offset = {
+        param($rva)
+        for ($s = 0; $s -lt $sections; ++$s) {
+            $at = $table + 40 * $s
+            $start = & $u32 ($at + 12)
+            if ($rva -ge $start -and $rva -lt $start + (& $u32 ($at + 16))) { return $rva - $start + (& $u32 ($at + 20)) }
+        }
+        throw "PE address outside the file: $rva"
+    }
+    $rva = & $u32 ($optional + 112)
+    $size = & $u32 ($optional + 116)
+    if (!$rva) { return $null }
+    $directory = & $offset $rva
+    $count = & $u32 ($directory + 24)
+    if (!$count) { return $null }
+    $functions = & $offset (& $u32 ($directory + 28))
+    $names = & $offset (& $u32 ($directory + 32))
+    $ordinals = & $offset (& $u32 ($directory + 36))
+    for ($i = 0; $i -lt $count; ++$i) {
+        if ((& $text (& $offset (& $u32 ($names + 4 * $i)))) -cne $Name) { continue }
+        $address = & $u32 ($functions + 4 * (& $u16 ($ordinals + 2 * $i)))
+        if ($address -lt $rva -or $address -ge $rva + $size) { return '' }
+        return (& $text (& $offset $address))
+    }
+    return $null
+}
+# The OpenGL files are refused before anything is written or removed.
+if ([bool]$OpenGLArm64Icd -ne [bool]$OpenGLForwarder -or ($OpenGLForwarder -and -not $OpenGL64Icd)) {
+    throw 'pass -OpenGLArm64Icd and -OpenGLForwarder together, with -OpenGL64Icd'
+}
+if ($OpenGL64Icd) {
+    # The PE machine: IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64. An ARM64X
+    # image is marked ARM64 too and carries the same version: only the exports tell
+    # the forwarder from the ARM64 ICD.
+    foreach ($check in @(@('OpenGL64Icd', $OpenGL64Icd, 0x8664, ''),
+                         @('OpenGLArm64Icd', $OpenGLArm64Icd, 0xaa64, ''),
+                         @('OpenGLForwarder', $OpenGLForwarder, 0xaa64, 'AppleAgxOpenGLArm64.DrvValidateVersion'))) {
+        if (!$check[1]) { continue }
+        $icd = [IO.File]::ReadAllBytes($check[1])
+        if ([BitConverter]::ToUInt16($icd, [BitConverter]::ToInt32($icd, 0x3c) + 4) -ne $check[2]) {
+            throw "wrong PE machine: -$($check[0])"
+        }
+        $forwarder = Get-ExportForwarder $icd 'DrvValidateVersion'
+        if ($null -eq $forwarder) { throw "no OpenGL driver: -$($check[0])" }
+        if ($forwarder -cne $check[3]) { throw "wrong OpenGL file: -$($check[0]) has DrvValidateVersion=$forwarder, not =$($check[3])" }
+    }
+}
 $sys = Join-Path $BinaryDirectory 'AppleAgxRenderAdmission.sys'
 $umd = Join-Path $BinaryDirectory 'AppleAgxRenderAdmissionUmd.dll'
 $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($sys)
@@ -56,18 +115,7 @@ if ($X64Umd -or $Arm64xForwarder) {
 }
 Copy-Item $Inf (Join-Path $Out 'AppleAgxRenderAdmission.inf')
 if ($WowOpenGLIcd) { Copy-Item $WowOpenGLIcd (Join-Path $Out 'AppleAgxOpenGL32.dll') }
-if ([bool]$OpenGLArm64Icd -ne [bool]$OpenGLForwarder -or ($OpenGLForwarder -and -not $OpenGL64Icd)) {
-    throw 'pass -OpenGLArm64Icd and -OpenGLForwarder together, with -OpenGL64Icd'
-}
 if ($OpenGL64Icd) {
-    # The PE machine: IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64 (an ARM64X image is marked ARM64).
-    foreach ($check in @(@($OpenGL64Icd, 0x8664), @($OpenGLArm64Icd, 0xaa64), @($OpenGLForwarder, 0xaa64))) {
-        if (!$check[0]) { continue }
-        $icd = [IO.File]::ReadAllBytes($check[0])
-        if ([BitConverter]::ToUInt16($icd, [BitConverter]::ToInt32($icd, 0x3c) + 4) -ne $check[1]) {
-            throw "wrong PE machine: $($check[0])"
-        }
-    }
     if ($OpenGLForwarder) {
         Copy-Item $OpenGLForwarder (Join-Path $Out 'AppleAgxOpenGL64.dll')
         Copy-Item $OpenGL64Icd (Join-Path $Out 'AppleAgxOpenGLX64.dll')
