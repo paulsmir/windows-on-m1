@@ -593,8 +593,8 @@ A driver fault after the test is possible (the periodic read-back sees the latch
 
 ## S-RING: what do the amplifiers repeat? (package 0.1.12.27; part A silent, part B with Pavel)
 
-**State (2026-12-25): parts A and A2 ran in EXP3312: the amplifiers get one fixed block that is not our buffer. Part A3 (silent) is
-proposed and needs the architect's order. Part B needs the architect's line, the gap reading of gate 1 and a new yes from Pavel.** The ladder below stays closed. The question comes from step 1s of EXP3308: at -80 dB there is no 1 kHz tone, but lines at 3, 6 and 9 kHz.
+**State (2026-12-25): parts A and A2 ran in EXP3312: the amplifiers get one fixed block that is not our buffer. Parts A3 and A4 (both silent) are
+proposed; A4 replaces A3 once its test package exists. Each needs the architect's order. Part B needs the architect's line, the gap reading of gate 1 and a new yes from Pavel.** The ladder below stays closed. The question comes from step 1s of EXP3308: at -80 dB there is no 1 kHz tone, but lines at 3, 6 and 9 kHz.
 
 New in 0.1.12.27 on the 0.1.12.26 source, and nothing else (ceiling -30 dB and protection unchanged):
 
@@ -714,6 +714,55 @@ addresses**: 0x200000 (as before) and 0x240000 (not used by the shared engine so
 | UNCLEAR | no conclusion | report |
 
 Right data gives 0.209 LSB at 1 kHz, one sigma is about 0.01. This also shows a repair **without sound**.
+
+### Part A4: one thing changed at a time, silent, nobody needed (proposed; package not built yet)
+
+**Read first (sources, 2026-12-25)**
+- *ADMAC SRAM:* channel 4 has its own 2 KiB block (CARVEOUT 0x08000800: size 0x800 at 0x800), the headphones have block 0; the same
+  words as Linux `admac_alloc_sram_carveout`. The whole TX SRAM has 16 KiB. The ring has 20 KiB, so the SRAM alone cannot
+  repeat it; a loop inside our block would repeat every 256 frames, and it does not.
+- *Who touches the DART before us:* the ADT names three users: SIO (stream 0), AES (1) and ADMAC (2). m1n1 switches stream 2 off, clears its
+  tables and invalidates **stream 2 only**; our driver also invalidates stream 2 only. Linux switches **all** streams off,
+  clears all tables and invalidates all streams at its start (`apple_dart_hw_reset`). Whether the boot chime used
+  this DART, and at which address, is not known: no source in the project says it. The receipt below shows what is left.
+- *The block's content:* it stayed the same for ten minutes, over a device restart. It is strong enough to confirm one
+  given memory page, but a search needs a read of the guest memory. Not planned.
+
+**Package:** test build, `/p:AaSpeakerProtection=true /p:AaSpkStage=silent /p:AaSpkDartTest=true`. The ceiling is compiled in
+at -95.5 dB; with a louder stage the test code does not compile. Two DWORD values in the service's `Parameters` key,
+read at **every** speaker stream (no restart needed); not there = 0:
+- `SpeakerDartPlace`: 0 = 0x200000 as always, 1 = 0x300000 (never used by anybody in this driver), 2 = 0x100000 (the headphones' address).
+  Any other value: the stream does not start. With 2, headphones and speakers refuse each other.
+- `SpeakerDartFlushAll`: 1 = after the normal mapping, one invalidate for all 16 streams, as Linux does. It drops cached translations, nothing else.
+
+**Runs**, each `spk.exe tone 60`, endpoint muted, gates as for part A2, one variable against run 1:
+
+| Run | Place | FlushAll | Question |
+|---|---|---|---|
+| 1 | 0 | 0 | the fault is still there with this build: REPEATS on the right side, no tone |
+| 2 | 1 | 0 | does another device address bring the tone? |
+| 3 | 2 | 0 | only if run 2 brought no tone: does the headphones' proven address? Headset out |
+| 4 | 0 | 1 | always **last**: an invalidate cannot be undone, so no run after it is a baseline |
+
+Per run: `DART TEST:` line with the place set, status 0x00000000 and a new mapping number; `S-DMA VERDICT: ADDRESSES EQUAL` with the device
+address of that place; `ring_pattern.py <run.txt> <raw-a60.txt>`. Rows `PTE.SLOT4*` of S-RCPT do not count in runs 2 and 3: the
+ring is not there.
+
+**Judge**, line `coherent R V fundamental` (and L), decoder with `AA_SENSE_LEVEL_DB=-100`:
+- **TONE:** 0.15 to 0.27 LSB on both sides (right data 0.209), and the 2560-frame block is gone. This is the silent proof of a repair.
+- **NO TONE:** below 0.05 LSB on both sides (part A and A2: 0.006 to 0.009).
+- Anything else: report, no conclusion.
+
+| Result | Reading | Then |
+|---|---|---|
+| run 2 TONE | device address 0x200000 leads elsewhere inside the DART | run 4 says whether a stale translation is the reason |
+| run 2 no, run 3 TONE | both high addresses fail, the headphones' works | compare how the DART treats the two ranges |
+| runs 2 and 3 no, block SAME as before | the address has no part in it | the fault is behind the DART: ADMAC channel 4 or its way to MCA cluster 1 |
+| run 4 TONE | a stale translation, of whichever stream | the driver gets the invalidate at its start; m1n1 is the better place, architect's decision |
+| run 1 shows a tone | the fault does not come up in this boot | stop, compare the boots |
+
+If the block of run 1 is SAME as in `raw-a60.txt` although the machine was started anew, its source is fixed content and
+not leftover memory.
 
 ### Part B: -80 dB, Pavel at the machine
 
