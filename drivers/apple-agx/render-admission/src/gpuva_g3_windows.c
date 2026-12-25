@@ -3971,14 +3971,18 @@ VOID AdmissionGpuvaG3DetachDevice(ADMISSION_DEVICE *device) {
  * job, no lease: the leaf may change) and stays published until the
  * process ends (AdmissionG3PrivateDestroyStorage frees every owner extent).
  * Predicates: 1-5 tables, 10 busy, 11 view, 12 pool, 13 kernels, 14 map. */
-static NTSTATUS AdmissionG3PresentArenaEnsure(ADMISSION_G3_PROCESS *p,
-    UINT *predicate) {
+static NTSTATUS AdmissionG3KernelArenaEnsure(ADMISSION_G3_PROCESS *p,
+    BOOLEAN gdi, UINT *predicate) {
+  APPLE_AGX_G3_PRIVATE_EXTENT *extent = gdi ? &p->GdiArena : &p->PresentArena;
+  const ULONG bytes = gdi ? APPLE_AGX_GDI_ARENA_BYTES
+                          : APPLE_AGX_PRESENT_ARENA_BYTES;
   ADMISSION_BACKEND_MEMORY_VIEW view;
   APPLE_AGX_G3_PRIVATE_POOL_STATS stats;
   APPLE_AGX_PRESENT_ARENA arena;
+  APPLE_AGX_GDI_ARENA gdiArena;
   NTSTATUS status;
   *predicate = 0u;
-  if (p->PresentArena.Generation) return STATUS_SUCCESS;
+  if (extent->Generation) return STATUS_SUCCESS;
   if (p->Poisoned || p->Graph.Uncertain || p->Graph.JobInFlight ||
       p->CpuOnlyMappings) {
     *predicate = 10u;
@@ -3992,28 +3996,33 @@ static NTSTATUS AdmissionG3PresentArenaEnsure(ADMISSION_G3_PROCESS *p,
   status = AdmissionG3PrivateTables(p, &view, predicate, &stats);
   if (!NT_SUCCESS(status)) return status;
   if (!AppleAgxG3PrivateAllocate(&p->State->PrivatePool, p->Graph.ProcessId,
-          APPLE_AGX_PRESENT_ARENA_BYTES, &p->PresentArena)) {
-    RtlZeroMemory(&p->PresentArena, sizeof(p->PresentArena));
+          bytes, extent)) {
+    RtlZeroMemory(extent, sizeof(*extent));
     *predicate = 12u;
     return STATUS_INSUFFICIENT_RESOURCES;
   }
-  RtlZeroMemory((PUCHAR)view.CpuAddress + p->PresentArena.Offset,
-                APPLE_AGX_PRESENT_ARENA_BYTES);
-  arena.Cpu = (unsigned char *)view.CpuAddress + p->PresentArena.Offset;
-  arena.Va = p->PrivateVa + p->PresentArena.VaOffset;
-  arena.Bytes = APPLE_AGX_PRESENT_ARENA_BYTES;
+  RtlZeroMemory((PUCHAR)view.CpuAddress + extent->Offset,
+                bytes);
+  arena.Cpu = (unsigned char *)view.CpuAddress + extent->Offset;
+  arena.Va = p->PrivateVa + extent->VaOffset;
+  arena.Bytes = bytes;
   arena.UscBase = APPLE_AGX_G4_USC_EXECUTION_BASE;
-  if (!AppleAgxPresentArenaInstall(&arena)) {
-    (void)AdmissionG3PrivateFreeExtent(p, &view, &p->PresentArena);
+  gdiArena.Cpu = arena.Cpu;
+  gdiArena.Va = arena.Va;
+  gdiArena.Bytes = arena.Bytes;
+  gdiArena.UscBase = arena.UscBase;
+  if (!(gdi ? AppleAgxGdiArenaInstall(&gdiArena)
+            : AppleAgxPresentArenaInstall(&arena))) {
+    (void)AdmissionG3PrivateFreeExtent(p, &view, extent);
     *predicate = 13u;
     return STATUS_INVALID_IMAGE_FORMAT;
   }
   KeMemoryBarrier();
-  if (!AdmissionG3PrivateMapExtent(p, &view, &p->PresentArena, TRUE)) {
+  if (!AdmissionG3PrivateMapExtent(p, &view, extent, TRUE)) {
     /* A partly published arena must leave the leaf before its pages can
      * return to the pool; otherwise the process cannot be trusted. */
-    if (!AdmissionG3PrivateMapExtent(p, &view, &p->PresentArena, FALSE) ||
-        !AdmissionG3PrivateFreeExtent(p, &view, &p->PresentArena))
+    if (!AdmissionG3PrivateMapExtent(p, &view, extent, FALSE) ||
+        !AdmissionG3PrivateFreeExtent(p, &view, extent))
       ADMISSION_G3_POISON(p, 1u);
     *predicate = 14u;
     return p->Graph.Uncertain ? STATUS_DEVICE_HARDWARE_ERROR
@@ -4032,7 +4041,7 @@ NTSTATUS AdmissionGpuvaG3EnsurePresentArena(ADMISSION_RENDER_CONTEXT *context) {
   process = (ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
   ExAcquireFastMutex(&process->State->Lock);
   made = process->PresentArena.Generation == 0u;
-  status = AdmissionG3PresentArenaEnsure(process, &predicate);
+  status = AdmissionG3KernelArenaEnsure(process, FALSE, &predicate);
   made = made && NT_SUCCESS(status);
   receipt[0] = 1u;
   receipt[1] = (ULONG)(made ?
@@ -4050,6 +4059,28 @@ NTSTATUS AdmissionGpuvaG3EnsurePresentArena(ADMISSION_RENDER_CONTEXT *context) {
   ExReleaseFastMutex(&process->State->Lock);
   if (made || !NT_SUCCESS(status))
     AdmissionRecordG2PresentArena(process->State->Adapter, receipt);
+  return status;
+}
+
+/* Caller holds the state lock. */
+static NTSTATUS AdmissionG3GdiArenaEnsureLocked(ADMISSION_G3_PROCESS *process) {
+  UINT predicate = 0u;
+  NTSTATUS status = AdmissionG3KernelArenaEnsure(process, TRUE, &predicate);
+  ADMISSION_CONTEXT *adapter = process->State->Adapter;
+  InterlockedExchange(&adapter->GdiJobs[AdmissionGdiJobArena], (LONG)predicate);
+  InterlockedExchange(&adapter->GdiJobs[AdmissionGdiJobArenaStatus],
+                      (LONG)status);
+  return status;
+}
+
+NTSTATUS AdmissionGpuvaG3EnsureGdiArena(ADMISSION_RENDER_CONTEXT *context) {
+  ADMISSION_G3_PROCESS *process;
+  NTSTATUS status;
+  if (context == NULL || context->GpuvaG3Process == NULL) return STATUS_SUCCESS;
+  process = (ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
+  ExAcquireFastMutex(&process->State->Lock);
+  status = AdmissionG3GdiArenaEnsureLocked(process);
+  ExReleaseFastMutex(&process->State->Lock);
   return status;
 }
 
@@ -4453,12 +4484,48 @@ static ULONG AdmissionG3PresentSurfaceBytes(const APPLE_AGX_PRESENT_SURFACE *s) 
   return bytes > 0xffffffffULL ? 0u : (ULONG)bytes;
 }
 
+static BOOLEAN AdmissionG3GdiSurfaceAccessible(ADMISSION_G3_PROCESS *process,
+    const APPLE_AGX_GDI_SURFACE_VIEW *surface, int write) {
+  const ULONGLONG bytes = (ULONGLONG)(surface->Height - 1u) * surface->Pitch +
+      (ULONGLONG)surface->Width * surface->BytesPerPixel;
+  return bytes <= 0xffffffffULL &&
+      AdmissionG4GraphAccessTyped(process, surface->Va, (ULONG)bytes, write,
+          AppleAgxG4AccessProcess, 0u) ? TRUE : FALSE;
+}
+
+/* A GDI job has no failure Windows would accept, so an operation whose
+ * surface is not mapped now is skipped and the job runs without it. */
+static BOOLEAN AdmissionG3GdiProve(ADMISSION_G3_PROCESS *process,
+    const ADMISSION_PRESENT_COMPUTE *present) {
+  APPLE_AGX_GDI_JOB *job = present->Gdi;
+  ULONG i;
+  if (!process->GdiArena.Generation ||
+      present->Arena.Va != process->PrivateVa + process->GdiArena.VaOffset ||
+      present->Arena.Bytes != APPLE_AGX_GDI_ARENA_BYTES)
+    return FALSE;
+  for (i = 0u; i < job->OpCount; ++i) {
+    APPLE_AGX_GDI_JOB_OP *op = &job->Ops[i];
+    op->Skip = AdmissionG3GdiSurfaceAccessible(process, &op->Destination, 1) &&
+        (op->Mapping == APPLE_AGX_GDI_MAP_NONE ||
+         AdmissionG3GdiSurfaceAccessible(process, &op->Source, 0)) &&
+        (op->Table == 0ULL ||
+         AdmissionG4GraphAccessTyped(process, op->Table,
+             APPLE_AGX_GDI_GAMMA_ROW_BYTES, 0, AppleAgxG4AccessProcess, 0u))
+        ? 0u : 1u;
+    if (op->Skip)
+      InterlockedIncrement(
+          &process->State->Adapter->GdiJobs[AdmissionGdiJobSkipped]);
+  }
+  return TRUE;
+}
+
 static BOOLEAN AdmissionG3PresentAccessible(ADMISSION_G3_PROCESS *process,
     const ADMISSION_PRESENT_COMPUTE *present) {
   const BOOLEAN fill = present->Fill == APPLE_AGX_PRESENT_MODE_FILL;
   ULONG source = fill ? 0u :
       AdmissionG3PresentSurfaceBytes(&present->Source);
   ULONG destination = AdmissionG3PresentSurfaceBytes(&present->Destination);
+  if (present->Gdi != NULL) return AdmissionG3GdiProve(process, present);
   return process->PresentArena.Generation &&
       present->Arena.Va == process->PrivateVa + process->PresentArena.VaOffset &&
       present->Arena.Bytes == APPLE_AGX_PRESENT_ARENA_BYTES &&
@@ -6300,6 +6367,10 @@ static BOOLEAN AdmissionG4PendingQueue(ADMISSION_CONTEXT *adapter,
   if (present != NULL) {
     RtlZeroMemory(&entry->View, sizeof(entry->View));
     RtlCopyMemory(&entry->PresentJob, present, sizeof(entry->PresentJob));
+    if (present->Gdi != NULL) {
+      RtlCopyMemory(&entry->GdiJob, present->Gdi, sizeof(entry->GdiJob));
+      entry->PresentJob.Gdi = &entry->GdiJob;
+    }
   } else if (compute != NULL) {
     RtlZeroMemory(&entry->View, sizeof(entry->View));
     RtlCopyMemory(&entry->ComputeEnvelope, compute,
@@ -6348,6 +6419,21 @@ static BOOLEAN AdmissionG4PendingQueue(ADMISSION_CONTEXT *adapter,
   return queued;
 }
 
+/* Bind a present or GDI job. The GDI job moves from its pending entry or DMA
+ * private data to the adapter: it must stay while the image is bound. */
+static BOOLEAN AdmissionG4BindPresent(ADMISSION_CONTEXT *adapter, ULONG fence,
+    const ADMISSION_PRESENT_COMPUTE *present) {
+  if (!AdmissionBackendImageBindPresentCompute(&adapter->BackendImage, fence,
+                                               present))
+    return FALSE;
+  if (present->Gdi != NULL) {
+    RtlCopyMemory(&adapter->GdiBoundJob, present->Gdi,
+                  sizeof(adapter->GdiBoundJob));
+    adapter->BackendImage.Present.Gdi = &adapter->GdiBoundJob;
+  }
+  return TRUE;
+}
+
 /* Phase 5a: bind the head pending submission into the empty render slot.
  * The packet is prepared under SchedulerLock (reserving the slot), bound
  * outside it, then queued unless preemption or reset dropped the entry
@@ -6382,8 +6468,7 @@ _Use_decl_annotations_ BOOLEAN AdmissionG4PendingBindHead(
   view.Attachments = entry->Attachments;
   RtlZeroMemory(&binding, sizeof(binding));
   bound = (entry->Present ?
-      AdmissionBackendImageBindPresentCompute(&adapter->BackendImage,
-          entry->Fence, &entry->PresentJob) :
+      AdmissionG4BindPresent(adapter, entry->Fence, &entry->PresentJob) :
       entry->Compute ?
       AdmissionBackendImageBindG4Compute(&adapter->BackendImage,
           entry->Fence, &entry->ComputeEnvelope) :
@@ -6551,8 +6636,7 @@ _Use_decl_annotations_ BOOLEAN AdmissionG4PendingPrebindHead(
   view.Attachments = entry->Attachments;
   RtlZeroMemory(&binding, sizeof(binding));
   bound = (entry->Present ?
-      AdmissionBackendImageBindPresentCompute(&adapter->BackendImage,
-          entry->Fence, &entry->PresentJob) :
+      AdmissionG4BindPresent(adapter, entry->Fence, &entry->PresentJob) :
       entry->Compute ?
       AdmissionBackendImageBindG4Compute(&adapter->BackendImage,
           entry->Fence, &entry->ComputeEnvelope) :
@@ -6962,95 +7046,46 @@ static BOOLEAN AdmissionG3PresentRect(const APPLE_AGX_GDI_RECT *in,
  * claimed. */
 #define ADMISSION_PRESENT_CPU(why) \
   do { *reason = (why); return STATUS_NOT_SUPPORTED; } while (0)
-static NTSTATUS AdmissionG3SubmitPresentComputeInner(ADMISSION_CONTEXT *adapter,
+/* The common end of both: prove, then queue. A refusal here returns before
+ * the fence is claimed. */
+static NTSTATUS AdmissionG3QueuePresentCompute(ADMISSION_CONTEXT *adapter,
     ADMISSION_RENDER_CONTEXT *context, const DXGKARG_SUBMITCOMMANDVIRTUAL *args,
-    const ADMISSION_PRESENT_BLT_COMMAND *command,
-    const APPLE_AGX_GDI_RECT *rects, ULONG count, ULONG *reason) {
-  ADMISSION_G3_STATE *state;
-  ADMISSION_G3_PROCESS *process;
+    ADMISSION_PRESENT_COMPUTE *present, ULONG *reason) {
+  ADMISSION_G3_STATE *state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
+  ADMISSION_G3_PROCESS *process =
+      (ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
+  APPLE_AGX_G3_PRIVATE_EXTENT *arena = present->Gdi != NULL ?
+      &process->GdiArena : &process->PresentArena;
   ADMISSION_BACKEND_MEMORY_VIEW view;
-  ADMISSION_PRESENT_COMPUTE present;
   ADMISSION_RENDER_PACKET_DESCRIPTION packet;
   ULONGLONG mapping_generation;
   KIRQL old_irql;
   BOOLEAN deferred, prepared = FALSE, queued = FALSE;
-  ULONG i, pair;
-  if (adapter == NULL || context == NULL || args == NULL || command == NULL ||
-      rects == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
-    ADMISSION_PRESENT_CPU(1u);
-  pair = AdmissionPresentFormatPair(command->SourceDescription.Format,
-      command->DestinationDescription.Format);
-  state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
-  process = (ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
-  if (state == NULL || process == NULL || process->State != state ||
-      process->Poisoned || context->GpuvaG3Poisoned ||
-      context->GpuvaG3RootIpa == 0ULL || !context->SchedulerContext.Active ||
-      (context->Object.Flags & ADMISSION_CONTEXT_VIRTUAL_ADDRESSING) == 0u ||
-      command->Version != ADMISSION_PRESENT_BLT_GPUVA_VERSION ||
-      pair == ADMISSION_PRESENT_PAIR_REFUSED ||
-      command->SourceDescription.BytesPerPixel != 4u ||
-      command->DestinationDescription.BytesPerPixel != 4u ||
-      count == 0u || count > APPLE_AGX_PRESENT_MAX_RECTS ||
-      !NT_SUCCESS(AdmissionMemoryRuntimePrivateView(adapter, &view)) ||
+  if (!NT_SUCCESS(AdmissionMemoryRuntimePrivateView(adapter, &view)) ||
       view.CpuAddress == NULL)
     ADMISSION_PRESENT_CPU(2u);
-  RtlZeroMemory(&present, sizeof(present));
-  if (pair != ADMISSION_PRESENT_PAIR_COPY) {
-    present.Fill = APPLE_AGX_PRESENT_MODE_CONVERT;
-    present.Colour =
-        ((pair & ADMISSION_PRESENT_PAIR_SWAP) != 0u
-             ? APPLE_AGX_PRESENT_CONVERT_SWAP : 0u) |
-        ((pair & ADMISSION_PRESENT_PAIR_OPAQUE) != 0u
-             ? APPLE_AGX_PRESENT_CONVERT_OPAQUE : 0u);
-  }
-  present.Source.Va = command->SourceLocation;
-  present.Source.Pitch = command->SourceDescription.Pitch;
-  present.Source.Width = command->SourceDescription.Width;
-  present.Source.Height = command->SourceDescription.Height;
-  present.Destination.Va = command->DestinationLocation;
-  present.Destination.Pitch = command->DestinationDescription.Pitch;
-  present.Destination.Width = command->DestinationDescription.Width;
-  present.Destination.Height = command->DestinationDescription.Height;
-  if (!AdmissionG3PresentRect(&command->SourceRect, &present.SourceRect) ||
-      !AdmissionG3PresentRect(&command->DestinationRect,
-                              &present.DestinationRect))
-    ADMISSION_PRESENT_CPU(3u);
-  for (i = 0u; i < count; ++i)
-    if (!AdmissionG3PresentRect(&rects[i], &present.Rects[i]))
-      ADMISSION_PRESENT_CPU(3u);
-  present.RectCount = count;
-  /* The kernel reads and writes in parallel: overlapping source and
-   * destination bytes (a scroll within one allocation) need the CPU path's
-   * source snapshot. */
-  {
-    ULONG source = AdmissionG3PresentSurfaceBytes(&present.Source);
-    ULONG destination = AdmissionG3PresentSurfaceBytes(&present.Destination);
-    if (source == 0u || destination == 0u ||
-        (present.Source.Va < present.Destination.Va + destination &&
-         present.Destination.Va < present.Source.Va + source))
-      ADMISSION_PRESENT_CPU(4u);
-  }
   deferred = AdmissionG4PendingAdmissible(adapter, context);
   if (!deferred && !AdmissionG4SubmitAwait(adapter, context, NULL, &deferred))
     ADMISSION_PRESENT_CPU(5u);
   ExAcquireFastMutex(&state->Lock);
+  /* A GDI context whose process was not idle at its creation. */
+  if (present->Gdi != NULL && !arena->Generation)
+    (void)AdmissionG3GdiArenaEnsureLocked(process);
   /* The arena is made once and never moves until the process ends. */
-  if (process->PresentArena.Generation) {
-    present.Arena.Cpu = (unsigned char *)view.CpuAddress +
-        process->PresentArena.Offset;
-    present.Arena.Va = process->PrivateVa + process->PresentArena.VaOffset;
-    present.Arena.Bytes = APPLE_AGX_PRESENT_ARENA_BYTES;
-    present.Arena.UscBase = APPLE_AGX_G4_USC_EXECUTION_BASE;
+  if (arena->Generation) {
+    present->Arena.Cpu = (unsigned char *)view.CpuAddress + arena->Offset;
+    present->Arena.Va = process->PrivateVa + arena->VaOffset;
+    present->Arena.Bytes = present->Gdi != NULL ? APPLE_AGX_GDI_ARENA_BYTES
+                                                : APPLE_AGX_PRESENT_ARENA_BYTES;
+    present->Arena.UscBase = APPLE_AGX_G4_USC_EXECUTION_BASE;
   }
-  if (!process->PresentArena.Generation ||
+  if (!arena->Generation ||
       context->GpuvaG3RootIpa != process->Graph.RootIpa ||
       process->Graph.Uncertain ||
       (!deferred && state->PrivateCompletionFence) ||
-      !AppleAgxPresentValidate(&present.Arena, (int)present.Fill, &present.Source,
-          &present.SourceRect, &present.Destination, &present.DestinationRect,
-          present.Rects, present.RectCount) ||
-      !AdmissionG3PresentAccessible(process, &present)) {
-    ULONG why = process->PresentArena.Generation ? 7u : 6u;
+      !AdmissionPresentComputeValid(present) ||
+      !AdmissionG3PresentAccessible(process, present)) {
+    ULONG why = arena->Generation ? 7u : 6u;
     ExReleaseFastMutex(&state->Lock);
     ADMISSION_PRESENT_CPU(why);
   }
@@ -7063,12 +7098,12 @@ static NTSTATUS AdmissionG3SubmitPresentComputeInner(ADMISSION_CONTEXT *adapter,
   packet.AllocationToken = (ULONGLONG)(ULONG_PTR)context;
   packet.PrivateDataToken =
       (ULONGLONG)(ULONG_PTR)&adapter->BackendImage.Present;
-  packet.PrivateDataBytes = (ULONG)sizeof(present);
+  packet.PrivateDataBytes = (ULONG)sizeof(*present);
   packet.PrivateDataEnd = packet.PrivateDataBytes;
-  packet.DmaEnd = (ULONG)sizeof(present);
+  packet.DmaEnd = (ULONG)sizeof(*present);
   if (deferred) {
     if (AdmissionG4PendingQueue(adapter, state, context, NULL, args,
-            &packet, NULL, NULL, &present, mapping_generation, NULL)) {
+            &packet, NULL, NULL, present, mapping_generation, NULL)) {
       InterlockedIncrement(&adapter->SubmitPath.Deferred);
       AdmissionDispatchQueuedWork(adapter);
       return STATUS_SUCCESS;
@@ -7088,8 +7123,7 @@ static NTSTATUS AdmissionG3SubmitPresentComputeInner(ADMISSION_CONTEXT *adapter,
   KeReleaseSpinLock(&adapter->SchedulerLock, old_irql);
   if (!prepared) ADMISSION_PRESENT_CPU(8u);
   /* From here the fence is this job's: a failure is a rejected submit. */
-  if (!AdmissionBackendImageBindPresentCompute(&adapter->BackendImage,
-          args->SubmissionFenceId, &present)) {
+  if (!AdmissionG4BindPresent(adapter, args->SubmissionFenceId, present)) {
     AdmissionG4RecordBindRefusal(adapter, 2u, args->SubmissionFenceId);
     goto Rollback;
   }
@@ -7132,6 +7166,131 @@ Rollback:
         args->SubmissionFenceId);
   return AdmissionG4SubmitReject(adapter, context, args,
       AdmissionG4RejectQueue, STATUS_INVALID_PARAMETER, 0u, TRUE);
+}
+
+static NTSTATUS AdmissionG3SubmitPresentComputeInner(ADMISSION_CONTEXT *adapter,
+    ADMISSION_RENDER_CONTEXT *context, const DXGKARG_SUBMITCOMMANDVIRTUAL *args,
+    const ADMISSION_PRESENT_BLT_COMMAND *command,
+    const APPLE_AGX_GDI_RECT *rects, ULONG count, ULONG *reason) {
+  ADMISSION_G3_STATE *state;
+  ADMISSION_G3_PROCESS *process;
+  ADMISSION_PRESENT_COMPUTE present;
+  BOOLEAN gpu_only;
+  ULONG i, pair;
+  if (adapter == NULL || context == NULL || args == NULL || command == NULL ||
+      rects == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    ADMISSION_PRESENT_CPU(1u);
+  pair = AdmissionPresentPair(command);
+  gpu_only = command->Version == ADMISSION_PRESENT_BLT_GPUONLY_VERSION;
+  state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
+  process = (ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
+  if (state == NULL || process == NULL || process->State != state ||
+      process->Poisoned || context->GpuvaG3Poisoned ||
+      context->GpuvaG3RootIpa == 0ULL || !context->SchedulerContext.Active ||
+      (context->Object.Flags & ADMISSION_CONTEXT_VIRTUAL_ADDRESSING) == 0u ||
+      (command->Version != ADMISSION_PRESENT_BLT_GPUVA_VERSION && !gpu_only) ||
+      pair == ADMISSION_PRESENT_PAIR_REFUSED ||
+      command->SourceDescription.BytesPerPixel != 4u ||
+      command->DestinationDescription.BytesPerPixel != 4u ||
+      count == 0u || count > APPLE_AGX_PRESENT_MAX_RECTS)
+    ADMISSION_PRESENT_CPU(2u);
+  RtlZeroMemory(&present, sizeof(present));
+  if (pair != ADMISSION_PRESENT_PAIR_COPY) {
+    present.Fill = APPLE_AGX_PRESENT_MODE_CONVERT;
+    present.Colour =
+        ((pair & ADMISSION_PRESENT_PAIR_SWAP) != 0u
+             ? APPLE_AGX_PRESENT_CONVERT_SWAP : 0u) |
+        ((pair & ADMISSION_PRESENT_PAIR_OPAQUE) != 0u
+             ? APPLE_AGX_PRESENT_CONVERT_OPAQUE : 0u);
+  }
+  present.Source.Va = command->SourceLocation;
+  present.Source.Pitch = command->SourceDescription.Pitch;
+  present.Source.Width = command->SourceDescription.Width;
+  present.Source.Height = command->SourceDescription.Height;
+  present.Destination.Va = command->DestinationLocation;
+  present.Destination.Pitch = command->DestinationDescription.Pitch;
+  present.Destination.Width = command->DestinationDescription.Width;
+  present.Destination.Height = command->DestinationDescription.Height;
+  if (!AdmissionG3PresentRect(&command->SourceRect, &present.SourceRect) ||
+      (!gpu_only && !AdmissionG3PresentRect(&command->DestinationRect,
+                                            &present.DestinationRect)))
+    ADMISSION_PRESENT_CPU(3u);
+  if (gpu_only) {
+    /* Signed, within the range AdmissionPresentBltValidate accepted. */
+    present.DestinationRect.Left = (int)command->DestinationRect.Left;
+    present.DestinationRect.Top = (int)command->DestinationRect.Top;
+    present.DestinationRect.Right = (int)command->DestinationRect.Right;
+    present.DestinationRect.Bottom = (int)command->DestinationRect.Bottom;
+  }
+  for (i = 0u; i < count; ++i)
+    if (!AdmissionG3PresentRect(&rects[i], &present.Rects[i]))
+      ADMISSION_PRESENT_CPU(3u);
+  present.RectCount = count;
+  /* The kernel reads and writes in parallel: overlapping source and
+   * destination bytes (a scroll within one allocation) need the CPU path's
+   * source snapshot. */
+  {
+    ULONG source = AdmissionG3PresentSurfaceBytes(&present.Source);
+    ULONG destination = AdmissionG3PresentSurfaceBytes(&present.Destination);
+    if (source == 0u || destination == 0u ||
+        (present.Source.Va < present.Destination.Va + destination &&
+         present.Destination.Va < present.Source.Va + source))
+      ADMISSION_PRESENT_CPU(4u);
+  }
+  return AdmissionG3QueuePresentCompute(adapter, context, args, &present,
+                                        reason);
+}
+
+/* One DMA buffer of DxgkDdiRenderGdi. Whatever the GPU cannot take now
+ * completes its fence without drawing: a GDI submission is never refused for
+ * its content, and never waits for something that cannot come. */
+static NTSTATUS AdmissionG3SubmitGdi(ADMISSION_CONTEXT *adapter,
+    ADMISSION_RENDER_CONTEXT *context, const DXGKARG_SUBMITCOMMANDVIRTUAL *args,
+    ADMISSION_GDI_SUBMISSION *submission) {
+  ADMISSION_G3_STATE *state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
+  ADMISSION_G3_PROCESS *process =
+      (ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
+  ADMISSION_PRESENT_COMPUTE present;
+  DXGKARG_SUBMITCOMMAND empty;
+  ULONG reason = 0u;
+  NTSTATUS status = STATUS_NOT_SUPPORTED;
+  if (submission->Job.OpCount != 0u) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || adapter->GdiAccel == 0u) {
+      reason = 1u;
+    } else if (state == NULL || process == NULL || process->State != state ||
+               process->Poisoned || context->GpuvaG3Poisoned ||
+               context->GpuvaG3RootIpa == 0ULL ||
+               !context->SchedulerContext.Active) {
+      reason = 2u;
+    } else {
+      RtlZeroMemory(&present, sizeof(present));
+      present.Gdi = &submission->Job;
+      status = AdmissionG3QueuePresentCompute(adapter, context, args, &present,
+                                              &reason);
+    }
+    if (status == STATUS_SUCCESS) {
+      InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobQueued]);
+    } else if (status != STATUS_NOT_SUPPORTED) {
+      InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobRejected]);
+    } else {
+      InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobLost]);
+      InterlockedExchange(&adapter->GdiJobs[AdmissionGdiJobLostWhy],
+                          (LONG)reason);
+    }
+  } else {
+    InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobEmpty]);
+  }
+  AdmissionRecordGdiJobs(adapter);
+  if (status != STATUS_NOT_SUPPORTED) return status;
+  RtlZeroMemory(&empty, sizeof(empty));
+  empty.hContext = args->hContext;
+  empty.Flags = args->Flags;
+  empty.NodeOrdinal = args->NodeOrdinal;
+  empty.EngineOrdinal = args->EngineOrdinal;
+  empty.SubmissionFenceId = args->SubmissionFenceId;
+  empty.DmaBufferSize = args->DmaBufferSize;
+  return AdmissionCpuQueueSubmit(adapter, &empty, ADMISSION_CPU_PACKET_NOP,
+                                 NULL, 0u);
 }
 
 #undef ADMISSION_PRESENT_CPU
@@ -7671,6 +7830,15 @@ static NTSTATUS AdmissionDdiSubmitCommandVirtualInner(
     return AdmissionG4SubmitTouch(adapter, context, Args);
   if (Args->DmaBufferUmdPrivateDataSize != 0u)
     return AdmissionG4SubmitVirtualEnvelope(adapter, context, Args);
+  if ((context->Object.Flags & ADMISSION_CONTEXT_GDI) != 0u &&
+      Args->DmaBufferPrivateDataSize >= sizeof(ADMISSION_GDI_SUBMISSION)) {
+    ADMISSION_GDI_SUBMISSION *gdi =
+        (ADMISSION_GDI_SUBMISSION *)Args->pDmaBufferPrivateData;
+    if (gdi->Magic == ADMISSION_GDI_SUBMISSION_MAGIC &&
+        gdi->Bytes == sizeof(*gdi) &&
+        gdi->ContextToken == (ULONGLONG)(ULONG_PTR)context)
+      return AdmissionG3SubmitGdi(adapter, context, Args, gdi);
+  }
   if (context->Object.Magic != ADMISSION_OBJECT_CONTEXT_MAGIC ||
       context->Object.Device == NULL ||
       context->Object.Device->Adapter != &adapter->ObjectAdapter ||

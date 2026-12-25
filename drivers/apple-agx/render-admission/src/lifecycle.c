@@ -1312,6 +1312,44 @@ static int AdmissionReadWow64Umd(PDEVICE_OBJECT PhysicalDeviceObject) {
   return named;
 }
 
+/* Wom1GdiAccel=1. ATOMIC CONTRACT (WDK "GDI Hardware Acceleration",
+ * DXGK_PRESENTATIONCAPS, D3DKMDT_GDISURFACETYPE): SupportKernelModeCommand-
+ * Buffer alone makes dxgkrnl create real GDI surfaces and send GDI commands,
+ * so the surfaces, their pitch rule and the restrictions of the command DDI
+ * are declared with it. */
+static VOID AdmissionGdiAccelCaps(DXGK_PRESENTATIONCAPS *Caps) {
+  Caps->SupportKernelModeCommandBuffer = 1u;
+  /* The aperture segment is not CacheCoherent and its CPU views are
+   * write-combined: a CPU read of a staging surface is slow, never stale. */
+  Caps->NoCacheCoherentApertureMemory = 1u;
+  /* 2^4: the smallest pitch step of every GDI surface (render_allocation.h). */
+  Caps->AlignmentShift = 4u;
+  /* 2^(2 + 11) = ADMISSION_PRESENTATION_MAX_EXTENT, what the openers take. */
+  Caps->MaxTextureWidthShift = 2u;
+  Caps->MaxTextureHeightShift = 2u;
+  /* A GPU job reads and writes in parallel: no blt within one surface. GDI
+   * then goes through a second surface. */
+  Caps->NoSameBitmapAlphaBlend = 1u;
+  Caps->NoSameBitmapStretchBlt = 1u;
+  Caps->NoSameBitmapTransparentBlt = 1u;
+  Caps->NoSameBitmapOverlappedAlphaBlend = 1u;
+  Caps->NoSameBitmapOverlappedStretchBlt = 1u;
+  Caps->NoSameBitmapBitBlt = 1u;
+  Caps->NoSameBitmapOverlappedBitBlt = 1u;
+  /* DxgkDdiRenderGdi has a kernel for each of these (apple_agx_gdi_job.h):
+   * every ROP3 of BitBlt and ColorFill, both mirrored axes and the two
+   * monochrome modes of StretchBlt; its ClearType blend reads and writes only
+   * the pixel it draws, so it needs no temporary surface. */
+  Caps->SupportAllBltRops = 1u;
+  Caps->SupportMirrorStretchBlt = 1u;
+  Caps->SupportMonoStretchBltModes = 1u;
+  Caps->NoTempSurfaceForClearTypeBlend = 1u;
+  /* Left 0: SupportSoftwareDeviceBitmaps (reserved), SupportLinearHeap, and
+   * DriverSupportsCddDwmInterop, which is ignored with GDI acceleration. */
+}
+C_ASSERT(ADMISSION_PRESENTATION_MAX_EXTENT == 1u << (2 + 11));
+C_ASSERT(ADMISSION_ALLOCATION_PITCH_ALIGNMENT == 1u << 4);
+
 _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryAdapterInfo(
     HANDLE Adapter, const DXGKARG_QUERYADAPTERINFO *QueryAdapterInfo) {
   ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)Adapter;
@@ -1456,10 +1494,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryAdapterInfo(
           caps->CursorScaledWithMultiPlaneOverlayPlane0 = FALSE;
           caps->MaxQueuedMultiPlaneOverlayFlipVSync = 1u;
         }
-        /* The current RenderKm path implements ColorFill only and the GPU
-         * aperture is not declared cache-coherent.  Keep CDD GDI command
-         * buffers disabled until both requirements are met. */
         caps->PresentationCaps.SupportKernelModeCommandBuffer = 0u;
+        /* GDI acceleration only as one contract behind Wom1GdiAccel=1:
+         * these bits, the surfaces and the command DDI. 0 leaves every bit
+         * of PresentationCaps clear. */
+        if (context->GdiAccel)
+          AdmissionGdiAccelCaps(&caps->PresentationCaps);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
         if (context->GpuvaG3State != NULL) {
           APPLE_AGX_GPUVA_G3_ADMISSION_CONTRACT model =

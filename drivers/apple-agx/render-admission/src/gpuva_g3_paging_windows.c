@@ -947,6 +947,9 @@ static NTSTATUS AdmissionG3UpdateLeaf(
   ULONGLONG step = (ULONGLONG)scale * 0x1000ULL;
   NTSTATUS status = STATUS_INVALID_PARAMETER;
   const bool gpu_private = AdmissionG3LeafGpuPrivate(update) ? true : false;
+  const ADMISSION_ALLOCATION_HANDLE *gdi = AdmissionG3LeafHandle(update);
+  const bool gdi_staging = gdi != NULL &&
+      gdi->GdiType == ADMISSION_ALLOCATION_TYPE_GDI_STAGING_CPUVISIBLE;
 #ifdef APPLE_AGX_NATIVE_STAGING
   /* pSystemMem is a separate runtime input: the private token alone cannot
    * prove that VidMm mapped the authenticated native bytes. */
@@ -1197,6 +1200,7 @@ static NTSTATUS AdmissionG3UpdateLeaf(
       goto Done;
     }
     ++published;
+    if (gdi_staging && flags) AdmissionNoteGdiGroup(complete);
     if (complete)
       AdmissionG3GcCount(adapter, update, process, segment, gpu_private, ipa);
     if (!complete) {

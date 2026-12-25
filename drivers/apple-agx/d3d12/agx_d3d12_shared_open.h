@@ -32,8 +32,12 @@ static inline bool AgxD3d12DecodeShared(const void *resource_data, unsigned reso
             ADMISSION_PRESENTATION_SIZE_OK ||
         (a.Size & 127ull) != 0) return false;
     const bool bgra = r.Format == DXGI_FORMAT_B8G8R8A8_UNORM || r.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-    if ((!bgra && r.Format != DXGI_FORMAT_R8G8B8A8_UNORM) ||
-        a.Format != static_cast<unsigned>(bgra ? D3DDDIFMT_A8R8G8B8 : D3DDDIFMT_A8B8G8R8)) return false;
+    /* A GDI texture of the KMD (Wom1GdiAccel) may be an X8 one. */
+    const bool x8 = (r.Flags & ADMISSION_PRESENT_RESOURCE_GDI) != 0 &&
+        ((r.Format == 88u /* DXGI_FORMAT_B8G8R8X8_UNORM */ && a.Format == ADMISSION_ALLOCATION_FORMAT_X8R8G8B8) ||
+         (r.Format == DXGI_FORMAT_R8G8B8A8_UNORM && a.Format == ADMISSION_ALLOCATION_FORMAT_X8B8G8R8));
+    if (!x8 && ((!bgra && r.Format != DXGI_FORMAT_R8G8B8A8_UNORM) ||
+        a.Format != static_cast<unsigned>(bgra ? D3DDDIFMT_A8R8G8B8 : D3DDDIFMT_A8B8G8R8))) return false;
     *out = {r.Format, a.Width, a.Height, a.Pitch, a.Size};
     return true;
 }

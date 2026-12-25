@@ -27,14 +27,14 @@ class G4RenderLocalViewReplay(unittest.TestCase):
         branches=source.split('/* Branch IDs are a stable diagnostic ABI',1)[1]
         functions='enum {'+branches.split('enum {',1)[1].split('};',1)[0]+'};\n'
         names=('AdmissionG4ObserveEnvelopeReject','AdmissionG4SubmitRejectDetail','AdmissionG4SubmitReject',
-          'AdmissionG4GraphAccess','AdmissionG4LogicalEnvelopeAccess','AdmissionG4GraphAccessTyped','AdmissionG3PresentSurfaceBytes','AdmissionG3PresentAccessible',
+          'AdmissionG4GraphAccess','AdmissionG4LogicalEnvelopeAccess','AdmissionG4GraphAccessTyped','AdmissionG3PresentSurfaceBytes','AdmissionG3GdiSurfaceAccessible','AdmissionG3GdiProve','AdmissionG3PresentAccessible',
           'AdmissionG3PrivateSlotPreempted','AdmissionG3PrivateSlotCancelled',
           'AdmissionG4FindPrivateScene','AdmissionG4FindPrivateResubmission','AdmissionG4ResubmissionRefusal',
           'AdmissionG4PrivateGraphAccess','AdmissionG4PrivateGeometry','AdmissionG4PrivateUnqueue',
           'AdmissionG4SnapshotFailure','AdmissionG4OutputInLocal','AdmissionG4ResolveOutput',
           'AdmissionG4PreflightLocked','AdmissionGpuvaG4PreflightEscape',
           'AdmissionGpuvaG3PrivatePreempt','AdmissionGpuvaG3PrivateCancel','AdmissionG4PendingAdmissibleWhy','AdmissionG4PendingAdmissible', 'AdmissionG4RequeueAdmissible', 'AdmissionG4SubmitAwait',
-          'AdmissionG4CapturePrepareLocked', 'AdmissionG4PendingQueue','AdmissionG4PendingBindHead','AdmissionG4PendingDropLocked',
+          'AdmissionG4CapturePrepareLocked', 'AdmissionG4PendingQueue','AdmissionG4BindPresent','AdmissionG4PendingBindHead','AdmissionG4PendingDropLocked',
           'AdmissionG4SubmitComputeLocked','AdmissionG4SubmitVirtualEnvelope',
           'AdmissionG3OutputMatchesLocalFor','AdmissionG3OutputAccessibleFor','AdmissionGpuvaG3BeginJobAs',
           'AdmissionGpuvaG3BeginJob','AdmissionGpuvaG3BeginSuccessorJob','AdmissionGpuvaG3AbortJob')

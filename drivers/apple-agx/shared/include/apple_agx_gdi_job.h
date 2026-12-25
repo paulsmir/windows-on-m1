@@ -1,0 +1,211 @@
+#ifndef APPLE_AGX_GDI_JOB_H
+#define APPLE_AGX_GDI_JOB_H
+
+/* GDI hardware acceleration: the commands of DxgkDdiRenderGdi
+ * (DXGK_RENDERKM_COMMAND) as AGX compute jobs.
+ *
+ *   command buffer --AppleAgxGdiTranslate--> APPLE_AGX_GDI_JOB (no pointers,
+ *   kept in the DMA buffer's private data) --AppleAgxGdiJobBuild--> CDM
+ *   stream in the process's GDI arena, written by the worker.
+ *
+ * Every surface is linear. One launch writes one destination sub-rect (a
+ * large monochrome reduction takes several) and ends with the CDM barrier,
+ * so commands take effect in order. A job has a fixed bound of commands,
+ * rects and launches; what does not fit continues in the next DMA buffer
+ * through the DDI's MultipassOffset.
+ *
+ * DxgkDdiRenderGdi may return nothing but success or "DMA buffer full"
+ * (every other status bugchecks). So translation never fails: a command that
+ * contradicts the WDK text is skipped and counted (Refused, RefusedReason).
+ *
+ * Arena (inside the USC window, CPU-visible to the KMD):
+ *   [0x00000) kernels, one 4 KiB slot each   [0x10000) CDM stream
+ *   [0x18000) per launch arguments and USC words
+ *   [0x40000) CDM context-store buffer */
+
+#include "apple_agx_cdm.h"
+
+#define APPLE_AGX_GDI_KERNEL_SLOT_BYTES 0x1000u
+#define APPLE_AGX_GDI_STREAM_OFFSET 0x10000u
+#define APPLE_AGX_GDI_BLOCKS_OFFSET 0x18000u
+#define APPLE_AGX_GDI_BLOCK_BYTES 256u
+#define APPLE_AGX_GDI_PREEMPT_OFFSET 0x40000u
+#define APPLE_AGX_GDI_PREEMPT_BYTES 0x10000u
+#define APPLE_AGX_GDI_ARENA_BYTES 0x50000u
+
+#define APPLE_AGX_GDI_JOB_MAX_OPS 32u
+#define APPLE_AGX_GDI_JOB_MAX_RECTS 128u
+#define APPLE_AGX_GDI_JOB_MAX_LAUNCHES 512u
+#define APPLE_AGX_GDI_MAX_EXTENT 16384u
+/* 256 gamma entries, then 256 of the inverse. */
+#define APPLE_AGX_GDI_GAMMA_ROW_BYTES 512u
+/* Source pixels one invocation of a monochrome reduction reads at most. */
+#ifndef APPLE_AGX_GDI_COMBINE_PIXELS
+#define APPLE_AGX_GDI_COMBINE_PIXELS 0x80000u
+#endif
+
+/* The layout of DXGK_RENDERKM_COMMAND on a 64-bit system
+ * (gdi_windows.c asserts every offset against the WDK). */
+typedef struct { int Left, Top, Right, Bottom; } APPLE_AGX_GDI_JOB_RECT;
+
+typedef struct {
+  APPLE_AGX_GDI_JOB_RECT Src, Dst;
+  unsigned int SrcIndex, DstIndex, NumSubRects;
+  const APPLE_AGX_GDI_JOB_RECT *SubRects;
+  unsigned short Rop, Rop3;
+  unsigned int SrcPitch, DstPitch;
+} APPLE_AGX_GDI_CMD_BITBLT;
+
+typedef struct {
+  APPLE_AGX_GDI_JOB_RECT Dst;
+  unsigned int DstIndex, NumSubRects;
+  const APPLE_AGX_GDI_JOB_RECT *SubRects;
+  unsigned int Color;
+  unsigned short Rop, Rop3;
+} APPLE_AGX_GDI_CMD_COLORFILL;
+
+typedef struct {
+  APPLE_AGX_GDI_JOB_RECT Src, Dst;
+  unsigned int SrcIndex, DstIndex, NumSubRects;
+  const APPLE_AGX_GDI_JOB_RECT *SubRects;
+  unsigned char SourceConstantAlpha, SourceHasAlpha;
+  unsigned int SrcPitch;
+} APPLE_AGX_GDI_CMD_ALPHABLEND;
+
+typedef struct {
+  APPLE_AGX_GDI_JOB_RECT Src, Dst;
+  unsigned int DstIndex, SrcIndex, NumSubRects;
+  const APPLE_AGX_GDI_JOB_RECT *SubRects;
+  unsigned int Flags; /* Mode:16, MirrorX:1, MirrorY:1 */
+  unsigned int SrcPitch;
+} APPLE_AGX_GDI_CMD_STRETCHBLT;
+
+typedef struct {
+  APPLE_AGX_GDI_JOB_RECT Src, Dst;
+  unsigned int SrcIndex, DstIndex, Color, NumSubRects;
+  const APPLE_AGX_GDI_JOB_RECT *SubRects;
+  unsigned int Flags; /* HonorAlpha:1 */
+  unsigned int SrcPitch;
+} APPLE_AGX_GDI_CMD_TRANSPARENTBLT;
+
+typedef struct {
+  APPLE_AGX_GDI_JOB_RECT Dst;
+  unsigned int TmpIndex, GammaIndex, AlphaIndex, DstIndex;
+  int DstToAlphaOffsetX, DstToAlphaOffsetY;
+  unsigned int Color, Gamma, NumSubRects;
+  const APPLE_AGX_GDI_JOB_RECT *SubRects;
+  unsigned int AlphaPitch, Color2;
+} APPLE_AGX_GDI_CMD_CLEARTYPE;
+
+typedef struct {
+  unsigned int OpCode, CommandSize;
+  union {
+    APPLE_AGX_GDI_CMD_BITBLT BitBlt;
+    APPLE_AGX_GDI_CMD_COLORFILL ColorFill;
+    APPLE_AGX_GDI_CMD_ALPHABLEND AlphaBlend;
+    APPLE_AGX_GDI_CMD_STRETCHBLT StretchBlt;
+    APPLE_AGX_GDI_CMD_TRANSPARENTBLT TransparentBlt;
+    APPLE_AGX_GDI_CMD_CLEARTYPE ClearType;
+  } u;
+} APPLE_AGX_GDI_CMD;
+
+enum {
+  APPLE_AGX_GDI_OP_BITBLT = 1, APPLE_AGX_GDI_OP_COLORFILL = 2,
+  APPLE_AGX_GDI_OP_ALPHABLEND = 3, APPLE_AGX_GDI_OP_STRETCHBLT = 4,
+  APPLE_AGX_GDI_OP_ESCAPE = 5, APPLE_AGX_GDI_OP_TRANSPARENTBLT = 6,
+  APPLE_AGX_GDI_OP_CLEARTYPE = 7
+};
+
+typedef struct {
+  unsigned long long Va;
+  unsigned long long Bytes;            /* mapped at Va */
+  unsigned int Pitch, Width, Height;   /* bytes, pixels */
+  unsigned int BytesPerPixel;          /* 4, or 1 for A8 */
+  /* STAGING_CPUVISIBLE and EXISTINGSYSMEM: the command's pitch counts. */
+  unsigned int CommandPitch;
+} APPLE_AGX_GDI_SURFACE_VIEW;
+
+/* The surface at an allocation-list index; 0: there is none (or it is not
+ * writable and Write is set). */
+typedef int (*APPLE_AGX_GDI_SURFACE_LOOKUP)(void *Opaque, unsigned int Index,
+                                            int Write,
+                                            APPLE_AGX_GDI_SURFACE_VIEW *View);
+
+typedef struct {
+  unsigned int Kernel;                 /* APPLE_AGX_GDI_KERNEL_ID */
+  unsigned int Mapping;                /* APPLE_AGX_GDI_MAP_* */
+  unsigned int Mirror;                 /* bit 0 column, bit 1 row */
+  unsigned int Parameters[4];
+  unsigned long long Table;            /* ClearType gamma row, or 0 */
+  APPLE_AGX_GDI_SURFACE_VIEW Source, Destination;
+  APPLE_AGX_GDI_JOB_RECT SourceRect, DestinationRect;
+  unsigned int FirstRect, RectCount;
+  /* The surfaces are not mapped now: the launches run and touch nothing, so
+   * the job still completes. Decided last, right before the job starts. */
+  unsigned int Skip;
+} APPLE_AGX_GDI_JOB_OP;
+
+enum {
+  APPLE_AGX_GDI_MAP_NONE = 0,          /* no source */
+  APPLE_AGX_GDI_MAP_OFFSET = 1,        /* 1:1, SourceRect gives the offset */
+  APPLE_AGX_GDI_MAP_NEAREST = 2,       /* stretched, pixel centres */
+  APPLE_AGX_GDI_MAP_COMBINE = 3        /* monochrome reduction */
+};
+
+#define APPLE_AGX_GDI_JOB_MAGIC 0x4a494447u /* "GDIJ" */
+typedef struct {
+  unsigned int Magic, OpCount, RectCount, LaunchCount;
+  APPLE_AGX_GDI_JOB_OP Ops[APPLE_AGX_GDI_JOB_MAX_OPS];
+  APPLE_AGX_GDI_JOB_RECT Rects[APPLE_AGX_GDI_JOB_MAX_RECTS];
+} APPLE_AGX_GDI_JOB;
+
+/* Why a command, or one of its rects, was skipped. */
+enum {
+  APPLE_AGX_GDI_REFUSED_STREAM = 1,    /* command size: the rest is lost */
+  APPLE_AGX_GDI_REFUSED_OPCODE = 2,
+  APPLE_AGX_GDI_REFUSED_ROP = 3,
+  APPLE_AGX_GDI_REFUSED_SURFACE = 4,
+  APPLE_AGX_GDI_REFUSED_FORMAT = 5,
+  APPLE_AGX_GDI_REFUSED_RECT = 6,
+  APPLE_AGX_GDI_REFUSED_SOURCE = 7     /* a rect maps outside the source */
+};
+
+typedef struct {
+  unsigned int Refused, RefusedReason, RefusedOpCode;
+  unsigned int Commands;               /* finished in this pass */
+  unsigned int OpcodeMask;             /* 1 << OpCode of what was queued */
+  unsigned int Overlapped;             /* same surface, overlapping rects */
+} APPLE_AGX_GDI_TRANSLATION;
+
+/* Translate as much of the command buffer as one job holds, from *Cursor (0
+ * at first; a count of sub-rects, kept in MultipassOffset). Returns 1 when
+ * the buffer is finished, 0 when another pass is needed; a pass that returns
+ * 0 always advanced the cursor. Job may come out empty. */
+int AppleAgxGdiTranslate(const void *Commands, unsigned int CommandBytes,
+                         APPLE_AGX_GDI_SURFACE_LOOKUP Lookup, void *Opaque,
+                         unsigned int *Cursor, APPLE_AGX_GDI_JOB *Job,
+                         APPLE_AGX_GDI_TRANSLATION *Result);
+
+typedef struct {
+  unsigned char *Cpu;
+  unsigned long long Va;
+  unsigned int Bytes;
+  unsigned long long UscBase;
+} APPLE_AGX_GDI_ARENA;
+
+typedef struct {
+  unsigned long long CdmStreamBase, CdmStreamEnd;
+  unsigned long long PreemptionVa;
+  unsigned int PreemptionBytes, Launches;
+} APPLE_AGX_GDI_BUILT_JOB;
+
+/* Copy the kernels into an arena (once per arena). */
+int AppleAgxGdiArenaInstall(const APPLE_AGX_GDI_ARENA *Arena);
+/* Everything AppleAgxGdiJobBuild refuses, without writing. */
+int AppleAgxGdiJobValidate(const APPLE_AGX_GDI_ARENA *Arena,
+                           const APPLE_AGX_GDI_JOB *Job);
+int AppleAgxGdiJobBuild(const APPLE_AGX_GDI_ARENA *Arena,
+                        const APPLE_AGX_GDI_JOB *Job,
+                        APPLE_AGX_GDI_BUILT_JOB *Built);
+
+#endif

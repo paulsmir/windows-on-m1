@@ -293,6 +293,11 @@ ADMISSION_STATUS_WRAP(55, AdmissionDdiRenderKm,
     (HANDLE Context, DXGKARG_RENDER *Args),
     (Context, Args), Context, 0, MAXULONG,
     (void)0)
+/* 69: DxgkDdiRenderGdi */
+ADMISSION_STATUS_WRAP(69, AdmissionDdiRenderGdi,
+    (HANDLE Context, DXGKARG_RENDERGDI *Args),
+    (Context, Args), Context, 0, MAXULONG,
+    (void)0)
 /* 56: DxgkDdiQueryDependentEngineGroup */
 ADMISSION_STATUS_WRAP(56, AdmissionDdiQueryDependentEngineGroup,
     (HANDLE Adapter, DXGKARG_QUERYDEPENDENTENGINEGROUP *DependentGroup),
@@ -418,6 +423,7 @@ static void AdmissionInstallStatusReceipts(DRIVER_INITIALIZATION_DATA *Init) {
   Init->DxgkDdiCreateContext = AdmissionDdiCreateContextStatus;
   Init->DxgkDdiDestroyContext = AdmissionDdiDestroyContextStatus;
   Init->DxgkDdiRenderKm = AdmissionDdiRenderKmStatus;
+  Init->DxgkDdiRenderGdi = AdmissionDdiRenderGdiStatus;
   Init->DxgkDdiQueryDependentEngineGroup = AdmissionDdiQueryDependentEngineGroupStatus;
   Init->DxgkDdiQueryEngineStatus = AdmissionDdiQueryEngineStatusStatus;
   Init->DxgkDdiResetEngine = AdmissionDdiResetEngineStatus;
