@@ -353,6 +353,7 @@ NTSTATUS AaSenseStart(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ const struct aa_link_con
             Ctx->SenseCompleted = 0;
             Ctx->SenseFirstQpc = Ctx->SenseLastQpc = 0;
             Ctx->SensePrevActive = FALSE;
+            AaSnrCoherentReset(&Ctx->SenseRcpt); /* a new capture: a new phase of the tone */
             /* the protection shadow: its own context, receipt only (apple_audio_spk_shadow.h) */
             AaShdStart(&Ctx->SenseShadow, &Ctx->ShadowRcpt, Ctx->Machine->protection, KeQueryInterruptTime());
 #ifdef AA_SPK_SENSE_EVIDENCE

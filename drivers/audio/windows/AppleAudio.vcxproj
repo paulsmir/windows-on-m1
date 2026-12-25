@@ -20,10 +20,11 @@
          an image that can grant; default false until the protocol v4 facts register exists. -->
     <AaSdzL7Probe Condition="'$(AaSdzL7Probe)' == ''">false</AaSdzL7Probe>
     <AaSdzL7Defines Condition="'$(AaSpeakerProtection)' == 'true' And '$(AaSdzL7Probe)' == 'true'">AA_SDZ_L7_PROBE=1;</AaSdzL7Defines>
-    <!-- D8 stage ceiling (speaker_stage.h): the loudest PLAY_CFG2 code the amp-write gate passes. floor (default) or
-         S (-30 dB at the 16 dBV cap, the first-sound package); anything louder does not compile. -->
+    <!-- D8 stage ceiling (speaker_stage.h): the loudest PLAY_CFG2 code the amp-write gate passes. floor (default),
+         silent (-95.5 dB, unattended checks with the amps on) or S (-30 dB at the 16 dBV cap, the first-sound package); anything louder does not compile. -->
     <AaSpkStage Condition="'$(AaSpkStage)' == ''">floor</AaSpkStage>
     <AaSpkStageDefines Condition="'$(AaSpeakerProtection)' == 'true' And '$(AaSpkStage)' == 'S'">AA_SPK_STAGE_S=1;</AaSpkStageDefines>
+    <AaSpkStageDefines Condition="'$(AaSpeakerProtection)' == 'true' And '$(AaSpkStage)' == 'silent'">AA_SPK_STAGE_SILENT=1;</AaSpkStageDefines>
     <!-- V/I sense: diagnostic (default) = captured for the receipts only; evidence = the blocks reach the protection
          model (apple_audio_spk_feed.h) and without fresh evidence the amps are at the floor.  Never raises the stage. -->
     <AaSpkSense Condition="'$(AaSpkSense)' == ''">diagnostic</AaSpkSense>

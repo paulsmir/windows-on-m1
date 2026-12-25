@@ -8,6 +8,8 @@
  * rounding toward attenuation), so this header carries no register semantics.
  *
  *   default build:        the floor (-100 dB): the speakers can never be louder;
+ *   /p:AaSpkStage=silent: -95.5 dB, the endpoint's lowest audible step: the amps run and carry data, yet the
+ *                         volume cannot be raised by anyone.  For unattended checks (sheet S-SILENT);
  *   /p:AaSpkStage=S:      S = -30 dB below full scale, the first-sound stage.
  *
  * Every build is at most S (enforced below) until the sense loop is validated on hardware (D11).
@@ -22,6 +24,7 @@
 #pragma once
 
 #define AA_SPK_STAGE_FLOOR_CDB (-10000)  /* the lock floor, -100 dB */
+#define AA_SPK_STAGE_SILENT_CDB (-9550) /* one 0.5 dB step above the endpoint minimum of -96 dB */
 #define AA_SPK_STAGE_S_CDB (-3000)       /* D11: S = -30 dB below full scale */
 
 #if defined(AA_SPK_STAGE_TEST_UNCAPPED)
@@ -31,9 +34,14 @@
 #endif
 #define AA_SPK_STAGE_CEILING_CDB 0
 #define AA_SPK_STAGE_ID 0xffu
+#elif defined(AA_SPK_STAGE_SILENT) && defined(AA_SPK_STAGE_S)
+#error "one speaker stage per build"
 #elif defined(AA_SPK_STAGE_S)
 #define AA_SPK_STAGE_CEILING_CDB AA_SPK_STAGE_S_CDB
-#define AA_SPK_STAGE_ID 1u /* receipts: 0 floor, 1 S */
+#define AA_SPK_STAGE_ID 1u /* receipts: 0 floor, 1 S, 2 silent */
+#elif defined(AA_SPK_STAGE_SILENT)
+#define AA_SPK_STAGE_CEILING_CDB AA_SPK_STAGE_SILENT_CDB
+#define AA_SPK_STAGE_ID 2u
 #else
 #define AA_SPK_STAGE_CEILING_CDB AA_SPK_STAGE_FLOOR_CDB
 #define AA_SPK_STAGE_ID 0u

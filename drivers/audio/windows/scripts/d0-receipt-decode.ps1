@@ -107,13 +107,14 @@ foreach ($n in 'PosRcptTx', 'PosRcptRx', 'PosRcptSpk') {
     '  last ' + $cnt + ' queries:'
     $rows
 }
+function StageName($id) { switch ([int]$id) { 0 { 'floor' } 1 { 'S' } 2 { 'silent' } default { [string]$id } } }
 # SpkVolRcpt (track B, speaker build): the speaker circuit's volume/mute element: 8 x 32 bit = Version Calls
-# RequestedCdb AppliedCdb CeilingCdb Clamps MuteState StageId (centi-dB signed; StageId 0 floor, 1 S).
+# RequestedCdb AppliedCdb CeilingCdb Clamps MuteState StageId (centi-dB signed; StageId 0 floor, 1 S, 2 silent).
 $v = $p.SpkVolRcpt
 if ($v -and $v.Length -ge 32) {
     $w = 0..7 | ForEach-Object { [BitConverter]::ToInt32($v, 4 * $_) }
     'SpkVolRcpt v' + $w[0] + ' calls=' + $w[1] + ' requestedCdB=' + $w[2] + ' appliedCdB=' + $w[3] + ' ceilingCdB=' + $w[4] +
-        ' clamps=' + $w[5] + ' muted=' + $w[6] + ' stage=' + $w[7]
+        ' clamps=' + $w[5] + ' muted=' + $w[6] + ' stage=' + $w[7] + ' (' + (StageName $w[7]) + ')'
 } else { 'SpkVolRcpt none' }
 $j = $p.JackRcpt
 if ($j) {
@@ -295,7 +296,7 @@ if ($b3) {
     $B3Step = @('NONE', 'RELEASE', 'INIT', 'FLOOR', 'READBACK', 'PULSE', 'REGRANT', 'SHUTDOWN', 'DROP', 'DONE')
     $B3Result = @('OK', 'NOT_ALLOWED', 'REFUSED', 'IO', 'GATE')
     function B3Hex($v) { if ($v -eq 0xffffffffL) { return 'not read' } return '0x' + $v.ToString('x2') }
-    'SpkB3Rcpt v' + $w[0] + ' stage=' + $(if ($w[1] -eq 1) { 'S' } elseif ($w[1] -eq 0) { 'floor' } else { $w[1] }) +
+    'SpkB3Rcpt v' + $w[0] + ' stage=' + (StageName $w[1]) +
         ' step=' + $B3Step[[int][Math]::Min($w[2], 9)] + ' result=' + $B3Result[[int][Math]::Min($w[3], 4)] +
         ' release=' + $SdzClass[[int][Math]::Min($w[4], 4)] + '(' + (SdzName $w[5]) + ') regrant=' + $SdzClass[[int][Math]::Min($w[6], 4)] +
         '(' + (SdzName $w[7]) + ') grants=' + $w[8] + ' drops=' + $w[9] + ' dropsFailed=' + $w[10]
@@ -336,7 +337,7 @@ if ($ar) {
     $AmpSt = @('OFF', 'SHUT', 'ACTIVE')
     $DvcSt = @('UNKNOWN', 'FLOOR', 'OPEN', 'CEIL')
     function RbHex($v) { if ($v -eq 0xffffffffL) { return 'not read' } return '0x' + $v.ToString('x2') }
-    'SpkAmpRcpt v' + $w[0] + ' stage=' + $(if ($w[1] -eq 1) { 'S' } elseif ($w[1] -eq 0) { 'floor' } else { $w[1] }) +
+    'SpkAmpRcpt v' + $w[0] + ' stage=' + (StageName $w[1]) +
         ' reads=' + $w[2] + ' readFail=' + $w[3] + ' faults=' + $w[4] + ' unnamedNew=' + $w[5] +
         ' last=' + $RbWhy[[int][Math]::Min($w[6], 4)] + '/' + $RbRes[[int][Math]::Min($w[7], 5)] +
         ' t=' + ((($w[9] -shl 32) -bor $w[8]) / 10000) + 'ms'
@@ -450,7 +451,7 @@ $SlrTable = @(
 # END S-RCPT LINK TABLE
 # Amp rules: EQ / MASK against the left (amp 0) or right (amp 1) value, in every slot read; PWR = PWR_CTRL 0x02
 # (shutdown) before ACTIVE and 0x00 (ACTIVE) after; DVC = PLAY_CFG2 0xc8 (the floor) before ACTIVE, and after it
-# the stage: floor build 0xc8, S build at least 0x3c; LAT = 0 (and not above the pre-ACTIVE baseline); REC only.
+# the stage: floor build 0xc8, silent build at least 0xbf, S build at least 0x3c; LAT = 0 (and not above the pre-ACTIVE baseline); REC only.
 # The written byte (the executed plans) is compared too where a plan writes the register.
 # BEGIN S-RCPT AMP TABLE
 $SarTable = @(
@@ -620,7 +621,7 @@ if ($ar2 -and $ar2.Length -ge 108 + 116 + 3 * 84 -and [BitConverter]::ToUInt32($
     $regs = 0..($cnt - 1) | ForEach-Object { $ar2[112 + $_] }
     $wmask = @([int64][BitConverter]::ToUInt32($ar2, 208), [int64][BitConverter]::ToUInt32($ar2, 212))
     'SpkAmpRcpt v2 registers=' + $cnt + ' extraReads=' + [BitConverter]::ToUInt32($ar2, 216) + ' extraReadFail=' +
-        [BitConverter]::ToUInt32($ar2, 220) + ' stage=' + $(if ($stage -eq 1) { 'S' } elseif ($stage -eq 0) { 'floor' } else { $stage })
+        [BitConverter]::ToUInt32($ar2, 220) + ' stage=' + (StageName $stage)
     $SlotNames = @('PRE_ACTIVE', 'PERIODIC', 'STOP')
     $arSt = InstState $ar2
     $arCur = ($arSt -eq 'CURRENT')
@@ -647,7 +648,7 @@ if ($ar2 -and $ar2.Length -ge 108 + 116 + 3 * 84 -and [BitConverter]::ToUInt32($
                         'EQ' { $ok = ($val -eq $want); if ($wrote) { $ok = $ok -and ($wv -eq $want) }; $res = RcptMark $ok }
                         'MASK' { $ok = (($val -band $t[3]) -eq $want); if ($wrote) { $ok = $ok -and (($wv -band $t[3]) -eq $want) }; $res = RcptMark $ok }
                         'PWR' { $res = RcptMark ($val -eq $(if ($s -eq 0) { 0x02 } else { 0x00 })) }
-                        'DVC' { $res = RcptMark $(if ($s -eq 0 -or $stage -ne 1) { $val -eq 0xc8 } else { $val -ge 0x3c -and $val -le 0xc9 }) }
+                        'DVC' { $res = RcptMark $(if ($s -eq 0) { $val -eq 0xc8 } else { $lo = @{ 0 = 0xc8; 1 = 0x3c; 2 = 0xbf }[[int]$stage]; $null -ne $lo -and $val -ge $lo -and $val -le $(if ($stage -eq 0) { 0xc8 } else { 0xc9 }) }) }
                         'LAT' { $res = RcptMark ($val -eq 0) }
                         default { $res = 'REC' }
                     }
@@ -696,7 +697,7 @@ if ($pr -and $pr.Length -ge 128 -and $prSt -eq 'CURRENT') {
     }
 } elseif (-not $pr) { 'SpkPcmRcpt none' }
 'S-RCPT VERDICT: ' + $(if ($RcptFail -eq 0 -and $RcptPass -gt 0) { 'PASS' } elseif ($RcptFail -eq 0) { 'NO DATA' } else { 'FAIL' }) + ' (' + $RcptPass + ' pass, ' + $RcptFail + ' fail)'
-# SpkSenseRcpt v2 (sense receipts after EXP2780, struct aa_snr, 1288 B + trailer; diagnostic): its own verdict line,
+# SpkSenseRcpt v3 (struct aa_snr, 2000 B + trailer; v2, 1288 B, is the same without the last block; diagnostic): its own verdict line,
 # so the S-RCPT verdict above stays comparable with EXP2774.  Layout: 12 u32 header (version, bytes, chunk_frames,
 # chunks, short_chunks, starts, start_status, stops, admac_errors, facts, elapsed_us, max_gap_us), read_ok[3] u32,
 # reg[3][24] u32 (points BEFORE / STARTED / STOP), ch[4] x 40 B at 348 (mean_q8 i32, ac_rms_q8, fund_rms_q8,
@@ -704,6 +705,8 @@ if ($pr -and $pr.Length -ge 128 -and $prSt -eq 'CURRENT') {
 # 64 x 4 i16 at 508; v2: active_chunks at 1020, other_chunks at 1024, act[4] x 16 B at 1028 (ac_rms_q8_min/max,
 # rail_hits, thdn_ppm_max: ACTIVE chunks), thd_ppm[2] at 1092 (harmonics 2..10 of the V channels), v_ch[2] u8 at 1108,
 # fund_e[4] u64 at 1112, harm_e[2][9] u64 at 1144 (sums over the ACTIVE chunks).  Channels: L I, L V, R I, R V.
+# v3: coh_chunks[2] u32 at 1288, coh_f[2 banks][4 ch][cos, sin] i64 at 1296, coh_h[2 banks][2 V][h2..h10][cos, sin] i64
+# at 1424: phase-coherent sums (LSB x 256) over the ACTIVE chunks of the last capture.
 # A chunk is ACTIVE when the amps were ACTIVE over all of it (the driver's tag); the floor, rails and distortion lines
 # are judged from ACTIVE chunks, the all-chunk values printed beside them.  Broadband THD+N is noise-limited at the
 # allowed levels (EXP2780: floor 7..10 LSB rms) and is recorded, not judged; THD(harmonics) is judged.
@@ -713,10 +716,13 @@ if ($pr -and $pr.Length -ge 128 -and $prSt -eq 'CURRENT') {
 #   1a1 : (1a' at -60 dB) the 1a lines; THD(harmonics) > 30 % on a V channel = distorted: STOP, do not go to 1b.
 #   1b  : the 1a lines; V fundamental within +-3 dB (outside +-6 dB: stop); THD(harmonics) < 1 % clean, > 5 % distorted,
 #         between: repeat once; I/V = 4.9 ohm +-50 %; L/R within 1 dB.
-# The step comes from the environment (the param line is pinned by the package test): AA_SENSE_STEP = 1a | 1a1 | 1b
-# (1a1 = 1a' at -60 dB), AA_SENSE_LEVEL_DB = the 1b volume in dB below full scale at the 16 dBV cap (default -40).
-$SenseStep = if ($env:AA_SENSE_STEP -in @('1a', '1a1', '1b')) { $env:AA_SENSE_STEP } else { '1a' }
-$SenseLevelDb = if ($env:AA_SENSE_LEVEL_DB) { [double]$env:AA_SENSE_LEVEL_DB } else { -40.0 }
+#   1s  : (v3, the lowest volume step, nothing audible) the 1a lines; per V channel from the coherent sums:
+#         WORDS CORRECT (fundamental within +-3 dB of the level, harmonics < 30 %), WORD ERROR (harmonics > 100 %),
+#         HALF LEVEL (-6 +-1.5 dB, harmonics < 30 %: the word one bit early), else INCONCLUSIVE.
+# The step comes from the environment (the param line is pinned by the package test): AA_SENSE_STEP = 1a | 1a1 | 1b | 1s
+# (1a1 = 1a' at -60 dB), AA_SENSE_LEVEL_DB = the 1b volume in dB below full scale at the 16 dBV cap (default -40; 1s: -95.5).
+$SenseStep = if ($env:AA_SENSE_STEP -in @('1a', '1a1', '1b', '1s')) { $env:AA_SENSE_STEP } else { '1a' }
+$SenseLevelDb = if ($env:AA_SENSE_LEVEL_DB) { [double]$env:AA_SENSE_LEVEL_DB } elseif ($SenseStep -eq '1s') { -95.5 } else { -40.0 }
 $script:SnPass = 0; $script:SnFail = 0
 function SnMark($ok) { if ($ok) { $script:SnPass++; return 'PASS' } $script:SnFail++; return 'FAIL' }
 $SnRegs = @('STATUS', 'MCLK_CONF', 'SYNCGEN_STATUS', 'SYNCGEN_MCLK_SEL', 'SYNCGEN_HI', 'SYNCGEN_LO', 'TX_CONF', 'TX_BITSTART',
@@ -727,11 +733,12 @@ $sn = $p.SpkSenseRcpt
 $snSt = InstState $sn
 $snVerdict = 'NO DATA'
 if ($sn -and $snSt -ne 'CURRENT') { 'SpkSenseRcpt ' + (InstText $sn) + ' - not judged' }
-if ($sn -and $sn.Length -ge 1288 -and $snSt -eq 'CURRENT' -and [BitConverter]::ToUInt32($sn, 0) -eq 2) {
+$snVer = if ($sn -and $sn.Length -ge 4) { [int64][BitConverter]::ToUInt32($sn, 0) } else { 0 }
+if ($sn -and $snSt -eq 'CURRENT' -and (($snVer -eq 2 -and $sn.Length -ge 1288) -or ($snVer -eq 3 -and $sn.Length -ge 2000))) {
     $h = 0..11 | ForEach-Object { [int64][BitConverter]::ToUInt32($sn, 4 * $_) }
     $facts = $h[9]
     $rate = if ($h[10] -gt 0 -and $h[3] -ge 2) { ($h[3] - 1) * $h[2] * 1e6 / $h[10] } else { 0 }
-    'SpkSenseRcpt v2 bytes=' + $h[1] + ' step=' + $SenseStep + ' chunks=' + $h[3] + ' short=' + $h[4] + ' starts=' + $h[5] +
+    'SpkSenseRcpt v' + $snVer + ' bytes=' + $h[1] + ' step=' + $SenseStep + ' chunks=' + $h[3] + ' short=' + $h[4] + ' starts=' + $h[5] +
         ' startStatus=' + (H8 $h[6]) + ' stops=' + $h[7] + ' admacErrors=' + $h[8] + ' elapsedUs=' + $h[10] + ' maxGapUs=' + $h[11]
     '  facts=' + (H8 $facts) + ' (bit 1 PLATFORM = m1n1 A1 polled every mca-switch gate, MCA2 included, to ACTIVE): ' +
         (SnMark ($facts -ne 0xffffffffL -and ($facts -band 2) -ne 0))
@@ -851,6 +858,48 @@ if ($sn -and $sn.Length -ge 1288 -and $snSt -eq 'CURRENT' -and [BitConverter]::T
         $lr = if ($fundRms[$vch[0]] -gt 0 -and $fundRms[$vch[1]] -gt 0) { 20 * [math]::Log10($fundRms[$vch[0]] / $fundRms[$vch[1]]) } else { 99 }
         '  L/R V within 1 dB (' + [math]::Round($lr, 2) + ' dB): ' + (SnMark ([math]::Abs($lr) -le 1))
     }
+    if ($snVer -eq 3) {
+        # amplitude in LSB peak = 2 / N / 256 x |mean of the two bank means|; noise = half of |their difference|
+        $cn = @([double][BitConverter]::ToUInt32($sn, 1288), [double][BitConverter]::ToUInt32($sn, 1292))
+        $cohK = 2.0 / $h[2] / 256.0
+        function SnCoh([int]$o0, [int]$o1) {
+            if ($cn[0] -lt 1 -or $cn[1] -lt 1) { return [pscustomobject]@{ A = 0.0; N = 0.0 } }
+            $i0 = $cohK * [BitConverter]::ToInt64($sn, $o0) / $cn[0]; $q0 = $cohK * [BitConverter]::ToInt64($sn, $o0 + 8) / $cn[0]
+            $i1 = $cohK * [BitConverter]::ToInt64($sn, $o1) / $cn[1]; $q1 = $cohK * [BitConverter]::ToInt64($sn, $o1 + 8) / $cn[1]
+            return [pscustomobject]@{ A = [math]::Sqrt(($i0 + $i1) * ($i0 + $i1) + ($q0 + $q1) * ($q0 + $q1)) / 2
+                                      N = [math]::Sqrt(($i0 - $i1) * ($i0 - $i1) + ($q0 - $q1) * ($q0 - $q1)) / 2 }
+        }
+        $want = 6.31 * [math]::Sqrt(2) * [math]::Pow(10, $SenseLevelDb / 20) / $vScale
+        '  coherent sums: chunks ' + $cn[0] + ' + ' + $cn[1] + ' (' + [math]::Round(($cn[0] + $cn[1]) * $h[2] / 48000.0, 1) +
+            ' s); V fundamental of a full-scale tone at ' + $SenseLevelDb + ' dB = ' + [math]::Round($want, 3) + ' LSB peak'
+        if ($SenseStep -eq '1s') { '  coherent time >= 50 s: ' + (SnMark ((($cn[0] + $cn[1]) * $h[2] / 48000.0) -ge 50)) }
+        foreach ($c in $ich) {
+            $x = SnCoh (1296 + 16 * $c) (1360 + 16 * $c)
+            '  coherent ' + $SnCh[$c] + ' fundamental ' + [math]::Round($x.A, 4) + ' LSB peak, noise ' + [math]::Round($x.N, 4) + ' (recorded)'
+        }
+        for ($v = 0; $v -lt 2; $v++) {
+            $f1 = SnCoh (1296 + 16 * $vch[$v]) (1360 + 16 * $vch[$v])
+            $hc = @(0..8 | ForEach-Object { SnCoh (1424 + 144 * $v + 16 * $_) (1712 + 144 * $v + 16 * $_) })
+            $ns = 0.0; $hs2 = 0.0
+            foreach ($x in $hc) { $ns += $x.N * $x.N; $hs2 += $x.A * $x.A }
+            $noise = [math]::Sqrt(($ns + $f1.N * $f1.N) / 10) # rms over the ten bins
+            # each |A|^2 carries the noise power of its bin once: taken off the harmonic sum
+            $hsum = [math]::Sqrt([math]::Max(0.0, $hs2 - 9 * $noise * $noise))
+            $db = if ($f1.A -gt 0) { 20 * [math]::Log10($f1.A / $want) } else { -999 }
+            $ratio = if ($f1.A -gt 0) { $hsum / $f1.A } else { 0 }
+            '  coherent ' + $SnCh[$vch[$v]] + ' fundamental ' + [math]::Round($f1.A, 4) + ' LSB peak (' + [math]::Round($db, 2) +
+                ' dB to the level), harmonics 2..10 ' + [math]::Round($hsum, 4) + ' LSB = ' + [math]::Round(100 * $ratio, 1) +
+                ' %, noise per bin ' + [math]::Round($noise, 4) + '; h2..h10: ' + (($hc | ForEach-Object { [math]::Round($_.A, 4) }) -join ' ')
+            if ($SenseStep -eq '1s') {
+                $res = if ($noise -le 0 -or $noise -gt $want / 8) { 'INCONCLUSIVE (noise too high for this level)' }
+                       elseif ($hsum -gt 5 * $noise -and $ratio -gt 1.0) { 'WORD ERROR (the harmonics exceed the fundamental)' }
+                       elseif ($ratio -lt 0.3 -and [math]::Abs($db) -le 3) { 'WORDS CORRECT' }
+                       elseif ($ratio -lt 0.3 -and [math]::Abs($db + 6.02) -le 1.5) { 'HALF LEVEL (the word one bit early)' }
+                       else { 'INCONCLUSIVE' }
+                '    1s ' + $SnCh[$vch[$v]] + ': ' + $res + ': ' + (SnMark ($res -eq 'WORDS CORRECT'))
+            }
+        }
+    } elseif ($SenseStep -eq '1s') { '  1s needs SpkSenseRcpt v3: ' + (SnMark $false) }
     '  raw frames (L I, L V, R I, R V) 0..7: ' + ((0..7 | ForEach-Object { $f = $_; '[' + ((0..3 | ForEach-Object { [BitConverter]::ToInt16($sn, 508 + 8 * $f + 2 * $_) }) -join ',') + ']' }) -join ' ')
     $snVerdict = if ($script:SnFail -eq 0) { 'PASS' } else { 'FAIL' }
 } elseif ($sn -and $snSt -eq 'CURRENT') { 'SpkSenseRcpt: unknown version or size ' + $sn.Length }

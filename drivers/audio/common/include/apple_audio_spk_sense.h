@@ -21,7 +21,9 @@
 extern "C" {
 #endif
 
-#define AA_SNR_VERSION 2u /* v2 (after EXP2780): amp-state tags, ACTIVE-only lines, harmonics 2..10 of the V channels */
+#define AA_SNR_VERSION 3u /* v2 (after EXP2780): amp-state tags, ACTIVE-only lines, harmonics 2..10 of the V channels;
+                           * v3: phase-coherent sums (the silent waveform check at the lowest volume step) */
+#define AA_SNR_COH_BANKS 2u
 #define AA_SNR_HARMONICS 10u /* the fundamental and harmonics 2..10 (10 kHz, below Nyquist) */
 #define AA_SNR_RAW_FRAMES 64u
 #define AA_SNR_FUND_MIN_Q8 256u /* 1 LSB rms: below it no THD+N is judged */
@@ -97,14 +99,26 @@ struct aa_snr {
     uint16_t v_rsvd;
     uint64_t fund_e[AA_SENSE_CHANNELS];           /* fundamental energy summed over the ACTIVE chunks */
     uint64_t harm_e[2][AA_SNR_HARMONICS - 1u];    /* per V channel, harmonics 2..10, summed over the ACTIVE chunks */
+    /* v3: cosine and sine sums of the ACTIVE chunks of ONE capture (AaSnrCoherentReset at each SENSE_START), in
+     * LSB x 256.  The tone and the capture share one bit clock and a chunk is a whole number of periods, so the tone
+     * adds in phase while the noise does not: 60 s resolve ~0.01 LSB, far below the energy sums above.  ACTIVE chunks
+     * alternate between two banks; amplitude (LSB peak) = 2 / N / 256 x |mean of both bank means|, its noise = half of
+     * |their difference| on the same scale. */
+    uint32_t coh_chunks[AA_SNR_COH_BANKS];
+    int64_t coh_f[AA_SNR_COH_BANKS][AA_SENSE_CHANNELS][2];              /* the fundamental, every channel */
+    int64_t coh_h[AA_SNR_COH_BANKS][2][AA_SNR_HARMONICS - 1u][2];       /* harmonics 2..10, the V channels */
 };
 #define AA_SNR_V1_BYTES ((12u + AA_SNR_POINTS) * 4u + AA_SNR_POINTS * AA_SNR_REGS * 4u + AA_SENSE_CHANNELS * 40u + \
                          AA_SNR_RAW_FRAMES * AA_SENSE_CHANNELS * 2u)
-#define AA_SNR_BYTES (AA_SNR_V1_BYTES + 8u + AA_SENSE_CHANNELS * 16u + 16u + 4u + AA_SENSE_CHANNELS * 8u + \
-                      2u * (AA_SNR_HARMONICS - 1u) * 8u)
+#define AA_SNR_V2_BYTES (AA_SNR_V1_BYTES + 8u + AA_SENSE_CHANNELS * 16u + 16u + 4u + AA_SENSE_CHANNELS * 8u + \
+                         2u * (AA_SNR_HARMONICS - 1u) * 8u)
+#define AA_SNR_BYTES (AA_SNR_V2_BYTES + AA_SNR_COH_BANKS * (4u + AA_SENSE_CHANNELS * 16u + \
+                                                            2u * (AA_SNR_HARMONICS - 1u) * 16u))
 
 /* Zeroes the analysis and the glue fields; sets version, bytes, chunk_frames and every register NOT_READ. */
 void AaSnrReset(struct aa_snr *r);
+/* A new capture starts at another phase: only the coherent sums start over. */
+void AaSnrCoherentReset(struct aa_snr *r);
 /* One completed chunk of interleaved 16-bit frames (AA_SENSE_CHANNELS per frame).  Anything but
  * AA_SENSE_CHUNK_FRAMES frames (or no data) counts in short_chunks and is not analysed.  `active`: the glue's tag -
  * the amps were ACTIVE over the whole chunk; only such chunks feed the act[] lines, fund_e, harm_e and thd_ppm. */
