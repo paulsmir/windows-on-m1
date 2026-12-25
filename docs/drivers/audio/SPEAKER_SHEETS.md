@@ -593,8 +593,8 @@ A driver fault after the test is possible (the periodic read-back sees the latch
 
 ## S-RING: what do the amplifiers repeat? (package 0.1.12.27; part A silent, part B with Pavel)
 
-**State (2026-12-25): reviewed, never run. Part A is released by the architect for the boot with GPU package 3129, after Portal 2.
-Part B needs the architect's line, the gap reading of gate 1 and a new yes from Pavel.** The ladder below stays closed. The question comes from step 1s of EXP3308: at -80 dB there is no 1 kHz tone, but lines at 3, 6 and 9 kHz.
+**State (2026-12-25): the 60 s tone of part A ran in EXP3312, its second short tone did not. Part A2 (silent) is proposed and needs the
+architect's order. Part B needs the architect's line, the gap reading of gate 1 and a new yes from Pavel.** The ladder below stays closed. The question comes from step 1s of EXP3308: at -80 dB there is no 1 kHz tone, but lines at 3, 6 and 9 kHz.
 
 New in 0.1.12.27 on the 0.1.12.26 source, and nothing else (ceiling -30 dB and protection unchanged):
 
@@ -643,8 +643,43 @@ New in 0.1.12.27 on the 0.1.12.26 source, and nothing else (ceiling -30 dB and p
 
 EQUAL does not clear everything: a stale translation inside the DART cannot be read, and both addresses are the guest's (the
 hypervisor maps this RAM one to one). `DART fault recorded: YES` counts for any stream since the last clear: report it, it does not stop.
-The ring sum of step 2 is the **muted control** for part B: expected NOTHING REPEATS WITH THE RING on both sides. It says nothing
-about the ADMAC SRAM: with the amplifiers muted no repeat can show. That is part B.
+
+**Correction (EXP3312):** this sheet expected NOTHING REPEATS here. That was wrong: "muted" holds the amplifiers at -100 dB (0xc8), it
+does not cut the data. Full-scale random data then gives 0.12 LSB rms, just above the detection limit. The muted run is **no control**.
+
+**Result of the 60 s tone (EXP3312):** ADDRESSES EQUAL, run VALID. Fault bit clear (ERROR=0x03010400; the other bits set in it are not
+explained by the m1n1 source).
+Ring sum without the frequencies that change during the run (right 8.6 to 8.9 kHz, left 1.3 to 1.5 kHz):
+
+| | left | right | full-scale random block, 2560 frames |
+|---|---|---|---|
+| strength, LSB rms | 0.108 (5.0 sigma, at the limit) | 0.112 (14 sigma) | 0.121 |
+| share left at 1280 / 640 / 512 / 256 frames | too weak to judge | 52 / 24 / 21 / 10 % | 50 / 25 / 20 / 10 % |
+| rank of shift 0 among all 2560 shifts of one half against the other | 1 | 1 | 1 |
+
+Reading: **the same 2560 frames of random-like data come back every lap, and the tone is missing.** The strength fits step 1s, where
+the 3, 6 and 9 kHz lines were seen at -80 dB. The length speaks against one descriptor (1280), a small buffer after the DMA (256, 512)
+and distortion (16). Open: whether the block depends on what we write. The decoder's own line for the right side (0.167 LSB,
+512=61%) contains the noise at 8.7 kHz: use `ring_pattern.py`, not the decoder, for the ring sum.
+
+### Part A2: silent, nobody needed (proposed)
+
+One boot and **one device start** for both runs, endpoint muted as in part A, gates 2 to 5 and the waiver as for part A. The kit sends
+`sdzg clear` before each stream.
+
+1. `spk.exe tone 60`, save the receipts.
+2. `spk.exe zero 60`, save them under another name. `SpkPcmRcpt` must show `or` = 0 for both channels.
+3. `ring_pattern.py <tone.txt> <zeros.txt>`; both must be VALID. Judge the **right** side; the left one is at the limit.
+
+| Right side with zeros | `RING PATTERNS` | Reading |
+|---|---|---|
+| REPEATS | SAME | a fixed block that is not our buffer |
+| REPEATS | DIFFERENT | not our buffer either, but the data changes between streams |
+| REPEATS | UNCLEAR | no conclusion |
+| NOTHING REPEATS | NOT COMPARABLE | the block depends on what we write |
+
+The start of step 2 also reads the DART ERROR left by step 1; this replaces the short tone of part A. In simulation, at the strength
+and noise of the right side, 25 of 25 same and 25 of 25 different blocks were told apart, and zeros never gave a repeat.
 
 ### Part B: -80 dB, Pavel at the machine
 
