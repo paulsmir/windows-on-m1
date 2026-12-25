@@ -74,7 +74,8 @@ static DWORD WaitForMultipleObjects(DWORD n,const HANDLE*h,BOOL,DWORD ms){
 }
 static DWORD WaitForSingleObject(HANDLE h,DWORD ms){return WaitForMultipleObjects(1,&h,FALSE,ms);}
 static HANDLE CreateThread(void*,size_t,DWORD(*f)(void*),void*c,DWORD,DWORD*){auto*o=(Object*)CreateEventW(nullptr,1,0,nullptr);o->thread=new std::thread([=]{f(c);SetEvent(o);});return o;}
-static void CloseHandle(HANDLE h){auto*o=(Object*)h;if(o->thread){o->thread->join();delete o->thread;}delete o;std::lock_guard<std::mutex> l(live_lock);--live;}
+static void forget(Object*); /* the kernel keeps its own reference to an event */
+static void CloseHandle(HANDLE h){auto*o=(Object*)h;forget(o);if(o->thread){o->thread->join();delete o->thread;}delete o;std::lock_guard<std::mutex> l(live_lock);--live;}
 static void Sleep(DWORD ms){std::this_thread::sleep_for(std::chrono::milliseconds(ms));}
 static DWORD GetLastError(){return 0;}
 union LARGE_INTEGER{int64_t QuadPart;};
@@ -89,6 +90,7 @@ static int got(const char*s){std::lock_guard<std::mutex> l(log_lock);return rece
 struct Packet{int kind;D3DKMT_HANDLE fence;UINT64 value;int work;};  /* 0 wait, 1 signal, 2 work */
 static std::map<HANDLE,std::deque<Packet>> contexts; static std::map<D3DKMT_HANDLE,UINT64*> fences;
 struct Waiter{D3DKMT_HANDLE fence;UINT64 value;Object*event;}; static std::vector<Waiter> waiters;
+static void forget(Object*o){std::lock_guard<std::mutex> l(big);for(auto w=waiters.begin();w!=waiters.end();)w=w->event==o?waiters.erase(w):w+1;}
 static std::vector<int> gpu; static bool gpu_busy; static uintptr_t names=100;
 static void run_locked(){
  for(bool again=true;again;){again=false;
@@ -128,7 +130,8 @@ static HRESULT k_fence_gone(HANDLE,const D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT*d
  for(auto w=waiters.begin();w!=waiters.end();)w=w->fence==d->hSyncObject?waiters.erase(w):w+1;
  *fences[d->hSyncObject]=~0ull-1;run_locked();return S_OK;} /* whoever still waits for a fence that goes is let through */
 static HRESULT k_context(HANDLE d,D3DDDICB_CREATECONTEXTVIRTUAL*c){assert(d==RT);c->hContext=context_new();return S_OK;}
-static HRESULT k_context_gone(HANDLE,const D3DDDICB_DESTROYCONTEXT*c){std::lock_guard<std::mutex> l(big);contexts.erase(c->hContext);return S_OK;}
+static D3DKMT_HANDLE late; /* a fence that passes in the last moment of a context */
+static HRESULT k_context_gone(HANDLE,const D3DDDICB_DESTROYCONTEXT*c){if(late){cpu_signal(late,1);late=0;}std::lock_guard<std::mutex> l(big);contexts.erase(c->hContext);return S_OK;}
 struct D3DDDI_DEVICECALLBACKS{
  HRESULT(*pfnCreateContextVirtualCb)(HANDLE,D3DDDICB_CREATECONTEXTVIRTUAL*);HRESULT(*pfnDestroyContextCb)(HANDLE,const D3DDDICB_DESTROYCONTEXT*);
  HRESULT(*pfnCreateSynchronizationObject2Cb)(HANDLE,D3DDDICB_CREATESYNCHRONIZATIONOBJECT2*);HRESULT(*pfnDestroySynchronizationObjectCb)(HANDLE,const D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT*);
@@ -284,7 +287,7 @@ int main(int argc,char**argv){
   q.wait(f,2);assert(once(q,{73})==S_OK);map(q,&a,&heap,0,0);q.gone();assert(done().empty()&&ta[0].heap==nullptr);}
  {/* a wait that never ends: the queue goes, its work with it, and the application's fence does not claim it ran */
   Queue q(&d);auto f=fence_new(),g=fence_new();q.wait(f,1);assert(once(q,{51})==S_OK&&once(q,{52})==S_OK);q.signal(g,1);
-  q.gone();assert(done().empty()&&!q.ingress&&reached(g)==0);cpu_signal(f,1);assert(reached(g)==0);}
+  late=f;q.gone();assert(done().empty()&&!q.ingress&&reached(f)==1&&reached(g)==0);}
  {/* the queue goes while passed work is pending: that work runs, the work behind an open wait does not */
   Queue q(&d);auto f=fence_new(),h=fence_new();q.wait(f,1);assert(once(q,{53})==S_OK&&once(q,{54})==S_OK);q.wait(h,1);assert(once(q,{55})==S_OK);
   std::atomic<bool> held{false};std::thread t([&]{std::lock_guard<std::recursive_mutex> l(owner.lock);held=true;Sleep(50);});
