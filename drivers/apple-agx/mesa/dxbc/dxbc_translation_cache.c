@@ -147,21 +147,45 @@ keep(const struct blob *key, const void *nir, size_t nir_bytes, const struct dxb
    free(e.data);
 }
 
+/* The slots of a map become indices of the owner's tables: what the translators
+ * can give for these limits, and nothing else. */
+static bool
+map_valid(const struct dxbc_binding_map *map, const uint32_t *limits)
+{
+   if (map->active > 1 || map->count > DXBC_BINDING_MAP_MAX || (!map->active && map->count))
+      return false;
+   for (uint32_t i = 0; i < map->count; ++i) {
+      const struct dxbc_binding *b = &map->bindings[i];
+      if (b->kind >= DXBC_BINDING_KIND_COUNT ||
+          (b->flags & ~(DXBC_BINDING_OPTIONAL | DXBC_BINDING_HEAP | DXBC_BINDING_DIRECT)))
+         return false;
+      if (b->slot >= (b->flags & DXBC_BINDING_HEAP ? DXBC_HEAP_RANGE_MAX : limits[b->kind] & ~DXBC_BINDING_LIMIT_FLAGS))
+         return false;
+   }
+   return true;
+}
+
 /* An earlier run's translation: the binding map, then the serialized NIR. */
 static void *
-from_disk(const struct dxbc_translation_input *in, const struct blob *key, struct dxbc_binding_map *map, size_t *bytes)
+from_disk(const struct dxbc_translation_input *in, struct dxbc_binding_map *map, size_t *bytes)
 {
+   if (!agx_win32_disk_active())
+      return NULL;
    struct blob other;
    unsigned char *value = NULL, *copy = NULL;
    size_t size = 0;
    blob_init(&other);
    if (write_key(&other, in, false))
       value = agx_win32_disk_get(AGX_WIN32_DISK_TRANSLATION, other.data, other.size, &size);
-   if (value && size > sizeof(*map) && (copy = malloc(size - sizeof(*map))) != NULL) {
-      memcpy(map, value, sizeof(*map));
-      *bytes = size - sizeof(*map);
-      memcpy(copy, value + sizeof(*map), *bytes);
-      keep(key, copy, *bytes, map);
+   if (value) {
+      if (size > sizeof(*map))
+         memcpy(map, value, sizeof(*map));
+      if (size <= sizeof(*map) || !map_valid(map, in->limits)) {
+         agx_win32_disk_reject();
+      } else if ((copy = malloc(size - sizeof(*map))) != NULL) {
+         *bytes = size - sizeof(*map);
+         memcpy(copy, value + sizeof(*map), *bytes);
+      }
    }
    free(value);
    blob_finish(&other);
@@ -198,15 +222,20 @@ dxbc_translation_cache_get(const struct dxbc_translation_input *in, struct dxbc_
       stats.misses++;
    }
    STORE_UNLOCK();
-   if (!copy)
-      copy = from_disk(in, &key, &found, &bytes);
-   blob_finish(&key);
-   if (!copy)
+   const bool disk = !copy && (copy = from_disk(in, &found, &bytes)) != NULL;
+   if (!copy) {
+      blob_finish(&key);
       return NULL;
+   }
    struct blob_reader reader;
    blob_reader_init(&reader, copy, bytes);
    nir_shader *nir = nir_deserialize(NULL, in->options, &reader);
    const bool whole = nir && !reader.overrun && reader.current == reader.end && nir->info.stage == in->stage;
+   if (disk && whole)
+      keep(&key, copy, bytes, &found);
+   else if (disk)
+      agx_win32_disk_reject();
+   blob_finish(&key);
    free(copy);
    if (!whole) {
       ralloc_free(nir);
@@ -232,7 +261,7 @@ dxbc_translation_cache_put(const struct dxbc_translation_input *in, const struct
       if (!body.out_of_memory)
          keep(&key, body.data, body.size, map);
    }
-   if (body.size && !body.out_of_memory && write_key(&other, in, false)) {
+   if (agx_win32_disk_active() && body.size && !body.out_of_memory && write_key(&other, in, false)) {
       struct blob value;
       blob_init(&value);
       blob_write_bytes(&value, map, sizeof(*map));

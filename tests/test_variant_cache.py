@@ -329,7 +329,7 @@ static void agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo) {
 }
 
 /* a disk with one entry (the real unit: tests/test_disk_cache.py) */
-static struct { unsigned char key[256], data[4096]; size_t key_size, size; int gets, puts; } disk;
+static struct { unsigned char key[256], data[4096]; size_t key_size, size; int gets, puts, rejects; } disk;
 void agx_win32_disk_put(enum agx_win32_disk_kind kind, const void *key, size_t key_size, const void *data, size_t size) {
    assert(kind == AGX_WIN32_DISK_NATIVE && key_size <= sizeof(disk.key) && size <= sizeof(disk.data));
    memcpy(disk.key, key, disk.key_size = key_size); memcpy(disk.data, data, disk.size = size); disk.puts++;
@@ -339,6 +339,11 @@ void *agx_win32_disk_get(enum agx_win32_disk_kind kind, const void *key, size_t 
    if (disk.key_size != key_size || memcmp(disk.key, key, key_size)) return NULL;
    void *copy = malloc(disk.size); memcpy(copy, disk.data, *size = disk.size); return copy;
 }
+
+void agx_win32_disk_reject(void) { disk.rejects++; }
+/* the limits themselves: tests/test_disk_cache.py, on the real structs */
+static bool disk_shader_wrong;
+static bool agx_win32_disk_shader_valid(const struct agx_compiled_shader *shader) { return shader && !disk_shader_wrong; }
 
 #include "projected.inc"
 
@@ -525,9 +530,21 @@ int main(void) {
    CHECK(hit && disk.gets == gets + 1); same(compiled, hit); agx_win32_free_read_shader(&screen.dev, hit);
    hit = agx_disk_cache_retrieve(&screen, &fs, &fkey);
    CHECK(hit && disk.gets == gets + 1 && disk.puts == puts); same(compiled, hit); agx_win32_free_read_shader(&screen.dev, hit);
+   disk_shader_wrong = true; /* what memory holds is this process' own work: not asked again */
+   hit = agx_disk_cache_retrieve(&screen, &fs, &fkey);
+   CHECK(hit && !disk.rejects); agx_win32_free_read_shader(&screen.dev, hit);
+   /* an entry beyond a limit is a miss, frees all it made and does not stay in memory */
+   agx_win32_variant_cache_reset_for_test(AGX_WIN32_VARIANT_CACHE_BUDGET);
+   const int held = bo_live;
+   CHECK(!agx_disk_cache_retrieve(&screen, &fs, &fkey) && !agx_disk_cache_retrieve(&screen, &fs, &fkey));
+   agx_win32_variant_cache_stats(&s);
+   CHECK(disk.rejects == 2 && !s.entries && bo_live == held);
+   disk_shader_wrong = false;
    disk.size = 5; /* a cut entry whose key is right: no shader, no crash */
    agx_win32_variant_cache_reset_for_test(AGX_WIN32_VARIANT_CACHE_BUDGET);
    CHECK(!agx_disk_cache_retrieve(&screen, &fs, &fkey));
+   agx_win32_variant_cache_stats(&s);
+   CHECK(disk.rejects == 3 && !s.entries);
    return 0;
 }
 """
@@ -767,8 +784,10 @@ def sink_leaks(graph, cl_functions):
     # than the memory store was allowed to keep.
     retrieve = graph.get("agx_disk_cache_retrieve", "")
     if not (retrieve.count("agx_win32_variant_cache_put") == 1 and
-            re.search(r"if \(!buffer\) \{\s*buffer = agx_win32_disk_get\(AGX_WIN32_DISK_NATIVE, data, size, &blob_size\);\s*"
-                      r"if \(buffer\)\s*agx_win32_variant_cache_put\(data, size, buffer, blob_size, &origin\);", retrieve)):
+            re.search(r"const bool disk = !buffer;\s*if \(disk\)\s*"
+                      r"buffer = agx_win32_disk_get\(AGX_WIN32_DISK_NATIVE, data, size, &blob_size\);", retrieve) and
+            re.search(r"if \(disk && binary\)\s*agx_win32_variant_cache_put\(data, size, buffer, blob_size, &origin\);",
+                      retrieve)):
         leaks.append("agx_disk_cache_retrieve stores something else than the disk's entry")
     native = {n for n, b in graph.items() if re.search(r"agx_win32_disk_put\(\s*AGX_WIN32_DISK_NATIVE", b)}
     if native != {"agx_disk_cache_store"}:

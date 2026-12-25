@@ -3,7 +3,9 @@
 WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? A damaged, cut or foreign
 entry that is used, a key or value that holds an address of the process (no hit
 in the next run), a second run that still translates or compiles or that gets
-another shader, a feature offered without the switch, and a call into the
+another shader, an entry whose checksum is right but that holds a count, an
+index or an offset beyond its limit, a feature offered without the switch or in
+a process with more rights than its user's programs, and a call into the
 runtime while a driver lock may be held or without the pipeline's handle.
 """
 from pathlib import Path
@@ -80,7 +82,8 @@ class DiskCache(unittest.TestCase):
                  cut('#define D3D12DDI_FEATURE_VERSION_SHADERCACHE_0021_0', '\n'),
                  cut('typedef struct D3D12DDI_SHADERCACHE_HASH', '} D3D12DDI_SHADERCACHE_CALLBACKS_0021;')]
         types = re.sub(r'\b_(?:In|Out|Inout)\w*_(?:\s*\([^)]*\))?', '', '\n'.join(types)).replace('CONST', 'const')
-        functions = [block(ddi, 'static bool DiskCacheEnabled()'), 'static volatile LONG disk_get_error, disk_store_error, disk_us, disk_calls;',
+        gate = [block(ddi, f'static {name}(') for name in ('bool DiskSidIs', 'UINT DiskTokenRefusal', 'UINT DiskProcessRefusal')]
+        functions = ['\n'.join([*gate, block(ddi, 'static bool DiskCacheEnabled()')]), 'static volatile LONG disk_get_error, disk_store_error, disk_us, disk_calls;',
                      block(ddi, 'struct AgxD3d12DiskScope {') + ';', block(ddi, 'static void DiskFeatureReceipt('),
                      block(ddi, 'static HRESULT APIENTRY GetSupportedExtendedFeatures0020('),
                      block(ddi, 'static HRESULT APIENTRY GetSupportedExtendedFeatureVersions0020('),
@@ -97,6 +100,15 @@ class DiskCache(unittest.TestCase):
             for setting in ([], ['0'], ['1'], ['2'], ['11']):
                 r = subprocess.run([str(exe), *setting], capture_output=True, text=True)
                 self.assertEqual((r.returncode, r.stdout), (0, 'DISK_DDI_PASS\n'), str(setting) + r.stderr[-2000:])
+            # one thing about the process each: the reason in the receipt, and no feature
+            for process, reason in {'elevated': 2, 'high': 3, 'medium-plus': 3, 'system-level': 3, 'session0': 4, 'service': 5,
+                                    'service-sid': 5, 'system': 6, 'local-service': 6, 'service-account': 6, 'dwm': 6,
+                                    'font-host': 6, 'no-session': 1, 'no-token': 1, 'no-elevation': 1, 'no-level': 1,
+                                    'no-user': 1, 'no-groups': 1, 'no-memory': 1,
+                                    'low': 0, 'app-container': 0, 'entra': 0}.items():
+                with self.subTest(process):
+                    r = subprocess.run([str(exe), '1', process, str(reason)], capture_output=True, text=True)
+                    self.assertEqual((r.returncode, r.stdout), (0, 'DISK_DDI_PASS\n'), r.stderr[-2000:])
 
     def test_the_runtime_is_entered_without_driver_locks(self):
         """Stores happen where the scope ends: it begins before the locks of the compile and of the slot maps."""
@@ -129,6 +141,26 @@ class DiskCache(unittest.TestCase):
         prefixes = re.findall(r'"(\w+_)"', block(owner, 'static BOOL disk_switches('))
         self.assertEqual({n for n in read if not n.startswith(tuple(prefixes))}, set())
 
+    def test_no_key_is_built_without_a_scope(self):
+        """The switch is off by default: the memory store then does no work for the disk, in no library."""
+        source = (ROOT / 'drivers/apple-agx/mesa/dxbc/dxbc_translation_cache.c').read_text()
+        for name in ('from_disk(', 'dxbc_translation_cache_put('):
+            body = block(source, '\n' + name)
+            self.assertEqual(body.count('write_key(&other, in, false)'), 1)
+            self.assertLess(body.index('agx_win32_disk_active()'), body.index('write_key(&other, in, false)'))
+
+    def test_forged_entries(self):
+        """The checksum is right, one field is beyond its limit: a miss, the same shader, nothing kept in memory."""
+        with tempfile.TemporaryDirectory(prefix='disk-forge-') as temp:
+            fixture = test_pass_store.build(Path(temp))
+            if fixture is None:
+                self.skipTest('host Mesa, dxil-spirv or projection inputs not available')
+            programs = [str(ROOT / 'tests/fixtures/dxil/conv-probe' / n) for n in ('ps_tex.dxil', 'vs.dxil', 'cs_srv.dxil')]
+            r = subprocess.run([str(fixture), '--forge', *programs], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout[-800:] + r.stderr[-800:])
+            refused = int(re.search(r'FORGE OK refused (\d+) accepted \d+', r.stdout).group(1))
+            self.assertGreater(refused, 250)
+
     def test_a_second_run_translates_and_compiles_nothing(self):
         with tempfile.TemporaryDirectory(prefix='disk-runs-') as temp:
             tmp = Path(temp)
@@ -143,7 +175,7 @@ class DiskCache(unittest.TestCase):
             if capture:
                 programs += sorted(capture.glob('*.bin'))[::12]
             programs = [f'{p},{views[p.name]}' if p.name in views else str(p)
-                        for p in {p.read_bytes(): p for p in programs}.values()]
+                        for p in {p.read_bytes(): p for p in programs}.values()] + ['empty-fs']
 
             def run(**env):
                 r = subprocess.run([str(fixture), '--disk', str(tmp / 'store'), *programs], capture_output=True, text=True,

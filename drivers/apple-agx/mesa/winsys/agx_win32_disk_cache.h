@@ -19,6 +19,11 @@
  * - An entry is used only if it is whole and ours: the full key is compared
  *   again, with the sizes, the identity of the build and a BLAKE3 checksum
  *   over everything. Anything else is a miss.
+ * - The checksum says that an entry is whole, not who wrote it: whoever may
+ *   write the user's cache can forge one. So a caller checks every count and
+ *   index of a value before use (agx_win32_disk_reject), and the D3D12 driver
+ *   offers no cache in a process with more rights than its user's programs
+ *   (DiskProcessRefusal). Native code and NIR are not checked beyond that.
  * - The identity: build of this DLL, pointer size, GPU, every switch of the
  *   environment that is not a trace. Without one the cache is off. */
 #ifndef AGX_WIN32_DISK_CACHE_H
@@ -62,15 +67,22 @@ struct agx_win32_disk_scope {
 void agx_win32_disk_scope_begin(struct agx_win32_disk_scope *scope, const struct agx_win32_disk_runtime *runtime);
 void agx_win32_disk_scope_end(struct agx_win32_disk_scope *scope);
 
+/* Whether this thread is in a scope with a runtime: without one, do not build
+ * a key or a value. */
+int agx_win32_disk_active(void);
+
 /* The value (free() it), or NULL. */
 void *agx_win32_disk_get(enum agx_win32_disk_kind kind, const void *key, size_t key_size, size_t *value_size);
 void agx_win32_disk_put(enum agx_win32_disk_kind kind, const void *key, size_t key_size, const void *value,
                         size_t value_size);
+/* The value of this thread's last hit breaks a limit of its reader: it counts
+ * as bad, not as a hit. */
+void agx_win32_disk_reject(void);
 
 enum agx_win32_disk_word {
    AGX_WIN32_DISK_GETS,
    AGX_WIN32_DISK_HITS,
-   AGX_WIN32_DISK_BAD, /* found, but not a whole entry of ours */
+   AGX_WIN32_DISK_BAD, /* found, but not a whole entry of ours, or beyond a limit */
    AGX_WIN32_DISK_STORES,
    AGX_WIN32_DISK_REFUSED, /* the runtime did not take a value */
    AGX_WIN32_DISK_READ_KB,

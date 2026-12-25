@@ -1497,6 +1497,28 @@ agx_win32_pass_record_apply(struct agx_uncompiled_shader *so,
    so->uses_bindless_samplers = record->uses_bindless_samplers;
 }
 
+/* A record of an earlier run, whose checksum does not say who wrote it
+ * (agx_win32_disk_cache.h): what is later a size, a count or an index is within
+ * the state it indexes. */
+static bool
+agx_win32_pass_record_valid(const struct agx_win32_pass_record *record, mesa_shader_stage stage)
+{
+   struct agx_uncompiled_shader so;
+   memcpy(&so.info, record->info, sizeof(so.info));
+   if (record->type != (uint32_t)stage || record->has_xfb_info > 1 ||
+       record->uses_bindless_samplers > 1 || record->zero[0] || record->zero[1])
+      return false;
+   for (unsigned i = 0; i < ARRAY_SIZE(record->xfb_strides); ++i)
+      if (record->xfb_strides[i] > (record->has_xfb_info ? 2048u : 0u))
+         return false;
+   return so.info.cull_distance_size <= 8 &&
+          *(const uint8_t *)&so.info.has_edgeflags <= 1 &&
+          *(const uint8_t *)&so.info.uses_fbfetch <= 1 &&
+          *(const uint8_t *)&so.info.windows_uses_draw_id <= 1 &&
+          so.info.nr_bindful_textures <= PIPE_MAX_SHADER_SAMPLER_VIEWS &&
+          so.info.nr_bindful_images <= PIPE_MAX_SHADER_IMAGES;
+}
+
 static bool
 agx_win32_pass_key(struct agx_device *dev, const struct agx_uncompiled_shader *so,
                    mesa_shader_stage stage, uint8_t key[BLAKE3_KEY_LEN])
@@ -1578,9 +1600,12 @@ agx_win32_shader_passes_late(struct agx_device *dev, struct agx_uncompiled_shade
       void *kept = agx_win32_disk_get(AGX_WIN32_DISK_PASSES, key, sizeof(key), &size);
       if (kept && size == sizeof(record)) {
          memcpy(&record, kept, sizeof(record));
-         agx_win32_pass_store_put(key, &record, sizeof(record));
-         found = true;
+         found = agx_win32_pass_record_valid(&record, nir->info.stage);
       }
+      if (found)
+         agx_win32_pass_store_put(key, &record, sizeof(record));
+      else if (kept)
+         agx_win32_disk_reject();
       free(kept);
    }
    if (found) {

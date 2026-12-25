@@ -6,6 +6,9 @@
  *           (tests/test_disk_cache.py: one process run; the runtime's cache is
  *           the file <store>)
  *        pass_store_fixture --differ <file>...   a wrong record must be seen
+ *        pass_store_fixture --forge <file>...
+ *           entries with a right checksum and a count, an index or an offset
+ *           beyond its limit: each is a miss, the shader is the right one
  * PASS_STORE_FLAGS: gl (a context of the OpenGL library: no robustness),
  * bindful (APPLE_AGX_D3D12_CRAWL_BINDFUL), xfb (each vertex shader gets one
  * stream output).
@@ -51,6 +54,10 @@ static const char *flags = "";
 static bool through_store; /* translate as the D3D12 owner does */
 static nir_shader *load(const char *arg)
 {
+   if (!strcmp(arg, "empty-fs")) { /* D3D12's null pixel shader: a program of no bytes */
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &agx_nir_options, "empty");
+      return b.shader;
+   }
    char path[1024];
    unsigned uavs = 0, cbvs = 0;
    const size_t n = strcspn(arg, ",");
@@ -321,6 +328,11 @@ static int kept_store(void *user, const uint8_t hash[16], const void *key, size_
    ++kept_entries;
    return 0;
 }
+static int drop_store(void *user, const uint8_t hash[16], const void *key, size_t key_size, const void *value, size_t value_size)
+{
+   (void)user; (void)hash; (void)key; (void)key_size; (void)value; (void)value_size;
+   return 0;
+}
 /* Every program created and compiled once inside its scope; then what the runtime's cache answered. */
 static void disk_run(const char *path, int argc, char **argv)
 {
@@ -375,6 +387,208 @@ static void disk_run(const char *path, int argc, char **argv)
    CHECK(!fclose(f));
 }
 
+/* agx_win32_disk_cache.c: struct disk_header, then struct disk_key and the caller's key, then the value */
+enum { FORGE_SUM = 32, FORGE_HEAD = 56, FORGE_KIND = 8, FORGE_VALUE_SIZE = 48 };
+static uint32_t forge_kind(unsigned i)
+{
+   uint32_t kind;
+   memcpy(&kind, kept_entry[i].key + FORGE_KIND, sizeof(kind));
+   return kind;
+}
+/* change n of a value: its name, "" where this value has no such field, NULL after the last.
+ * The first changes of a kind are ones no limit forbids. */
+#define FORGE(when, change) do { if (k++ == n) { if (!(when)) return ""; change; return #change; } } while (0)
+static const char *forge_map(unsigned n, uint8_t *value, size_t *size)
+{
+   struct dxbc_binding_map *map = (struct dxbc_binding_map *)value;
+   struct dxbc_binding *b = map->bindings;
+   unsigned k = 0;
+   if (n > 1 && !map->count) map->count = 1; /* a first binding of zeros is a CBV in slot 0 */
+   FORGE(true, (void)map);
+   FORGE(map->count, b[0].id ^= 1);
+   FORGE(true, map->active = 2);
+   FORGE(true, map->active = 0);
+   FORGE(true, map->count = DXBC_BINDING_MAP_MAX + 1);
+   FORGE(true, map->count = UINT32_MAX);
+   FORGE(true, b[0].kind = DXBC_BINDING_KIND_COUNT);
+   FORGE(true, b[0].flags = 8);
+   FORGE(true, (b[0].kind = DXBC_BINDING_CBV, b[0].flags = 0, b[0].slot = 14));
+   FORGE(true, (b[0].kind = DXBC_BINDING_SRV, b[0].flags = 1, b[0].slot = 128));
+   FORGE(true, (b[0].kind = DXBC_BINDING_UAV, b[0].flags = 0, b[0].slot = 8));
+   FORGE(true, (b[0].kind = DXBC_BINDING_SAMPLER, b[0].flags = 0, b[0].slot = 16));
+   FORGE(true, (b[0].flags = DXBC_BINDING_HEAP, b[0].slot = DXBC_HEAP_RANGE_MAX));
+   FORGE(true, (b[0].flags = DXBC_BINDING_HEAP | DXBC_BINDING_DIRECT, b[0].slot = UINT32_MAX));
+   FORGE(true, *size += 4); /* the NIR ends before the value does */
+   FORGE(true, *size = sizeof(*map));
+   return NULL;
+}
+static const char *forge_record(unsigned n, uint8_t *value, size_t *size)
+{
+   struct agx_win32_pass_record *r = (struct agx_win32_pass_record *)value;
+   struct agx_uncompiled_shader so;
+   unsigned k = 0;
+   CHECK(*size == sizeof(*r));
+   memcpy(&so.info, r->info, sizeof(so.info));
+#define INFO(change) FORGE(true, (change, memcpy(r->info, &so.info, sizeof(so.info))))
+   FORGE(true, (void)r);
+   INFO(so.info.inputs_flat_shaded ^= 1);
+   FORGE(true, r->type = (r->type + 1) % MESA_SHADER_STAGES);
+   FORGE(true, r->type = UINT32_MAX);
+   FORGE(true, r->has_xfb_info = 2);
+   FORGE(true, r->uses_bindless_samplers = 2);
+   FORGE(true, r->zero[0] = 1);
+   FORGE(true, r->zero[1] = 1);
+   FORGE(true, (r->has_xfb_info = 0, r->xfb_strides[0] = 4));
+   FORGE(true, (r->has_xfb_info = 1, r->xfb_strides[3] = 2049));
+   INFO(so.info.cull_distance_size = 9);
+   INFO(memset(&so.info.has_edgeflags, 2, 1));
+   INFO(memset(&so.info.uses_fbfetch, 2, 1));
+   INFO(memset(&so.info.windows_uses_draw_id, 2, 1));
+   INFO(so.info.nr_bindful_textures = 129);
+   INFO(so.info.nr_bindful_images = 65);
+   FORGE(true, *size += 4);
+   FORGE(true, *size -= 4);
+   return NULL;
+}
+static const char *forge_native(unsigned n, uint8_t *value, size_t *size)
+{
+   struct agx_shader_info *i = (struct agx_shader_info *)value;
+   const uint32_t code = i->binary_size;
+   uint8_t *at = value + sizeof(*i) + code;
+   struct agx_unlinked_uvs_layout uvs, none = {0};
+   memcpy(&uvs, at, sizeof(uvs));
+   const bool hw = memcmp(&uvs, &none, sizeof(uvs)) != 0, fs = i->stage == MESA_SHADER_FRAGMENT;
+   size_t ranges = sizeof(*i) + code + sizeof(uvs) + sizeof(((struct agx_compiled_shader *)0)->attrib_components_read) +
+                   sizeof(struct agx_fs_epilog_link_info);
+   ranges = (ranges + 3) & ~(size_t)3;
+   uint32_t *count = (uint32_t *)(value + ranges);
+   struct agx_push_range *p = (struct agx_push_range *)(count + 1);
+   CHECK(*size == ranges + 4 + *count * sizeof(*p));
+   struct agx_varyings_fs *v = &i->varyings.fs;
+   unsigned k = 0;
+#define UVS(change) FORGE(hw, (change, memcpy(at, &uvs, sizeof(uvs))))
+#define RAW(field) FORGE(true, memset(&i->field, 2, 1))
+   FORGE(true, (void)i);
+   FORGE(true, i->outputs ^= 1);
+   FORGE(true, i->stage = MESA_SHADER_STAGES);
+   FORGE(true, i->stage = fs ? MESA_SHADER_COMPUTE : MESA_SHADER_FRAGMENT);
+   FORGE(true, i->binary_size = 0);
+   FORGE(true, i->binary_size = UINT32_MAX);
+   FORGE(true, i->binary_size -= 2);
+   FORGE(true, i->main_offset = code + 1);
+   FORGE(true, i->main_offset = UINT32_MAX);
+   FORGE(true, i->main_size = code - i->main_offset + 1);
+   FORGE(true, i->main_size = UINT32_MAX);
+   RAW(has_preamble);
+   FORGE(true, (i->has_preamble = true, i->preamble_offset = code));
+   FORGE(true, i->rodata = ((struct agx_rodata){code, 0, 1}));
+   FORGE(true, i->rodata = ((struct agx_rodata){UINT32_MAX, 0, 1}));
+   FORGE(true, i->rodata = ((struct agx_rodata){0, 512, 1}));
+   FORGE(true, i->push_count = 513);
+   FORGE(true, i->nr_gprs = 257);
+   FORGE(true, i->nr_preamble_gprs = 257);
+   FORGE(true, i->scratch_size = 131073);
+   FORGE(true, i->preamble_scratch_size = 131073);
+   FORGE(true, i->local_size = 32769);
+   FORGE(true, (i->local_size = 16, i->imageblock_stride = 8));
+   FORGE(true, i->depth_layout = FRAG_DEPTH_LAYOUT_UNCHANGED + 1);
+   RAW(reads_tib); RAW(early_fragment_tests); RAW(nonzero_viewport); RAW(writes_layer_viewport);
+   RAW(writes_sample_mask); RAW(tag_write_disable); RAW(disable_tri_merging); RAW(uses_draw_id);
+   RAW(uses_base_param); RAW(uses_txf); RAW(uses_sampler_heap);
+   FORGE(fs, v->nr_bindings = AGX_MAX_CF_BINDINGS - 7);
+   FORGE(fs, v->nr_bindings = UINT32_MAX);
+   FORGE(fs, v->nr_cf = 249);
+   FORGE(fs, memset(&v->reads_z, 2, 1));
+   FORGE(fs, (v->nr_bindings = 1, v->nr_cf = 4, v->bindings[0].count = 1, v->bindings[0].slot = VARYING_SLOT_MAX));
+   FORGE(fs, (v->nr_bindings = 1, v->nr_cf = 4, v->bindings[0].count = 1, v->bindings[0].cf_base = 4));
+   UVS(uvs.components[VARYING_SLOT_VAR0] = 5);
+   UVS(uvs.written ^= 1ull << VARYING_SLOT_VAR31);
+   UVS(uvs.user_size++);
+   UVS(uvs.size = uvs.group_offs[UVS_CLIP_DIST] + 9);
+   UVS(uvs.size = 0);
+   UVS(uvs.group_offs[UVS_POSITION] = 1);
+   UVS(uvs.group_offs[UVS_VARYINGS] = 255);
+   UVS(uvs.group_offs[UVS_PSIZ]++);
+   UVS(uvs.group_offs[UVS_LAYER_VIEWPORT] += 2);
+   UVS(uvs.group_offs[UVS_CLIP_DIST] += 2);
+   FORGE(true, *count = AGX_MAX_PUSH_RANGES + 1);
+   FORGE(true, *count += 1);
+   FORGE(*count, p->table = AGX_NUM_SYSVAL_TABLES);
+   FORGE(*count, p->uniform = 512);
+   FORGE(*count, p->offset = sizeof(struct agx_stage_uniforms));
+   FORGE(true, *size += 4);
+   return NULL;
+}
+static void forge(int argc, char **argv)
+{
+   static const struct agx_win32_disk_runtime fill = {kept_get, kept_store, NULL}, use = {kept_get, drop_store, NULL};
+   unsigned forged = 0, accepted = 0, changed = 0;
+   agx_win32_disk_identity("fixture", 7);
+   through_store = true;
+   for (int a = 0; a < argc; ++a) {
+      uint8_t d[3][32];
+      struct agx_win32_disk_scope scope;
+      kept_entries = 0;
+      name = argv[a];
+      for (unsigned round = 0; round < 2; ++round) { /* made, then from the runtime's cache */
+         agx_win32_variant_cache_reset_for_test(AGX_WIN32_VARIANT_CACHE_BUDGET);
+         dxbc_translation_cache_reset_for_test(DXBC_TRANSLATION_CACHE_BUDGET);
+         agx_win32_disk_scope_begin(&scope, &fill);
+         nir_shader *nir = load(argv[a]);
+         CHECK(nir);
+         digest(create(nir), d[round]);
+         agx_win32_disk_scope_end(&scope);
+      }
+      CHECK(!memcmp(d[0], d[1], 32) && kept_entries >= 3);
+      for (unsigned e = 0; e < kept_entries; ++e) {
+         const uint32_t kind = forge_kind(e);
+         const char *(*change)(unsigned, uint8_t *, size_t *) =
+            kind == AGX_WIN32_DISK_TRANSLATION ? forge_map : kind == AGX_WIN32_DISK_PASSES ? forge_record : forge_native;
+         uint8_t *const right = kept_entry[e].value;
+         const size_t right_size = kept_entry[e].value_size, head = FORGE_HEAD + kept_entry[e].key_size;
+         const char *what;
+         for (unsigned n = 0;; ++n) {
+            uint32_t s[3][AGX_WIN32_DISK_WORDS];
+            size_t size = right_size - head;
+            uint8_t *body = calloc(1, size + 16), *wrong = malloc(right_size + 16); /* body: aligned for the structs */
+            memcpy(body, right + head, size);
+            what = change(n, body, &size);
+            if (!what || !*what) { free(body); free(wrong); if (!what) break; continue; }
+            memcpy(wrong, right, head);
+            memcpy(wrong + head, body, size);
+            const uint64_t value_size = size;
+            memcpy(wrong + FORGE_VALUE_SIZE, &value_size, sizeof(value_size));
+            _mesa_blake3_compute(wrong + FORGE_SUM, head + size - FORGE_SUM, wrong);
+            kept_entry[e].value = wrong;
+            kept_entry[e].value_size = head + size;
+            name = what;
+            agx_win32_variant_cache_reset_for_test(AGX_WIN32_VARIANT_CACHE_BUDGET);
+            dxbc_translation_cache_reset_for_test(DXBC_TRANSLATION_CACHE_BUDGET);
+            for (unsigned round = 0; round < 2; ++round) { /* the second from memory: nothing forged stays there */
+               agx_win32_disk_stats(s[round]);
+               agx_win32_disk_scope_begin(&scope, &use);
+               digest(create(load(argv[a])), d[1 + round]);
+               agx_win32_disk_scope_end(&scope);
+            }
+            agx_win32_disk_stats(s[2]);
+            const uint32_t bad = s[1][AGX_WIN32_DISK_BAD] - s[0][AGX_WIN32_DISK_BAD];
+            CHECK(bad == (n >= 2));
+            CHECK(s[2][AGX_WIN32_DISK_GETS] == s[1][AGX_WIN32_DISK_GETS] && !memcmp(d[1], d[2], 32));
+            if (n != 1) CHECK(!memcmp(d[0], d[1], 32));
+            else changed += memcmp(d[0], d[1], 32) != 0; /* a forged entry within the limits is used: the test forges well */
+            forged += n >= 2;
+            accepted += n < 2;
+            kept_entry[e].value = right;
+            kept_entry[e].value_size = right_size;
+            free(body);
+            free(wrong);
+         }
+      }
+   }
+   CHECK(changed);
+   printf("FORGE OK refused %u accepted %u\n", forged, accepted);
+}
+
 static int by_value(const void *a, const void *b) { return *(double *)a < *(double *)b ? -1 : *(double *)a > *(double *)b; }
 
 int main(int argc, char **argv)
@@ -395,6 +609,10 @@ int main(int argc, char **argv)
    if (argc == 3 && !strcmp(argv[1], "--keys")) {
       name = argv[2];
       keys(argv[2]);
+      return 0;
+   }
+   if (argc > 2 && !strcmp(argv[1], "--forge")) {
+      forge(argc - 2, argv + 2);
       return 0;
    }
    if (argc > 3 && !strcmp(argv[1], "--disk")) {

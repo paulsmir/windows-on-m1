@@ -95,6 +95,19 @@ checksum(const uint8_t *value, size_t size, uint8_t sum[BLAKE3_KEY_LEN])
    _mesa_blake3_compute(value + BLAKE3_KEY_LEN, size - BLAKE3_KEY_LEN, sum);
 }
 
+int
+agx_win32_disk_active(void)
+{
+   return current && current->runtime;
+}
+
+void
+agx_win32_disk_reject(void)
+{
+   DISK_ADD(AGX_WIN32_DISK_HITS, -1);
+   DISK_ADD(AGX_WIN32_DISK_BAD, 1);
+}
+
 void *
 agx_win32_disk_get(enum agx_win32_disk_kind kind, const void *key, size_t key_size, size_t *value_size)
 {
@@ -111,7 +124,10 @@ agx_win32_disk_get(enum agx_win32_disk_kind kind, const void *key, size_t key_si
    const size_t full_size = full_key(full, kind, key, key_size);
    _mesa_blake3_compute(full, full_size, hash);
    DISK_ADD(AGX_WIN32_DISK_GETS, 1);
-   if (runtime->get(runtime->user, hash, full, full_size, NULL, &size) != 0 || !size)
+   /* The contract does not say whether asking for the size succeeds: a size is
+    * the answer, whatever the result. The read below must succeed. */
+   (void)runtime->get(runtime->user, hash, full, full_size, NULL, &size);
+   if (!size)
       goto out; /* not there */
    if (size <= 3u * AGX_WIN32_DISK_VALUE_MAX)
       value = malloc(size);

@@ -15,6 +15,8 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int any_key;    /* answer with the first entry whatever is asked */
 static int grows;      /* the value is another size at the second call */
 static int refuse;     /* no store is taken */
+static int size_fails; /* the question for the size answers it with an error */
+static int read_fails; /* the read itself fails */
 static int calls;
 static _Thread_local unsigned taken; /* stores by this thread */
 
@@ -29,7 +31,10 @@ static int fake_get(void *user, const uint8_t hash[16], const void *key, size_t 
       if (!value) {
          CHECK(*value_size == 0);
          *value_size = slots[i].value_size;
-         result = 0;
+         result = size_fails;
+      } else if (read_fails) {
+         memcpy(value, slots[i].value, slots[i].value_size);
+         *value_size = slots[i].value_size;
       } else if (*value_size >= slots[i].value_size) {
          memcpy(value, slots[i].value, slots[i].value_size);
          *value_size = slots[i].value_size - (grows ? 1 : 0);
@@ -101,18 +106,31 @@ int main(void)
    CHECK(!hit(AGX_WIN32_DISK_NATIVE, key, sizeof(key)) && calls == 1);
    put(AGX_WIN32_DISK_NATIVE, key, sizeof(key));
    CHECK(count == 1 && hit(AGX_WIN32_DISK_NATIVE, key, sizeof(key)));
+   size_fails = 1; /* "buffer too small" beside the size */
+   CHECK(hit(AGX_WIN32_DISK_NATIVE, key, sizeof(key)) && !hit(AGX_WIN32_DISK_PASSES, key, sizeof(key)));
+   read_fails = 1; CHECK(!hit(AGX_WIN32_DISK_NATIVE, key, sizeof(key)));
+   size_fails = 0; CHECK(!hit(AGX_WIN32_DISK_NATIVE, key, sizeof(key)));
+   read_fails = 0;
    CHECK(!hit(AGX_WIN32_DISK_PASSES, key, sizeof(key)) && !hit(AGX_WIN32_DISK_NATIVE, key, sizeof(key) - 1));
 
    /* a scope without the runtime inside one with it: nothing goes out */
    struct agx_win32_disk_scope outer, inner;
+   CHECK(!agx_win32_disk_active());
    agx_win32_disk_scope_begin(&outer, &runtime);
+   CHECK(agx_win32_disk_active());
    agx_win32_disk_scope_begin(&inner, NULL);
+   CHECK(!agx_win32_disk_active());
    agx_win32_disk_put(AGX_WIN32_DISK_NATIVE, "x", 1, value, sizeof(value));
    CHECK(!agx_win32_disk_get(AGX_WIN32_DISK_NATIVE, key, sizeof(key), &size));
    agx_win32_disk_scope_end(&inner);
    void *got = agx_win32_disk_get(AGX_WIN32_DISK_NATIVE, key, sizeof(key), &size);
    CHECK(got);
    free(got);
+   uint32_t before[AGX_WIN32_DISK_WORDS];
+   agx_win32_disk_stats(before);
+   agx_win32_disk_reject(); /* its reader finds a count beyond a limit */
+   agx_win32_disk_stats(s);
+   CHECK(s[AGX_WIN32_DISK_HITS] == before[AGX_WIN32_DISK_HITS] - 1 && s[AGX_WIN32_DISK_BAD] == before[AGX_WIN32_DISK_BAD] + 1);
    agx_win32_disk_scope_end(&outer);
    CHECK(count == 1);
 

@@ -6507,11 +6507,67 @@ static bool SplitBeforeTag(UINT tag) {
         if (tags[i] == tag) return true;
     return false;
 }
+static bool DiskSidIs(PSID sid, BYTE authority, DWORD first) {
+    const BYTE *value = GetSidIdentifierAuthority(sid)->Value;
+    return !value[0] && !value[1] && !value[2] && !value[3] && !value[4] && value[5] == authority &&
+           *GetSidSubAuthorityCount(sid) && *GetSidSubAuthority(sid, 0) == first;
+}
+/* Native code from the cache runs on the GPU unchecked, and the user's own
+ * programs can write the cache: a process that may do more than they may must
+ * not read it. 0: allowed. Refused: 1 the token cannot be read, 2 elevated,
+ * 3 integrity above medium, 4 session 0, 5 a service, 6 not a user's account
+ * (SYSTEM, the service accounts, DWM, the font driver host). */
+static UINT DiskTokenRefusal(HANDLE token) {
+    TOKEN_ELEVATION elevation = {};
+    DWORD bytes = 0;
+    if (!GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &bytes)) return 1u;
+    if (elevation.TokenIsElevated) return 2u;
+    const TOKEN_INFORMATION_CLASS classes[] = {TokenIntegrityLevel, TokenUser, TokenGroups};
+    for (const TOKEN_INFORMATION_CLASS kind : classes) {
+        bytes = 0;
+        GetTokenInformation(token, kind, nullptr, 0, &bytes); /* the size */
+        if (!bytes) return 1u;
+        void *data = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, bytes);
+        if (!data) return 1u;
+        UINT reason = 0u;
+        if (!GetTokenInformation(token, kind, data, bytes, &bytes)) {
+            reason = 1u;
+        } else if (kind == TokenIntegrityLevel) {
+            const PSID level = static_cast<const TOKEN_MANDATORY_LABEL *>(data)->Label.Sid;
+            const DWORD count = *GetSidSubAuthorityCount(level);
+            if (!count) reason = 1u;
+            else if (*GetSidSubAuthority(level, count - 1u) > SECURITY_MANDATORY_MEDIUM_RID) reason = 3u;
+        } else if (kind == TokenUser) {
+            const PSID user = static_cast<const TOKEN_USER *>(data)->User.Sid;
+            /* S-1-5-21: local and domain accounts; S-1-12-1: Entra ID accounts */
+            if (!DiskSidIs(user, 5u, 21u) && !DiskSidIs(user, 12u, 1u)) reason = 6u;
+        } else {
+            const auto *groups = static_cast<const TOKEN_GROUPS *>(data);
+            /* S-1-5-6: logged on as a service; S-1-5-80: a service's own SID */
+            for (DWORD i = 0; i < groups->GroupCount && !reason; ++i)
+                if (DiskSidIs(groups->Groups[i].Sid, 5u, 6u) || DiskSidIs(groups->Groups[i].Sid, 5u, 80u)) reason = 5u;
+        }
+        HeapFree(GetProcessHeap(), 0, data);
+        if (reason) return reason;
+    }
+    return 0u;
+}
+static UINT DiskProcessRefusal() {
+    DWORD session = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) return 1u;
+    if (!session) return 4u;
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return 1u;
+    const UINT reason = DiskTokenRefusal(token);
+    CloseHandle(token);
+    return reason;
+}
 /* EXP3286: finished shaders across process runs (agx_win32_disk_cache.h), in
  * the runtime's cache: D3D12DDI_FEATURE_0021_SHADERCACHING. Read once per
- * process: APPLE_AGX_D3D12_DISK_CACHE=1 offers the feature, anything else
- * offers none and changes nothing. Receipts: measure-d3d12-disk-feature
- * {1 asked | 2 versions asked | 3 enabled | 4 callbacks, detail};
+ * process: APPLE_AGX_D3D12_DISK_CACHE=1 offers the feature where
+ * DiskProcessRefusal allows it, anything else offers none and changes nothing.
+ * Receipts: measure-d3d12-disk-feature {1 asked | 2 versions asked | 3 enabled
+ * | 4 callbacks, detail | 5 refused, DiskProcessRefusal's reason};
  * measure-d3d12-disk-cache {AGX_WIN32_DISK_WORDS words, last HRESULT of a get
  * that failed, of a store that failed, us in the callbacks} every 32 calls and
  * at the first; measure-d3d12-disk-identity. */
@@ -6521,6 +6577,11 @@ static bool DiskCacheEnabled() {
     if (!value) {
         char flag[2] = {};
         value = GetEnvironmentVariableA("APPLE_AGX_D3D12_DISK_CACHE", flag, sizeof(flag)) == 1 && flag[0] == '1' ? 1 : 2;
+        const UINT refused[2] = {5u, value == 1 ? DiskProcessRefusal() : 0u};
+        if (refused[1]) {
+            value = 2;
+            AdmissionUmdDiagnostic("measure-d3d12-disk-feature", S_OK, refused, 2);
+        }
         InterlockedExchange(&state, value);
     }
     return value == 1;
@@ -6571,7 +6632,8 @@ struct AgxD3d12DiskScope {
         QueryPerformanceCounter(&start);
         const HRESULT hr = self->device->disk_get(self->device->runtime, D3D12DDI_HRTPIPELINESTATE{self->pso->runtime},
                                                   &precomputed, key, key_size, value, &size);
-        Done(hr, &disk_get_error, start);
+        /* a size, and not the error beside it, answers a call without a buffer */
+        Done(!value && size ? S_OK : hr, &disk_get_error, start);
         *value_size = size;
         return SUCCEEDED(hr) ? 0 : 1;
     }
