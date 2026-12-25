@@ -198,7 +198,7 @@ int dxv_in_set(const dxv_case *c, const char *set, unsigned arch) {
     if (!strcmp(set, "smoke")) return (c->smoke_archs & arch) != 0;
     if (!strcmp(set, "games")) return (c->games & arch) != 0;
     if (!strcmp(set, "extra")) return c->extra && (c->archs & arch) != 0;
-    return !strcmp(set, "full") && !c->extra && (c->archs & arch) != 0;
+    return !strcmp(set, "full") && !c->games && !c->extra && (c->archs & arch) != 0;
 }
 
 static int match(const char *name, const char *p, const char *end) {

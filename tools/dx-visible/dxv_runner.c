@@ -759,7 +759,7 @@ static int runner_main(int argc, wchar_t **argv) {
         }
     }
     w = option(argc, argv, L"--deadline");
-    seconds = w ? _wtoi(w) : !strcmp(set, "smoke") && !only[0] ? 120 : !strcmp(set, "full") ? 1800 : 1200;
+    seconds = w ? _wtoi(w) : !strcmp(set, "smoke") && !only[0] ? 120 : 1200;
     use_dup = flag(argc, argv, L"--dup");
     allow_wer = flag(argc, argv, L"--wer");
     verbose_crops = flag(argc, argv, L"--crops");
@@ -847,7 +847,7 @@ int wmain(int argc, wchar_t **argv) {
     if (argc > 1 && !wcscmp(argv[1], L"list")) {
         for (unsigned i = 0; i < dxv_case_count; ++i)
             printf("%s smoke=%u full=%u extra=%u games=%u\n", dxv_cases[i].name, dxv_cases[i].smoke_archs,
-                   dxv_cases[i].extra ? 0 : dxv_cases[i].archs, dxv_cases[i].extra, dxv_cases[i].games);
+                   dxv_cases[i].extra || dxv_cases[i].games ? 0 : dxv_cases[i].archs, dxv_cases[i].extra, dxv_cases[i].games);
         return 0;
     }
     if (argc > 1 && !wcscmp(argv[1], L"run")) return runner_main(argc, argv);

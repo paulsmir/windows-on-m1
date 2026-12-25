@@ -39,14 +39,15 @@ done:
 }
 
 HRESULT render9(dxv_context *x, const scene *s, BOOL warp, uint8_t *out) {
-    static const D3DFORMAT formats[TEX_BC3 + 1] = {D3DFMT_A8R8G8B8, D3DFMT_A8R8G8B8, D3DFMT_A8R8G8B8, D3DFMT_DXT1, D3DFMT_DXT3, D3DFMT_DXT5};
+    static const D3DFORMAT formats[TEX_COUNT] = {D3DFMT_A8R8G8B8, D3DFMT_A8R8G8B8, D3DFMT_A8R8G8B8, D3DFMT_DXT1, D3DFMT_DXT3, D3DFMT_DXT5,
+        D3DFMT_UNKNOWN, D3DFMT_UNKNOWN, D3DFMT_UNKNOWN, D3DFMT_UNKNOWN, D3DFMT_R5G6B5, D3DFMT_A1R5G5B5, D3DFMT_A4R4G4B4, D3DFMT_L8};
     typedef IDirect3D9 *(WINAPI *create9)(UINT);
     HMODULE dll = dxv_load(L"d3d9.dll");
     create9 create = dll ? (create9)(void *)GetProcAddress(dll, "Direct3DCreate9") : NULL;
     HWND hwnd = NULL;
     IDirect3D9 *d3d = NULL;
     IDirect3DDevice9 *d = NULL;
-    IDirect3DTexture9 *textures[TEX_BC3 + 1] = {0};
+    IDirect3DTexture9 *textures[TEX_COUNT] = {0};
     IDirect3DSurface9 *target = NULL, *depth = NULL, *sys = NULL;
     IDirect3DVertexBuffer9 *vb = NULL;
     IDirect3DIndexBuffer9 *ib[2] = {0};
@@ -70,18 +71,19 @@ HRESULT render9(dxv_context *x, const scene *s, BOOL warp, uint8_t *out) {
     pp.hDeviceWindow = hwnd;
     pp.Windowed = TRUE;
     CHECK(IDirect3D9_CreateDevice(d3d, 0, D3DDEVTYPE_HAL, hwnd, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &d));
-    CHECK(IDirect3DDevice9_CreateRenderTarget(d, CANVAS, CANVAS, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &target, NULL));
-    CHECK(IDirect3DDevice9_CreateDepthStencilSurface(d, CANVAS, CANVAS, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, TRUE, &depth, NULL));
-    CHECK(IDirect3DDevice9_CreateOffscreenPlainSurface(d, CANVAS, CANVAS, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &sys, NULL));
-    for (unsigned i = 0; i <= TEX_BC3; ++i) {
+    CHECK(IDirect3DDevice9_CreateRenderTarget(d, CANVAS, CANVAS_H, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &target, NULL));
+    CHECK(IDirect3DDevice9_CreateDepthStencilSurface(d, CANVAS, CANVAS_H, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, TRUE, &depth, NULL));
+    CHECK(IDirect3DDevice9_CreateOffscreenPlainSurface(d, CANVAS, CANVAS_H, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &sys, NULL));
+    for (unsigned i = 0; i < TEX_COUNT; ++i) {
         const scene_texture *t = &s->textures[i];
+        if (formats[i] == D3DFMT_UNKNOWN) continue;
         CHECK(IDirect3DDevice9_CreateTexture(d, t->width, t->height, t->levels, 0, formats[i], D3DPOOL_MANAGED, &textures[i], NULL));
         for (unsigned l = 0; l < t->levels; ++l) {
             CHECK(IDirect3DTexture9_LockRect(textures[i], l, &lock, NULL, 0));
             for (unsigned y = 0; y < level_rows(t, l); ++y) {
                 uint8_t *to = (uint8_t *)lock.pBits + (size_t)y * lock.Pitch;
                 const uint8_t *from = s->data[i][l] + (size_t)y * level_pitch(t, l);
-                if (t->blocks) memcpy(to, from, level_pitch(t, l));
+                if (t->unit != 4) memcpy(to, from, level_pitch(t, l));
                 else for (unsigned k = 0; k < level_pitch(t, l); k += 4) {
                     to[k] = from[k + 2]; to[k + 1] = from[k + 1]; to[k + 2] = from[k]; to[k + 3] = from[k + 3];
                 }
@@ -116,6 +118,8 @@ HRESULT render9(dxv_context *x, const scene *s, BOOL warp, uint8_t *out) {
     IDirect3DDevice9_SetRenderState(d, D3DRS_ZFUNC, D3DCMP_LESS);
     IDirect3DDevice9_SetRenderState(d, D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
     IDirect3DDevice9_SetRenderState(d, D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    IDirect3DDevice9_SetRenderState(d, D3DRS_ALPHAFUNC, D3DCMP_GREATEREQUAL);
+    IDirect3DDevice9_SetRenderState(d, D3DRS_ALPHAREF, 128);
     IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_COLOROP, D3DTOP_MODULATE);
     IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
     IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
@@ -128,6 +132,7 @@ HRESULT render9(dxv_context *x, const scene *s, BOOL warp, uint8_t *out) {
         const DWORD filter = n->sampler == SAMPLE_POINT ? D3DTEXF_POINT : D3DTEXF_LINEAR;
         IDirect3DDevice9_SetRenderState(d, D3DRS_ZENABLE, n->depth ? D3DZB_TRUE : D3DZB_FALSE);
         IDirect3DDevice9_SetRenderState(d, D3DRS_ALPHABLENDENABLE, n->blend);
+        IDirect3DDevice9_SetRenderState(d, D3DRS_ALPHATESTENABLE, n->alpha_test);
         IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_MINFILTER, filter);
         IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_MAGFILTER, filter);
         IDirect3DDevice9_SetSamplerState(d, 0, D3DSAMP_MIPFILTER, n->sampler == SAMPLE_TRILINEAR ? D3DTEXF_LINEAR : D3DTEXF_POINT);
@@ -141,7 +146,7 @@ HRESULT render9(dxv_context *x, const scene *s, BOOL warp, uint8_t *out) {
     CHECK(IDirect3DDevice9_EndScene(d));
     CHECK(IDirect3DDevice9_GetRenderTargetData(d, target, sys));
     CHECK(IDirect3DSurface9_LockRect(sys, &lock, NULL, D3DLOCK_READONLY));
-    for (int y = 0; y < CANVAS; ++y)
+    for (int y = 0; y < CANVAS_H; ++y)
         for (int i = 0; i < CANVAS; ++i) {
             const uint8_t *from = (const uint8_t *)lock.pBits + (size_t)y * lock.Pitch + (size_t)i * 4;
             uint8_t *to = out + ((size_t)y * CANVAS + i) * 4;
@@ -150,7 +155,7 @@ HRESULT render9(dxv_context *x, const scene *s, BOOL warp, uint8_t *out) {
     IDirect3DSurface9_UnlockRect(sys);
 done:
     if (d) IDirect3DDevice9_SetTexture(d, 0, NULL);
-    for (int i = 0; i <= TEX_BC3; ++i) RELEASE(textures[i]);
+    for (int i = 0; i < TEX_COUNT; ++i) RELEASE(textures[i]);
     RELEASE(ib[0]); RELEASE(ib[1]); RELEASE(vb); RELEASE(sys); RELEASE(depth); RELEASE(target); RELEASE(d); RELEASE(d3d);
     if (hwnd) DestroyWindow(hwnd);
     return hr;

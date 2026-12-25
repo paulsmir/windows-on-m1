@@ -52,7 +52,7 @@ typedef struct {
     unsigned special;     /* one of the above, else 0 */
     unsigned size;        /* width << 16 | height of the full-screen picture; 0: the desktop's */
     unsigned level;       /* D3D_FEATURE_LEVEL; 0: what the plain call gives */
-    unsigned games;       /* set "games": the architectures */
+    unsigned games;       /* set "games": the architectures; such a case is not in "full", which keeps its length */
 } dxv_case;
 
 extern const dxv_case dxv_cases[];

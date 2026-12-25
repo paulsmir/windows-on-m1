@@ -19,11 +19,12 @@
  * for the level's logarithm less. BC1 to BC3: the specification leaves the interpolated colours open by 3 % of the distance. */
 static const struct { const char *name; int tolerance; } tiles[TILE_COUNT] = {
     {"depth", 1}, {"mip", 1}, {"bilinear", 3}, {"trilinear", 10}, {"blend", 2}, {"scissor", 1}, {"instances", 1}, {"index16", 1},
-    {"index32", 1}, {"bc1", 8}, {"bc2", 8}, {"bc3", 8}, {"bc4", 2}, {"bc5", 2}, {"bc6h", 2}, {"bc7", 1}};
+    {"index32", 1}, {"bc1", 8}, {"bc2", 8}, {"bc3", 8}, {"bc4", 2}, {"bc5", 2}, {"bc6h", 2}, {"bc7", 1},
+    {"r5g6b5", 1}, {"a1r5g5b5", 1}, {"a4r4g4b4", 1}, {"l8", 1}};
 
 /* ---- the scene ---- */
 static scene the_scene;
-static uint8_t mips[7][64 * 64 * 4], small_texels[4 * 4 * 4], white[4] = {255, 255, 255, 255}, blocks[7][16 * 16];
+static uint8_t mips[7][64 * 64 * 4], small_texels[4 * 4 * 4], white[4] = {255, 255, 255, 255}, blocks[7][16 * 16], texels[4][16 * 16 * 2];
 static uint32_t seed;
 
 static uint8_t random_byte(void) {
@@ -59,7 +60,8 @@ static scene_draw *quad(unsigned tile, float left, float top, float size, float 
     memset(d, 0, sizeof(*d));
     d->index = index;
     d->instances = 1;
-    d->scissor[2] = d->scissor[3] = CANVAS;
+    d->scissor[2] = CANVAS;
+    d->scissor[3] = CANVAS_H;
     d->count = 6;
     if (index) {
         static const uint16_t order[6] = {0, 1, 2, 2, 1, 3};
@@ -81,10 +83,11 @@ static scene_draw *quad(unsigned tile, float left, float top, float size, float 
     return d;
 }
 
-const scene *build_scene(unsigned mask) {
+const scene *build_scene(unsigned mask, int nine) {
     static const uint8_t level_rgb[7][3] = {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 0}, {0, 255, 255}, {255, 0, 255}, {255, 255, 255}};
     static const scene_texture format[TEX_COUNT] = {{1, 1, 1, 0, 4}, {64, 64, 7, 0, 4}, {4, 4, 1, 0, 4}, {16, 16, 1, 1, 8}, {16, 16, 1, 1, 16},
-        {16, 16, 1, 1, 16}, {16, 16, 1, 1, 8}, {16, 16, 1, 1, 16}, {16, 16, 1, 1, 16}, {16, 16, 1, 1, 16}};
+        {16, 16, 1, 1, 16}, {16, 16, 1, 1, 8}, {16, 16, 1, 1, 16}, {16, 16, 1, 1, 16}, {16, 16, 1, 1, 16},
+        {16, 16, 1, 0, 2}, {16, 16, 1, 0, 2}, {16, 16, 1, 0, 2}, {16, 16, 1, 0, 1}};
     scene *s = &the_scene;
     scene_draw *d;
     memset(s, 0, sizeof(*s));
@@ -112,6 +115,10 @@ const scene *build_scene(unsigned mask) {
         for (unsigned i = 0; i < 6; ++i) set_bits(block, 5 + i * 10, 10, (random_byte() * 256u + random_byte()) % 480u);
         for (unsigned i = 65; i < 128; ++i) set_bits(block, i, 1, random_byte() >> 7);
     }
+    for (int f = 0; f < 4; ++f) { /* the 16-bit and grey textures of old games */
+        s->data[TEX_565 + f][0] = texels[f];
+        for (unsigned i = 0; i < sizeof(texels[f]); ++i) texels[f][i] = random_byte();
+    }
     for (int i = 0; i < 4; ++i) {
         s->offsets[i][0] = (float)(i % 2 * 32);
         s->offsets[i][1] = (float)(i / 2 * 32);
@@ -134,10 +141,14 @@ const scene *build_scene(unsigned mask) {
         d->scissor[0] = TILE_SCISSOR % 4 * TILE + 13; d->scissor[1] = TILE_SCISSOR / 4 * TILE + 7;
         d->scissor[2] = TILE_SCISSOR % 4 * TILE + 50; d->scissor[3] = TILE_SCISSOR / 4 * TILE + 41;
     }
-    DRAW(TILE_INSTANCES) quad(TILE_INSTANCES, 8, 8, 16, 0.5f, 0x20E0E0FFu, 0)->instances = 4;
+    DRAW(TILE_INSTANCES) {
+        if (nine) { d = quad(TILE_ALPHA_TEST, 8, 8, 48, 0.5f, 0xFFFFFFFFu, 0); d->texture = TEX_5551; d->alpha_test = 1; }
+        else quad(TILE_INSTANCES, 8, 8, 16, 0.5f, 0x20E0E0FFu, 0)->instances = 4;
+    }
     DRAW(TILE_INDEX16) quad(TILE_INDEX16, 8, 8, 40, 0.5f, 0xE020E0FFu, 16);
     DRAW(TILE_INDEX32) quad(TILE_INDEX32, 16, 16, 40, 0.5f, 0x60E060FFu, 32);
     for (unsigned f = 0; f < 7; ++f) DRAW(TILE_BC1 + f) quad(TILE_BC1 + f, 8, 8, 48, 0.5f, 0xFFFFFFFFu, 0)->texture = TEX_BC1 + f;
+    for (unsigned f = 0; f < 4; ++f) DRAW(TILE_565 + f) quad(TILE_565 + f, 8, 8, 48, 0.5f, 0xFFFFFFFFu, 0)->texture = TEX_565 + f;
     return s;
 }
 
@@ -149,7 +160,8 @@ static ID3DBlob *vs, *ps;
 static IDXGIFactory4 *factory;
 static IDXGIAdapter1 *adapter;
 static const DXGI_FORMAT formats[TEX_COUNT] = {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_BC1_UNORM,
-    DXGI_FORMAT_BC2_UNORM, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC7_UNORM};
+    DXGI_FORMAT_BC2_UNORM, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC7_UNORM,
+    DXGI_FORMAT_B5G6R5_UNORM, DXGI_FORMAT_B5G5R5A1_UNORM, DXGI_FORMAT_B4G4R4A4_UNORM, DXGI_FORMAT_R8_UNORM};
 static const float clear_colour[4] = {0.2f, 0.2f, 0.2f, 1.0f};
 static const char hlsl[] =
     "struct V { float4 p : SV_Position; float2 t : TEXCOORD; float4 c : COLOR; };\n"
@@ -180,18 +192,18 @@ static HRESULT prepare(dxv_context *x, const scene *s) {
     for (unsigned i = 0; i < s->vertices; ++i) {
         memcpy(&gpu_v[i], &s->v[i], sizeof(gpu_v[i]));
         gpu_v[i].x = s->v[i].x / (CANVAS / 2) - 1.0f;
-        gpu_v[i].y = 1.0f - s->v[i].y / (CANVAS / 2);
+        gpu_v[i].y = 1.0f - s->v[i].y / (CANVAS_H / 2);
     }
     for (int i = 0; i < 4; ++i) {
         gpu_offsets[i][0] = s->offsets[i][0] / (CANVAS / 2);
-        gpu_offsets[i][1] = -s->offsets[i][1] / (CANVAS / 2);
+        gpu_offsets[i][1] = -s->offsets[i][1] / (CANVAS_H / 2);
     }
 done:
     return hr;
 }
 
 static void copy_rows(uint8_t *out, const void *from, size_t pitch) {
-    for (int y = 0; y < CANVAS; ++y) memcpy(out + y * CANVAS * 4, (const uint8_t *)from + y * pitch, CANVAS * 4);
+    for (int y = 0; y < CANVAS_H; ++y) memcpy(out + y * CANVAS * 4, (const uint8_t *)from + y * pitch, CANVAS * 4);
 }
 
 static HRESULT render11(const scene *s, BOOL warp, uint8_t *out) {
@@ -201,7 +213,7 @@ static HRESULT render11(const scene *s, BOOL warp, uint8_t *out) {
         {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"OFFSET", 0, DXGI_FORMAT_R32G32_FLOAT, 1, 0, D3D11_INPUT_PER_INSTANCE_DATA, 1}};
     PFN_D3D11_CREATE_DEVICE create = (PFN_D3D11_CREATE_DEVICE)(void *)entry(L"d3d11.dll", "D3D11CreateDevice");
-    const D3D11_VIEWPORT vp = {0, 0, CANVAS, CANVAS, 0, 1};
+    const D3D11_VIEWPORT vp = {0, 0, CANVAS, CANVAS_H, 0, 1};
     const UINT strides[2] = {sizeof(gpu_vertex), 8}, zero[2] = {0, 0};
     ID3D11Device *d = NULL;
     ID3D11DeviceContext *c = NULL;
@@ -218,7 +230,7 @@ static HRESULT render11(const scene *s, BOOL warp, uint8_t *out) {
     ID3D11PixelShader *p = NULL;
     ID3D11InputLayout *il = NULL;
     D3D11_MAPPED_SUBRESOURCE map;
-    D3D11_TEXTURE2D_DESC td = {CANVAS, CANVAS, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+    D3D11_TEXTURE2D_DESC td = {CANVAS, CANVAS_H, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
     HRESULT hr = E_NOINTERFACE;
     if (!create) return hr;
     CHECK(create(NULL, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &d, NULL, &c));
@@ -317,7 +329,7 @@ static HRESULT render10(const scene *s, BOOL warp, uint8_t *out) {
         {"OFFSET", 0, DXGI_FORMAT_R32G32_FLOAT, 1, 0, D3D10_INPUT_PER_INSTANCE_DATA, 1}};
     typedef HRESULT (WINAPI *create10)(IDXGIAdapter *, D3D10_DRIVER_TYPE, HMODULE, UINT, UINT, ID3D10Device **);
     create10 create = (create10)(void *)entry(L"d3d10.dll", "D3D10CreateDevice");
-    const D3D10_VIEWPORT vp = {0, 0, CANVAS, CANVAS, 0, 1};
+    const D3D10_VIEWPORT vp = {0, 0, CANVAS, CANVAS_H, 0, 1};
     const UINT strides[2] = {sizeof(gpu_vertex), 8}, zero[2] = {0, 0};
     ID3D10Device *d = NULL;
         ID3D10Texture2D *target = NULL, *depth = NULL, *staging = NULL, *t = NULL;
@@ -333,7 +345,7 @@ static HRESULT render10(const scene *s, BOOL warp, uint8_t *out) {
     ID3D10PixelShader *p = NULL;
     ID3D10InputLayout *il = NULL;
     D3D10_MAPPED_TEXTURE2D map;
-    D3D10_TEXTURE2D_DESC td = {CANVAS, CANVAS, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D10_USAGE_DEFAULT, D3D10_BIND_RENDER_TARGET, 0, 0};
+    D3D10_TEXTURE2D_DESC td = {CANVAS, CANVAS_H, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D10_USAGE_DEFAULT, D3D10_BIND_RENDER_TARGET, 0, 0};
     HRESULT hr = E_NOINTERFACE;
     if (!create) return hr;
     CHECK(create(NULL, warp ? D3D10_DRIVER_TYPE_WARP : D3D10_DRIVER_TYPE_HARDWARE, NULL, 0, D3D10_SDK_VERSION, &d));
@@ -344,7 +356,8 @@ static HRESULT render10(const scene *s, BOOL warp, uint8_t *out) {
     CHECK(ID3D10Device_CreateDepthStencilView(d, (ID3D10Resource *)depth, NULL, &dsv));
     td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.BindFlags = 0; td.Usage = D3D10_USAGE_STAGING; td.CPUAccessFlags = D3D10_CPU_ACCESS_READ;
     CHECK(ID3D10Device_CreateTexture2D(d, &td, NULL, &staging));
-    for (unsigned i = 0; i < TEX_BC6H; ++i) { /* BC6H and BC7 came with Direct3D 11 */
+    for (unsigned i = 0; i < TEX_COUNT; ++i) {
+        if (i >= TEX_BC6H && i < TEX_L8) continue; /* not in Direct3D 10.0 */
         const scene_texture *x = &s->textures[i];
         const D3D10_TEXTURE2D_DESC desc = {x->width, x->height, x->levels, 1, formats[i], {1, 0}, D3D10_USAGE_IMMUTABLE, D3D10_BIND_SHADER_RESOURCE, 0, 0};
         D3D10_SUBRESOURCE_DATA data[8] = {0};
@@ -444,7 +457,7 @@ static HRESULT render12(const scene *s, BOOL warp, uint8_t *out) {
     PFN_D3D12_CREATE_DEVICE create = (PFN_D3D12_CREATE_DEVICE)(void *)entry(L"d3d12.dll", "D3D12CreateDevice");
     PFN_D3D12_SERIALIZE_ROOT_SIGNATURE serialize = (PFN_D3D12_SERIALIZE_ROOT_SIGNATURE)(void *)entry(L"d3d12.dll", "D3D12SerializeRootSignature");
     const D3D12_HEAP_PROPERTIES local = {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1}, upload = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1}, back = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
-    const D3D12_VIEWPORT vp = {0, 0, CANVAS, CANVAS, 0, 1};
+    const D3D12_VIEWPORT vp = {0, 0, CANVAS, CANVAS_H, 0, 1};
     IDXGIAdapter1 *software = NULL;
     ID3D12Device *d = NULL;
     ID3D12CommandQueue *queue = NULL;
@@ -462,7 +475,7 @@ static HRESULT render12(const scene *s, BOOL warp, uint8_t *out) {
     UINT step[4], at = T_AT;
     uint8_t *mapped = NULL;
     void *p = NULL;
-    D3D12_RESOURCE_DESC td = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, CANVAS, CANVAS, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+    D3D12_RESOURCE_DESC td = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, CANVAS, CANVAS_H, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
     D3D12_RESOURCE_DESC bd = {D3D12_RESOURCE_DIMENSION_BUFFER, 0, UPLOAD, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
     HRESULT hr = E_NOINTERFACE;
     if (!create || !serialize) goto done;
@@ -585,7 +598,7 @@ static HRESULT render12(const scene *s, BOOL warp, uint8_t *out) {
             ID3D12GraphicsCommandList_DrawIndexedInstanced(list12, n->count, 1, n->first, n->base, 0);
         } else ID3D12GraphicsCommandList_DrawInstanced(list12, n->count, n->instances, n->first, 0);
     }
-    bd.Width = CANVAS * CANVAS * 4;
+    bd.Width = CANVAS * CANVAS_H * 4;
     CHECK(ID3D12Device_CreateCommittedResource(d, &back, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void **)&read));
     {
         D3D12_TEXTURE_COPY_LOCATION from = {0}, to = {0};
@@ -594,7 +607,7 @@ static HRESULT render12(const scene *s, BOOL warp, uint8_t *out) {
         from.pResource = target; from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         to.pResource = read; to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
         to.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        to.PlacedFootprint.Footprint.Width = to.PlacedFootprint.Footprint.Height = CANVAS;
+        to.PlacedFootprint.Footprint.Width = CANVAS; to.PlacedFootprint.Footprint.Height = CANVAS_H;
         to.PlacedFootprint.Footprint.Depth = 1; to.PlacedFootprint.Footprint.RowPitch = CANVAS * 4;
         ID3D12GraphicsCommandList_CopyTextureRegion(list12, &to, 0, 0, 0, &from, NULL);
         CHECK(ID3D12GraphicsCommandList_Close(list12));
@@ -625,11 +638,11 @@ static void save(const char *name, const char *what, const uint8_t *rgba) { /* i
     FILE *f;
     snprintf(path, sizeof(path), "%s-%s-%s.bmp", sizeof(void *) == 4 ? "32bit" : "64bit", name, what);
     if (fopen_s(&f, path, "wb") || !f) return;
-    ih.biSize = sizeof(ih); ih.biWidth = CANVAS; ih.biHeight = -CANVAS; ih.biPlanes = 1; ih.biBitCount = 24; ih.biSizeImage = CANVAS * CANVAS * 3;
+    ih.biSize = sizeof(ih); ih.biWidth = CANVAS; ih.biHeight = -CANVAS_H; ih.biPlanes = 1; ih.biBitCount = 24; ih.biSizeImage = CANVAS * CANVAS_H * 3;
     fh.bfType = 0x4D42; fh.bfOffBits = sizeof(fh) + sizeof(ih); fh.bfSize = fh.bfOffBits + ih.biSizeImage;
     fwrite(&fh, sizeof(fh), 1, f);
     fwrite(&ih, sizeof(ih), 1, f);
-    for (int i = 0; i < CANVAS * CANVAS; ++i) {
+    for (int i = 0; i < CANVAS * CANVAS_H; ++i) {
         const uint8_t bgr[3] = {rgba[i * 4 + 2], rgba[i * 4 + 1], rgba[i * 4]};
         fwrite(bgr, 3, 1, f);
     }
@@ -637,11 +650,11 @@ static void save(const char *name, const char *what, const uint8_t *rgba) { /* i
 }
 
 HRESULT dxv_render(dxv_context *x) {
-    static uint8_t hardware[CANVAS * CANVAS * 4], reference[CANVAS * CANVAS * 4];
+    static uint8_t hardware[CANVAS * CANVAS_H * 4], reference[CANVAS * CANVAS_H * 4];
     const unsigned nine = 1u << TILE_DEPTH | 1u << TILE_MIP | 1u << TILE_BILINEAR | 1u << TILE_TRILINEAR | 1u << TILE_BLEND | 1u << TILE_SCISSOR |
-                          1u << TILE_INDEX16 | 1u << TILE_INDEX32 | 7u << TILE_BC1;
-    const unsigned mask = x->c->api == DXV_D3D9 ? nine : x->c->api == DXV_D3D10 ? 0x3FFFu : 0xFFFFu;
-    const scene *s = build_scene(mask);
+                          1u << TILE_ALPHA_TEST | 1u << TILE_INDEX16 | 1u << TILE_INDEX32 | 7u << TILE_BC1 | 15u << TILE_565;
+    const unsigned mask = x->c->api == DXV_D3D9 ? nine : x->c->api == DXV_D3D10 ? 0x3FFFu | 1u << TILE_L8 : 0xFFFFFu;
+    const scene *s = build_scene(mask, x->c->api == DXV_D3D9);
     int wrong = 0, blank = 0;
     size_t used = 0;
     HRESULT hr;
@@ -673,7 +686,7 @@ HRESULT dxv_render(dxv_context *x) {
             }
         if (worst > tiles[t].tolerance) ++wrong;
         if (drawn < 256) ++blank; /* the reference itself shows nothing there */
-        used += (size_t)snprintf(x->s->tiles + used, sizeof(x->s->tiles) - used, "%s%s=%d/%d%s", used ? " " : "", tiles[t].name, worst, tiles[t].tolerance,
+        used += (size_t)snprintf(x->s->tiles + used, sizeof(x->s->tiles) - used, "%s%s=%d/%d%s", used ? " " : "", x->c->api == DXV_D3D9 && t == TILE_ALPHA_TEST ? "alphatest" : tiles[t].name, worst, tiles[t].tolerance,
                                  worst > tiles[t].tolerance ? "-WRONG" : drawn < 256 ? "-BLANK-REFERENCE" : "");
         if (used >= sizeof(x->s->tiles)) used = sizeof(x->s->tiles) - 1;
     }
