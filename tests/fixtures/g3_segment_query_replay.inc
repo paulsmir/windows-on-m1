@@ -38,7 +38,7 @@ static void replay_segment_queries(ADMISSION_CONTEXT *context) {
  assert(AdmissionDdiQuerySegment4(context,&q4)==STATUS_SUCCESS);
  assert(AdmissionDdiQuerySegment5(context,&q5)==STATUS_SUCCESS);
  /* 79674aa24: VidMm's segment 2 ends 128 KiB below the scan-out pool's end. */
- assert(d4[1].Size==0x3b7e0000 && d4[1].CommitLimit==0x3b7e0000 && d5[1].Size==0x3b7e0000);
+ assert(d4[1].Size==0x3b7d0000 && d4[1].CommitLimit==0x3b7d0000 && d5[1].Size==0x3b7d0000);
  /* c5ac297ec, 54b92ec96: one budget group each; segment 2 holds flips. */
  for(unsigned n=0;n<2;++n) {
   assert(d4[n].Flags.LocalBudgetGroup==n && d4[n].Flags.NonLocalBudgetGroup==1-n && d4[n].Flags.DirectFlip==n);
