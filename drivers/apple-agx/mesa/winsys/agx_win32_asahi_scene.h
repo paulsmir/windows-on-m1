@@ -99,6 +99,15 @@ struct pipe_resource *AgxWin32AsahiImportLinearColor32(
     struct pipe_screen *, const AGX_WIN32_SCREEN_BUFFER *,
     APPLE_AGX_U32 Width, APPLE_AGX_U32 Height, APPLE_AGX_U32 Pitch,
     APPLE_AGX_U64 Bytes, AGX_WIN32_ASAHI_LINEAR_FORMAT, int Contents);
+/* The two planes of a linear 4:2:0 image in one allocation: Width x Height
+ * texels of LumaBytes (1 or 2) bytes, then half as many chroma pairs each way
+ * at Pitch * Height, with the same pitch. Both textures hold the allocation's
+ * one BO. Their contents count as written (another device may have drawn
+ * them), and CPU transfers go through a staging copy. 0: nothing created. */
+int AgxWin32AsahiImportLinearPlanes(
+    struct pipe_screen *, const AGX_WIN32_SCREEN_BUFFER *,
+    APPLE_AGX_U32 Width, APPLE_AGX_U32 Height, APPLE_AGX_U32 Pitch,
+    APPLE_AGX_U64 Bytes, APPLE_AGX_U32 LumaBytes, struct pipe_resource *Planes[2]);
 void AgxWin32AsahiResourceRelease(struct pipe_resource **);
 struct pipe_surface;
 union pipe_color_union;

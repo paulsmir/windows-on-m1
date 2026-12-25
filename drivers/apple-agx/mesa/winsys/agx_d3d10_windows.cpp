@@ -335,6 +335,9 @@ struct AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE {
    * multisampled, 10-bit or half-float back buffer. Resolved and converted into
    * RenderResource or the Blt destination. Else NULL. */
   struct pipe_resource *Private;
+  /* The chroma plane of a shared NV12, P010 or P016 texture, whose luma plane
+   * is RenderResource. Else NULL. */
+  struct pipe_resource *Chroma;
   AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *Next;
 };
 
@@ -590,6 +593,39 @@ static HRESULT attach_presentation_render_resource(
     ZeroMemory(&record->RenderBuffer,sizeof(record->RenderBuffer));
     return FAILED(device->Runtime.LastScreenError)?device->Runtime.LastScreenError:E_FAIL;
   }
+  return S_OK;
+}
+
+/* The same for the two planes of a shared planar texture. */
+static HRESULT attach_presentation_planes(
+    AGX_D3D10_WINDOWS_DEVICE *device,
+    AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *record) {
+  const ADMISSION_ALLOCATION_DESCRIPTION *desc=&record->Resource.DirectFlip.Allocation;
+  const APPLE_AGX_U32 access=AppleAgxWin32BufferCpuRead|
+      AppleAgxWin32BufferCpuWrite|AppleAgxWin32BufferGpuRead|
+      AppleAgxWin32BufferGpuWrite;
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  const APPLE_AGX_U64 alignment=0x10000ULL;
+#else
+  const APPLE_AGX_U64 alignment=device->Runtime.Screen.Info.PageBytes;
+#endif
+  HRESULT result=AdmissionUmdScreenAdoptAllocation(&device->Runtime,
+      record->Resource.KernelAllocation,desc->Size,alignment,
+      AgxWin32BufferClassGeneral,access,
+#ifdef APPLE_AGX_GPUVA_WINSYS
+      FALSE,TRUE,
+#endif
+      &record->RenderBuffer);
+  if(FAILED(result)) return result;
+  struct pipe_resource *planes[2];
+  if(!AgxWin32AsahiImportLinearPlanes(device->Screen,&record->RenderBuffer,
+         desc->Width,desc->Height,desc->Pitch,desc->Size,desc->BytesPerPixel,planes)) {
+    (void)AgxWin32ScreenDestroyBuffer(&device->Runtime.Screen,&record->RenderBuffer);
+    ZeroMemory(&record->RenderBuffer,sizeof(record->RenderBuffer));
+    return FAILED(device->Runtime.LastScreenError)?device->Runtime.LastScreenError:E_FAIL;
+  }
+  record->RenderResource=planes[0];
+  record->Chroma=planes[1];
   return S_OK;
 }
 
@@ -1219,11 +1255,27 @@ HRESULT AgxD3d10WindowsQueryCollect(AGX_D3D10_WINDOWS_DEVICE *Device) {
   return AdmissionUmdScreenCollectDetachedQueryFences(&Device->Runtime);
 }
 
-HRESULT AgxD3d10WindowsPresentationOpen(
+BOOL AgxD3d10WindowsPlanarFormat(DXGI_FORMAT Format) {
+  UINT fourCc;
+  return AdmissionUmdPlanarStorage((UINT)Format,&fourCc)!=0u;
+}
+
+DXGI_FORMAT AgxD3d10WindowsPlanarOpened(const D3D10DDIARG_OPENRESOURCE *OpenResource) {
+  if(!OpenResource || !OpenResource->pPrivateDriverData ||
+     OpenResource->PrivateDriverDataSize!=sizeof(ADMISSION_PRESENT_RESOURCE_DATA))
+    return DXGI_FORMAT_UNKNOWN;
+  const DXGI_FORMAT format=(DXGI_FORMAT)((const ADMISSION_PRESENT_RESOURCE_DATA *)
+      OpenResource->pPrivateDriverData)->Format;
+  return AgxD3d10WindowsPlanarFormat(format)?format:DXGI_FORMAT_UNKNOWN;
+}
+
+static HRESULT presentation_open(
     AGX_D3D10_WINDOWS_DEVICE *Device,
     const D3D10DDIARG_OPENRESOURCE *OpenResource,
-    D3D10DDI_HRTRESOURCE RuntimeResource,
+    D3D10DDI_HRTRESOURCE RuntimeResource,BOOL planar,
     AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE **Resource) {
+  if((AgxD3d10WindowsPlanarOpened(OpenResource)!=DXGI_FORMAT_UNKNOWN)!=(planar!=FALSE))
+    return E_INVALIDARG;
   if(!Device || Device->Stage!=AgxD3d10DeviceReady || !OpenResource ||
      !Resource || *Resource || !RuntimeResource.handle) return E_INVALIDARG;
   AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *record=
@@ -1241,13 +1293,68 @@ HRESULT AgxD3d10WindowsPresentationOpen(
     return FAILED(Device->Runtime.LastScreenError)?
         Device->Runtime.LastScreenError:E_INVALIDARG;
   }
-  HRESULT result=attach_presentation_render_resource(Device,record,TRUE);
+  HRESULT result=planar?attach_presentation_planes(Device,record):
+      attach_presentation_render_resource(Device,record,TRUE);
   AdmissionUmdDiagnostic("presentation-import",result,NULL,0u);
   if(FAILED(result)) {
     AdmissionUmdDestroyResource(deviceHandle,resourceHandle);
     HeapFree(GetProcessHeap(),0,record);return result;
   }
   record->Device=Device;*Resource=record;return S_OK;
+}
+
+HRESULT AgxD3d10WindowsPresentationOpen(
+    AGX_D3D10_WINDOWS_DEVICE *Device,
+    const D3D10DDIARG_OPENRESOURCE *OpenResource,
+    D3D10DDI_HRTRESOURCE RuntimeResource,
+    AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE **Resource) {
+  return presentation_open(Device,OpenResource,RuntimeResource,FALSE,Resource);
+}
+
+HRESULT AgxD3d10WindowsPlanarOpen(
+    AGX_D3D10_WINDOWS_DEVICE *Device,
+    const D3D10DDIARG_OPENRESOURCE *OpenResource,
+    D3D10DDI_HRTRESOURCE RuntimeResource,
+    AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE **Resource) {
+  return presentation_open(Device,OpenResource,RuntimeResource,TRUE,Resource);
+}
+
+HRESULT AgxD3d10WindowsPlanarCreate(
+    AGX_D3D10_WINDOWS_DEVICE *Device,
+    const D3D11DDIARG_CREATERESOURCE *CreateResource,
+    D3D10DDI_HRTRESOURCE RuntimeResource,
+    AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE **Resource) {
+  if(!Device || Device->Stage!=AgxD3d10DeviceReady || !CreateResource ||
+     !Resource || *Resource || !RuntimeResource.handle ||
+     !AgxD3d10WindowsPlanarFormat(CreateResource->Format)) return E_INVALIDARG;
+  AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *record=
+      (AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *)HeapAlloc(
+          GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(*record));
+  if(!record) return E_OUTOFMEMORY;
+  D3D10DDI_HDEVICE deviceHandle={0};D3D10DDI_HRESOURCE resourceHandle={0};
+  deviceHandle.pDrvPrivate=&Device->Runtime;resourceHandle.pDrvPrivate=&record->Resource;
+  /* never scanned out: it leaves the reserve for flips alone (D1) */
+  AdmissionUmdCreateResourceWithMetadata(deviceHandle,CreateResource,resourceHandle,
+      RuntimeResource,ADMISSION_PRESENT_RESOURCE_POOL,0u);
+  if(record->Resource.Magic!=ADMISSION_UMD_RESOURCE_MAGIC ||
+     !record->Resource.Retirement) {
+    HeapFree(GetProcessHeap(),0,record);
+    return FAILED(Device->Runtime.LastScreenError)?
+        Device->Runtime.LastScreenError:E_INVALIDARG;
+  }
+  HRESULT result=attach_presentation_planes(Device,record);
+  AdmissionUmdDiagnostic("presentation-import",result,NULL,0u);
+  if(FAILED(result)) {
+    AdmissionUmdDestroyResource(deviceHandle,resourceHandle);
+    HeapFree(GetProcessHeap(),0,record);return result;
+  }
+  record->Device=Device;*Resource=record;return S_OK;
+}
+
+struct pipe_resource *AgxD3d10WindowsPlanarPlane(
+    AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *Resource,UINT Plane) {
+  if(!Resource || !Resource->Chroma || Plane>1u) return NULL;
+  return Plane?Resource->Chroma:Resource->RenderResource;
 }
 
 HRESULT AgxD3d10WindowsPresentationCreate(
@@ -1257,7 +1364,8 @@ HRESULT AgxD3d10WindowsPresentationCreate(
     AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE **Resource) {
   AdmissionUmdDiagnostic("g4-create-resource-enter",S_OK,NULL,0u);
   if(!Device || Device->Stage!=AgxD3d10DeviceReady || !CreateResource ||
-     !Resource || *Resource || !RuntimeResource.handle) {
+     !Resource || *Resource || !RuntimeResource.handle ||
+     AgxD3d10WindowsPlanarFormat(CreateResource->Format)) {
     AdmissionUmdDiagnostic("g4-create-resource-exit",E_INVALIDARG,NULL,0u);
     return E_INVALIDARG;
   }
@@ -1357,6 +1465,8 @@ HRESULT AgxD3d10WindowsPresentationDestroy(
   }
   if(record->Private)
     AgxWin32AsahiResourceRelease(&record->Private);
+  if(record->Chroma)
+    AgxWin32AsahiResourceRelease(&record->Chroma);
   if(record->RenderResource) {
     AgxWin32AsahiResourceRelease(&record->RenderResource);
   }

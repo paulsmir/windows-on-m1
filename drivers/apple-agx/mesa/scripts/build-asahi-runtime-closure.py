@@ -279,6 +279,38 @@ def prepare_unsigned_bitfield_header(units, out):
     return relocated, destination, provenance
 
 
+def refuse_signed_enum_bitfields(project, native, evidence, mesa, generated):
+    """No enum bit-field that reaches this build may lose a value under the
+    MSVC ABI: of the compiler sources beside the projected header, the prepared
+    native tree, the Mesa headers and sources of the pinned libraries, and the
+    project's own code. A repair is an unsigned bit-field of the same width
+    (SIGNED_ENUM_BITFIELDS, build-native-asahi-state.py for agx_linker.h,
+    project-shader-info-abi.py). An enumerator that cannot be evaluated refuses."""
+    script = Path(__file__).with_name('enum_bitfield_scan.py')
+    spec = importlib.util.spec_from_file_location('enum_bitfield_scan', script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    def superseded(path):
+        # the evidence directory replaces the compiler; Vulkan is not in this
+        # build; windows-overlay holds inputs and probes of older compilers
+        name = path.as_posix()
+        return (evidence not in path.parents and '/asahi/compiler/' in name) or '/asahi/vulkan/' in name or \
+            '/windows-overlay/' in name
+    roots = [evidence, native / 'src', project / 'drivers/apple-agx/mesa', project / 'drivers/apple-agx/shared',
+             project / 'drivers/apple-agx/d3d12', *generated]
+    roots += [mesa / 'src' / name for name in ('compiler', 'util', 'poly', 'mesa', 'gallium/include',
+                                               'gallium/auxiliary', 'gallium/frontends/wgl')]
+    found = module.scan([root for root in roots if root.exists()], superseded)
+    bad = [entry for entry in found if module.overflows(entry)]
+    if bad:
+        raise RuntimeError('Signed enum bit-fields lose values under the MSVC ABI: ' +
+                           '; '.join('%s: %s %s:%s (largest %s)' % entry for entry in bad))
+    if not found:
+        raise RuntimeError('Enum bit-field scan found nothing at all')
+    return {'script_sha256': sha256(script), 'checked': len(found)}
+
+
 def prepare_latency_schedule(units, include):
     """RC96: project agx_compiler.h, agx_pressure_schedule.c and agx_compile.c
     in the compiler-evidence directory (APPLE_AGX_LATENCY_SCHED=0 restores the
@@ -515,6 +547,9 @@ def main():
         # side by side (native-asahi-latency-schedule.py)
         manifest['compiler_latency_schedule_transform'] = prepare_latency_schedule(
             compiler_units, bitfield_include)
+        manifest['enum_bitfields'] = refuse_signed_enum_bitfields(
+            args.project, native, bitfield_include, MESA,
+            [build / 'src/util/format', GENERATED / 'src/asahi/compiler', OWNER_GENERATED / 'src'])
         libraries = []
         for relative in LIBRARIES:
             library = build / relative

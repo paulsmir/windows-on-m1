@@ -183,7 +183,7 @@ int main(void) {
  assert(drawn==1 && drawn_before==0 && notices==1 && noticed_fence==51 && c->PagingCompletionStatus==0);
  AdmissionPagingDpc(c);AdmissionDispatchQueuedWork(c);
  AdmissionPagingWorker(NULL,c);AdmissionPagingDpc(c);
- assert(drawn==1 && notices==2 && noticed_fence==52 && c->Scheduler.CompletedFence==52);
+ assert(drawn==1 && !c->GdiCpuBytes && notices==2 && noticed_fence==52 && c->Scheduler.CompletedFence==52);
  assert(!c->SchedulerFaulted && !c->DispatchedFence);free(c);return 0;
 }
 '''
@@ -193,7 +193,8 @@ def test_gdi_worker(self):
     hook='''#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   /* It has no status'''
     self.assertEqual(source.count(hook),1)
-    call='AdmissionGpuvaG3DrawGdi(context, &context->GdiCpuJob);\n'
+    call=source[source.index('AdmissionGpuvaG3DrawGdi(context, &context->GdiCpuJob);\n'):]
+    call=call[:call.index('\n  }\n')+5]
     self.assertEqual(source.count(call),1)
     source=source.replace(hook,'#if 1\n  /* It has no status').replace(call,
         call+'#endif\n#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)\n')

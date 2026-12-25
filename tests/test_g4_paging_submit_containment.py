@@ -101,7 +101,7 @@ typedef struct _ADMISSION_CONTEXT {
  ADMISSION_G4_PENDING G4Pending[2];
  ADMISSION_CPU_PACKET CpuQueue[APPLE_AGX_SCHEDULER_QUEUE_CAPACITY];
  UCHAR PresentCopyCommand[4096];
- ULONG GdiLostFence;ULONG GdiCpuBytes;ADMISSION_GDI_SUBMISSION GdiCpuJob;volatile LONG GdiJobs[AdmissionGdiJobCounters];
+ ULONG GdiLostFence;volatile LONG GdiLostReporting;ULONG GdiCpuBytes;ADMISSION_GDI_SUBMISSION GdiCpuJob;volatile LONG GdiJobs[AdmissionGdiJobCounters];
  ADMISSION_PAGING_RECORD PagingRecords[64];
 } ADMISSION_CONTEXT;
 /* Only what follows a refused fence. */

@@ -7137,6 +7137,8 @@ static BOOLEAN AdmissionJobAheadChainWindows(ADMISSION_CONTEXT *adapter,
   s.CpuHeadFence = adapter->CpuQueueCount != 0u ?
       adapter->CpuQueue[adapter->CpuQueueHead].Fence : 0u;
   refusal = AdmissionJobAheadChainRefusal(&s);
+  if (refusal == 0u && adapter->GdiLostReporting != 0)
+    refusal = 43u; /* the DPC of that report dispatches */
   if (refusal == 0u) {
     next = s.QueuedFence;
     prebound = s.PendingHeadState == ADMISSION_JOB_AHEAD_PENDING_PREBOUND ? TRUE : FALSE;
@@ -8018,7 +8020,8 @@ ChainNext:
       InterlockedCompareExchange(&runtime->Stopping, 0, 0) != 0 ||
       InterlockedCompareExchange(&runtime->Resetting, 0, 0) != 0;
   deferred = AdmissionRenderPacketState(&adapter->RenderPacket) == AdmissionRenderPacketQueued &&
-      (AppleAgxSchedulerActiveFence(&adapter->Scheduler, 0u, 0u) != 0u ||
+      (adapter->GdiLostReporting != 0 ||
+       AppleAgxSchedulerActiveFence(&adapter->Scheduler, 0u, 0u) != 0u ||
        AppleAgxSchedulerQueuedFence(&adapter->Scheduler, 0u, 0u) != adapter->RenderPacket.Description.Fence ||
        (adapter->DispatchedFence != 0u && adapter->DispatchedFence != adapter->RenderPacket.Description.Fence));
   if (!cancelled && !deferred && InterlockedCompareExchange(&runtime->Stopping, 0, 0) == 0 &&
