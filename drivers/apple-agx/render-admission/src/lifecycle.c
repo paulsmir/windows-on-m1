@@ -675,6 +675,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiAddDevice(
     return STATUS_INSUFFICIENT_RESOURCES;
   RtlZeroMemory(context, sizeof(*context));
   AdmissionObjectsInitializeAdapter(&context->ObjectAdapter);
+  AdmissionBrightnessInitialize(context);
   context->Win32BootGeneration = (ULONG)KeQueryInterruptTime();
   if (context->Win32BootGeneration == 0u)
     context->Win32BootGeneration = 1u;
@@ -1025,6 +1026,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiStartDevice(
    * keeps two segments. */
   AdmissionMemoryPoolStart(context);
 #endif
+  AdmissionRecordBrightness(context);
   context->DisplayActive = TRUE;
   context->SourceVisible = TRUE;
   context->CommittedWidth = APPLE_AGX_SCANOUT_J313_WIDTH;

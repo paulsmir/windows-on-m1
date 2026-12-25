@@ -59,6 +59,23 @@ typedef unsigned long long APPLE_AGX_SCANOUT_U64;
 #define APPLE_AGX_SCANOUT_LAYER_FLAG_PREMULTIPLIED (1u << 0u)
 #define APPLE_AGX_SCANOUT_LAYER_FLAGS_VALID                                  \
   APPLE_AGX_SCANOUT_LAYER_FLAG_PREMULTIPLIED
+/* C1 panel brightness (m1n1 display/brightness-color, src/hv_agx_scanout_broker.h;
+ * values only).  Optional capability, no negotiation; the registers
+ * 0x140..0x14f exist only on a broker that advertises it (a broker without
+ * the bit refuses those accesses and answers command 5 INVALID_COMMAND), so
+ * this client touches them only after the bit was read set
+ * (AppleAgxScanoutBrightnessAdvertised).  Values are millinits; the broker
+ * clamps every value into REG_BRIGHTNESS_RANGE and never turns the
+ * backlight off through this path. */
+/* Bit 10 is the emergency surface; bit 11, 0x150..0x15f and command 6 belong
+ * to the display power lease. */
+#define APPLE_AGX_SCANOUT_CAP_BRIGHTNESS (1u << 12u)
+#define APPLE_AGX_SCANOUT_BRIGHTNESS_MMIO_SIZE 0x150u
+/* REG_BRIGHTNESS_RANGE: whole nits, minimum | maximum << 16. */
+#define APPLE_AGX_SCANOUT_BRIGHTNESS_RANGE_MIN_NITS(Range)                   \
+  ((APPLE_AGX_SCANOUT_U32)(Range) & 0xffffu)
+#define APPLE_AGX_SCANOUT_BRIGHTNESS_RANGE_MAX_NITS(Range)                   \
+  ((APPLE_AGX_SCANOUT_U32)(Range) >> 16u)
 /* REG_ACTIVE_LAYERS bits. */
 #define APPLE_AGX_SCANOUT_ACTIVE_SLOT0 (1u << 0u)
 #define APPLE_AGX_SCANOUT_ACTIVE_SLOT1 (1u << 1u)
@@ -125,6 +142,16 @@ typedef enum _APPLE_AGX_SCANOUT_REGISTER {
   APPLE_AGX_SCANOUT_REG_ACTIVE_LAYERS = 0x130u,
   /* u64 ro: slot-1 surface offset of the applied two-layer commit. */
   APPLE_AGX_SCANOUT_REG_ACTIVE_OFFSET_1 = 0x138u,
+  /* ---- C1: CAP_BRIGHTNESS only; all u32 ---- */
+  /* rw: a write stages the value the next SET_BRIGHTNESS commits; a read
+   * returns the committed (clamped) target. */
+  APPLE_AGX_SCANOUT_REG_TARGET_MNITS = 0x140u,
+  /* ro: the value carried by the last latched swap; 0 before one. */
+  APPLE_AGX_SCANOUT_REG_APPLIED_MNITS = 0x144u,
+  /* ro: minimum | maximum << 16, whole nits. */
+  APPLE_AGX_SCANOUT_REG_BRIGHTNESS_RANGE = 0x148u,
+  /* ro: the level the firmware published at boot; 0 = never seen. */
+  APPLE_AGX_SCANOUT_REG_BOOT_MNITS = 0x14cu,
 } APPLE_AGX_SCANOUT_REGISTER;
 
 /* Field offsets inside one V3 layer record (little-endian). */
@@ -152,6 +179,12 @@ typedef enum _APPLE_AGX_SCANOUT_COMMAND {
   /* V3: one DCP swap with LAYER_COUNT records; completion is the V2
    * receipt and latch of the commit, once for the whole commit. */
   APPLE_AGX_SCANOUT_CMD_COMMIT_LAYERS = 4u,
+  /* C1: commit REG_TARGET_MNITS.  The outcome depends on the broker state
+   * alone: UNREGISTERED/READY store it (receipt at once); ACTIVE queues one
+   * swap re-sending the last applied surface(s) with only the backlight
+   * changed, completed by the V2 receipt and latch like a present; BUSY
+   * while a request is pending or the last swap has not latched. */
+  APPLE_AGX_SCANOUT_CMD_SET_BRIGHTNESS = 5u,
 } APPLE_AGX_SCANOUT_COMMAND;
 
 typedef enum _APPLE_AGX_SCANOUT_STATE {
@@ -214,6 +247,15 @@ typedef enum _APPLE_AGX_SCANOUT_RESULT {
    * the call that returned it, except the negotiation read-back). */
   AppleAgxScanoutNotNegotiated,
 } APPLE_AGX_SCANOUT_RESULT;
+
+/* C1: the brightness registers, read in one call. */
+typedef struct _APPLE_AGX_SCANOUT_BRIGHTNESS {
+  APPLE_AGX_SCANOUT_U32 TargetMnits;
+  APPLE_AGX_SCANOUT_U32 AppliedMnits;
+  APPLE_AGX_SCANOUT_U32 MinMnits;
+  APPLE_AGX_SCANOUT_U32 MaxMnits;
+  APPLE_AGX_SCANOUT_U32 BootMnits;
+} APPLE_AGX_SCANOUT_BRIGHTNESS;
 
 /* One V3 layer record as the client writes it. */
 typedef struct _APPLE_AGX_SCANOUT_LAYER {
@@ -325,5 +367,24 @@ APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutReadActiveLayers(
     APPLE_AGX_SCANOUT_CLIENT *Client, APPLE_AGX_SCANOUT_U32 *ActiveLayers);
 APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutRelease(
     APPLE_AGX_SCANOUT_CLIENT *Client, APPLE_AGX_SCANOUT_U64 DeadlineMs);
+/* C1.  Advertised: qualified V2 broker with the V2 present capabilities
+ * and CAP_BRIGHTNESS in the capabilities Qualify read; no MMIO. */
+APPLE_AGX_SCANOUT_BOOL AppleAgxScanoutBrightnessAdvertised(
+    const APPLE_AGX_SCANOUT_CLIENT *Client);
+/* Reads the four brightness registers.  MissingCapabilities without any
+ * MMIO unless advertised; InconsistentReceipt for an empty or inverted
+ * range. */
+APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutReadBrightness(
+    APPLE_AGX_SCANOUT_CLIENT *Client, APPLE_AGX_SCANOUT_BRIGHTNESS *Brightness);
+/* Reads REG_STATE, stages Mnits, writes the sequence and SET_BRIGHTNESS,
+ * then reads RESULT and RECEIPT_SEQUENCE once.  Ok with *SwapPending FALSE:
+ * stored (broker READY/UNREGISTERED, receipt == sequence).  Ok with
+ * *SwapPending TRUE: one swap pending until its latch, tracked exactly like
+ * QueuePresent (ConsumeInterrupt clears it).  Busy: a present, commit or
+ * brightness swap is outstanding (client or broker), nothing queued.
+ * NotQualified for a broker state that takes no brightness (FAILED). */
+APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutQueueSetBrightness(
+    APPLE_AGX_SCANOUT_CLIENT *Client, APPLE_AGX_SCANOUT_U32 Mnits,
+    APPLE_AGX_SCANOUT_U64 *Sequence, APPLE_AGX_SCANOUT_BOOL *SwapPending);
 
 #endif /* APPLE_AGX_SCANOUT_H */
