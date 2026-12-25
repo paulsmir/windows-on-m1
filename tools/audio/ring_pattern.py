@@ -6,6 +6,7 @@ Prints whether the run is valid, how strong the V sense repeats with the speaker
 and, given two runs, whether both repeat the same block (at any shift: a capture starts anywhere in the ring).
 Exit 0: every run valid; 1: a run not valid; 2: receipt missing or cut.
 """
+import cmath
 import math
 import re
 import struct
@@ -59,45 +60,82 @@ def problems(r):
     return p
 
 
-def _centred(x):
-    m = sum(x) / len(x)
-    return [a - m for a in x]
+def _fft(x):
+    n = len(x)
+    if n % 2:
+        return [sum(x[i] * cmath.exp(-2j * math.pi * i * k / n) for i in range(n)) for k in range(n)]
+    e, o = _fft(x[::2]), _fft(x[1::2])
+    t = [cmath.exp(-2j * math.pi * k / n) * o[k] for k in range(n // 2)]
+    return [a + b for a, b in zip(e, t)] + [a - b for a, b in zip(e, t)]
 
 
-def _power(a, b, length):
-    """(power repeated with `length`, noise power of one bank) from the two banks: their noise is independent."""
-    f = len(a)
-    a, b = (_centred([sum(x[i::length]) * length / f for i in range(length)]) for x in (a, b))
-    return sum(map(mul, a, b)) / length, sum((x - y) ** 2 for x, y in zip(a, b)) / 2 / length
+def _spectra(r, v):
+    """The two banks per 18.75 Hz bin, the noise power of one bank per bin, and the bins that are not the same in both.
+
+    What repeats with the ring is the same in both banks, so their difference is noise only.  Bins far above the noise
+    around them hold something that changes during the run (EXP3312: noise at 8.7 kHz); they and their neighbours do not
+    count.  The expectation of an exponential value is its median / ln 2; 14 times that is one false bin in 900 runs.
+    """
+    f = r["frames"]
+    a, b = ([z / f for z in _fft(m)] for m in r["mean"][v])
+    d = [abs(a[k] - b[k]) ** 2 for k in range(f // 2 + 1)]
+    noise, bad = [0.0] * len(d), set()
+    for k in range(1, len(d)):
+        near = sorted(d[max(1, k - 64):k + 65])
+        noise[k] = near[len(near) // 2] / math.log(2)
+        if d[k] > 14 * noise[k]:
+            bad.update(range(max(1, k - 3), min(len(d), k + 4)))
+    for k in range(1, len(d)):  # what is left is not quite white: its mean, not its median (EXP3312: 10 to 25 % more)
+        near = [d[j] for j in range(max(1, k - 64), min(len(d), k + 65)) if j not in bad]
+        if near:
+            noise[k] = max(noise[k], sum(near) / len(near))
+    return a, b, [n / 2 for n in noise], bad
 
 
 def folds(r):
-    out = []
+    out, f = [], r["frames"]
     for v in (0, 1):
-        f = r["frames"]
-        whole, noise = _power(*r["mean"][v], f)
-        limit = 5 * noise / math.sqrt(f)
-        d = dict(v=v, rms=math.sqrt(max(0.0, whole)), limit=math.sqrt(limit), repeats=whole > limit, period=None, share={})
+        a, b, noise, bad = _spectra(r, v)
+        keep = [k for k in range(1, f // 2 + 1) if k not in bad]
+        cross = {k: (1 if 2 * k == f else 2) * (a[k] * b[k].conjugate()).real for k in keep}
+        whole, limit = sum(cross.values()), 5 * math.sqrt(sum(2 * noise[k] ** 2 for k in keep))
+        bands = []
+        for k in sorted(bad):
+            if bands and k == bands[-1][1] + 1:
+                bands[-1][1] = k
+            else:
+                bands.append([k, k])
+        d = dict(v=v, rms=math.sqrt(max(0.0, whole)), limit=math.sqrt(limit), repeats=whole > limit, period=None, share={},
+                 unstable=[(lo * 48000 / f, hi * 48000 / f) for lo, hi in bands], unclear=len(bad) > f // 20, sigma=5 * whole / limit)
         if d["repeats"]:
             d["period"] = f
             for n in (1280, 640, 512, 256, 128, 64, 32, 16):
-                d["share"][n] = _power(*r["mean"][v], n)[0] / whole
+                d["share"][n] = sum(c for k, c in cross.items() if k % (f // n) == 0) / whole
                 if d["share"][n] >= 0.8:
                     d["period"] = n
         out.append(d)
     return out
 
 
+def _clean(a, b, bad):
+    """The mean of both banks without the bins of `bad` and without the constant offset."""
+    f = len(a)
+    z = [0j if min(k, f - k) in bad or k == 0 else (a[k] + b[k]) / 2 for k in range(f)]
+    return [x.real for x in _fft([x.conjugate() for x in z])]
+
+
 def compare(r1, r2):
-    sides = [v for v, (a, b) in enumerate(zip(folds(r1), folds(r2))) if a["repeats"] and b["repeats"]]
+    f1, f2 = folds(r1), folds(r2)
+    sides = [v for v in (0, 1) if f1[v]["repeats"] and f2[v]["repeats"] and not f1[v]["unclear"] and not f2[v]["unclear"]]
     if not sides or r1["frames"] != r2["frames"]:
         return dict(verdict="NOT COMPARABLE", shift=None, match=[])
     f = r1["frames"]
     x, y, p = {}, {}, {}
     for v in sides:
-        x[v], y[v] = (_centred([(a + b) / 2 for a, b in zip(*r["mean"][v])]) for r in (r1, r2))
-        p[v] = math.sqrt(_power(*r1["mean"][v], f)[0] * _power(*r2["mean"][v], f)[0])
-        x[v] += x[v]
+        s1, s2 = _spectra(r1, v), _spectra(r2, v)
+        bad = s1[3] | s2[3]
+        x[v], y[v] = _clean(s1[0], s1[1], bad) * 2, _clean(s2[0], s2[1], bad)
+        p[v] = f1[v]["rms"] * f2[v]["rms"]
     score = [{v: sum(map(mul, x[v][s:s + f], y[v])) / f / p[v] for v in sides} for s in range(f)]
     shift = max(range(f), key=lambda s: sum(score[s].values()))
     each = [max(score[s][v] for s in range(f)) for v in sides]
@@ -121,9 +159,13 @@ def main(names):
             continue
         runs.append(r)
         for d in folds(r):
-            print("  %s: %.3f LSB rms, limit %.3f: %s" % (SIDES[d["v"]], d["rms"], d["limit"],
+            print("  %s: %.3f LSB rms (%.1f sigma), limit %.3f (5 sigma): %s" % (SIDES[d["v"]], d["rms"], d["sigma"], d["limit"],
                   "REPEATS every %d frames; share left: %s" % (d["period"], " ".join("%d=%.0f%%" % (n, 100 * s) for n, s in d["share"].items()))
                   if d["repeats"] else "NOTHING REPEATS"))
+            if d["unstable"]:
+                print("       not the same in both halves, left out: %s" % ", ".join("%.0f-%.0f Hz" % b for b in d["unstable"][:12]))
+            if d["unclear"]:
+                print("       UNCLEAR: more than a tenth of the spectrum changes during the run")
     if len(names) == 2 and len(runs) == 2:
         c = compare(*runs)
         print("RING PATTERNS: %s%s" % (c["verdict"], "" if c["shift"] is None else ", shift %d frames, match %s" % (c["shift"], " ".join("%.2f" % m for m in c["match"]))))

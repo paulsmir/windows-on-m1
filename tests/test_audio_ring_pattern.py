@@ -87,6 +87,15 @@ class RingPatternTests(unittest.TestCase):
         r = rp.compare(rp.read(raw(b, 1, band=range(463, 472))), rp.read(raw(turn(b, 777), 2, band=range(74, 79))))
         self.assertEqual((r["verdict"], r["shift"]), ("SAME", 777))
 
+    def test_weak_blocks_of_a_muted_run_are_told_apart(self):
+        # strength and noise of the right side in EXP3312 (-100 dB): two silent runs are enough
+        for seed in range(5):
+            b = block(1000 + seed, 0.112)
+            x = rp.read(raw(b, seed, noise=6.7))
+            r = rp.compare(x, rp.read(raw(turn(b, 37 * seed + 5), 100 + seed, noise=6.7)))
+            self.assertEqual((r["verdict"], r["shift"]), ("SAME", 37 * seed + 5))
+            self.assertEqual(rp.compare(x, rp.read(raw(block(5000 + seed, 0.112), 200 + seed, noise=6.7)))["verdict"], "DIFFERENT")
+
     def test_white_noise_alone_never_repeats(self):
         for seed in range(40):
             for side in rp.folds(rp.read(raw(ZERO, 100 + seed))):
