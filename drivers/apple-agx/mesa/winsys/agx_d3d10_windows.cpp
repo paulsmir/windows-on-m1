@@ -736,6 +736,18 @@ BOOL AgxD3d10WindowsDiagnosticSwitch(const char *Name) {
   return length == 1 && value[0] == '1';
 }
 
+BOOL AgxD3d10WindowsX8ViewEnabled(VOID) {
+  static volatile LONG cached = -1;
+  LONG value = InterlockedCompareExchange(&cached, -1, -1);
+  if (value < 0) {
+    char text[2];
+    value = GetEnvironmentVariableA("APPLE_AGX_D3D_X8_VIEW", text, sizeof(text)) == 1 &&
+            text[0] == '0' ? 0 : 1;
+    InterlockedExchange(&cached, value);
+  }
+  return value != 0;
+}
+
 UINT AgxD3d10WindowsMsaaProbe(VOID) {
   static volatile LONG cached = -1;
   LONG value = InterlockedCompareExchange(&cached, -1, -1);

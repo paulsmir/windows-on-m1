@@ -4001,10 +4001,23 @@ AGX_D3D11_STAGE_SETTERS(Ds, MESA_SHADER_TESS_EVAL)
       pCreateSRView->Format==DXGI_FORMAT_R10G10B10A2_UNORM &&
       (windowsResource->Format==DXGI_FORMAT_R8G8B8A8_UNORM ||
        windowsResource->Format==DXGI_FORMAT_B8G8R8A8_UNORM);
+   /* EXP3280: an X8R8G8B8 FLIPEX swapchain buffer (B8G8R8X8, on D3D12) is
+    * presented from BGRA8 storage; DWM opens and views it as B8G8R8X8.
+    * Refused, the runtime removed DWM's device on every frame until DWM
+    * crashed. The view keeps its own format: the X8 view of the same bytes
+    * reads alpha as 1. */
+   const bool windowsX8Storage=windowsResource && windowsResource->presentation &&
+      pCreateSRView->ResourceDimension==D3D10DDIRESOURCE_TEXTURE2D &&
+      (pCreateSRView->Format==DXGI_FORMAT_B8G8R8X8_UNORM ||
+       pCreateSRView->Format==DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) &&
+      (windowsResource->Format==DXGI_FORMAT_B8G8R8A8_UNORM ||
+       windowsResource->Format==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) &&
+      AgxD3d10WindowsX8ViewEnabled();
    if(!windowsDevice||!windowsResource||windowsResource->owner_device!=windowsDevice||
       (!windowsResource->presentation&&
        !(windowsResource->bind_flags&D3D10_DDI_BIND_SHADER_RESOURCE))||
       (pCreateSRView->ResourceDimension!=D3D10DDIRESOURCE_BUFFER && !windowsPresentedStorage &&
+       !windowsX8Storage &&
        !AgxD3d10FormatViewCompatible(windowsResource->Format,
            pCreateSRView->Format,FALSE,
            windowsResource->presentation &&
@@ -4017,6 +4030,11 @@ AGX_D3D11_STAGE_SETTERS(Ds, MESA_SHADER_TESS_EVAL)
          windowsResource?(UINT)windowsResource->bind_flags:~0u,(UINT)windowsDimOK};
       AgxD3d10WindowsDiagnostic("reject-d3d10-srv",E_NOTIMPL,refused,6u);
       SetError(hDevice,E_NOTIMPL);return;
+   }
+   if(windowsX8Storage) {
+      const UINT accepted[4]={(UINT)windowsResource->Format,(UINT)pCreateSRView->Format,
+         (UINT)windowsTexture->width0,(UINT)windowsTexture->height0};
+      AgxD3d10WindowsDiagnostic("measure-x8-presented-view",S_OK,accepted,4u);
    }
    struct pipe_context *pipe = CastPipeContext(hDevice);
    ShaderResourceView *pSRView = CastShaderResourceView(hShaderResourceView);

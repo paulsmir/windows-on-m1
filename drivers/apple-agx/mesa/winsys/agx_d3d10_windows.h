@@ -77,6 +77,9 @@ BOOL AgxD3d10WindowsIdentity(AGX_D3D10_WINDOWS_DEVICE *Device,
  * off = the EXP1284 answers): the D3D screen's multisampling and the
  * frontend's multisample caps/quality reporting. */
 BOOL AgxD3d10WindowsDiagnosticSwitch(const char *Name);
+/* EXP3280: B8G8R8X8 views of BGRA8 presentation storage (DWM and X8R8G8B8
+ * FLIPEX buffers). On unless APPLE_AGX_D3D_X8_VIEW=0; read once per process. */
+BOOL AgxD3d10WindowsX8ViewEnabled(VOID);
 /* EXP1289 probe (default 0 = the EXP1284 answers): the hex mask
  * APPLE_AGX_D3D_MSAA_CAPS selects a multisample reporting policy by cast
  * family (agx_d3d10_windows.cpp; EXP1288 measured the runtime's rule) --
