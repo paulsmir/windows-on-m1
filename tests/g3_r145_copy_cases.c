@@ -108,9 +108,10 @@ static void r145_copy_cases(void) {
   QUERY_REJECT(replay_pool_fail=TRUE,replay_pool_fail=FALSE,9,STATUS_INSUFFICIENT_RESOURCES);
   QUERY_REJECT(q->Version=2,q->Version=1,11,STATUS_INVALID_PARAMETER);
   QUERY_REJECT(q->Bytes--,q->Bytes++,12,STATUS_INVALID_PARAMETER);
-  /* c2453dd40: bit 0 (UMD proof) and the outcome bits are valid; no other is. */
+  /* c2453dd40: bit 0 (UMD proof) and the outcome bits are valid, 0x400 asks
+   * not to wait; no other is. */
   QUERY_REJECT(q->Reserved=2,q->Reserved=0,13,STATUS_INVALID_PARAMETER);
-  QUERY_REJECT(q->Reserved=0x400,q->Reserved=0,13,STATUS_INVALID_PARAMETER);
+  QUERY_REJECT(q->Reserved=0x800,q->Reserved=0,13,STATUS_INVALID_PARAMETER);
   QUERY_REJECT(q->Reserved2=1,q->Reserved2=0,13,STATUS_INVALID_PARAMETER);
   QUERY_REJECT(q->Allocation=0,q->Allocation=0x81234071u,15,STATUS_INVALID_PARAMETER);
   QUERY_REJECT(q->GpuVa=0,q->GpuVa=0x10000,16,STATUS_INVALID_PARAMETER);
@@ -370,6 +371,7 @@ static void r145_copy_cases(void) {
   assert(local_cpu[0x200000+q->Offset]==3 && !r145_references);
   q->Operation=APPLE_AGX_G3_COPY_DOWNLOAD; replay_delay_calls=0;
   assert(AdmissionDdiEscape(&a,&escape)==STATUS_DEVICE_BUSY && q->Data[0]==0xcd);
+  if (!getenv("G3_REPLAY_HISTORICAL")) { /* Older handlers know no busy answer. */
   /* Asked for the busy answer: the same refusal, as data, nothing copied. */
   q->Reserved=APPLE_AGX_G3_COPY_FLAG_BUSY_ANSWER; replay_delay_calls=0;
   assert(AdmissionDdiEscape(&a,&escape)==STATUS_SUCCESS && replay_delay_calls==3000u);
@@ -394,6 +396,7 @@ static void r145_copy_cases(void) {
   q->Reserved=APPLE_AGX_G3_COPY_FLAG_BUSY_ANSWER; ++q->ProcessGeneration; replay_paging_pending=0;
   assert(AdmissionDdiEscape(&a,&escape)==STATUS_INVALID_PARAMETER);
   --q->ProcessGeneration; q->Reserved=0; replay_paging_pending=1;
+  }
   q->Operation=APPLE_AGX_G3_COPY_QUERY;q->Offset=0;q->TransferBytes=0;
   q->MappingGeneration=q->ProcessGeneration=0; replay_delay_calls=0;
   expect_ok("R161 query does not wait for paging",AdmissionDdiEscape(&a,&escape));

@@ -3956,23 +3956,6 @@ extern "C" void AgxD3d12OwnerResolveAfterDraw(AGX_D3D12_OWNER *owner) {
 
 #endif
 
-/* WriteBufferImmediate MARKER_OUT (agx_d3d12_windows.h). A compute batch is
- * ordered against a render batch only through the resources they share, and a
- * marker shares none with the draws: submit them. Its own batch is marked as
- * foreign, so that OV2 does not run it beside the renders before it. */
-extern "C" void AgxD3d12OwnerAfterEarlierWork(AGX_D3D12_OWNER *owner) {
-  OwnerLock lock(owner);
-  if (!owner || !owner->Context) return;
-#if defined(AGX_D3D12_OWNER_OV3)
-  owner_resolve_drain(owner, kResolveDrainNative);
-#endif
-#ifdef APPLE_AGX_GPUVA_WINSYS
-  if (AgxWin32AsahiContextOpenRenders(owner->Context))
-#endif
-    owner->Context->flush(owner->Context, NULL, 0);
-  owner_job_foreign(); /* after the flush, which starts a new compute batch */
-}
-
 /* GPU-COLD-3 §9 (T), promoted after EXP2878 (IMPROVES, RRQ identity on hardware): a timestamp or pipeline-
  * statistics heap's range is resolved with one launch per run of present query slots (<= 64) and one clear per run of
  * missing ones (agx_win32_resolve_range.h). DEFAULT ON. Exactly APPLE_AGX_D3D12_RESOLVE_RANGE=0 restores the per-query
@@ -4137,6 +4120,22 @@ static void owner_fold_receipt(AGX_D3D12_OWNER *owner) {
   owner_fold_refused[0] = owner_fold_refused[1] = 0;
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
   AdmissionUmdDiagnostic("measure-d3d12-counted-fold", S_OK, values, 3u + AGX_WIN32_FOLD_COUNTERS);
+}
+/* WriteBufferImmediate MARKER_OUT (agx_d3d12_windows.h). A compute batch is
+ * ordered against a render batch only through the resources they share, and a
+ * marker shares none with the draws: submit them. Its own batch is marked as
+ * foreign, so that OV2 does not run it beside the renders before it. */
+extern "C" void AgxD3d12OwnerAfterEarlierWork(AGX_D3D12_OWNER *owner) {
+  OwnerLock lock(owner);
+  if (!owner || !owner->Context) return;
+#if defined(AGX_D3D12_OWNER_OV3)
+  owner_resolve_drain(owner, kResolveDrainNative);
+#endif
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  if (AgxWin32AsahiContextOpenRenders(owner->Context))
+#endif
+    owner->Context->flush(owner->Context, NULL, 0);
+  owner_job_foreign(); /* after the flush, which starts a new compute batch */
 }
 /* ONE-LAUNCH (default on, APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=0 off): one measure-d3d12-stream-one-launch line per
  * present, the counters since the previous one {tables opened, draws appended to an open table, counted draws

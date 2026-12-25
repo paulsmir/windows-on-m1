@@ -59,7 +59,6 @@ static bool util_format_is_compressed(enum pipe_format f) { return f == PIPE_FOR
 static bool util_format_is_snorm(enum pipe_format f) { return f == PIPE_FORMAT_R16G16B16A16_SNORM; }
 static enum pipe_format util_format_snorm_to_sint(enum pipe_format f) { (void)f; return PIPE_FORMAT_R16G16B16A16_SINT; }
 static enum pipe_format util_format_linear(enum pipe_format f) { return f == PIPE_FORMAT_R8G8B8A8_SRGB ? PIPE_FORMAT_R8G8B8A8_UNORM : f; }
-static bool util_format_is_depth_or_stencil(enum pipe_format f) { return f == PIPE_FORMAT_Z32_FLOAT; }
 static unsigned util_format_get_blocksize(enum pipe_format f) {
   return f == PIPE_FORMAT_R16G16B16A16_FLOAT || f == PIPE_FORMAT_R16G16B16A16_UINT ||
          f == PIPE_FORMAT_R16G16B16A16_SNORM ? 8 : 4; }
