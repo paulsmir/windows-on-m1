@@ -106,8 +106,36 @@ static void grown(void) {
  f.OwnerUnits=320;f.LargestFreeUnits=0;
  assert(!AdmissionG3PrivateEvictPressure(&game,&view,10*U,&f) && !s[5].Released && !s[6].Released);
 }
+/* The scene that cures the request is taken, not the oldest one: units are free
+ * in total, but only the newest scene lies beside a gap that becomes a run. */
+static void in_the_way(void) {
+ enum {U=0x10000u};
+ static ADMISSION_G3_STATE t; static ADMISSION_G3_PRIVATE_SCENE s[2];
+ ADMISSION_G3_PROCESS game={0},dwm={0}; CONTEXT ctx={0}; ADMISSION_BACKEND_MEMORY_VIEW view={0};
+ APPLE_AGX_G3_PRIVATE_EXTENT e,gap[8],mine; APPLE_AGX_G3_PRIVATE_POOL_STATS f; unsigned i;
+ t.Processes.Flink=&game.Link;game.Link.Flink=&dwm.Link;dwm.Link.Flink=&t.Processes;
+ game.State=dwm.State=&t;game.Graph.Created=dwm.Graph.Created=1;
+ game.Graph.ProcessId=1;dwm.Graph.ProcessId=2;t.SceneFit.EvictGrown=1;
+#define TAKE(o,n,x) assert(AppleAgxG3PrivateAllocate(&t.PrivatePool,o,(n)*U,x))
+ for(i=0;i<4;++i) TAKE(1,60,&e);
+ assert(AppleAgxG3PrivateRaiseOwnerLimit(&t.PrivatePool,1,322)==322);
+ TAKE(2,10,&s[0].Storage.Extents[0]);TAKE(7,10,&e);
+ for(i=0;i<8;++i) {TAKE(9,15,&gap[i]);if(i<7) TAKE(7,5,&e);}
+ TAKE(2,10,&s[1].Storage.Extents[0]);TAKE(7,5,&e);
+ for(i=0;i<4;++i) TAKE(10+i,120,&e);
+ TAKE(14,110,&e);
+ for(i=0;i<8;++i) assert(AppleAgxG3PrivateFree(&t.PrivatePool,9,&gap[i]));
+ for(i=0;i<2;++i) {s[i].Context=&ctx;s[i].Cached=s[i].Reported=s[i].ReleaseRequested=1;s[i].CachedAt=i+1;}
+ dwm.PrivateScenes=&s[0];s[0].Next=&s[1];
+#define ASK() (assert(!AppleAgxG3PrivateAllocate(&t.PrivatePool,1,20*U,&mine)),\
+  AppleAgxG3PrivatePoolStats(&t.PrivatePool,1,&f),AdmissionG3PrivateEvictPressure(&game,&view,20*U,&f))
+ AppleAgxG3PrivatePoolStats(&t.PrivatePool,1,&f);assert(f.LargestFreeUnits==15);
+ s[1].Queued=1;assert(!ASK() && !s[0].Released && !s[1].Released);s[1].Queued=0;
+ assert(ASK() && s[1].Released && !s[0].Released && t.SceneFit.GrownEvicted==1);
+ assert(AppleAgxG3PrivateAllocate(&t.PrivatePool,1,20*U,&mine));
+}
 int main(void) {
- grown();
+ grown();in_the_way();
  ADMISSION_G3_PROCESS p[6]={0}; ADMISSION_G3_PRIVATE_SCENE s[6]={0};
  CONTEXT ctx={0}; ADMISSION_BACKEND_MEMORY_VIEW view={0};
  APPLE_AGX_G3_PRIVATE_EXTENT fill[6]={0},wanted={0}; APPLE_AGX_G3_PRIVATE_POOL_STATS failure;
@@ -169,7 +197,8 @@ class GlobalPrivatePressure(unittest.TestCase):
             '#define ADMISSION_G3_PRIVATE_GROWN_EVICTIONS 8u',
             function(text, 'AdmissionG3PrivateEvictCached'),
             function(text, 'AdmissionG3PrivateIdleScene'),
-            function(text, 'AdmissionG3PrivateGrownEvict')])
+            function(text, 'AdmissionG3PrivateSceneInRun'),
+            function(text, 'AdmissionG3PrivateGrownVictim')])
         pressure = function(text, 'AdmissionG3PrivateEvictPressure')
         if not pressure:
             pressure = '''static BOOLEAN AdmissionG3PrivateEvictPressure(ADMISSION_G3_PROCESS *p,

@@ -1013,53 +1013,118 @@ static BOOLEAN AdmissionG3PrivateIdleScene(const ADMISSION_G3_PROCESS *p,
       !s->Submitting && !s->Quarantined;
 }
 
+static BOOLEAN AdmissionG3PrivateSceneInRun(const ADMISSION_G3_PRIVATE_SCENE *s,
+    UINT first, UINT units) {
+  UINT i;
+  for (i=0u;i<6u;++i) {
+    const APPLE_AGX_G3_PRIVATE_EXTENT *e=&s->Storage.Extents[i];
+    const UINT at=e->Offset/APPLE_AGX_G3_PRIVATE_UNIT;
+    if (e->Bytes && at<first+units && first<at+e->Bytes/APPLE_AGX_G3_PRIVATE_UNIT)
+      return TRUE;
+  }
+  return FALSE;
+}
+
 /* A request above the base, refused by the pool reserve or for want of a free
- * run: TRUE when the idle scenes of all other processes together would cure
- * it and this second's allowance is not used up. Otherwise none is touched. */
-static BOOLEAN AdmissionG3PrivateGrownEvict(ADMISSION_G3_PROCESS *p,
-    UINT units, const APPLE_AGX_G3_PRIVATE_POOL_STATS *failed) {
+ * run: the first scene of the smallest set of idle scenes of other processes
+ * whose release cures it, or NULL (then none is touched) when there is no such
+ * set or it is larger than this second's allowance. The set is the scenes in
+ * the way of one run, and the oldest others where the reserve needs more
+ * units. The caller allocates again after each scene; the rest of the set is
+ * then the answer to its next call. `failed` can include extents of the same
+ * request that were rolled back since: the run must hold them as well. */
+static ADMISSION_G3_PRIVATE_SCENE *AdmissionG3PrivateGrownVictim(
+    ADMISSION_G3_PROCESS *p, UINT units,
+    const APPLE_AGX_G3_PRIVATE_POOL_STATS *failed, ADMISSION_G3_PROCESS **victimOwner) {
+  const APPLE_AGX_G3_PRIVATE_BLOCK *blocks=p->State->PrivatePool.Blocks;
   UCHAR idle[APPLE_AGX_G3_PRIVATE_UNITS/8u]={0};
+  ADMISSION_G3_PRIVATE_SCENE *set[ADMISSION_G3_PRIVATE_GROWN_EVICTIONS]={0},
+      *best[ADMISSION_G3_PRIVATE_GROWN_EVICTIONS]={0},*s;
+  ADMISSION_G3_PROCESS *owner;
   LIST_ENTRY *link;
   ULONGLONG now=KeQueryInterruptTime();
-  UINT i,j,run=0u,largest=0u,reclaim=0u;
+  UINT i,j,first,run=0u,global=0u,count,freed,short_by,bestCount=~0u,allowance;
+  *victimOwner=NULL;
+  if (now-p->State->SceneFit.GrownWindow>=10000000ULL) {
+    p->State->SceneFit.GrownWindow=now;
+    p->State->SceneFit.GrownInWindow=0u;
+  }
+  allowance=p->State->SceneFit.GrownInWindow<ADMISSION_G3_PRIVATE_GROWN_EVICTIONS ?
+      ADMISSION_G3_PRIVATE_GROWN_EVICTIONS-p->State->SceneFit.GrownInWindow : 0u;
+  if (!p->State->SceneFit.EvictGrown || !allowance) goto Refused;
   for (link=p->State->Processes.Flink;link!=&p->State->Processes;link=link->Flink) {
-    ADMISSION_G3_PROCESS *owner=CONTAINING_RECORD(link,ADMISSION_G3_PROCESS,Link);
-    ADMISSION_G3_PRIVATE_SCENE *s;
+    owner=CONTAINING_RECORD(link,ADMISSION_G3_PROCESS,Link);
     for (s=owner->PrivateScenes;s;s=s->Next) {
       if (!AdmissionG3PrivateIdleScene(p,owner,s)) continue;
       for (i=0u;i<6u;++i) {
         const APPLE_AGX_G3_PRIVATE_EXTENT *e=&s->Storage.Extents[i];
         for (j=e->Offset/APPLE_AGX_G3_PRIVATE_UNIT;
              j<(e->Offset+e->Bytes)/APPLE_AGX_G3_PRIVATE_UNIT &&
-             j<APPLE_AGX_G3_PRIVATE_UNITS;++j) {
+             j<APPLE_AGX_G3_PRIVATE_UNITS;++j)
           idle[j/8u]|=(UCHAR)(1u<<(j%8u));
-          ++reclaim;
-        }
       }
     }
   }
+  for (i=0u;i<APPLE_AGX_G3_PRIVATE_UNITS;++i) if (blocks[i].Owner) ++global;
+  /* the reserve: units to release before the quota rule answers GREW */
+  short_by=failed->GlobalUnits+units+APPLE_AGX_G3_PROCESS_RESERVE_UNITS;
+  short_by=short_by>APPLE_AGX_G3_PRIVATE_UNITS ? short_by-APPLE_AGX_G3_PRIVATE_UNITS : 0u;
+  if (failed->GlobalUnits>global) units+=failed->GlobalUnits-global;
   for (i=0u;i<APPLE_AGX_G3_PRIVATE_UNITS;++i) {
-    run=p->State->PrivatePool.Blocks[i].Owner && !(idle[i/8u]&(1u<<(i%8u))) ?
-        0u : run+1u;
-    if (run>largest) largest=run;
+    run=blocks[i].Owner && !(idle[i/8u]&(1u<<(i%8u))) ? 0u : run+1u;
+    if (run<units) continue;
+    first=i+1u-units;
+    /* A smallest set also has a run that starts after an extent or ends
+     * before one: the others add nothing. */
+    if (first && i+1u<APPLE_AGX_G3_PRIVATE_UNITS &&
+        (!blocks[first-1u].Owner ||
+         (blocks[first].Owner && blocks[first].First==blocks[first-1u].First)) &&
+        (!blocks[i+1u].Owner ||
+         (blocks[i].Owner && blocks[i].First==blocks[i+1u].First))) continue;
+    count=freed=0u;
+    for (link=p->State->Processes.Flink;link!=&p->State->Processes && count<=allowance;
+         link=link->Flink) {
+      owner=CONTAINING_RECORD(link,ADMISSION_G3_PROCESS,Link);
+      for (s=owner->PrivateScenes;s;s=s->Next) {
+        if (!AdmissionG3PrivateIdleScene(p,owner,s) ||
+            !AdmissionG3PrivateSceneInRun(s,first,units)) continue;
+        if (count<allowance) set[count]=s;
+        if (++count>allowance) break;
+        for (j=0u;j<6u;++j) freed+=s->Storage.Extents[j].Bytes/APPLE_AGX_G3_PRIVATE_UNIT;
+      }
+    }
+    while (count<=allowance && count<bestCount && freed<short_by) {
+      ADMISSION_G3_PRIVATE_SCENE *oldest=NULL;
+      for (link=p->State->Processes.Flink;link!=&p->State->Processes;link=link->Flink) {
+        owner=CONTAINING_RECORD(link,ADMISSION_G3_PROCESS,Link);
+        for (s=owner->PrivateScenes;s;s=s->Next) {
+          if (!AdmissionG3PrivateIdleScene(p,owner,s) ||
+              (oldest && s->CachedAt>=oldest->CachedAt)) continue;
+          for (j=0u;j<count && set[j]!=s;++j) { }
+          if (j==count) oldest=s;
+        }
+      }
+      if (!oldest || count==allowance) {count=~0u;break;}
+      set[count++]=oldest;
+      for (j=0u;j<6u;++j) freed+=oldest->Storage.Extents[j].Bytes/APPLE_AGX_G3_PRIVATE_UNIT;
+    }
+    if (count && count<=allowance && count<bestCount) {
+      bestCount=count;
+      for (j=0u;j<count;++j) best[j]=set[j];
+    }
   }
-  if (now-p->State->SceneFit.GrownWindow>=10000000ULL) {
-    p->State->SceneFit.GrownWindow=now;
-    p->State->SceneFit.GrownInWindow=0u;
-  }
-  if (!p->State->SceneFit.EvictGrown || largest<units ||
-      reclaim>failed->GlobalUnits ||
-      AppleAgxG3PrivateQuotaDecision(failed->OwnerUnits,
-          failed->GlobalUnits-reclaim,units,
-          AppleAgxG3PrivateOwnerLimit(&p->State->PrivatePool,
-              p->Graph.ProcessId))!=APPLE_AGX_G3_POOL_DECISION_GREW ||
-      p->State->SceneFit.GrownInWindow>=ADMISSION_G3_PRIVATE_GROWN_EVICTIONS) {
-    ++p->State->SceneFit.GrownRefused;
-    return FALSE;
+  if (bestCount>allowance) goto Refused;
+  for (link=p->State->Processes.Flink;link!=&p->State->Processes;link=link->Flink) {
+    owner=CONTAINING_RECORD(link,ADMISSION_G3_PROCESS,Link);
+    for (s=owner->PrivateScenes;s;s=s->Next)
+      if (s==best[0]) *victimOwner=owner;
   }
   ++p->State->SceneFit.GrownInWindow;
   ++p->State->SceneFit.GrownEvicted;
-  return TRUE;
+  return best[0];
+Refused:
+  ++p->State->SceneFit.GrownRefused;
+  return NULL;
 }
 
 /* The physical pool is adapter-wide. A miss must not fail merely because
@@ -1074,6 +1139,8 @@ static BOOLEAN AdmissionG3PrivateEvictPressure(ADMISSION_G3_PROCESS *p,
     ADMISSION_BACKEND_MEMORY_VIEW *view, UINT failedBytes,
     const APPLE_AGX_G3_PRIVATE_POOL_STATS *failed) {
   LIST_ENTRY *link;
+  ADMISSION_G3_PROCESS *grownOwner=NULL;
+  ADMISSION_G3_PRIVATE_SCENE *grown=NULL;
   UINT units, decision;
   if (!failedBytes || failedBytes>(8u<<20)) return FALSE; /* allocator hard limit */
   units=(failedBytes+APPLE_AGX_G3_PRIVATE_UNIT-1u)/APPLE_AGX_G3_PRIVATE_UNIT;
@@ -1085,12 +1152,16 @@ static BOOLEAN AdmissionG3PrivateEvictPressure(ADMISSION_G3_PROCESS *p,
       (decision!=APPLE_AGX_G3_POOL_DECISION_RESERVE &&
        failed->LargestFreeUnits>=units) ||
       (decision!=APPLE_AGX_G3_POOL_DECISION_BASE &&
-       !AdmissionG3PrivateGrownEvict(p,units,failed))) return FALSE;
+       (grown=AdmissionG3PrivateGrownVictim(p,units,failed,&grownOwner))==NULL))
+    return FALSE;
   for (link=p->State->Processes.Flink;link!=&p->State->Processes;link=link->Flink) {
     ADMISSION_G3_PROCESS *owner=CONTAINING_RECORD(link,ADMISSION_G3_PROCESS,Link);
     ADMISSION_G3_PRIVATE_SCENE *s,*oldest=NULL;
     APPLE_AGX_G3_PRIVATE_POOL_STATS before,after;
-    for (s=owner->PrivateScenes;s;s=s->Next)
+    if (grown) {
+      if (owner!=grownOwner) continue;
+      oldest=grown;
+    } else for (s=owner->PrivateScenes;s;s=s->Next)
       if (AdmissionG3PrivateIdleScene(p,owner,s) &&
           (!oldest || s->CachedAt<oldest->CachedAt)) oldest=s;
     if (!oldest) continue;

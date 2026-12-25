@@ -1844,8 +1844,11 @@ SetError(D3D10DDI_HDEVICE hDevice, HRESULT hr)
 }''','''/* A Create* or OpenResource DDI may report only E_OUTOFMEMORY or a removed
  * device (WDK "Handling Errors", AllowOutOfMemory); the runtime takes any
  * other code as a critical error and removes the device. An object that is
- * refused must cost the application this one creation. The receipt keeps the
- * reason. APPLE_AGX_CREATE_REFUSAL_REMOVES=1 reports the reason as before. */
+ * refused must cost the application this one creation. That helps programs that
+ * check their creations; the desktop compositor ends itself on E_OUTOFMEMORY
+ * from CreateResource as well (EXP877, EXP879, EXP881, EXP1057), so a refusal
+ * it can meet needs its own cure. The receipt (reject-seterror) keeps the first
+ * code. APPLE_AGX_CREATE_REFUSAL_REMOVES=1 reports that code as before. */
 static inline HRESULT
 AgxCreateRefusal(const char *origin, HRESULT hr)
 {
@@ -1872,9 +1875,9 @@ AgxSetErrorWithOrigin(D3D10DDI_HDEVICE hDevice, HRESULT hr,
 #define SetError(device, hr) \
    AgxSetErrorWithOrigin((device), (hr), __func__, __LINE__)
 
-/* A draw that D3D allows but that cannot produce a pixel: no index buffer
- * bound (every index reads 0) or no topology. Skipped; an error here would
- * remove the device. */
+/* A draw that D3D allows but that draws nothing: no topology, no stream-output
+ * target to take the count from. Skipped; an error here would remove the
+ * device. Kinds 8 to 10: no memory for the zero indices of a draw. */
 static inline void
 AgxD3d10SkippedDraw(Device *pDevice, UINT kind)
 {
@@ -1882,6 +1885,46 @@ AgxD3d10SkippedDraw(Device *pDevice, UINT kind)
    if (InterlockedIncrement(&records) > 24) return;
    UINT values[3] = {kind, (UINT)pDevice->primitive, pDevice->index_size};
    AgxD3d10WindowsDiagnostic("measure-skipped-draw", S_OK, values, 3u);
+}
+
+/* D3D reads every index as 0 when no index buffer is bound or the draw starts
+ * at or past its end; the draw still has effects (points, tessellation, stream
+ * output, unordered access in the vertex stage). Binds zeros for one draw: a
+ * read past the end of the bound range is 0 as well. */
+struct AgxD3d10ZeroIndices {
+   Device *device;
+   struct pipe_resource *buffer, *saved;
+   unsigned size, restart, offset;
+   explicit AgxD3d10ZeroIndices(Device *d) : device(d), saved(d->index_buffer),
+      size(d->index_size), restart(d->restart_index), offset(d->ib_offset)
+   {
+      static const uint8_t zeros[64] = {0};
+      buffer = pipe_buffer_create(d->pipe->screen, PIPE_BIND_INDEX_BUFFER,
+                                  PIPE_USAGE_DEFAULT, sizeof(zeros));
+      if (!buffer) return;
+      pipe_buffer_write(d->pipe, buffer, 0, sizeof(zeros), zeros);
+      d->index_buffer = buffer;
+      d->index_size = 2;
+      d->restart_index = 0xffff;
+      d->ib_offset = 0;
+   }
+   ~AgxD3d10ZeroIndices()
+   {
+      if (!buffer) return;
+      device->index_buffer = saved;
+      device->index_size = size;
+      device->restart_index = restart;
+      device->ib_offset = offset;
+      pipe_resource_reference(&buffer, NULL);
+   }
+   AgxD3d10ZeroIndices(const AgxD3d10ZeroIndices &) = delete;
+   AgxD3d10ZeroIndices &operator=(const AgxD3d10ZeroIndices &) = delete;
+};
+static inline bool
+AgxD3d10HasIndices(const Device *d, UINT start)
+{
+   return d->index_buffer && (d->index_size == 2 || d->index_size == 4) &&
+      (uint64_t)start * d->index_size + d->ib_offset < d->index_buffer->width0;
 }
 
 /* EXP1064 receipt-only: a draw reaching the pipe with neither a color nor a
@@ -4841,10 +4884,14 @@ MesaD3d10FrontendFormatMappedForTest(DXGI_FORMAT format)
    /* EXP1064: DrawIndexed(0) is a D3D no-op, not an error. */
    if (pDevice && !IndexCount) return;
    if (!pDevice) return;
-   if (pDevice->primitive >= MESA_PRIM_COUNT ||
-       !pDevice->index_buffer ||
-       (pDevice->index_size != 2 && pDevice->index_size != 4)) {
+   if (pDevice->primitive >= MESA_PRIM_COUNT) {
       AgxD3d10SkippedDraw(pDevice, 2u);
+      return;
+   }
+   if (!AgxD3d10HasIndices(pDevice, StartIndexLocation)) {
+      AgxD3d10ZeroIndices zeros(pDevice);
+      if (zeros.buffer) DrawIndexed(hDevice, IndexCount, 0, BaseVertexLocation);
+      else AgxD3d10SkippedDraw(pDevice, 8u);
       return;
    }
    /* D3D-G10c: adjacency topologies are drawn natively; Asahi feeds them
@@ -4872,10 +4919,15 @@ MesaD3d10FrontendFormatMappedForTest(DXGI_FORMAT format)
     replace_function_body('src/gallium/frontends/d3d10umd/Draw.cpp','DrawIndexedInstanced','''   Device *pDevice=CastDevice(hDevice);
    if(pDevice && (!InstanceCount || !IndexCountPerInstance)) return;
    if(!pDevice) return;
-   if(!pDevice->index_buffer ||
-      (pDevice->index_size!=2 && pDevice->index_size!=4) ||
-      pDevice->primitive>=MESA_PRIM_COUNT) {
+   if(pDevice->primitive>=MESA_PRIM_COUNT) {
       AgxD3d10SkippedDraw(pDevice,3u);return;
+   }
+   if(!AgxD3d10HasIndices(pDevice,StartIndexLocation)) {
+      AgxD3d10ZeroIndices zeros(pDevice);
+      if(zeros.buffer) DrawIndexedInstanced(hDevice,IndexCountPerInstance,InstanceCount,
+                                            0,BaseVertexLocation,StartInstanceLocation);
+      else AgxD3d10SkippedDraw(pDevice,9u);
+      return;
    }
    /* D3D-G10c: adjacency topologies are drawn natively; Asahi feeds them
     * to the bound geometry shader or a passthrough one (agx_state.c

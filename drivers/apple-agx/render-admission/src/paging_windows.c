@@ -481,7 +481,7 @@ static VOID AdmissionPagingWorker(_In_ PDEVICE_OBJECT DeviceObject,
     AdmissionRecordPresentTransfer(context, context->PagingFence,
         context->PresentCopyCommand, context->PresentCopyBytes, copiedBytes, status);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
-  if (context->PresentCopyBytes != 0u && !NT_SUCCESS(status))
+  if (context->PresentCopyBytes != 0u)
     status = AdmissionPresentCopyOutcome(context, context->PresentCopyCommand,
         context->PresentCopyBytes, copiedBytes, status);
 #endif
