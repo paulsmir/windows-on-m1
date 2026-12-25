@@ -10449,7 +10449,9 @@ static int mpo_kmt(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence 
     return 0;
 }
 
+#include "agx_d3d12_probe_msabi.h"
 static const struct { const char *name; probe_step step; } named_steps[] = {
+    {"GATHER", step_gather}, {"MSARRAY", step_msarray}, {"CENTROID", step_centroid},
     {"OVPAIR", ov_pair},
     {"OVPAIRH", ov_pair_heavy},
     {"MEMBW", mem_bw},
