@@ -137,6 +137,10 @@ typedef struct _ADMISSION_SCANOUT_RUNTIME {
 #endif
 } ADMISSION_SCANOUT_RUNTIME;
 
+static VOID AdmissionScanoutColorTestStart(ADMISSION_CONTEXT *Context,
+                                           ADMISSION_SCANOUT_RUNTIME *Runtime);
+static VOID AdmissionScanoutColorTestRecord(ADMISSION_CONTEXT *Context,
+                                            ADMISSION_SCANOUT_RUNTIME *Runtime);
 static VOID AdmissionScanoutBrightnessRestore(ADMISSION_CONTEXT *Context,
                                               ADMISSION_SCANOUT_RUNTIME *Runtime);
 
@@ -786,6 +790,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStart(
     return STATUS_DEVICE_HARDWARE_ERROR;
   }
   AdmissionScanoutBrightnessRestore(Context, runtime);
+  AdmissionScanoutColorTestStart(Context, runtime);
   if (two_planes_requested) {
     RtlZeroMemory((VOID *)&Context->Mpo, sizeof(Context->Mpo));
     RtlZeroMemory(Context->MpoPlanes, sizeof(Context->MpoPlanes));
@@ -945,6 +950,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStop(
   runtime = (ADMISSION_SCANOUT_RUNTIME *)Context->ScanoutRuntime;
   if (runtime == NULL)
     return STATUS_SUCCESS;
+  /* Before the RELEASE, which gives the panel back with identity. */
+  AdmissionScanoutColorTestRecord(Context, runtime);
   /* Its last swap latches within a vsync or two; the interrupt still runs. */
   {
     const ULONGLONG deadline = AdmissionScanoutTime100ns() +
@@ -2161,6 +2168,62 @@ static VOID AdmissionScanoutBrightnessRestore(
       !pending)
     InterlockedExchange(&brightness->Receipt.SavedOutcome,
                         ADMISSION_BRIGHTNESS_SUBMIT_STORED);
+}
+
+/* Colour matrix measurement (Wom1ColorTest, REG_DWORD 0x00RRGGBB in percent,
+ * absent or 0 = off).  It answers whether DCP takes a matrix and what it does
+ * to the picture; nothing is reported to Windows from it (no gamma or colour
+ * transform capability). */
+#define ADMISSION_COLOR_TEST_NOT_ADVERTISED 0xffffffffu
+
+static VOID AdmissionScanoutColorTestWrite(ADMISSION_CONTEXT *Context) {
+  Context->ColorTest.Version = 1u;
+  Context->ColorTest.Bytes = (ULONG)sizeof(Context->ColorTest);
+  (void)AdmissionDeviceValueWrite(Context, L"Wom1ColorTestReceipt", REG_BINARY,
+                                  &Context->ColorTest,
+                                  sizeof(Context->ColorTest));
+}
+
+/* PASSIVE_LEVEL, broker READY: stored now, sent with the first picture. */
+static VOID AdmissionScanoutColorTestStart(ADMISSION_CONTEXT *Context,
+                                           ADMISSION_SCANOUT_RUNTIME *Runtime) {
+  APPLE_AGX_SCANOUT_U64 matrix[APPLE_AGX_SCANOUT_COLOR_ENTRIES];
+
+  RtlZeroMemory(&Context->ColorTest, sizeof(Context->ColorTest));
+  Context->ColorTest.Requested =
+      AdmissionDeviceDword(Context, L"Wom1ColorTest", 0u);
+  if (!AppleAgxScanoutColorTestMatrix(Context->ColorTest.Requested, matrix))
+    return;
+  Context->ColorTest.StoreResult =
+      AppleAgxScanoutColorAdvertised(&Runtime->Panel.Scanout)
+          ? (ULONG)AppleAgxScanoutStoreColorMatrix(&Runtime->Panel.Scanout,
+                                                   matrix)
+          : ADMISSION_COLOR_TEST_NOT_ADVERTISED;
+  Context->ColorTest.BrokerResult = Runtime->Panel.Scanout.LastBrokerResult;
+  AdmissionScanoutColorTestWrite(Context);
+}
+
+static VOID AdmissionScanoutColorTestRecord(
+    ADMISSION_CONTEXT *Context, ADMISSION_SCANOUT_RUNTIME *Runtime) {
+  APPLE_AGX_SCANOUT_U32 status = 0u, answer = 0u;
+
+  if (Context->ColorTest.Requested == 0u ||
+      Context->ColorTest.StoreResult != (ULONG)AppleAgxScanoutOk)
+    return;
+  Context->ColorTest.StatusReads++;
+  (void)AppleAgxScanoutReadColorStatus(&Runtime->Panel.Scanout,
+                                       &status, &answer);
+  Context->ColorTest.DcpStatus = status;
+  Context->ColorTest.DcpReturn = answer;
+  AdmissionScanoutColorTestWrite(Context);
+}
+
+_Use_decl_annotations_ VOID AdmissionScanoutColorTestRefresh(
+    ADMISSION_CONTEXT *Context) {
+  ADMISSION_SCANOUT_RUNTIME *runtime = AdmissionScanoutGet(Context);
+  if (runtime != NULL && Context->ColorTest.DcpStatus == 0u &&
+      Context->ColorTest.StatusReads < ADMISSION_COLOR_TEST_MAX_READS)
+    AdmissionScanoutColorTestRecord(Context, runtime);
 }
 
 /* C1: one SET_BRIGHTNESS under the present gate (one swap outstanding at a

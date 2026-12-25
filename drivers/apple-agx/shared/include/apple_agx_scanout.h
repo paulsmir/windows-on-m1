@@ -71,6 +71,14 @@ typedef unsigned long long APPLE_AGX_SCANOUT_U64;
  * to the display power lease. */
 #define APPLE_AGX_SCANOUT_CAP_BRIGHTNESS (1u << 12u)
 #define APPLE_AGX_SCANOUT_BRIGHTNESS_MMIO_SIZE 0x150u
+/* Colour matrix (m1n1 display/brightness-color): optional capability; 0x160..
+ * 0x1af and command 7 exist only with the bit.  Entries are unsigned S31.32
+ * (1.0 = 1 << 32), row major, output R, G, B from input R, G, B. */
+#define APPLE_AGX_SCANOUT_CAP_COLOR_MATRIX (1u << 13u)
+#define APPLE_AGX_SCANOUT_COLOR_ENTRIES 9u
+#define APPLE_AGX_SCANOUT_COLOR_NEVER 0u
+#define APPLE_AGX_SCANOUT_COLOR_APPLIED 1u
+#define APPLE_AGX_SCANOUT_COLOR_REFUSED 2u
 /* REG_BRIGHTNESS_RANGE: whole nits, minimum | maximum << 16. */
 #define APPLE_AGX_SCANOUT_BRIGHTNESS_RANGE_MIN_NITS(Range)                   \
   ((APPLE_AGX_SCANOUT_U32)(Range) & 0xffffu)
@@ -152,6 +160,10 @@ typedef enum _APPLE_AGX_SCANOUT_REGISTER {
   APPLE_AGX_SCANOUT_REG_BRIGHTNESS_RANGE = 0x148u,
   /* ro: the level the firmware published at boot; 0 = never seen. */
   APPLE_AGX_SCANOUT_REG_BOOT_MNITS = 0x14cu,
+  /* 9 x u64 rw; what DCP said to the last matrix sent, ro. */
+  APPLE_AGX_SCANOUT_REG_COLOR_MATRIX = 0x160u,
+  APPLE_AGX_SCANOUT_REG_COLOR_STATUS = 0x1a8u,
+  APPLE_AGX_SCANOUT_REG_COLOR_RETURN = 0x1acu,
 } APPLE_AGX_SCANOUT_REGISTER;
 
 /* Field offsets inside one V3 layer record (little-endian). */
@@ -185,6 +197,7 @@ typedef enum _APPLE_AGX_SCANOUT_COMMAND {
    * changed, completed by the V2 receipt and latch like a present; BUSY
    * while a request is pending or the last swap has not latched. */
   APPLE_AGX_SCANOUT_CMD_SET_BRIGHTNESS = 5u,
+  APPLE_AGX_SCANOUT_CMD_SET_COLOR_MATRIX = 7u,
 } APPLE_AGX_SCANOUT_COMMAND;
 
 typedef enum _APPLE_AGX_SCANOUT_STATE {
@@ -369,6 +382,27 @@ APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutRelease(
     APPLE_AGX_SCANOUT_CLIENT *Client, APPLE_AGX_SCANOUT_U64 DeadlineMs);
 /* C1.  Advertised: qualified V2 broker with the V2 present capabilities
  * and CAP_BRIGHTNESS in the capabilities Qualify read; no MMIO. */
+APPLE_AGX_SCANOUT_BOOL AppleAgxScanoutColorAdvertised(
+    const APPLE_AGX_SCANOUT_CLIENT *Client);
+
+/* A test value 0x00RRGGBB, percent per channel (0 = no test), as a diagonal
+ * matrix; every channel is held in 25..100, so the panel stays readable.
+ * Returns FALSE for 0 (Matrix is then identity). */
+APPLE_AGX_SCANOUT_BOOL AppleAgxScanoutColorTestMatrix(
+    APPLE_AGX_SCANOUT_U32 Packed,
+    APPLE_AGX_SCANOUT_U64 Matrix[APPLE_AGX_SCANOUT_COLOR_ENTRIES]);
+
+/* Gives the matrix to a broker with a pool and no picture yet (READY): it is
+ * stored and goes to DCP with the first picture.  No other state is taken, so
+ * no swap is started here. */
+APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutStoreColorMatrix(
+    APPLE_AGX_SCANOUT_CLIENT *Client,
+    const APPLE_AGX_SCANOUT_U64 Matrix[APPLE_AGX_SCANOUT_COLOR_ENTRIES]);
+
+APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutReadColorStatus(
+    APPLE_AGX_SCANOUT_CLIENT *Client, APPLE_AGX_SCANOUT_U32 *Status,
+    APPLE_AGX_SCANOUT_U32 *Return);
+
 APPLE_AGX_SCANOUT_BOOL AppleAgxScanoutBrightnessAdvertised(
     const APPLE_AGX_SCANOUT_CLIENT *Client);
 /* Reads the four brightness registers.  MissingCapabilities without any

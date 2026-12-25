@@ -144,12 +144,17 @@ typedef struct _FAKE {
   APPLE_AGX_SCANOUT_U64 Latched;
   APPLE_AGX_SCANOUT_U64 RequestSequence;
   APPLE_AGX_SCANOUT_U32 Commands;
+  APPLE_AGX_SCANOUT_U64 Matrix[APPLE_AGX_SCANOUT_COLOR_ENTRIES];
   APPLE_AGX_SCANOUT_U32 Violations; /* C1 access without the bit */
 } FAKE;
 
 static FAKE Fake;
 
 static APPLE_AGX_SCANOUT_BOOL C1Register(APPLE_AGX_SCANOUT_U32 Reg) {
+  if (Reg >= APPLE_AGX_SCANOUT_REG_COLOR_MATRIX)
+    return (Fake.Caps & APPLE_AGX_SCANOUT_CAP_COLOR_MATRIX) != 0u
+               ? APPLE_AGX_SCANOUT_TRUE
+               : (++Fake.Violations, APPLE_AGX_SCANOUT_FALSE);
   if (Reg >= APPLE_AGX_SCANOUT_REG_TARGET_MNITS &&
       (Fake.Caps & APPLE_AGX_SCANOUT_CAP_BRIGHTNESS) == 0u) {
     ++Fake.Violations;
@@ -171,6 +176,9 @@ static APPLE_AGX_SCANOUT_BOOL FakeRead32(void *Context,
   if (!C1Register(reg))
     return APPLE_AGX_SCANOUT_FALSE;
   switch (reg) {
+  case APPLE_AGX_SCANOUT_REG_COLOR_STATUS:
+    *Value = APPLE_AGX_SCANOUT_COLOR_REFUSED; break;
+  case APPLE_AGX_SCANOUT_REG_COLOR_RETURN: *Value = 5u; break;
   case APPLE_AGX_SCANOUT_REG_MAGIC: *Value = APPLE_AGX_SCANOUT_MAGIC; break;
   case APPLE_AGX_SCANOUT_REG_ABI_VERSION:
     *Value = APPLE_AGX_SCANOUT_ABI_VERSION_V2; break;
@@ -234,7 +242,11 @@ static APPLE_AGX_SCANOUT_BOOL FakeWrite32(void *Context,
     if (Value == APPLE_AGX_SCANOUT_CMD_SET_BRIGHTNESS &&
         (Fake.Caps & APPLE_AGX_SCANOUT_CAP_BRIGHTNESS) != 0u)
       FakeSetBrightness();
-    else {
+    else if (Value == APPLE_AGX_SCANOUT_CMD_SET_COLOR_MATRIX &&
+             (Fake.Caps & APPLE_AGX_SCANOUT_CAP_COLOR_MATRIX) != 0u) {
+      Fake.Result = APPLE_AGX_SCANOUT_BROKER_OK;
+      Fake.Receipt = Fake.RequestSequence;
+    } else {
       Fake.Result = APPLE_AGX_SCANOUT_BROKER_INVALID_COMMAND;
       Fake.Receipt = Fake.RequestSequence;
     }
@@ -247,7 +259,15 @@ static APPLE_AGX_SCANOUT_BOOL FakeWrite32(void *Context,
 static APPLE_AGX_SCANOUT_BOOL FakeWrite64(void *Context,
                                           APPLE_AGX_SCANOUT_U32 Offset,
                                           APPLE_AGX_SCANOUT_U64 Value) {
+  const APPLE_AGX_SCANOUT_U32 reg = Offset - APPLE_AGX_SCANOUT_MMIO_OFFSET;
   (void)Context;
+  if (reg >= APPLE_AGX_SCANOUT_REG_COLOR_MATRIX &&
+      reg < APPLE_AGX_SCANOUT_REG_COLOR_STATUS) {
+    if (!C1Register(reg))
+      return APPLE_AGX_SCANOUT_FALSE;
+    Fake.Matrix[(reg - APPLE_AGX_SCANOUT_REG_COLOR_MATRIX) / 8u] = Value;
+    return APPLE_AGX_SCANOUT_TRUE;
+  }
   if (Offset - APPLE_AGX_SCANOUT_MMIO_OFFSET !=
       APPLE_AGX_SCANOUT_REG_REQUEST_SEQUENCE)
     return APPLE_AGX_SCANOUT_FALSE;
@@ -393,11 +413,48 @@ static void TestAbiValues(void) {
         0x600u);
 }
 
+/* Catches: a test value that blacks the panel, channel order, and MMIO or a
+ * swap without the capability or outside READY. */
+static void TestColorMatrix(void) {
+  APPLE_AGX_SCANOUT_CLIENT client;
+  APPLE_AGX_SCANOUT_U64 m[APPLE_AGX_SCANOUT_COLOR_ENTRIES];
+  APPLE_AGX_SCANOUT_U32 status = 0u, ret = 0u;
+
+  CHECK(!AppleAgxScanoutColorTestMatrix(0u, m));
+  CHECK(m[0] == 1ULL << 32 && m[4] == 1ULL << 32 && m[8] == 1ULL << 32 &&
+        m[1] == 0ULL && m[3] == 0ULL);
+  CHECK(AppleAgxScanoutColorTestMatrix(0x00ff3201u, m));
+  CHECK(m[0] == 1ULL << 32 && m[4] == 1ULL << 31 && m[8] == 1ULL << 30);
+  CHECK(APPLE_AGX_SCANOUT_REG_COLOR_MATRIX + 72u ==
+        APPLE_AGX_SCANOUT_REG_COLOR_STATUS);
+
+  Boot(&client, V2_CAPS | APPLE_AGX_SCANOUT_CAP_BRIGHTNESS,
+       APPLE_AGX_SCANOUT_STATE_READY);
+  CHECK(AppleAgxScanoutStoreColorMatrix(&client, m) ==
+        AppleAgxScanoutMissingCapabilities);
+  CHECK(AppleAgxScanoutReadColorStatus(&client, &status, &ret) ==
+        AppleAgxScanoutMissingCapabilities);
+  CHECK(Fake.Violations == 0u && Fake.Commands == 0u);
+
+  Boot(&client, V2_CAPS | APPLE_AGX_SCANOUT_CAP_COLOR_MATRIX,
+       APPLE_AGX_SCANOUT_STATE_ACTIVE);
+  CHECK(AppleAgxScanoutStoreColorMatrix(&client, m) == AppleAgxScanoutBusy);
+  CHECK(Fake.Commands == 0u);
+  Fake.State = APPLE_AGX_SCANOUT_STATE_READY;
+  CHECK(AppleAgxScanoutStoreColorMatrix(&client, m) == AppleAgxScanoutOk);
+  CHECK(memcmp(Fake.Matrix, m, sizeof(m)) == 0 && !client.PresentPending);
+  CHECK(AppleAgxScanoutReadColorStatus(&client, &status, &ret) ==
+            AppleAgxScanoutOk &&
+        status == APPLE_AGX_SCANOUT_COLOR_REFUSED && ret == 5u);
+  CHECK(Fake.Violations == 0u);
+}
+
 int main(void) {
   TestMapping();
   TestCoalescing();
   TestClientWithoutCapability();
   TestClientStoredAndPending();
+  TestColorMatrix();
   TestAbiValues();
   if (Failures != 0u) {
     fprintf(stderr, "apple_agx_brightness_test: %u failure(s)\n", Failures);

@@ -735,3 +735,96 @@ APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutQueueSetBrightness(
   *SwapPending = APPLE_AGX_SCANOUT_TRUE;
   return AppleAgxScanoutOk;
 }
+
+/* ---- colour matrix ---- */
+
+APPLE_AGX_SCANOUT_BOOL AppleAgxScanoutColorAdvertised(
+    const APPLE_AGX_SCANOUT_CLIENT *Client) {
+  return Client != APPLE_AGX_SCANOUT_NULL && Client->Qualified &&
+                 Client->AbiVersion == APPLE_AGX_SCANOUT_ABI_VERSION_V2 &&
+                 (Client->Capabilities & APPLE_AGX_SCANOUT_CAP_COLOR_MATRIX) !=
+                     0u
+             ? APPLE_AGX_SCANOUT_TRUE
+             : APPLE_AGX_SCANOUT_FALSE;
+}
+
+APPLE_AGX_SCANOUT_BOOL AppleAgxScanoutColorTestMatrix(
+    APPLE_AGX_SCANOUT_U32 Packed,
+    APPLE_AGX_SCANOUT_U64 Matrix[APPLE_AGX_SCANOUT_COLOR_ENTRIES]) {
+  APPLE_AGX_SCANOUT_U32 index;
+
+  for (index = 0u; index < APPLE_AGX_SCANOUT_COLOR_ENTRIES; ++index)
+    Matrix[index] = index % 4u == 0u ? (1ULL << 32u) : 0ULL;
+  if (Packed == 0u)
+    return APPLE_AGX_SCANOUT_FALSE;
+  for (index = 0u; index < 3u; ++index) {
+    APPLE_AGX_SCANOUT_U32 percent = (Packed >> (16u - index * 8u)) & 0xffu;
+    if (percent < 25u)
+      percent = 25u;
+    if (percent > 100u)
+      percent = 100u;
+    /* Rounded up: 25 percent is not below the broker's quarter. */
+    Matrix[index * 4u] = (((APPLE_AGX_SCANOUT_U64)percent << 32u) + 99u) / 100u;
+  }
+  return APPLE_AGX_SCANOUT_TRUE;
+}
+
+APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutStoreColorMatrix(
+    APPLE_AGX_SCANOUT_CLIENT *Client,
+    const APPLE_AGX_SCANOUT_U64 Matrix[APPLE_AGX_SCANOUT_COLOR_ENTRIES]) {
+  APPLE_AGX_SCANOUT_U64 sequence;
+  APPLE_AGX_SCANOUT_U64 receipt = 0ULL;
+  APPLE_AGX_SCANOUT_U32 state = 0u;
+  APPLE_AGX_SCANOUT_U32 broker_result = 0u;
+  APPLE_AGX_SCANOUT_U32 index;
+  APPLE_AGX_SCANOUT_RESULT result;
+
+  if (Client == APPLE_AGX_SCANOUT_NULL || Matrix == APPLE_AGX_SCANOUT_NULL)
+    return AppleAgxScanoutInvalidArgument;
+  if (!AppleAgxScanoutColorAdvertised(Client))
+    return AppleAgxScanoutMissingCapabilities;
+  if (!AppleAgxScanoutRead32(Client, APPLE_AGX_SCANOUT_REG_STATE, &state))
+    return AppleAgxScanoutTransportFailed;
+  if (Client->PresentPending || state != APPLE_AGX_SCANOUT_STATE_READY)
+    return AppleAgxScanoutBusy;
+  result = AppleAgxScanoutTakeSequence(Client, &sequence);
+  if (result != AppleAgxScanoutOk)
+    return result;
+  for (index = 0u; index < APPLE_AGX_SCANOUT_COLOR_ENTRIES; ++index)
+    if (!AppleAgxScanoutWrite64(
+            Client, APPLE_AGX_SCANOUT_REG_COLOR_MATRIX + index * 8u,
+            Matrix[index]))
+      return AppleAgxScanoutTransportFailed;
+  if (!AppleAgxScanoutWrite64(Client, APPLE_AGX_SCANOUT_REG_REQUEST_SEQUENCE,
+                              sequence) ||
+      !AppleAgxScanoutWrite32(Client, APPLE_AGX_SCANOUT_REG_COMMAND,
+                              APPLE_AGX_SCANOUT_CMD_SET_COLOR_MATRIX) ||
+      !AppleAgxScanoutRead32(Client, APPLE_AGX_SCANOUT_REG_RESULT,
+                             &broker_result) ||
+      !AppleAgxScanoutRead64(Client, APPLE_AGX_SCANOUT_REG_RECEIPT_SEQUENCE,
+                             &receipt))
+    return AppleAgxScanoutTransportFailed;
+  Client->LastBrokerResult = broker_result;
+  if (broker_result != APPLE_AGX_SCANOUT_BROKER_OK)
+    return AppleAgxScanoutBrokerRejected;
+  return receipt == sequence ? AppleAgxScanoutOk
+                             : AppleAgxScanoutInconsistentReceipt;
+}
+
+APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutReadColorStatus(
+    APPLE_AGX_SCANOUT_CLIENT *Client, APPLE_AGX_SCANOUT_U32 *Status,
+    APPLE_AGX_SCANOUT_U32 *Return) {
+  if (Client == APPLE_AGX_SCANOUT_NULL || Status == APPLE_AGX_SCANOUT_NULL ||
+      Return == APPLE_AGX_SCANOUT_NULL)
+    return AppleAgxScanoutInvalidArgument;
+  *Status = 0u;
+  *Return = 0u;
+  if (!AppleAgxScanoutColorAdvertised(Client))
+    return AppleAgxScanoutMissingCapabilities;
+  return AppleAgxScanoutRead32(Client, APPLE_AGX_SCANOUT_REG_COLOR_STATUS,
+                               Status) &&
+                 AppleAgxScanoutRead32(
+                     Client, APPLE_AGX_SCANOUT_REG_COLOR_RETURN, Return)
+             ? AppleAgxScanoutOk
+             : AppleAgxScanoutTransportFailed;
+}

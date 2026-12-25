@@ -381,6 +381,21 @@ typedef struct _ADMISSION_QUERY_INTERFACE_RECEIPT {
   volatile LONG Calls, Recorded, NullArguments, Reserved;
   ADMISSION_QUERY_INTERFACE_RECORD Records[ADMISSION_QUERY_INTERFACE_RECORDS];
 } ADMISSION_QUERY_INTERFACE_RECEIPT;
+/* Wom1ColorTestReceipt: the switch Wom1ColorTest as read, the client's answer
+ * (0 = stored, 0xffffffff = the broker lacks the capability), the broker's
+ * result code, and what DCP said (0 not sent yet, 1 taken, 2 refused). */
+#define ADMISSION_COLOR_TEST_MAX_READS 64u
+typedef struct _ADMISSION_COLOR_TEST {
+  ULONG Version;
+  ULONG Bytes;
+  ULONG Requested;
+  ULONG StoreResult;
+  ULONG BrokerResult;
+  ULONG DcpStatus;
+  ULONG DcpReturn;
+  ULONG StatusReads;
+} ADMISSION_COLOR_TEST;
+
 /* C1 step 3: Wom1BrightnessReceipt, published at PASSIVE_LEVEL on bind, on every
  * SetBrightness and on stop.  Receipt only. */
 #define ADMISSION_BRIGHTNESS_RECEIPT_VERSION 2u
@@ -1504,6 +1519,7 @@ typedef struct _ADMISSION_CONTEXT {
   ADMISSION_QUERY_INTERFACE_RECEIPT QueryInterfaceReceipt;
   /* C1 step 3: brightness interface (brightness_windows.c). */
   ADMISSION_BRIGHTNESS Brightness;
+  ADMISSION_COLOR_TEST ColorTest;
 } ADMISSION_CONTEXT;
 
 typedef struct _ADMISSION_DEVICE {
@@ -3081,6 +3097,8 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 VOID AdmissionBrightnessDpc(_Inout_ ADMISSION_CONTEXT *Context);
 _IRQL_requires_(PASSIVE_LEVEL)
 void AdmissionRecordBrightness(_In_ ADMISSION_CONTEXT *Context);
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionScanoutColorTestRefresh(_Inout_ ADMISSION_CONTEXT *Context);
 /* Scan-out runtime side (scanout_windows.c). */
 NTSTATUS AdmissionScanoutBrightnessInfo(
     _In_ ADMISSION_CONTEXT *Context,

@@ -118,6 +118,8 @@ static void AdmissionSchedulerDpc(ADMISSION_CONTEXT*c){(void)c;}
 static unsigned brightness_stops,brightness_dpcs;
 static void AdmissionBrightnessStop(ADMISSION_CONTEXT*c){(void)c;++brightness_stops;}
 static void AdmissionBrightnessDpc(ADMISSION_CONTEXT*c){(void)c;++brightness_dpcs;}
+/* Colour matrix measurement: a receipt before the RELEASE, no scan-out state. */
+#define AdmissionScanoutColorTestRecord(Context,Runtime) ((void)(Context),(void)(Runtime))
 static void AdmissionRenderCorrelationDpcWindows(ADMISSION_CONTEXT*c,ULONG f,ULONGLONG t){(void)c;(void)f;(void)t;}
 static ULONGLONG KeQueryInterruptTime(void){return fakeNow;}
 
