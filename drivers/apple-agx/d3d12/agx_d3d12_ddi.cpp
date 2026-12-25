@@ -4751,7 +4751,7 @@ struct AgxD3d12CommandList {
     AgxD3d12ViewportSet more_viewports;  /* the current viewports and scissors 1..15 */
     AgxD3d12ViewportSet *viewport_set;   /* their recorded copy, null after a setter */
     AgxD3d12ViewportSet *viewport_sets;  /* every copy of this recording */
-    AgxD3d12HeapRanges **heap_ranges;    /* AgxD3d12Dispatch::more_ranges of this recording */
+    struct AgxD3d12HeapRanges **heap_ranges;    /* AgxD3d12Dispatch::more_ranges of this recording */
     UINT heap_range_count, heap_range_capacity;
     UINT topology;
     AgxD3d12VertexBuffer vb[kDrawVertexBuffers]; /* slots 0..15 */
