@@ -112899,3 +112899,16 @@ STOP: any other volume receipt, register, jack value, amplifier fault, guard rev
 - EXPECTED: with zeros the right side REPEATS. Nothing repeats with zeros: the hypothesis is rejected, the block depends on our data. The left side is at the limit and not judged.
 - STOP: revoke, long gap, fault, latched bit, volume receipt not muted=1 / -10000 / stage 1 / -3000, volume code below mute, a run that is not VALID, addresses not equal. Then silence, no repeat, on to the 3130 boot. Limit: A2 must be running within 5 minutes after the FULL.
 - Evidence: .local/experiments/EXP3312-vis/evidence/spk, files b60 and z60.
+
+### EXP3312 ADDENDUM A2 ACTUAL (2026-12-25, same boot; FULL with the gap reading, then tone against zeros, both muted)
+
+- FULL with 30.0.3129.0, 15:31:24Z: score 10122, VALID, no reserve failure. A reading only, no KEEP run. Gap reading under this load PASS: longest gap since the clear 1608 us, long gaps 1 before and 1 after.
+- A2, 15:37:35Z to 15:39:53Z, one device start (captures 1 and 2 = starts 1 and 2). Both runs VALID, guard OK, gap since clear 468 us and 447 us, no revoke, no fault. Volume receipt muted=1, -10000, before both. Registers during both OK.
+- RIGHT, judge of the audio session (a993d2592): tone 0.103 LSB rms, 10.9 sigma, limit 0.070, REPEATS every 2560 frames; zeros 0.109 LSB rms, 13.3 sigma, limit 0.067, REPEATS every 2560 frames. RING PATTERNS: SAME, shift 526 frames, match 1.03.
+- LEFT, not judged (at the limit): tone 0.104, limit 0.110, nothing repeats; zeros 0.115, limit 0.107, repeats.
+- The zero run carried zeros: SpkPcmRcpt or=0x00000000 on both channels. The line RUN_NOT_COUNTED in run.log is wrong; the script read only one channel.
+- S-DMA VERDICT: ADDRESSES EQUAL in both. DART ERROR=0x03010400 at both starts: no new bit.
+- VERDICT: hypothesis CONFIRMED for the right side: the repeating block does not depend on what we write. By the table of the sheet: a fixed block that is not our buffer. Where it comes from is open. Part B stays closed.
+- After the runs: muted, SpeakerProtection 0, device restarted, line low, no bugcheck.
+- Evidence: .local/experiments/EXP3312-vis/evidence/spk (raw-b60.txt, raw-z60.txt, dec-b60.txt, dec-z60.txt, ring-a2.txt, G0.txt, G2.txt; local only).
+- Note to EXP3311: d3d12-exclusive-1920x1080 with 0x887a0005 was seen once in 1 of 6 on 3129, 0 of 3 before (architect's wording: 1 failing run of 6 on 3129).
