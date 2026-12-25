@@ -112280,3 +112280,12 @@ NOTE 2026-12-25T05:59:01Z to EXP3288 (30.0.3122.0) and the coming EXP3290 (30.0.
 - The four stored suite logs of EXP3288 (arm64, x64, x86 and arm64 with the switches at 0) were read. Each has 103 measure-d3d12-queue-sync lines and all of them are 1 1. The 126 / 0 results of 3122 were therefore made WITH the GPU wait. No suite result of 3122 without it exists.
 - KNOWN LIMITATION, stated by the independent review: two D3D12 devices that share a texture and a fence (C84, EXP2994 QWAIT OTHERQ and CPULATE) can read an unfinished texture, now also in the common order producer Execute, consumer Execute. Way back per process: APPLE_AGX_D3D12_GPU_WAIT=0.
 - EXP3290 gets the full D3D12 probe suite (arm64, x64, x86) once with the variable absent. A cross-device probe that passed on 3122 and fails on 3123 is reported before the KEEP kit.
+
+EXP3291 HARDWARE ACTUAL 2026-12-25T06:01:07Z: Wi-Fi driver 0.1.76.0 is installed and works with both switches off; arm B stopped the script, because TxEarlyDone did not take effect. Evidence .local/experiments/EXP3291-wifi (run.log, rc-*.txt, speed.log).
+- 05:54:06Z to 06:00:31Z, in the running boot of EXP3288, no restart of Windows. Installed over 0.1.73.0 at 05:55:49Z; sys 1712f8b0f04c6efd, device OK, problem 0; the saved network stayed; SSH over Wi-Fi worked.
+- Speed in Mbit/s, two rounds, order up 1 stream, up 4, down 1, down 4. P (0.1.73.0): 289.4 274.7 273.5 315.2 and 291.5 272.6 269.4 315.5. A1 (0.1.76.0, switches off): 283.1 308.3 275.7 323 and 297.8 316.7 277.7 331.7.
+- A1 receipts all as required; 255 packets in flight at most, 853253 doorbells for 853253 packets.
+- B: the registry value TxEarlyDone=1 (DWORD) was read back at 05:58:03Z and the device was restarted at 05:58:07Z, but the receipt TxEarlyDoneUsed is 0 and TxEarlyReturned is 0. The speeds of B (247.5 302 286.3 327.7 and 287.3 293.6 279.1 319.5) are therefore a second run with the switches off and say nothing about the switch.
+- C (TxBellBatch=32) and A2 were not run. The cause of the missing effect is not known; the value is read in the D0 entry after the rings are up (AppleBcmWlan.cpp:3619 in d1e4076ed).
+- The script removed both values and restarted the device: 0.1.76.0, status OK, connected, no SError or bugcheck line. No rollback.
+- VERDICT: A1 confirmed (not slower than P); the hypotheses of B and C are not tested.
