@@ -112082,3 +112082,12 @@ EXP3285 ACTUAL 2026-12-25T03:11:26Z: 30.0.3121.0, ordered restart, guest boot 03
 - Prepared, not run: rollback base BASE-3121-bench (8 files equal to SHA256SUMS of the package, signer equal to 3120). The restart script is made repeatable (rb.sh) and only checked with DRY=1, not in a real restart.
 - VERDICT: hypothesis confirmed, the line reaches dwm. That dwm then behaves as before on 3122 is not tested.
 - Evidence: .local/experiments/EXP3285-exit (off.out, dwmenv-after.txt, wifiread.txt, EXIT-3122.md), EXP3285-vis.
+
+EXP3283 NOTE 2026-12-25T03:13:54Z: segment numbering confirmed by the architect.
+- agx_segstats counts from 0. Its segment 1 (311 MiB) is VidMm SegmentId 2, the scan-out segment; its segment 2 (4096 MiB) is SegmentId 3, the pool.
+- In SegmentId terms, resident MiB: borderless before the start SegmentId 2 = 114, SegmentId 3 = 235; at 30 s and at the end SegmentId 2 = 308 of 311, SegmentId 3 = 901 of 4096. So borderless leaves 3 MiB of SegmentId 2, which fits the death in full screen.
+
+EXP3284 NOTE 2026-12-25T03:13:54Z: tool and capability for 3122, same package 3121, guest boot 03:08:23Z.
+- dx-visible bin-cases3 active (arch/dx-visible 78cd755a9, arm64 exe 4e16da2e, dxv.sh unchanged fe12eb1a); the build before it is kept as bin-exclude-active.
+- Reference on 3121 without caps for the three new cases, x86, x64 and arm64: d3d9-discard-x8-4x-small-win PASS, d3d11-discard-4x-small-win REFUSED 0x80070057, d3d11-discard-hdr4x-load-win REFUSED 0x80070057.
+- Scan-out capability RGBA8888 (bit 7): in m1n1 c8caa0c4 it is part of SCANOUT_V1_CAPS and set without a condition; the running file 750619fa was built from that commit (dirty=0). Read from source and build receipt, not from the live register.
