@@ -323,6 +323,10 @@ load_cb(struct ctx *c, const struct dxbc_instruction *insn,
       return zero4(c);
    }
    slot = index_value(c, insn, &o->index[0]);
+   /* an index past the range reads its last register: a slot no buffer can
+    * have holds no address, and the read could fault the GPU */
+   if (!index_direct(&o->index[0]))
+      slot = nir_umin_imm(&c->b, slot, o->index[2].imm);
    offset = nir_ishl_imm(&c->b, index_value(c, insn, &o->index[1]), 4);
    return nir_load_ubo(&c->b, 4, 32, slot, offset, .align_mul = 16,
                        .align_offset = 0, .range_base = 0, .range = ~0u);
@@ -2388,7 +2392,11 @@ emit_resinfo(struct ctx *c, const struct dxbc_instruction *insn)
       dims = shape.array ? 3 : 2;
    tex = tex_begin(c, nir_texop_txs, t, 0, false, 1, &shape, nir_type_uint32);
    tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+   /* the second query names the same register of the range */
+   nir_def *const dyn_texture = c->dyn_texture, *const heap_offset = c->heap_offset;
    size = tex_finish(c, tex, 1, dims);
+   c->dyn_texture = dyn_texture;
+   c->heap_offset = heap_offset;
    tex = tex_begin(c, nir_texop_query_levels, t, 0, false, 0, &shape, nir_type_uint32);
    levels = tex_finish(c, tex, 0, 1);
    for (unsigned i = 0; i < 3; ++i)
@@ -2869,9 +2877,13 @@ mem_load(struct ctx *c, const struct dxbc_instruction *insn,
       return nir_load_ssbo(b, n, 32, nir_imm_int(b, (int)index), byte_address,
                            .align_mul = 4, .align_offset = 0);
    const bool heap = target->type == DXBC_OPERAND_RESOURCE && heap_operand(c, target);
+   /* the register part of a slot range's index (NULL: a constant register) */
+   nir_def *const dynamic = target->type == DXBC_OPERAND_RESOURCE && !heap ? range_register(c, insn, target) : NULL;
    /* SRV-1: a raw/structured SRV slot with a shader-buffer twin is one
-    * device load of n dwords (the D3D robustness pass bounds it) */
-   if (target->type == DXBC_OPERAND_RESOURCE && !heap && c->p->srv_ssbo &&
+    * device load of n dwords (the D3D robustness pass bounds it); a range
+    * indexed at run time reads its texel-buffer views (shader-buffer slots
+    * take no dynamic index) */
+   if (target->type == DXBC_OPERAND_RESOURCE && !heap && !dynamic && c->p->srv_ssbo &&
        index < DXBC_NIR_MAX_SRV_SSBOS &&
        (c->res_kind[index] == MEM_RAW || c->res_kind[index] == MEM_STRUCTURED))
       return nir_load_ssbo(b, n, 32, nir_imm_int(b, (int)(DXBC_NIR_SRV_SSBO_SLOT + index)), byte_address,
@@ -2891,6 +2903,7 @@ mem_load(struct ctx *c, const struct dxbc_instruction *insn,
       } else {
          struct tex_shape shape;
          nir_tex_instr *tex;
+         c->dyn_texture = dynamic;
          tex_shape(DXBC_DIM_BUFFER, &shape);
          tex = tex_begin(c, nir_texop_txf, index, 0, false, 1, &shape, nir_type_uint32);
          tex->coord_components = 1;
@@ -3222,6 +3235,8 @@ emit_bufinfo(struct ctx *c, const struct dxbc_instruction *insn)
          index = MAX_RESOURCES + (unsigned)o->index[0].imm;
          c->heap_offset = index_value(c, insn, &o->index[1]);
          c->heap_range = (unsigned)o->index[0].imm;
+      } else {
+         c->dyn_texture = range_register(c, insn, o);
       }
       tex_shape(DXBC_DIM_BUFFER, &shape);
       tex = tex_begin(c, nir_texop_txs, index, 0, false, 1, &shape, nir_type_uint32);

@@ -20,7 +20,12 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 - Tier 3 in an interface 0076 process is on request only, and SM 6.6 (whose
   ResourceDescriptorHeap needs it) never without interface 0094 and tier 3:
   a wrong pair of caps lets an application create shaders that are refused.
-- The probe's own shaders (agx_d3d12_probe_bindless_cs.h) translate.
+- The probe's own shaders (agx_d3d12_probe_bindless_cs.h) translate, and what
+  they compute is right: the DXBC frontend read register 0 of a raw or
+  structured SRV range whatever the index, sized the wrong one, and gave the
+  mip count of another texture. Text checks of the translation missed that.
+- A constant buffer index past its range reads the range's last register: past
+  the slots it took an address that no buffer has.
 """
 import os
 from pathlib import Path
@@ -29,6 +34,7 @@ import subprocess
 import tempfile
 import unittest
 
+from tests import nir_values
 from tests import test_dxil_to_nir as base
 
 DXIL = base.ROOT / 'tests/fixtures/dxil/bindless'
@@ -121,18 +127,73 @@ class BindlessShaders(unittest.TestCase):
         constants = dict(re.findall(r'(%\d+) = load_const \((0x[0-9a-f]+)', out))
         self.assertEqual({int(constants[b], 16) for b in re.findall(r'@load_ubo \((%\d+) ', out)}, {0, 14})
 
-    def test_probe_shaders_translate(self):
+    def probe_shader(self, name):
         header = (base.ROOT / 'drivers/apple-agx/windows/icd/agx_d3d12_probe_bindless_cs.h').read_text()
-        arrays = re.findall(r'g_bindless_(\w+)\[\] = \{(.*?)\};', header, re.S)
-        self.assertEqual([n for n, _ in arrays], ['ranges', 'heapcbv', 'wide', 'direct', 'ranges_bc', 'heapcbv_bc'])
-        for name, text in arrays:
-            path = Path(self.tmp.name) / name
-            path.write_bytes(bytes(int(v, 16) for v in re.findall(r'0x[0-9a-f]{2}', text)))
-            dxbc = name.endswith('_bc')
+        arrays = dict(re.findall(r'g_bindless_(\w+)\[\] = \{(.*?)\};', header, re.S))
+        self.assertEqual(list(arrays), ['ranges', 'heapcbv', 'wide', 'direct', 'ranges_bc', 'heapcbv_bc'])
+        path = Path(self.tmp.name) / name
+        path.write_bytes(bytes(int(v, 16) for v in re.findall(r'0x[0-9a-f]{2}', arrays[name])))
+        return path
+
+    def test_probe_shaders_translate_at_their_tier(self):
+        for name in ('ranges', 'heapcbv', 'wide', 'direct', 'ranges_bc', 'heapcbv_bc'):
+            path, dxbc = self.probe_shader(name), name.endswith('_bc')
             binary, tier3 = (self.dxbc, ['--d3d12-tier3']) if dxbc else (self.dxil, ['--srv-ssbo', '--sm66'])
             self.assertIn('TRANSLATED', self.run_fixture(binary, path, *tier3), name)
             below = self.run_fixture(binary, path, *(['--d3d12-heap'] if dxbc else ['--srv-ssbo']))
             self.assertIn('TRANSLATED' if name.startswith('ranges') else 'REFUSED', below, name)
+
+    def test_probe_shaders_compute_what_they_say(self):
+        # the probe's heap (agx_d3d12_probe_bindless.h): entry k views dwords k << 16 | j, 64 for a constant buffer,
+        # and every buffer view has a size of its own
+        def view(k):
+            length = 64 + 4 * k if k < 4 else 8 * (4 + k) if k < 9 else 64
+            return (nir_values.Rows if k > 8 else list)(k << 16 | j for j in range(length))
+
+        def word(k, j):
+            return k << 16 | j if j < 64 else 0
+
+        table = {(1, 0): (2, 0), (1, 1): (0, 4), (0, 0): (1, 9), (0, 2): (2, 12), (0, 1): (0, 32)}
+        row = lambda k, r: [word(k, 4 * r + c) for c in range(4)]
+        want = {
+            'ranges': lambda t: ([word(1, t * 4 + c) for c in range(4)] + [word(4 + t % 5, t * 8 + 4 + c) for c in range(4)] +
+                                 row(9 + t % 3, t * 3 & 15) + [272, 11, 32, word(t & 3, t)]),
+            'heapcbv': lambda t: (row(33 + t, t * 3 & 15) + row(17 + 2 * t, t) +
+                                  [a + b for a, b in zip(row(31, 2), row(37, 1))] + row(33 + t, 16 + t)),
+            'wide': lambda t: (row(33 + t, t) + [word(33 + t, j) for j in (32, 34, 35, 51)] +
+                               [word(33 + t, j) for j in (36 + t % 3 * 4, 37 + t % 3 * 4, 38 + t % 3 * 4, 49)] +
+                               row(33 + t, t * 5 & 7)),
+            'direct': lambda t: ([word(1 + (t & 1), t * 4 + c) for c in range(4)] +
+                                 [word(4 + t % 5, t * 8 + 4 + c) for c in range(4)] + row(33 + t, t * 3 & 15) +
+                                 [272, 10, 32, word(1 + (t & 1), t)]),
+        }
+        runs = [('ranges', self.dxil, ['--srv-ssbo']), ('ranges', self.dxil, []), ('heapcbv', self.dxil, ['--srv-ssbo', '--sm66']),
+                ('wide', self.dxil, ['--srv-ssbo', '--sm66']), ('direct', self.dxil, ['--srv-ssbo', '--sm66']),
+                ('ranges_bc', self.dxbc, ['--d3d12-heap']), ('ranges_bc', self.dxbc, ['--d3d12-tier3']),
+                ('ranges_bc', self.dxbc, ['--d3d12-heap', '--d3d12-srv-ssbo']), ('heapcbv_bc', self.dxbc, ['--d3d12-tier3'])]
+        for name, binary, flags in runs:
+            printed = self.run_fixture(binary, self.probe_shader(name), *flags, '--print-final')
+            for thread in range(8):
+                got = nir_values.stores(printed, table, view, [1], thread)
+                self.assertEqual([got.get(thread * 64 + 4 * w) for w in range(16)], want[name.split('_')[0]](thread),
+                                 (name, flags, thread))
+
+    def test_queries_and_an_index_past_the_range(self):
+        def view(k):
+            return nir_values.Texture((100 + k, 200 + k), 1 + k) if k < 32 else nir_values.Rows(k << 16 | j for j in range(64))
+
+        table = {(1, 0): (0, 0), (1, 1): (0, 4), (0, 0): (1, 32)}
+        for path, binary, flags in ((DXIL / 'range_queries_cs.dxil', self.dxil, ['--srv-ssbo']),
+                                    (DXBC / 'cs51rangequeries.dxbc', self.dxbc, ['--d3d12-heap'])):
+            printed = self.run_fixture(binary, path, *flags, '--print-final')
+            for thread in range(8):
+                got = nir_values.stores(printed, table, view, [1], thread)
+                a, b, c = thread & 3, 5 + thread, 32 + min(1 + thread, 2)
+                self.assertEqual([got[thread * 48 + 4 * w] for w in range(12)],
+                                 [100 + a, 200 + a, 1 + a, 0, 100 + b, 200 + b, 1 + b, 0] + [c << 16 | 4 + j for j in range(4)],
+                                 (path.name, thread))
+            # an index of -1 must not leave the range upwards either
+            nir_values.stores(printed, table, view, [0xffffffff], 0)
 
 
 class BindingTierSwitch(unittest.TestCase):

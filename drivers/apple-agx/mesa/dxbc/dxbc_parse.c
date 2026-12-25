@@ -795,6 +795,14 @@ normalize_binding_operand(const struct dxbc_binding_map *map, struct dxbc_operan
       o->index[1] = o->index[2]; /* a constant buffer's vector */
       memset(&o->index[2], 0, sizeof(o->index[2]));
       o->index_dimension = kind == DXBC_BINDING_CBV ? 2 : 1;
+      if (kind == DXBC_BINDING_CBV) {
+         /* the range's last slot, which bounds the index */
+         o->index[2].imm = binding->slot;
+         for (unsigned i = 0; i < map->count; ++i)
+            if (map->bindings[i].kind == (uint32_t)kind && map->bindings[i].id == binding->id &&
+                map->bindings[i].slot > o->index[2].imm)
+               o->index[2].imm = map->bindings[i].slot;
+      }
       return;
    }
    o->index[0].imm = binding_register(map, (unsigned)kind, binding->id, o->index[1].imm)->slot;

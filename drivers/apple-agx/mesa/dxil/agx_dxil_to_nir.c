@@ -423,6 +423,11 @@ heap_cbv(nir_builder *b, nir_def *index)
    return nir_vec2(b, nir_ior(b, index, nir_imm_int(b, (int)HEAP_CBV_MARK)), nir_imm_int(b, 0));
 }
 
+struct buffer_slots {
+   const struct job *job;
+   bool bad;
+};
+
 /* Vulkan buffer descriptors -> slot: (set, binding + array index) becomes
  * vec2(slot, 0) in nir_address_format_32bit_index_offset, so
  * nir_lower_explicit_io emits load_ubo/load_ssbo/store_ssbo/ssbo_atomic
@@ -430,7 +435,8 @@ heap_cbv(nir_builder *b, nir_def *index)
 static bool
 lower_buffer_slot(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   bool *bad = data;
+   struct buffer_slots *slots = data;
+   bool *bad = &slots->bad;
    b->cursor = nir_before_instr(&intr->instr);
    nir_def *value;
    switch (intr->intrinsic) {
@@ -447,7 +453,16 @@ lower_buffer_slot(nir_builder *b, nir_intrinsic_instr *intr, void *data)
                                       intr->src[0].ssa));
          break;
       }
-      value = nir_vec2(b, nir_iadd_imm(b, intr->src[0].ssa, nir_intrinsic_binding(intr)), nir_imm_int(b, 0));
+      nir_def *index = intr->src[0].ssa;
+      /* a run-time index past the range reads its last register, as in the
+       * DXBC frontend (load_cb) */
+      if (set == SET_CBV && !nir_src_is_const(intr->src[0]))
+         for (unsigned i = 0; i < slots->job->decls; ++i) {
+            const struct declaration *d = &slots->job->decl[i];
+            if (d->kind == DXBC_BINDING_CBV && !d->heap && d->slot == nir_intrinsic_binding(intr) && d->range > 1)
+               index = nir_umin_imm(b, index, d->range - 1);
+         }
+      value = nir_vec2(b, nir_iadd_imm(b, index, nir_intrinsic_binding(intr)), nir_imm_int(b, 0));
       break;
    }
    case nir_intrinsic_vulkan_resource_reindex: {
@@ -1344,8 +1359,9 @@ translate(const void *data, size_t bytes, const uint32_t limits[DXBC_BINDING_KIN
    }
 
    /* descriptors -> Gallium slots */
-   bool bad = !tex_sets_valid(nir);
-   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_buffer_slot, nir_metadata_control_flow, &bad);
+   struct buffer_slots slots = {job, !tex_sets_valid(nir)};
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_buffer_slot, nir_metadata_control_flow, &slots);
+   bool bad = slots.bad;
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_image_slot, nir_metadata_control_flow, &bad);
    if (bad) {
       snprintf(result->error, sizeof(result->error), "descriptor outside its binding kind");

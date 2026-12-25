@@ -1,6 +1,6 @@
 /* BUFRANGE, CBVHEAP, CBVWIDE, DIRECTHEAP: descriptor arrays a compute shader indexes at run time (agx_d3d12_probe_bindless.hlsl).
  * Every descriptor k of the heap views its own 256 bytes of one buffer, whose word j is k << 16 | j, so a value read through a
- * wrong descriptor names it. Entries 0-3 are raw buffers, 4-8 structured buffers of 32 bytes, 9-47 constant buffers; 48-63
+ * wrong descriptor names it; buffer views reach k * 16 (raw) or k - 4 elements (structured) further, so a size names it too. Entries 0-3 are raw buffers, 4-8 structured buffers of 32 bytes, 9-47 constant buffers; 48-63
  * stay unwritten, as binding tier 3 allows for a table over the whole heap.
  *   BUFRANGE   raw, structured and constant buffer ranges that fit every binding tier
  *   CBVHEAP    an unbounded constant buffer range and one of 20 (tier 3), and a read past the view, which is 0
@@ -11,7 +11,6 @@ enum { BL_RANGES, BL_HEAPCBV, BL_WIDE, BL_DIRECT, BL_THREADS = 8, BL_ENTRIES = 6
 static UINT bl_word(UINT region, UINT word) { return region << 16 | word; }
 /* word w (0-15) of thread id */
 static UINT bl_want(int kind, UINT id, UINT w) {
-    static const UINT sizes[3] = {256, 8, 32};
     const UINT part = w >> 2, c = w & 3, row = ((id * 3) & 15) * 4 + c;
     if (kind == BL_WIDE) {
         const UINT region = 32 + BL_FIRST + id;
@@ -30,7 +29,9 @@ static UINT bl_want(int kind, UINT id, UINT w) {
     if (part == 0) return bl_word(BL_FIRST + (kind == BL_DIRECT ? id & 1 : 0), id * 4 + c);
     if (part == 1) return bl_word(4 + id % 5, (id & 7) * 8 + 4 + c);
     if (part == 2) return bl_word(kind == BL_DIRECT ? 32 + BL_FIRST + id : 9 + id % 3, row);
-    return c < 3 ? sizes[c] : bl_word(kind == BL_DIRECT ? BL_FIRST + (id & 1) : id & 3, id);
+    if (c == 0) return 256 + 16 * BL_FIRST;
+    if (c == 1) return 4 + (kind == BL_DIRECT ? BL_FIRST + 5 : 4 + BL_FIRST + 2);
+    return c == 2 ? 32 : bl_word(kind == BL_DIRECT ? BL_FIRST + (id & 1) : id & 3, id);
 }
 static ID3D12RootSignature *bl_root(N24 *t, int kind) {
     const D3D12_DESCRIPTOR_RANGE ranges[5] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 2, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 1, 4},
@@ -66,7 +67,7 @@ static ID3D12DescriptorHeap *bl_heap(N24 *t, ID3D12Resource *input) {
             view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
             view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             view.Buffer.FirstElement = k < 4 ? k * 64u : k * 8u;
-            view.Buffer.NumElements = k < 4 ? 64 : 8;
+            view.Buffer.NumElements = k < 4 ? 64 + 4 * k : 4 + k;
             view.Buffer.StructureByteStride = k < 4 ? 0 : 32;
             view.Buffer.Flags = k < 4 ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE;
             ID3D12Device_CreateShaderResourceView(t->device, input, &view, at);

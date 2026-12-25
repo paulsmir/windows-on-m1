@@ -1,5 +1,6 @@
 /* Descriptor arrays indexed at run time (agx_d3d12_probe_bindless.h). Entry points: RANGES (binding tier 1), HEAPCBV and
- * WIDE (tier 3), DIRECT (SM 6.6). Four uint4 per thread go to u0. Build lines: agx_d3d12_probe_bindless.build.txt */
+ * WIDE (tier 3), DIRECT (SM 6.6). Four uint4 per thread go to u0. Sizes are asked for with one index
+ * for all threads: WARP answers a non-uniform one with the size that thread 0 names. Build lines: agx_d3d12_probe_bindless.build.txt */
 struct Item { uint4 a, b; };
 struct Rows { uint4 r[32]; };
 cbuffer Root : register(b0) { uint first; };
@@ -15,7 +16,7 @@ ConstantBuffer<Rows> three[3] : register(b1, space0);
     const uint id = t.x;
     uint bytes, count, stride;
     raw[first].GetDimensions(bytes);
-    items[NonUniformResourceIndex(id % 5)].GetDimensions(count, stride);
+    items[first + 2].GetDimensions(count, stride);
     store(id, raw[first].Load4(id * 16), items[NonUniformResourceIndex(id % 5)][id & 7].b,
           three[NonUniformResourceIndex(id % 3)].r[(id * 3) & 15],
           uint4(bytes, count, stride, raw[NonUniformResourceIndex(id & 3)].Load(id * 4)));
@@ -44,8 +45,10 @@ uint4 words(uint64_t2 v) { return uint4((uint)v.x, (uint)(v.x >> 32), (uint)v.y,
     StructuredBuffer<Item> items = ResourceDescriptorHeap[NonUniformResourceIndex(4 + id % 5)];
     ConstantBuffer<Rows> rows = ResourceDescriptorHeap[NonUniformResourceIndex(32 + first + id)];
     uint bytes, count, stride;
-    raw.GetDimensions(bytes);
-    items.GetDimensions(count, stride);
+    ByteAddressBuffer one = ResourceDescriptorHeap[first];
+    StructuredBuffer<Item> two = ResourceDescriptorHeap[first + 5];
+    one.GetDimensions(bytes);
+    two.GetDimensions(count, stride);
     store(id, raw.Load4(id * 16), items[id & 7].b, rows.r[(id * 3) & 15], uint4(bytes, count, stride, raw.Load(id * 4)));
 }
 #endif
