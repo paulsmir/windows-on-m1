@@ -3,6 +3,7 @@
 #define COBJMACROS
 #define INITGUID
 #include "dxv_shared.h"
+#include "dxv_render.h"
 #include <d3d9.h>
 
 typedef struct { float x, y, z, rhw; D3DCOLOR color; } vertex9;
@@ -53,6 +54,25 @@ static void note_modes9(dxv_context *x) {
 static HRESULT failed9(dxv_context *x, const char *call, HRESULT hr) {
     if (x->s->modes[0] && FAILED(hr)) dxv_mode_word(x, " failed-call=%s", call);
     return hr;
+}
+
+/* A window whose back buffer format is refused before a device exists: which
+ * question says no, and what the same runtime says for Microsoft's software
+ * renderer. The same answer there: not a matter of this driver. */
+static void note_refused_format(dxv_context *x, HMODULE dll, D3DFORMAT display, D3DFORMAT format) {
+    IDirect3D9 *warp = NULL;
+    const HRESULT opened = open_nine(x, dll, TRUE, &warp);
+    if (FAILED(opened)) dxv_mode_word(x, " reference=0x%08lx", (unsigned long)opened);
+    for (int i = 0; i < 2; ++i) {
+        IDirect3D9 *d = i ? warp : g.d3d;
+        if (!d) continue;
+        dxv_mode_word(x, " %s:type=0x%08lx,target=0x%08lx,convert=0x%08lx,r5g6b5=0x%08lx", i ? "reference" : "adapter",
+                      (unsigned long)IDirect3D9_CheckDeviceType(d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, display, format, TRUE),
+                      (unsigned long)IDirect3D9_CheckDeviceFormat(d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, display, D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE, format),
+                      (unsigned long)IDirect3D9_CheckDeviceFormatConversion(d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, format, display),
+                      (unsigned long)IDirect3D9_CheckDeviceType(d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, display, D3DFMT_R5G6B5, TRUE));
+    }
+    if (warp) IDirect3D9_Release(warp);
 }
 
 static void fill_modeex(const D3DDISPLAYMODE *mode) {
@@ -140,6 +160,7 @@ static HRESULT open9(dxv_context *x) {
         if (FAILED(hr)) return hr;
     }
     hr = IDirect3D9_CheckDeviceType(g.d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, mode.Format, format, !exclusive);
+    if (FAILED(hr) && !exclusive) note_refused_format(x, dll, mode.Format, format);
     if (FAILED(failed9(x, "CheckDeviceType", hr))) return hr;
     if (x->c->samples > 1) {
         hr = IDirect3D9_CheckDeviceMultiSampleType(g.d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, format, !exclusive,
