@@ -3568,13 +3568,16 @@ extern "C" HRESULT AgxD3d12OwnerCreatePresentationTexture(AGX_D3D12_OWNER *owner
    * same as a 10-bit one, but its linear values are sRGB-encoded. */
   const bool wide = format == DXGI_FORMAT_R10G10B10A2_UNORM || format == DXGI_FORMAT_R16G16B16A16_FLOAT;
   const bool bgrx = format == DXGI_FORMAT_B8G8R8X8_UNORM || format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+  /* EXP3292: D3D9On12 presents an R5G6B5 back buffer the same way. */
+  const bool packed = format == DXGI_FORMAT_B5G6R5_UNORM;
   AGX_D3D12_BUFFER converted = {};
-  if (wide || bgrx || samples > 1u) {
+  if (wide || bgrx || packed || samples > 1u) {
     const HRESULT made = AgxD3d12OwnerCreateTexture2D(owner, format, width, height, 1u, 1u,
                                                       AGX_D3D12_BIND_RENDER_TARGET | (shader_resource ? AGX_D3D12_BIND_SAMPLER : 0u),
                                                       bytes, &converted, samples);
     if (FAILED(made)) return made;
     if (wide) format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    else if (packed) format = DXGI_FORMAT_B8G8R8A8_UNORM;
     else if (format == DXGI_FORMAT_B8G8R8X8_UNORM) format = DXGI_FORMAT_B8G8R8A8_UNORM;
     else if (format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
   }
