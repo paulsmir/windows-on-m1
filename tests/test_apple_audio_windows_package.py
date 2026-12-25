@@ -518,6 +518,15 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertIn("case AA_SA_SENSE_START:", start)
         self.assertLess(start.index("SsLinkAllowed(&Ctx->Spk, Now)"), start.index("LinkAction(Ctx, A.kind)"))
 
+    def test_decoder_does_not_judge_the_ring(self):
+        # EXP3314: its limit took hum for repeated data (REPEATS for the good run 2, NOTHING REPEATS for run 4).  One judge
+        # only: tools/audio/ring_pattern.py, on the raw receipts.
+        ps = (ROOT / "drivers/audio/windows/scripts/d0-receipt-decode.ps1").read_text()
+        self.assertNotIn("REPEATS", ps)
+        self.assertNotIn("detection limit", ps)
+        self.assertIn("SpkRingRcpt v1 capture=", ps)
+        self.assertIn("judge: tools/audio/ring_pattern.py", ps)
+
     def test_no_switch_moves_the_speaker_ring(self):
         # The test switches of 0.1.12.28 are gone after EXP3314: no registry value decides about a device address.
         for f in sorted((ROOT / "drivers" / "audio").rglob("*")):

@@ -136,7 +136,7 @@ static int Synth(const char *dir)
     g_r.e[AA_SLR_AD_RX_SRAM].read = 0x4000u;
     g_r.e[AA_SLR_AD_INTSTATUS].read = 0x1u;
     /* EXP2772's geometry: one 20480-byte packet in slot 4 (two 16 KiB pages), slot 5 unused */
-    AaSlrEchoPte(&g_r, g_src, 0x200000u, AaDartPte(0x9df5f4000ull));
+    AaSlrEchoPte(&g_r, g_src, 0x500000u, AaDartPte(0x9df5f4000ull));
     AaSlrEchoPte(&g_r, g_src, 0x204000u, AaDartPte(0x9df5f8000ull));
     for (i = AA_SLR_PTE0_LO; i < AA_SLR_N; i++)
         if (g_src[i].kind == AA_SLR_K_PTE_LO || g_src[i].kind == AA_SLR_K_PTE_HI)
@@ -148,7 +148,7 @@ static int Synth(const char *dir)
     g_r.e[AA_SLR_AD_CHAN_CTL].read = 0x00050000u;
     g_r.e[AA_SLR_NCO_CTRL].read = 0x80300000u;
     g_r.e[AA_SLR_NCO0_CTRL].read = 0x00300000u;
-    AaSlrEchoWord(&g_r, AA_SLR_DESC0_IOVA, 0x200000u);
+    AaSlrEchoWord(&g_r, AA_SLR_DESC0_IOVA, 0x500000u);
     AaSlrEchoWord(&g_r, AA_SLR_DESC0_LEN, 10240u);
     AaSlrEchoWord(&g_r, AA_SLR_DESC1_IOVA, 0x202800u); /* the second half of the same packet */
     AaSlrEchoWord(&g_r, AA_SLR_DESC1_LEN, 10240u);

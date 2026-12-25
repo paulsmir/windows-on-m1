@@ -167,7 +167,7 @@ class AppleAudioCoreTests(unittest.TestCase):
 
     def test_sense_capture_plans(self):
         # Sense stage 1 (SENSE_CAPTURE_STAGE0.md section 0): cluster 2 as a clock consumer on RXB, adapter B(2),
-        # RX port mask 0x3, ADMAC channel 11 in RX SRAM block 1, DART slots 0x280000/0x2c0000; block-2 rule.
+        # RX port mask 0x3, ADMAC channel 11 in RX SRAM block 1, DART slots 0x580000/0x5c0000; block-2 rule.
         with tempfile.TemporaryDirectory() as d:
             exe = _build(d, "apple_audio_sense_test.c", "sense")
             out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
@@ -320,7 +320,7 @@ int main(void)
     c.Machine = AaMachineFind("j313", 4);
     c.Dart.L2 = g_l2;
     b.Va = mem; b.Pa.QuadPart = 0x9df3f0000ll; b.Bytes = 2u * AA_DART_PAGE;
-    if (!c.Machine || AaDmaMap(&c, &b, AA_RT_SPEAKER, 0) != 0 || !b.Mapped || b.Iova != 0x200000u || Entries() != 2) return 1;
+    if (!c.Machine || AaDmaMap(&c, &b, AA_RT_SPEAKER, 0) != 0 || !b.Mapped || b.Iova != 0x500000u || Entries() != 2) return 1;
     AaDmaUnmap(&c, &b, TRUE);
     if (b.Mapped || Entries() != 0 || g_runs != 2) return 2;
     for (g_fail = 1; g_fail <= 2; g_fail++) { /* the second invalidate, after the entries went, works or fails too */

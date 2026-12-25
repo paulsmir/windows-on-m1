@@ -11,7 +11,7 @@
  *     registers, another cluster, the NCO or another adapter; RX_SERDES_PORT = 0x3 never selects port 2;
  *   - provider plans refuse a consumer link and consumer plans refuse a provider link;
  *   - ADMAC channel 11 (rx2b) from the machine table, RX SRAM block 1, DART IOVA slots 0x180000 / 0x1c0000
- *     from the window base (0x280000 / 0x2c0000), every existing direction's slot unchanged.
+ *     from the window base (0x580000 / 0x5c0000), every existing direction's slot unchanged.
  * No code from GPL sources; register facts cited in apple_audio_hw.h.
  */
 #include <stdio.h>
@@ -252,7 +252,7 @@ static void TestSenseDma(void)
     CHECK(AaRtAdmacCarveoutBlock(AA_RT_RENDER) == 0u && AaRtAdmacCarveoutBlock(AA_RT_SPEAKER) == 1u);
     CHECK(AaRtIovaOffset(AA_RT_SENSE, 0u, win, &off) == 0 && off == 0x180000u);
     CHECK(AaRtIovaOffset(AA_RT_SENSE, 1u, win, &off) == 0 && off == 0x1c0000u);
-    CHECK(m->dma.iova_base + 0x180000u == 0x280000u);
+    CHECK(m->dma.iova_base + 0x180000u == 0x580000u);
     CHECK(AaRtIovaOffset(AA_RT_SENSE, 2u, win, &off) != 0);
     CHECK(AaRtIovaOffset((enum aa_rt_dir)(AA_RT_SENSE + 1), 0u, win, &off) != 0);
     CHECK(AaRtIovaOffset(AA_RT_RENDER, 1u, win, &off) == 0 && off == 0x40000u);   /* unchanged */

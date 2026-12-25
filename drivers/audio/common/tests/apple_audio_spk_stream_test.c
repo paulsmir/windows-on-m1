@@ -81,8 +81,11 @@ static void TestRtSlots(void)
             CHECK(AaRtIovaOffset((enum aa_rt_dir)d, p, win, &off[d][p]) == 0);
     CHECK(off[AA_RT_RENDER][0] == 0 && off[AA_RT_RENDER][1] == 0x40000u);
     CHECK(off[AA_RT_CAPTURE][0] == 0x80000u && off[AA_RT_CAPTURE][1] == 0xc0000u);
-    /* Speaker slots directly after the window: IOVA 0x200000 and 0x240000. */
-    CHECK(base + off[AA_RT_SPEAKER][0] == 0x200000u && base + off[AA_RT_SPEAKER][1] == 0x240000u);
+    /* Speaker slots directly after the window: IOVA 0x500000 and 0x540000. */
+    CHECK(base + off[AA_RT_SPEAKER][0] == 0x500000u && base + off[AA_RT_SPEAKER][1] == 0x540000u);
+    /* The rule for the window (tools/generate_audio_contract.py) counts every slot, the sense chunks too. */
+    CHECK(AaRtIovaOffset(AA_RT_SENSE, 1u, win, &off[0][0]) == 0 && off[0][0] + AaRtSlotBytes(win) == 2ull * win);
+    CHECK(AaRtIovaOffset(AA_RT_RENDER, 0u, win, &off[0][0]) == 0 && off[0][0] == 0);
     CHECK(AaRtIovaSpan(win) == 0x180000u);
     /* No two slots overlap; every slot inside the span and inside the window's one L2 table (32 MiB). */
     for (d = 0; d < AA_RT_DIRS; d++)
