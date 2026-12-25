@@ -28,6 +28,7 @@ extern void (*AgxWin32BatchRefusalHook)(unsigned, unsigned, unsigned, unsigned);
 #endif
 void (*AgxWin32BoTimeHook)(unsigned mib, unsigned cls, unsigned create_us, unsigned bind_us, unsigned associate_us);
 void (*AgxWin32BoPressureHook)(unsigned attempts, unsigned waits, unsigned us, unsigned pages, unsigned served);
+void (*AgxWin32CreateOutsideHook)(int leave);
 void (*AgxWin32BoKindsHook)(const unsigned values[2*AgxWin32KindCount]);
 /* BO census (receipt-only; agx_win32_asahi_bo.h). Defined in every build. */
 unsigned (*AgxWin32BoCensusHook)(unsigned event, uint32_t *values, unsigned count);
@@ -47,6 +48,7 @@ struct windows_bo {
   struct agx_va Coordinate;
   AGX_WIN32_NATIVE_BO Backing;
   AGX_WIN32_ASAHI_BACKEND *Backend;
+  struct windows_bo *NextUnpublished;
 #ifdef APPLE_AGX_GPUVA_WINSYS
   AGX_WIN32_GPUVA_BO Gpuva;
   int Imported;
@@ -324,6 +326,12 @@ static int pending_va_push(AGX_WIN32_ASAHI_BACKEND *b,const AGX_WIN32_GPUVA_BO *
   return 1;
 }
 #endif
+/* The caller marks the backend failed. Two creations can end here when both
+ * waited outside the lock. */
+static void keep_unpublished(AGX_WIN32_ASAHI_BACKEND *b,struct windows_bo *bo) {
+  bo->NextUnpublished=(struct windows_bo *)b->UnpublishedBo;
+  b->UnpublishedBo=bo;
+}
 static int dispose(struct windows_bo *bo) {
   AGX_WIN32_ASAHI_BACKEND *b=bo->Backend;
 #ifdef APPLE_AGX_GPUVA_WINSYS
@@ -501,6 +509,14 @@ static unsigned cache_reclaim(AGX_WIN32_ASAHI_BACKEND *b) {
   }
   return released;
 }
+/* The waits of a refused creation leave the owner's lock where the caller
+ * allows it (agx_d3d12_windows.cpp owner_create_outside): what was read of the
+ * backend before may have changed after it. */
+static void create_sleep(int64_t us) {
+  if(AgxWin32CreateOutsideHook) AgxWin32CreateOutsideHook(1);
+  os_time_sleep(us);
+  if(AgxWin32CreateOutsideHook) AgxWin32CreateOutsideHook(0);
+}
 /* Low memory: a refused GPU VA map or CPU map may succeed a moment later, once
  * the cache, another process or the paging queue has released memory. Return 1
  * when trying again is worth it: at once after a real cache release, else
@@ -538,19 +554,23 @@ static int create_retry(AGX_WIN32_ASAHI_BACKEND *b,unsigned attempt,int64_t dead
   if(b->Failed || b->Closing || b->Gpuva.Terminal ||
      attempt>=AGX_WIN32_PRESSURE_ATTEMPTS || os_time_get_nano()>=deadline) return 0;
   unsigned released=create_reclaim(b);
-  while(!released && !b->Failed && !b->Closing) {
+  /* the deadline: another thread may go on submitting while this one waits */
+  while(!released && !b->Failed && !b->Closing && os_time_get_nano()<deadline) {
     const uint64_t oldest=b->Gpuva.OlderCount ? b->Gpuva.Older[0].Fence :
         b->Gpuva.Held ? b->Gpuva.RenderFence : 0u;
     if(!oldest) break;
-    while(!AgxWin32GpuvaComplete(&b->Gpuva,oldest) && os_time_get_nano()<deadline) os_time_sleep(1000);
-    if(!AgxWin32GpuvaComplete(&b->Gpuva,oldest) || !AgxWin32GpuvaRetire(&b->Gpuva,oldest)) break;
+    while(!AgxWin32GpuvaComplete(&b->Gpuva,oldest) && os_time_get_nano()<deadline) create_sleep(1000);
+    if(b->Failed || b->Closing || b->Gpuva.Terminal) return 0;
+    if(!AgxWin32GpuvaComplete(&b->Gpuva,oldest)) break;
+    /* another thread may have retired it during the sleep */
+    if(AgxWin32GpuvaFenceHeld(&b->Gpuva,oldest) && !AgxWin32GpuvaRetire(&b->Gpuva,oldest)) break;
     ++*waits;
     released=create_reclaim(b);
   }
   if(b->Failed || b->Closing || b->Gpuva.Terminal) return 0;
-  if(!released) os_time_sleep((int64_t)2000<<attempt);
+  if(!released) create_sleep((int64_t)2000<<attempt);
   AgxWin32PerfNote("BO create pressure retry");
-  return 1;
+  return !b->Failed && !b->Closing && !b->Gpuva.Terminal;
 }
 /* The bind gives back its own VA on a clean refusal; only a Terminal space
  * leaves the mapping uncertain. */
@@ -569,7 +589,7 @@ static void bind_refused(AGX_WIN32_ASAHI_BACKEND *b,struct windows_bo *bo) {
   AgxWin32PerfNote("BO bind refused");
   if(b->Gpuva.Terminal || AgxWin32NativeDeviceDestroyBo(&b->Buffers,&bo->Backing)!=
       AgxWin32NativeDeviceSuccess) {
-    b->UnpublishedBo=bo;
+    keep_unpublished(b,bo);
     AGX_WIN32_ASAHI_FAIL(b, 1u);
   } else free(bo);
 }
@@ -677,15 +697,19 @@ struct agx_bo *agx_bo_create(struct agx_device *native,size_t bytes,unsigned ali
      * the runtime reports E_OUTOFMEMORY and the device keeps working. */
     if(bo->Backing.Live) {
       AGX_WIN32_ASAHI_FAIL(b, 1u);
-      b->UnpublishedBo=bo;
+      keep_unpublished(b,bo);
     } else free(bo);
     return NULL;
   }
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  /* The backend failed while the call was outside the lock. */
+  if(b->Failed || b->Closing) { bind_refused(b,bo); return NULL; }
+#endif
   }
   bo->Base.dev=native; bo->Base.flags=flags; bo->Base.size=bytes;
   if(bo->Backing.Buffer.Transport.Token>UINT32_MAX) {
     if(AgxWin32NativeDeviceDestroyBo(&b->Buffers,&bo->Backing)!=AgxWin32NativeDeviceSuccess)
-      b->UnpublishedBo=bo;
+      keep_unpublished(b,bo);
     else free(bo);
     AGX_WIN32_ASAHI_FAIL(b, 1u); return NULL;
   }
@@ -712,7 +736,7 @@ struct agx_bo *agx_bo_create(struct agx_device *native,size_t bytes,unsigned ali
   if(!b->Ops.Associate(b->Owner,bo->Backing.Buffer.Transport.Token,&bo->Base,
                       bo->Backing.ConstructionSerial,release_map)) {
     if(AgxWin32NativeDeviceDestroyBo(&b->Buffers,&bo->Backing)!=AgxWin32NativeDeviceSuccess)
-      b->UnpublishedBo=bo;
+      keep_unpublished(b,bo);
     else free(bo);
     AGX_WIN32_ASAHI_FAIL(b, 1u); return NULL;
   }
@@ -827,7 +851,7 @@ struct agx_bo *AgxWin32AsahiImportBo(
   if(!b->Ops.Associate(b->Owner,buffer->Transport.Token,&bo->Base,
                       bo->Backing.ConstructionSerial,release_map)) {
     if(AgxWin32NativeDeviceDestroyBo(&b->Buffers,&bo->Backing)!=
-       AgxWin32NativeDeviceSuccess) b->UnpublishedBo=bo;
+       AgxWin32NativeDeviceSuccess) keep_unpublished(b,bo);
     else free(bo);
     AGX_WIN32_ASAHI_FAIL(b, 1u);return NULL;
   }
@@ -1309,7 +1333,7 @@ int AgxWin32AsahiCollect(AGX_WIN32_ASAHI_BACKEND *b) {
   pending_va_free_retired(b);
   b->RefusedRelease=0; /* the walk below retries every refused release */
 #endif
-  if(b->UnpublishedBo) {
+  while(b->UnpublishedBo) {
     struct windows_bo *bo=b->UnpublishedBo;
 #ifdef APPLE_AGX_GPUVA_WINSYS
     if(b->Gpuva.Terminal) return 0;
@@ -1318,7 +1342,9 @@ int AgxWin32AsahiCollect(AGX_WIN32_ASAHI_BACKEND *b) {
     int released=bo->Backing.ConstructionSerial?
       AgxWin32NativeDeviceDestroyBo(&b->Buffers,&bo->Backing)==AgxWin32NativeDeviceSuccess:
       AgxWin32NativeBoDestroy(b->Buffers.Screen,&bo->Backing)==AgxWin32NativeBoSuccess;
-    if(released) { free(bo); b->UnpublishedBo=NULL; }
+    if(!released) break;
+    b->UnpublishedBo=bo->NextUnpublished;
+    free(bo);
   }
   while((key=b->Ops.NextBo(b->Owner,&cursor))) {
     struct windows_bo *bo=(struct windows_bo *)key;

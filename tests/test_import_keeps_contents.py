@@ -101,7 +101,7 @@ struct backing { uint64_t ConstructionAddress, ConstructionSerial; uint32_t *Mem
 struct buffers { uint64_t Generation; };
 typedef struct { struct { int (*Associate)(void *, uint64_t, struct agx_bo *, uint64_t, void *); } Ops; void *Owner;
   struct agx_device *Native; struct buffers Buffers; int Failed, GpuvaReady, LiveBos; void *UnpublishedBo; } AGX_WIN32_ASAHI_BACKEND;
-struct windows_bo { struct agx_bo Base; struct backing Backing; struct agx_va Coordinate; struct { uint64_t Va; } Gpuva;
+struct windows_bo { struct agx_bo Base; struct backing Backing; struct agx_va Coordinate; struct { uint64_t Va; } Gpuva; struct windows_bo *NextUnpublished;
   AGX_WIN32_ASAHI_BACKEND *Backend; int Imported; };
 static int AgxWin32NativeDeviceImportBo(struct buffers *b, const AGX_WIN32_SCREEN_BUFFER *from, struct backing *to) {
   (void)b; to->Memory = from->Memory; return 0; }
@@ -148,6 +148,7 @@ static int first_op(struct agx_batch *batch) {
 }
 @@SHADOW@@
 @@MAP@@
+@@KEEP@@
 @@IMPORT_BO@@
 @@IMPORT@@
 
@@ -235,6 +236,7 @@ class ImportKeepsContents(unittest.TestCase):
             "OP": between(state, "         bool valid = (batch->load & (PIPE_CLEAR_COLOR0 << rt));", "      }\n   }\n"),
             "SHADOW": function(MESA / "agx_pipe.c", "static bool\nagx_shadow("),
             "MAP": function(MESA / "agx_pipe.c", "static void\nagx_prepare_for_map("),
+            "KEEP": function(WINSYS / "agx_win32_asahi_bo.c", "static void keep_unpublished("),
             "IMPORT_BO": function(WINSYS / "agx_win32_asahi_bo.c", "struct agx_bo *AgxWin32AsahiImportBo("),
             "IMPORT": function(WINSYS / "agx_win32_asahi_scene.c", "struct pipe_resource *AgxWin32AsahiImportLinearColor32("),
         }

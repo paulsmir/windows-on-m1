@@ -20,11 +20,13 @@
 /* tries again after a refused GPU VA map or CPU map (low memory) */
 #define AGX_WIN32_PRESSURE_ATTEMPTS 6u
 /* How long a refused creation is tried again, from its first refusal on; the
- * short time while an earlier one failed for good a moment ago. The creation
- * runs under the D3D12 owner's lock, so replay and present stand still with it:
- * up to 3.1 s for one (the kernel's wait included), under 0.3 s for each that
- * follows. That bounds one creation, not a row of them: about seven refusals in
- * a row pass the 5 s after which Windows calls a window hung. */
+ * short time while an earlier one failed for good a moment ago. One creation
+ * takes up to 3.1 s (the kernel's wait included), under 0.3 s for each that
+ * follows. A creation of the application between executions waits outside the
+ * D3D12 owner's lock (AgxWin32CreateOutsideHook): replay and present go on. One
+ * inside a replay keeps the lock, and both stand still with it. That bounds one
+ * creation, not a row of them: about seven refusals in a row pass the 5 s after
+ * which Windows calls a window hung. */
 #define AGX_WIN32_CREATE_RETRY_NS 500000000ll
 /* What the BOs of this backend are when a creation is refused, before anything
  * is given back (receipt, the first AGX_WIN32_REFUSAL_KINDS refusals). Labels
@@ -44,6 +46,9 @@ enum {
   AgxWin32KindOther,       /* command pools and small buffers of the driver */
   AgxWin32KindCount
 };
+/* leave 1: the calling thread leaves the lock around this backend if its caller
+ * allows that; 0: it holds it again. Called in pairs. NULL: always held. */
+extern void (*AgxWin32CreateOutsideHook)(int leave);
 /* values: {KiB, KiB of those no submission in flight names} of each kind */
 extern void (*AgxWin32BoKindsHook)(const unsigned values[2*AgxWin32KindCount]);
 #define AGX_WIN32_CREATE_RETRY_SHORT_NS 100000000ll

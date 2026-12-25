@@ -75,6 +75,7 @@ struct AGX_D3D12_OWNER {
   HANDLE RuntimeDevice;
   HANDLE KernelContext;
   bool QueueWaitCompleted;
+  volatile LONG CreatesOutside; /* creations that left Lock for a wait */
   AGX_D3D12_ERROR_CALLBACK Error;
   void *ErrorContext;
   UINT PendingCopies;
@@ -226,9 +227,8 @@ static bool owner_lock_mine(const AGX_D3D12_OWNER *owner) {
 extern "C" void AgxD3d12OwnerCompileOutside(AGX_D3D12_OWNER *owner) {
   t_compile_outside = owner && !owner_lock_mine(owner) ? owner : NULL;
 }
-static void owner_compile_outside(int leave) {
+static void owner_outside(AGX_D3D12_OWNER *owner, int leave) {
   static thread_local LONG depth;
-  AGX_D3D12_OWNER *const owner = t_compile_outside;
   if (!owner) return;
   if (leave) {
     depth = owner_lock_mine(owner) ? owner->Lock.RecursionCount : 0;
@@ -237,9 +237,40 @@ static void owner_compile_outside(int leave) {
     for (; depth; --depth) EnterCriticalSection(&owner->Lock);
   }
 }
+static void owner_compile_outside(int leave) { owner_outside(t_compile_outside, leave); }
 extern "C" void (*AgxWin32CompileOutsideHook)(int leave);
 extern "C" void AgxD3d12OwnerLock(AGX_D3D12_OWNER *owner) { if (owner) EnterCriticalSection(&owner->Lock); }
 extern "C" void AgxD3d12OwnerUnlock(AGX_D3D12_OWNER *owner) { if (owner) LeaveCriticalSection(&owner->Lock); }
+/* A resource creation between executions: its kernel call and its waits after a
+ * refusal leave the lock too. Set only by OwnerCreateOutside. */
+static thread_local AGX_D3D12_OWNER *t_create_outside;
+static void owner_create_outside(int leave) {
+  AGX_D3D12_OWNER *const owner = t_create_outside;
+  if (owner && leave) InterlockedIncrement(&owner->CreatesOutside);
+  owner_outside(owner, leave);
+  if (owner && !leave) InterlockedDecrement(&owner->CreatesOutside);
+}
+/* Around one resource_create, with the lock held. The thread entered the lock
+ * only for this creation: then the context is between two DDI calls and nothing
+ * but the new resource is half made. A caller that already held it (a replay, a
+ * READBACK heap with its intent set) keeps it. */
+struct OwnerCreateOutside {
+  explicit OwnerCreateOutside(AGX_D3D12_OWNER *owner) {
+    t_create_outside = owner->Lock.RecursionCount == 1 ? owner : NULL;
+  }
+  ~OwnerCreateOutside() { t_create_outside = NULL; }
+  OwnerCreateOutside(const OwnerCreateOutside &) = delete;
+  OwnerCreateOutside &operator=(const OwnerCreateOutside &) = delete;
+};
+static struct pipe_resource *owner_resource_create(AGX_D3D12_OWNER *owner, const struct pipe_resource *templ) {
+  OwnerCreateOutside outside(owner);
+  return owner->Screen->resource_create(owner->Screen, templ);
+}
+static struct pipe_resource *owner_resource_create(AGX_D3D12_OWNER *owner, const struct pipe_resource *templ,
+                                                   uint64_t modifier) {
+  OwnerCreateOutside outside(owner);
+  return owner->Screen->resource_create_with_modifiers(owner->Screen, templ, &modifier, 1);
+}
 
 /* RC22: identify the actual CPU storage, not an environment setting. Only
  * an active mapped T13 allocation proves this pointer is cached process RAM.
@@ -675,6 +706,7 @@ static BOOL CALLBACK owner_wait_init(PINIT_ONCE, PVOID, PVOID *) {
   AgxWin32WaitBeginHook = AdmissionUmdWaitBegin;
   AgxWin32WaitEndHook = AdmissionUmdWaitEnd;
   AgxWin32CompileOutsideHook = owner_compile_outside;
+  AgxWin32CreateOutsideHook = owner_create_outside;
   return TRUE;
 }
 static SRWLOCK owner_perf_lock = SRWLOCK_INIT;
@@ -1922,6 +1954,7 @@ static void release_compute_samplers(AGX_D3D12_OWNER *owner) {
 static void owner_one_launch_receipt(AGX_D3D12_OWNER *owner, bool at_end);
 extern "C" HRESULT AgxD3d12OwnerDestroy(AGX_D3D12_OWNER *owner) {
   if (!owner) return S_OK;
+  if (owner->CreatesOutside) return HRESULT_FROM_WIN32(ERROR_BUSY); /* a creation is still in the kernel */
   /* OV2 cross-execution: nothing is kept past its owner (the address of a
    * destroyed owner can be the next one's) */
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
@@ -2214,6 +2247,7 @@ extern "C" HRESULT AgxD3d12OwnerCreate(const AGX_D3D12_OWNER_ARGS *args, AGX_D3D
                                 sizeof(readback_reserve)) == 1 && readback_reserve[0] == '0'
             ? 0u : ADMISSION_UMD_NATIVE_READBACK_RESERVE;
 #endif
+    owner->Runtime.CreateOutside = owner_create_outside;
     owner->Owner.Device = &owner->Runtime;
     owner->Owner.Backend = &owner->Backend;
     AdmissionUmdAsahiOwnerOperations(&owner->OwnerOperations);
@@ -2300,7 +2334,7 @@ extern "C" HRESULT AgxD3d12OwnerCreateBuffer(AGX_D3D12_OWNER *owner, unsigned lo
   /* EXP1373: an explicit PIPE_BIND_SHADER_IMAGE made resource_create fail
    * for every heap; Asahi infers the image bind for linear single-layer
    * resources (agx_resource_create), which typed buffer UAVs use. */
-  struct pipe_resource *resource = owner->Screen->resource_create(owner->Screen, &templ);
+  struct pipe_resource *resource = owner_resource_create(owner, &templ);
   if (!resource) return E_OUTOFMEMORY;
   /* EXP1847 ModelViewer: a mapped buffer counts as CPU-visible, so the UMD
    * downloaded every GPU write of it after each submission (its 64 MB light
@@ -3306,7 +3340,7 @@ extern "C" HRESULT AgxD3d12OwnerCreateTexture2D(AGX_D3D12_OWNER *owner, DXGI_FOR
   /* no explicit PIPE_BIND_SHADER_IMAGE (EXP1373, see the buffer path):
    * set_shader_images decompresses a written image itself */
   if (height > 0xffffu || layers > 0xffffu) return E_INVALIDARG;
-  struct pipe_resource *resource = owner->Screen->resource_create(owner->Screen, &templ);
+  struct pipe_resource *resource = owner_resource_create(owner, &templ);
   /* rc110: value 4 = AgxWin32AsahiResourceLayoutFacts (tiling, compressed,
    * layout KiB): whether the texture took Asahi's lossless compression;
    * value 5 = the pipe binds it was created with. */
@@ -3533,7 +3567,7 @@ extern "C" HRESULT AgxD3d12OwnerCreateTexture1DArray(AGX_D3D12_OWNER *owner,DXGI
   if(!owner->Screen->is_format_supported || !owner->Screen->resource_create_with_modifiers ||
      !owner->Screen->is_format_supported(owner->Screen,templ.format,templ.target,1,1,templ.bind))return E_NOTIMPL;
   templ.flags |= PIPE_RESOURCE_FLAG_UNMAPPABLE;
-  struct pipe_resource *resource=owner->Screen->resource_create_with_modifiers(owner->Screen,&templ,&layout.Modifier,1);
+  struct pipe_resource *resource=owner_resource_create(owner,&templ,layout.Modifier);
   if(!resource)return E_OUTOFMEMORY;
   owner_watch_resource(owner,resource,1u);
   texture->Resource=resource;texture->GpuVa=AgxWin32AsahiBufferGpuAddress(resource);texture->Bytes=bytes;return S_OK;
@@ -3550,7 +3584,7 @@ extern "C" HRESULT AgxD3d12OwnerCreateTexture1D(AGX_D3D12_OWNER *owner,DXGI_FORM
   if(!owner->Screen->is_format_supported || !owner->Screen->resource_create_with_modifiers ||
      !owner->Screen->is_format_supported(owner->Screen,templ.format,templ.target,1,1,templ.bind))return E_NOTIMPL;
   templ.flags |= PIPE_RESOURCE_FLAG_UNMAPPABLE;
-  struct pipe_resource *resource=owner->Screen->resource_create_with_modifiers(owner->Screen,&templ,&layout.Modifier,1);
+  struct pipe_resource *resource=owner_resource_create(owner,&templ,layout.Modifier);
   if(!resource)return E_OUTOFMEMORY;
   const unsigned long long va=AgxWin32AsahiBufferGpuAddress(resource);
   owner_watch_resource(owner,resource,1u);
@@ -3573,7 +3607,7 @@ extern "C" HRESULT AgxD3d12OwnerCreateTexture3D(AGX_D3D12_OWNER *owner,DXGI_FORM
       owner->Screen->is_format_supported(owner->Screen, templ.format, PIPE_TEXTURE_2D,
           1, 1, PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW))
     templ.flags |= PIPE_RESOURCE_FLAG_UNMAPPABLE;
-  struct pipe_resource *resource=owner->Screen->resource_create_with_modifiers(owner->Screen,&templ,&layout.Modifier,1);
+  struct pipe_resource *resource=owner_resource_create(owner,&templ,layout.Modifier);
   if(!resource) return E_OUTOFMEMORY;
   owner_watch_resource(owner,resource,1u);
   texture->Resource=resource;texture->GpuVa=AgxWin32AsahiBufferGpuAddress(resource);texture->Bytes=actual;

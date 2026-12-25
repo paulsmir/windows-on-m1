@@ -50,7 +50,7 @@ typedef struct { void *CpuAddress; uint64_t ConstructionSerial;
 struct agx_device { void *windows_private; };
 struct agx_bo { int refcnt; void *_map; unsigned flags,handle; size_t size; };
 struct windows_bo { struct agx_bo Base; AGX_WIN32_NATIVE_BO Backing; AGX_WIN32_ASAHI_BACKEND *Backend;
-  AGX_WIN32_GPUVA_BO Gpuva; void *Shadow; int Virtual; };
+  AGX_WIN32_GPUVA_BO Gpuva; void *Shadow; int Virtual; struct windows_bo *NextUnpublished; };
 static int64_t now, slow; static unsigned tries, refuse, destroyed, cached;
 static int terminal;
 static char storage[64];
@@ -109,7 +109,7 @@ int main(void) {
 class MapPressure(unittest.TestCase):
     def test_a_short_memory_peak_costs_no_device(self):
         text = BO.read_text()
-        names = ('pressure_retry', 'gpuva_bind_pressure', 'bind_refused', 'map_native',
+        names = ('pressure_retry', 'gpuva_bind_pressure', 'keep_unpublished', 'bind_refused', 'map_native',
                  'native_map', 'AgxWin32AsahiTryMap')
         with tempfile.TemporaryDirectory() as tmp:
             source, binary = Path(tmp) / 'map.c', Path(tmp) / 'map'

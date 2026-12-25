@@ -31,6 +31,10 @@ static int AgxWin32GpuvaRetire(AGX_WIN32_GPUVA_SPACE *s, uint64_t fence) {
   else { assert(s->Held && fence==s->RenderFence); s->Held=NULL; s->HeldCount=0; s->RenderFence=0; }
   return 1;
 }
+static int AgxWin32GpuvaFenceHeld(const AGX_WIN32_GPUVA_SPACE *s, uint64_t fence) {
+  return (s->Held && s->RenderFence==fence) || (s->OlderCount && s->Older[0].Fence==fence); }
+static void (*AgxWin32CreateOutsideHook)(int);
+static void bind_refused(AGX_WIN32_ASAHI_BACKEND *b,struct windows_bo *bo) { (void)b; free(bo); }
 static void pressure_hook(unsigned a,unsigned b,unsigned c,unsigned d,unsigned e) {
   ++reported; report[0]=a; report[1]=b; report[2]=c; report[3]=d; report[4]=e; }
 static void (*AgxWin32BoPressureHook)(unsigned,unsigned,unsigned,unsigned,unsigned)=pressure_hook;
@@ -62,13 +66,14 @@ class BoPressure(unittest.TestCase):
                                 'if(fail_dispose) bo->Backend->Failed=1; if(refuse) return 0;')
         prefix = prefix.replace('unsigned flags; int refcnt; };',
                                 'unsigned flags; int refcnt; const char *label; };\n#define AGX_BO_EXEC 4u')
+        prefix = prefix.replace('int Imported, Cached,', 'struct windows_bo *NextUnpublished; int Imported, Cached,')
         limits = '\n'.join(l for l in HDR.read_text().splitlines()
                            if l.startswith(('#define AGX_WIN32_BO_CACHE_', '#define AGX_WIN32_PRESSURE_', '#define AGX_WIN32_CREATE_')))
         prefix = prefix.replace('@@LIMITS@@', limits)
         funcs = '\n'.join(function(text, n) for n in (
             'cache_storage_bytes', 'cache_in_flight', 'cache_evict_oldest', 'cache_put', 'cache_take',
             'cache_flush', 'cache_reclaim'))
-        funcs += '\n' + '\n'.join(function(text, n) for n in ('bo_kind', 'refusal_kinds', 'create_reclaim', 'create_retry'))
+        funcs += '\n' + '\n'.join(function(text, n) for n in ('keep_unpublished', 'create_sleep', 'bo_kind', 'refusal_kinds', 'create_reclaim', 'create_retry'))
         header = HDR.read_text()
         kinds = header[header.index('#define AGX_WIN32_REFUSAL_KINDS'):header.index('/* values: {KiB, KiB of those')]
         program = prefix + STUBS.replace('@@KINDS@@', kinds) + funcs + r'''

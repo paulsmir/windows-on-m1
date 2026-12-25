@@ -54,7 +54,7 @@ struct CALLBACKS { HRESULT (*pfnDeallocateCb)(void *,D3DDDICB_DEALLOCATE *); };
 struct ADMISSION_UMD_DEVICE {
  int ScreenBufferLock; APPLE_AGX_U64 OwnerCookie; UINT MemoryRefusalSnapshots;
  ADMISSION_UMD_SLOT_ARRAY<ADMISSION_UMD_SCREEN_BUFFER,8> ScreenBuffers; CALLBACKS *KernelCallbacks;
- struct { void *handle; } RuntimeDevice; BOOL DrawTerminal; HRESULT LastScreenError; BOOL ScreenClosing;
+ struct { void *handle; } RuntimeDevice; void (*CreateOutside)(int); BOOL DrawTerminal; HRESULT LastScreenError; BOOL ScreenClosing;
 };
 static void AcquireSRWLockExclusive(int *p) {assert(!*p);*p=1;}
 static void ReleaseSRWLockExclusive(int *p) {assert(*p==1);*p=0;}

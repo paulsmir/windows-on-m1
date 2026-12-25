@@ -61,6 +61,9 @@ static pipe_resource *create(pipe_screen *,const pipe_resource *t,const uint64_t
  assert(count==1 && m[0]==0x1234);++create_calls;created=*t;created_resource=*t;return &created_resource;
 }
 
+static pipe_resource *owner_resource_create(AGX_D3D12_OWNER *o,const pipe_resource *t,uint64_t modifier) {
+  return o->Screen->resource_create_with_modifiers(o->Screen,t,&modifier,1);
+}
 /* ACTUAL_QUERY */
 /* ACTUAL_TEXTURE_BYTES */
 int main() {

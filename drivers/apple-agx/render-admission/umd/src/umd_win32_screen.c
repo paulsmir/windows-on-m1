@@ -1058,8 +1058,10 @@ static int AdmissionUmdScreenCreateClassBufferImpl(
   }
 #endif
   unsigned wait_pfnAllocateCb_1=AdmissionUmdWaitBegin(AgxWaitAllocate);
+  if (device->CreateOutside != NULL) device->CreateOutside(1);
   result = device->KernelCallbacks->pfnAllocateCb(
       device->RuntimeDevice.handle, &allocate);
+  if (device->CreateOutside != NULL) device->CreateOutside(0);
   AdmissionUmdWaitEnd(wait_pfnAllocateCb_1);
   {
     UINT values[4] = {ClassId, (UINT)Bytes, (UINT)Alignment,
@@ -1086,7 +1088,9 @@ static int AdmissionUmdScreenCreateClassBufferImpl(
       allocationInfo.pPrivateDriverData = &description;
       allocationInfo.PrivateDriverDataSize = sizeof(description);
       unsigned waited = AdmissionUmdWaitBegin(AgxWaitAllocate);
+      if (device->CreateOutside != NULL) device->CreateOutside(1);
       result = device->KernelCallbacks->pfnAllocateCb(device->RuntimeDevice.handle, &allocate);
+      if (device->CreateOutside != NULL) device->CreateOutside(0);
       AdmissionUmdWaitEnd(waited);
       canonical = allocationInfo.hAllocation;
     }
