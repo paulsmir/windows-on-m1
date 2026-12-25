@@ -591,6 +591,64 @@ A driver fault after the test is possible (the periodic read-back sees the latch
 - **After:** `SpeakerProtection` = 0, `Remove-ItemProperty $k SpeakerGuardTest -ErrorAction SilentlyContinue`, restart the device, pin
   low in the m1n1 report, then the package of the next step.
 
+## S-RING: what do the amplifiers repeat? (package 0.1.12.27; part A silent, part B with Pavel)
+
+**State (2026-12-25): built, never run. Each part needs the architect's order; part B also needs a new yes from Pavel.** The
+ladder below stays closed. The question comes from step 1s of EXP3308: at -80 dB there is no 1 kHz tone, but lines at 3, 6 and 9 kHz.
+
+New in 0.1.12.27 on the 0.1.12.26 source, and nothing else (ceiling -30 dB and protection unchanged):
+
+- `SpkDmaRcpt`, at every speaker start: for each 4 KiB page of the ring, the address the DMA reaches (pushed descriptor, the DART
+  stream's TTBR, its tables) beside the CPU's address. Also DART, stream, ADMAC channel, descriptors and period. Reads only.
+- `SpkRingRcpt`, at the stop of each capture: the V sense added up at its place in the ring. Data that repeats every 2560 frames,
+  or every whole part of that, adds up. A correct 1 kHz tone and the noise do not.
+- The averages of the sense receipt belong to one tone. A device restart before each step is no longer needed for them.
+- **The endpoint starts at the floor (-96 dB, amplifier at mute), no longer at -30 dB.** Windows may still set a stored volume.
+
+### Gates for both parts
+
+1. Entry gates 1, 4 and 5 of S-LADDER, with these hashes instead: `AppleAudio.sys`
+   `d0a4468cb034b45f53a1f3f98f46cb83d3e92fe5bc7bc9db66bf9cfebdd28ee3`, decoder
+   `f0dd6b938378d3539621c9106b490621dd95858d009e0737bab919a0a719a96c`.
+2. Before **every** stream a CURRENT `SpkVolRcpt` with `stage=1`, `ceilingCdB=-3000` and the level of the step. Otherwise play nothing.
+3. Save the raw receipts after every stream, before the next one. **Read `SpkRingRcpt` after the stop:** during the tone it is empty.
+   Its `capture` must equal `starts` of `SpkSenseRcpt`; otherwise another stream came between, and the step does not count.
+4. The stop table and "Who mutes" of S-LADDER hold, with the rows for step 1s.
+
+### Part A: silent, nobody needed
+
+Endpoint **muted** (`muted=1`, `appliedCdB=-10000`), then `spk.exe tone 60`. During the tone PLAY_CFG2 must be 0xc8 on both amplifiers.
+
+| `S-DMA VERDICT` | Meaning | Then |
+|---|---|---|
+| ADDRESSES DIFFER | the DMA reads other memory than the CPU writes: cause proven, without sound | stop, report; no part B |
+| ADDRESSES EQUAL | descriptors, tables and buffer agree | part B, on order |
+| INCOMPLETE | a page was not read, or a descriptor or the translation is not as expected | stop, report |
+
+EQUAL does not clear everything: a stale translation inside the DART cannot be read, and both addresses are the guest's (the
+hypervisor maps this RAM one to one). `DART fault recorded: YES` counts for any stream since the last clear: report it, it does not stop.
+The ring sum of this stream is the **muted control** for part B: expected NOTHING REPEATS WITH THE RING on both sides.
+
+### Part B: -80 dB, Pavel at the machine
+
+Level and limits of step 1s (`appliedCdB=-8000`, PLAY_CFG2 0xa0, same stop values). Order fixed, 60 s each, mute between them:
+
+1. `spk.exe tone 60`: full-scale 1 kHz.
+2. `spk.exe zero 60`: all samples zero (new mode; source `spk.cs` sha256 `aae19f393f67c5199d98aa1286b9d9e5821c67089608df295b2659d0502dbccd`). `SpkPcmRcpt` must show `or` = 0 for both channels, otherwise the step does not count.
+
+Both are expected to be inaudible. A clear tone or any harsh sound: mute at once.
+
+| Ring sum with the tone | with zeros | Reading |
+|---|---|---|
+| REPEATS | REPEATS, about as strong | the data does not come from our buffer: a stale translation, other memory, or an old block kept in the SRAM or the MCA |
+| REPEATS | NOTHING REPEATS | the data comes from our buffer, but in the wrong order or place |
+| NOTHING REPEATS, 3/6/9 kHz lines still there | any | not tied to the ring: the amplifier itself, or a length that does not divide 2560 |
+| NOTHING REPEATS, no lines, 1 kHz present | NOTHING REPEATS | the tone arrives now: compare with EXP3308 before anything else |
+
+The length points to the place: **2560** frames = the whole ring, **1280** = one descriptor again and again, **256 or 512** = a small
+buffer after the DMA (ADMAC SRAM, MCA). Expected strength for full-scale random data: 1.2 LSB rms; detection limit about 0.1.
+Report left and right separately. No step after part B, whatever it shows.
+
 ## S-LADDER: the attended part after S-SILENT, on one page (package 0.1.12.26; Pavel at the machine)
 
 Condensed 2026-12-25 from S-SENSE v2, S-FS and `SOUND_HOUR_BENCH.md` 5.3. **Where they differ, this page counts.** New limits: only
@@ -719,17 +777,19 @@ seconds). Both have 599 + 600 chunks. V in LSB peak:
   They do not belong to the 1 kHz tone, which is absent on both sides (V and I).
 - **Excluded:** cutting at 16 bits (would leave 1.7 LSB at 1 kHz) and words shifted by 1 to 22 bits (would leave at least
   0.35 LSB in several harmonics).
+- **Also excluded (calculated later):** 85 fixed ways to misplace or reorder the bits, bytes, words or channels of the right data.
 - **Fits best [inference]:** both amplifiers repeat a fixed block of unrelated data. A block that repeats every 2560 frames,
-  the length of the DMA ring, can show only 3, 6 and 9 kHz among the ten measured frequencies. Full-scale random data would give
+  the length of the DMA ring, or every 256, 512 or 1280, can show only 3, 6 and 9 kHz among the ten measured frequencies. Full-scale random data would give
   0.05 LSB per line and the same per bin between the lines (simulated); measured are 0.061 / 0.039 and 0.044 / 0.040. A
-  256-frame block (one ADMAC SRAM block) would leave nothing measurable between the lines, so it fits worse.
+  256-frame block would leave nothing between the lines; it fits only if the raised floor there is the amplifier's own noise.
+- **Wrong memory address: possible, but not the first guess.** The DART finds its own tables, written the same way and only
+  144 KiB below the ring, so addresses and uncached writes agree there. Speakers and headphones use the same buffer code.
   At -30 dB such data would be loud and harsh, as heard in EXP2770.
 - **Not excluded:** noise and idle tones that the amplifier makes itself when it is not muted.
 - **Proven only up to memory:** the CPU reads the right sine in the ring (`SpkPcmRcpt`), and the DMA ran in step (2252
   completions, no error). No receipt shows which words the DMA fetched or the MCA sent.
 - `covered_long` rises by one with every m1n1 report, also with no tone in between; `gap_max_clr` stays below 1 ms.
-- **Next (needs a new package and an order):** add up the V sense over the 2560-frame ring for 60 s. The noise falls to about
-  0.26 LSB per sample against a signal of about 1.2 LSB rms, which shows the block itself, or shows that there is none.
+- **Next (needs an order):** S-RING above, package 0.1.12.27.
 
 **What the harmonics say** (calculated, V in LSB peak, tone 3.23 steps of 16 bits; noise per bin 0.005 to 0.008):
 
@@ -755,7 +815,7 @@ seconds). Both have 599 + 600 chunks. V in LSB peak:
 | Amplifier faults: `SpkAmpRcpt` | faults 0, readFail 0, LAT_INT0/1 0x00 | any fault (`FAULT`, `LEVEL`) or latched bit |
 | Baseline before ACTIVE, both amplifiers | **0x00/0x00** | anything else |
 | Guard: `SdzGuardRcpt` | grants = drops after the stop, hard false, clamped 0, refused 0 | hard, REVOKE, EXPIRED, clamped or refused above 0 |
-| Guard line of m1n1, each tone step | attached, mute low after the stop; `gap_max_clr` <= 40000us; `long` and `covered_long` unchanged since the report before the step | pin high after the stop; a gap above 40 ms in the step, **covered or uncovered** |
+| Guard line of m1n1, each tone step | attached, mute low after the stop; `gap_max_clr` <= 40000us; `long` unchanged since the report before the step; `covered_long` up by **at most one per host report** taken since then | pin high after the stop; `gap_max_clr` above 40 ms, or `covered_long` up by more than the reports |
 | Current chunks (steps 1 and 1s and the control), L I and R I: "noise a..b" of the ACTIVE chunks, and `acRms` of "last chunk" | last chunk about 9 to 11; loudest L about 10 to 16, R about 26, once 106 | quietest chunk a or last chunk above **125 LSB rms**: mute at once. The **loudest** chunk b above 125 is recorded and stops nothing; finish the reading, then no next step until the architect has looked |
 | V floor (steps 1 and 1s), L V and R V: "noise a..b" of the ACTIVE chunks, and `acRms` of "last chunk" | a and last chunk about 7 to 9.5 LSB rms | quietest chunk a or last chunk above **10 LSB rms**. The loudest chunk b is **recorded and stops nothing**; above **20** in step 1s: no next step until the architect has looked |
 | V fundamental (step 2), "fundamental avg" of the L V and R V lines | about 15 LSB rms (6.3 mV) | above **29 LSB rms** (12.6 mV, +6 dB) on either side. **Read it yourself: the decoder does not judge it** |
@@ -791,6 +851,8 @@ sequence has already written its zeros over the start values. The same ten appea
 **Clear the m1n1 gap window before each tone step**, while muted: `hv_sdzg_report(clear=True)`. In EXP3308 it held an uncovered 96 ms gap
 since before S1. The clear resets **only** `gap_max_clr` and the poll figures. `covered_max` (70.9 ms in EXP3308) and both `long` counters run on
 since the boot, so for these the change between the report before and the report after the step counts, not the value.
+**Every host report is itself a covered gap** (EXP3308: 10 to 11 with no tone in between), so `covered_long` may rise by at most one per
+report (architect, 2026-12-25). `gap_max_clr` still judges the step itself: at most 40 ms.
 
 **m1n1 report only while muted and with no stream open**, so after the mute, never during a tone or music.
 
@@ -812,8 +874,8 @@ Counters count from the reading **before** the step: checkpoint 2 leaves an EXPI
 
 **Any stop ends the ladder for today.** No repeat at the same or a higher level, except the one BETWEEN repeat.
 
-**For the next package, not ordered yet** (architect, 2026-12-25): the driver starts at the floor instead of -30 dB; the sense averages are
-cleared at each tone, so that a step no longer depends on a device restart.
+**Done in 0.1.12.27:** the driver starts at the floor instead of -30 dB, and the sense averages are cleared at each tone. This page still
+describes 0.1.12.26; it must be brought to 0.1.12.27 before the ladder may open.
 
 ### Who mutes
 
