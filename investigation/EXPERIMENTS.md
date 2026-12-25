@@ -112255,3 +112255,17 @@ HYPOTHESIS: without it the frame rate of GravityMark changes by less than the sc
 PROOF OF THE STATE: the driver line measure-d3d12-queue-sync in each driver log, 1 1 with and 0 0 without.
 STOP: a GPU reset, a 4101 event, a device loss or a run that does not start. Way back: end the process; the machine setting is not changed.
 The package 3123 is built on the builder during these runs; the Mac only holds the connection. Base of the driver line stays STANDING 3119; 3122 is bound.
+
+EXP3289 HARDWARE ACTUAL 2026-12-25T05:53:26Z, first pair: APPLE_AGX_D3D12_GPU_WAIT decides 11.6 % of the GravityMark frame rate. Evidence .local/experiments/EXP3289-gw, .local/bench-state/chain3289.out.
+- aw1, variable 1, started 05:44:21Z: 62.734 frames per second, measure-d3d12-queue-sync 1 1. bw0, variable absent, started 05:47:47Z: 55.429, measure-d3d12-queue-sync 0 0. Both VALID, mean GPU clock 1233 and 1234 MHz.
+- The runs cw0 and dw1 were not made: the Mac was needed for the compile of 3123. The script was ended after bw0 at 05:51:05Z. One pair only; the difference is about 20 times the known scatter of 0.59 %.
+- Portal 2 without the variable was NOT run: the owner's permission was for the night, and it was morning. The driver log of EXP3286 shows that this game also uses the D3D12 path.
+- MEANING: the traced score runs of 3119, 3120 and 3122 had the variable on (3119 in EXP3250). A user without it gets a lower frame rate than these records show. No FULL run exists without it.
+- VERDICT: hypothesis rejected for GravityMark. The architect decides on a default in the driver.
+
+EXP3291 HARDWARE BEFORE 2026-12-25T05:53:26Z: Wi-Fi driver 0.1.76.0 over 0.1.73.0 in the running boot of EXP3288 (GPU 3122, m1n1 750619fa + Mu 170a91b4), no restart of Windows. Sheet handoff/wifi-bt/WIFI-NEXT-SHEET.md (sha256 3a488fe2), script run760/wifi760.sh, package BCMWLAN-W5760-d1e4076ed-signed (sys 1712f8b0). STANDING GPU stays 3119.
+Arms, one variable each: P present driver; A1 0.1.76.0 with both switches off; B TxEarlyDone=1; C TxBellBatch=32; A2 both off. Two speed rounds each over Wi-Fi to the Mac.
+WHY THIS HYPOTHESIS: EXP3275 had 255 packets in flight in the 4-stream upload, the most the old depth allows, and about one doorbell write per packet.
+HYPOTHESIS: A1 is as fast as P; B lets more than 255 packets fly; C writes far fewer doorbells at the same speed.
+STOP: device not OK, no connect in 3 attempts, wrong receipt, TxRescues, DataTxBadId or StallEpisodes above 0, an SError or bugcheck line, lost saved network. The script then removes both values and restarts the device. Way back: 0.1.73.0 (BCMWLAN-W5730-854c4c40e-signed).
+The Windows setting fMinimizeConnections stays unchanged. Other sessions compile on the Mac during the run, so the speeds are compared inside the run only.
