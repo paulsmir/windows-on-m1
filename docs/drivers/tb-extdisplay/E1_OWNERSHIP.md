@@ -103,6 +103,25 @@ dual-licensed Asahi DCP files (MIT option), Asahi `atc.c` (BSD-2 option,
 already imported). GPL-only files (`tipd`, `dwc3-apple.c`,
 `pinctrl-apple-gpio.c`) are read for facts only.
 
+### Backends: a part can change owner without a new design
+
+Two seams, both plain C tables of functions:
+
+| Seam | Used by | Backends |
+|---|---|---|
+| `display_pipe_ops`: start, stop, list modes, set mode, present, power, sync anchor, events | the KMD's WDDM code, for every pipe including the panel | **broker** (the panel today, through m1n1's scan-out page); **dcp** (the core below; external pipe now, panel later); **model** (host tests) |
+| `dcp_hw_ops`: mailbox send and receive, DART map and unmap, power and reset, time, buffers | the DCP core | **direct** (registers and ACPI); **model** (host tests); **m1n1** only as a stopgap, if one block cannot move in time |
+
+The port driver has the same split: `port_hw_ops` for I2C, PHY, crossbar,
+DWC3 and `dart-usb1`. If the architect keeps `dart-usb1` in m1n1, only that
+one entry gets an m1n1 backend.
+
+Rules: WDDM code never asks which backend it has. A backend reports what it
+can do (planes, scaling range, formats, idle sync) as data. The choice is made
+once at start, per pipe, from the platform table and the switch. Moving the
+panel later means replacing its broker backend by the dcp backend; the WDDM
+code and the mode logic stay.
+
 ### Interface between the two drivers
 
 The port driver publishes a device interface; the KMD opens it through PnP
@@ -153,11 +172,16 @@ If the port driver is absent, the GPU driver runs with the panel only.
 Power words belong to the PMGR block, which also holds unrelated devices.
 Mu emits ACPI PowerResources for the display and port domains (gates 0x191 to
 0x193 with parents, `ATC1_*`, `I2C0`, DPA1) and one reset method per
-coprocessor. ACPI keeps the reference counts of shared parents and the
-drivers contain no PMGR layout. The KMD calls methods through
-`DxgkCbEvalAcpiMethod`, so display power follows the monitor and not the
-adapter's D-state. Exception: the bugcheck path cannot run ACPI; it writes
-one reset bit at an address taken from the platform table.
+coprocessor. The drivers contain no PMGR layout. The KMD calls methods
+through `DxgkCbEvalAcpiMethod`, so display power follows the monitor and not
+the adapter's D-state.
+
+**`RMX` is never switched off.** It is the parent of both `DISP0_FE` (the
+internal panel) and `DISPEXT_FE` [SRC, live ADT]. ACPI's reference count does
+not know the panel, which m1n1 still drives, so counting alone would black
+out the internal screen when the monitor is unplugged. The external pipe's
+off-list is `DISPEXT_CPU0` and `DISPEXT_FE` only. The Mu generator refuses to
+emit an off method for a domain that is also an ancestor of a panel domain.
 
 | Event | Order |
 |---|---|
@@ -169,8 +193,48 @@ one reset bit at an address taken from the platform table.
 | System sleep | all targets off -> IOMFB off -> RTKit sleep -> DARTs saved -> power off. Wake is the start order, then the last mode |
 | GPU reset (TDR) | the AGX engine restarts; the DCP pipe keeps the last frame. The pipe is restarted only if it is itself faulty |
 | Driver stop, restart, shutdown | same as sleep, plus reset held |
-| Bugcheck | the panel shows the stop screen; the dispext reset bit is set so the pipe cannot use memory during the dump |
-| Warm restart without driver stop | Mu holds the dispext reset before it gives memory to Windows. This is firmware work, not hypervisor work |
+| Bugcheck, reset | see section 5a |
+
+## 5a. Boot owner, handover, crash (architect's three conditions)
+
+**The internal screen is a different pipe.** It has its own coprocessor, DARTs
+and power domains (`DISP0_*`), and m1n1 keeps driving it through all of this.
+Taking the external pipe is therefore not a display handover; nothing on the
+panel's path changes hands. Only two things are shared, and each has a rule:
+
+* power domain `RMX`: never switched off (above);
+* the register pages 0x23b3d0000, 0x23b738000, 0x23bc3c000: written only at
+  the external pipe's own words. Measured: in all 11 recorded connect and
+  frame runs with this guard (EXP2427 to EXP2477) the external pipe ran and
+  no watched word on these pages changed [HW]. Those runs used m1n1 code and
+  the iBoot endpoint; the first Windows test repeats the guard.
+
+| Block | 1. Owner at boot | 2. Handover, panel stays lit | 3. Windows crashes in between |
+|---|---|---|---|
+| DCP (`dcpext`) | iBoot loads the firmware. m1n1 and Mu do not start it. Powered, no user [HW census EXP2949] | KMD resets it, then starts it. The panel's `dcp` is a separate processor | It keeps showing the last frame from memory that a crashed Windows no longer reuses. The chip reset stops it |
+| DARTs (`dart-dcpext`, `dart-dispext0`) | iBoot's tables; `dart-dcpext` locked | KMD adds entries to the first, installs its own tables in the second, both before the DCP starts. The panel uses `dart-dcp` and `dart-disp0` | Old entries point at frames and message buffers. The driver never frees those while the pipe runs, so a half-finished handover cannot expose reused memory |
+| PHY (`atc-phy1`, crossbar) | m1n1 powers it and sets a dummy pipe (`usb_phy_bringup`); Mu starts USB 2/3 for the firmware menu | Port driver takes it before the USB child exists. Not on the panel's path. USB on this port drops once if the PHY mode changes | The link stays as it is or goes dark. The panel is not affected. The next boot starts from the chip reset |
+| PMGR | m1n1 at start; its standing image sets SoC performance states and restores them at reset | No handover of the block. ACPI methods change only the listed external and port domains | Words keep their last value. External domains left on cost power, not function. The panel domains are never in any list |
+| Type-C controller (HPM1) | Runs its own firmware from power-on and has already negotiated power and DP mode. m1n1 masks its interrupts and unmasks them for unused ports before Windows starts | Port driver reads the state, then clears and unmasks events. Reading does not disturb the contract | It keeps the contract and charging without a host. Unread events wait. Its state survives the chip reset (cold plug depends on this) [HYP for every hub] |
+
+**What follows a crash.** A bugcheck, a shutdown and the watchdog all end in a
+SoC watchdog reset, after which iBoot starts again (`hv_psci_reset_system`,
+`hv_exc.c`) [SRC]. There is no path where a new Windows starts beside a pipe
+left running by the old one, except a chainload without reset, which the bench
+rules already forbid. As a second guard the KMD always resets the pipe before
+using it. The bugcheck path does nothing to the external pipe: the stop screen
+is on the panel, and one more register write at that moment only adds risk.
+
+**The handover itself fails.** Each step has a deadline. On the first failure
+the KMD resets the pipe, releases the port, records the step and reports the
+monitor as not connected. The GPU driver and the panel continue. A second
+failure in the same boot leaves the pipe off until the next start.
+
+**m1n1 build rule.** The optional power-saving code `HV_PMGR_PS_UNUSED` gates
+`DISPEXT_*` as unused, and `HV_LEVER_PS_AUTO_ALL` changes the same words. An
+image for this driver must not contain the `DISPEXT` group. The current
+Makefile check covers only the old `TBX_DCPEXT` flag; E7 moves it to the new
+interrupt-row flag.
 
 ## 6. Firmware (Mu) and ACPI
 
