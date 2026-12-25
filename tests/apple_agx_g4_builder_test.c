@@ -257,10 +257,17 @@ int main(void) {
           assert(AppleAgxG4BindNativeObjects(&depth_only, objects,
               APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT));
           assert(objects[40].GpuVa == zls.Attachment[0].Pointer);
-          /* A stencil buffer without depth still needs its depth base. */
+          /* Stencil without depth: attachment 0 must hold the stencil. */
           bare.Render.Stencil.Base = zls.Render.Depth.Base;
           bare.Render.ZlsCtrl = zls.Render.ZlsCtrl;
           bare.Render.IspZlsPixels = zls.Render.IspZlsPixels;
+          assert(!AppleAgxG4BindNativeObjects(&depth_only, objects,
+              APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT));
+          depth_only.Attachments = &zls.Attachment[1];
+          assert(AppleAgxG4BindNativeObjects(&depth_only, objects,
+              APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT));
+          assert(objects[40].GpuVa == zls.Attachment[1].Pointer);
+          bare.Render.Stencil.Base += zls.Attachment[1].Size;
           assert(!AppleAgxG4BindNativeObjects(&depth_only, objects,
               APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT));
         }
@@ -369,15 +376,15 @@ int main(void) {
       assert(AppleAgxG4BindNativeObjects(&view, objects,
           APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT));
       packet.Render.ZlsCtrl = 0x80080ULL;
-      /* ISP_ZLS_PIXELS is the render size (agx_pipe.c CR_ISP_ZLS_PIXELS):
-       * any other value refuses, zero included for 1280x720 ... */
-      packet.Render.IspZlsPixels = 0u;
+      /* ISP_ZLS_PIXELS is the size of the depth buffer, not of the render
+       * (asahi_drm.h): any size of two 15-bit fields ... */
+      packet.Render.IspZlsPixels = (150u - 1u) | ((90u - 1u) << 15);
+      assert(AppleAgxG4BindNativeObjects(&view, objects,
+          APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT));
+      packet.Render.IspZlsPixels = 1u << 30;
       assert(!AppleAgxG4BindNativeObjects(&view, objects,
           APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT));
-      packet.Render.IspZlsPixels = (1279u - 1u) | ((720u - 1u) << 15);
-      assert(!AppleAgxG4BindNativeObjects(&view, objects,
-          APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT));
-      /* ... and zero is exactly a 1x1 render's value */
+      /* ... and zero is 1x1 */
       {
         G4_PACKET one = packet;
         APPLE_AGX_G4_SUBMIT_VIEW one_view = view;

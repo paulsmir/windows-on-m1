@@ -85,11 +85,17 @@ typedef enum _AGX_WIN32_BUFFER_FLAGS {
  * The D3D11 UMD then reports the kernel's factors in the DXGI group caps:
  * MaxStretchFactor 2.0, MaxShrinkFactor 0.5 (agx_dxgi_mpo.h). */
 #define AGX_WIN32_DEVICE_FEATURE_MPO_STRETCH 0x40u
+/* The render builder (apple_agx_g4_builder.c) takes a depth/stencil buffer of
+ * another size than the render, and a render with nothing but stencil. Always
+ * set by a KMD that has that builder; GL and D3D send neither. The Vulkan
+ * driver refuses such a render itself when the bit is missing. */
+#define AGX_WIN32_DEVICE_FEATURE_FREE_DEPTH 0x80u
 #define AGX_WIN32_DEVICE_FEATURES_KNOWN \
   (AGX_WIN32_DEVICE_FEATURE_SOFT_FAULTS | AGX_WIN32_DEVICE_FEATURE_INDEPENDENT_SUBQUEUE | \
    AGX_WIN32_DEVICE_FEATURE_RENDER_TA_INDEPENDENT | \
    AGX_WIN32_DEVICE_FEATURE_PRIVATE_ONLY_COMPUTE | AGX_WIN32_DEVICE_FEATURE_OV2_CROSS_LEAD | \
-   AGX_WIN32_DEVICE_FEATURE_MPO_TWO_PLANES | AGX_WIN32_DEVICE_FEATURE_MPO_STRETCH)
+   AGX_WIN32_DEVICE_FEATURE_MPO_TWO_PLANES | AGX_WIN32_DEVICE_FEATURE_MPO_STRETCH | \
+   AGX_WIN32_DEVICE_FEATURE_FREE_DEPTH)
 
 typedef struct _AGX_WIN32_BUFFER_CLASS_INFO {
   APPLE_AGX_U32 ClassId;

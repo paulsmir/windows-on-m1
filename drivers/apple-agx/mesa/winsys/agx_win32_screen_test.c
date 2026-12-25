@@ -158,6 +158,8 @@ int main(void) {
   /* S2: and the two-plane overlay state */
   fake.Info.Features = AGX_WIN32_DEVICE_FEATURE_MPO_TWO_PLANES;
   assert(AgxWin32DeviceInfoValid(&fake.Info));
+  fake.Info.Features = AGX_WIN32_DEVICE_FEATURE_FREE_DEPTH;
+  assert(AgxWin32DeviceInfoValid(&fake.Info));
   fake.Info.Features = AGX_WIN32_DEVICE_FEATURES_KNOWN + 1u;
   assert(!AgxWin32DeviceInfoValid(&fake.Info));
   fake.Info = make_info();

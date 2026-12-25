@@ -130,15 +130,16 @@ static APPLE_AGX_BOOL g4_zls_valid(const APPLE_AGX_G4_NATIVE_RENDER *Render) {
     return APPLE_AGX_FALSE;
   if (!g4_has_zls(Render))
     return !Render->ZlsCtrl && !Render->IspZlsPixels;
-  /* ISP_ZLS_PIXELS = (width - 1) | ((height - 1) << 15), the render size
-   * (Asahi agx_pipe.c CR_ISP_ZLS_PIXELS) -- zero for a 1x1 render. The ZLS
-   * control word may be zero too: a 32F depth buffer that is neither loaded
+  /* ISP_ZLS_PIXELS = (width - 1) | ((height - 1) << 15) of the depth/stencil
+   * buffer, zero for 1x1. It may differ from the render size (asahi_drm.h,
+   * drm_asahi_cmd_render.isp_zls_pixels; Asahi render.rs passes it on): Vulkan
+   * allows a depth buffer smaller than the colour targets. GL and D3D send
+   * the render size. The ZLS control word may be zero too: a 32F depth buffer that is neither loaded
    * nor stored (cleared, then discarded) packs to 0 (agx_pack_zls_control);
    * EXP1904N, Night Raid GT2 (BindFailure 332). */
   return Render->WidthPx && Render->HeightPx &&
       Render->WidthPx <= 0x8000u && Render->HeightPx <= 0x8000u &&
-      Render->IspZlsPixels == ((APPLE_AGX_U64)(Render->WidthPx - 1u) |
-                               ((APPLE_AGX_U64)(Render->HeightPx - 1u) << 15));
+      !(Render->IspZlsPixels >> 30);
 }
 
 /* EXP1903N: Night Raid GT2's scene failed here (BindFailure 23); *Refused
@@ -149,7 +150,7 @@ APPLE_AGX_BOOL AppleAgxG4BindNativeObjectsEx(
     APPLE_AGX_U32 ObjectCount, APPLE_AGX_U32 *Refused) {
   APPLE_AGX_G4_NATIVE_RENDER render;
   APPLE_AGX_G4_ATTACHMENT color;
-  APPLE_AGX_U64 minimum;
+  APPLE_AGX_U64 minimum, first_zls;
   APPLE_AGX_U32 refused = 0u;
 #define G4_REFUSE(n, expression) if (!refused && (expression)) refused = (n)
   if (View == 0 || Objects == 0 || View->Render == 0 ||
@@ -165,16 +166,17 @@ APPLE_AGX_BOOL AppleAgxG4BindNativeObjectsEx(
   memcpy(&color, View->Attachments, sizeof(color));
   /* A multisampled colour target holds every sample. D3D-G7: a depth-only
    * render's attachment 0 is the buffer holding its depth (the template
-   * names object 40 only in the firmware attachment list). D3D-G11: a
+   * names object 40 only in the firmware attachment list), or its stencil
+   * when it has no depth. D3D-G11: a
    * render without colour and depth/stencil (stream output, UAV-only pixel
    * shaders) names the device scratch page as its attachment 0 -- the sink
    * Asahi gives every unbound output (AGX_SCRATCH_PAGE_ADDRESS). */
   minimum = View->ColorFormat == APPLE_AGX_G4_COLOR_NONE ? 1u :
       (APPLE_AGX_U64)render.WidthPx * render.HeightPx *
       AppleAgxG4ColorBytes(View->ColorFormat) * render.Samples;
-  G4_REFUSE(2u, View->ColorFormat == APPLE_AGX_G4_COLOR_NONE && g4_has_zls(&render) &&
-      (!render.Depth.Base || render.Depth.Base < color.Pointer ||
-       render.Depth.Base - color.Pointer >= color.Size));
+  first_zls = render.Depth.Base ? render.Depth.Base : render.Stencil.Base;
+  G4_REFUSE(2u, View->ColorFormat == APPLE_AGX_G4_COLOR_NONE && first_zls &&
+      (first_zls < color.Pointer || first_zls - color.Pointer >= color.Size));
   /* EXP1287: only a render without colour has a zero-byte sample. */
   G4_REFUSE(3u, !render.SampleSizeBytes && View->ColorFormat != APPLE_AGX_G4_COLOR_NONE);
   G4_REFUSE(4u, !render.WidthPx || !render.HeightPx || !minimum);
