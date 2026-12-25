@@ -113013,3 +113013,16 @@ Launch: CAND_DIR=AGX-S123B-0bc88ffac-signed/package promo-boot.sh 3316 3315 EXP3
 - Stopped by the architect at 19:07:03Z during the settle, because the owner came back and goes first. No speed run was made.
 
 Verdict: INCONCLUSIVE, the question of the control pair stays open. Next: the silent sound test and the owner's games, then the control pair in a new boot the same evening.
+
+EXP3318 HARDWARE BEFORE 2026-12-25T19:15:13Z:
+Silent speaker boot: S-FIRST part 1, every stream muted (-100 dB). Order: architect 2026-12-25. Sheet: SPEAKER_SHEETS.md at a4eb582e4, section S-FIRST, part 1. Part 2 (audible) is closed and not in this kit.
+Pair for this boot only: m1n1 86cda775 (release guard) + Mu 2f460aae, as in EXP3314. GPU package 30.0.3123.0 (0bc88ffac) stays bound from EXP3316. Base of the driver line is STANDING 30.0.3119.0; 3113 only the emergency fallback. Started from the Mac only, nothing is written to the boot partition.
+Audio package 0.1.12.29 (commit a4eb582e4, sys c8887ee5, decoder 8f75fcdf). First run of this package. It can play up to -30 dB, unlike 0.1.12.28.
+SINGLE VARIABLE against EXP3314: the audio window of the driver starts at 0x400000 instead of 0x200000, speakers at 0x500000 and 0x540000.
+HYPOTHESIS: with the ring outside the range of the SIO firmware our data reaches both amplifiers in every stream.
+WHY THIS HYPOTHESIS: 1. EXP3314: the same memory gave a tone at 0x300000 and none at 0x200000; 2. the full invalidate did not cure 0x200000; 3. the live device tree gives the SIO __TEXT segment the remap address 0x200000.
+WINDOWS CONTRACT: unchanged, shared render endpoint. AGX/ASAHI CONTRACT: ADMAC channel 4 through the audio DART, stream 2. TRANSLATION: the driver places all audio rings above the firmware segments. WHAT IS STILL UNKNOWN: whether the new addresses work for the speakers after every restart, and for the V/I sense ring at 0x580000.
+STEPS: checks after the boot; the Windows sound scheme stays as it is, by the owner's decision (a stray system sound can be heard at most at -30 dB, a run with one is repeated); endpoint muted and at the lowest level before every restart and read back after it; package installed; per run lowest level, mute, device restart, lowest level, mute, CURRENT receipt with stage 1, ceiling -3000, muted 1, applied -10000; r1 tone 60 s, r2 tone 60 s, r3 zeros 60 s; receipts saved before the next restart; headphone path with ForceJackPlugged 1, muted, 10 s, back to 0. At the end and after a stop: mute, speaker model off, ForceJackPlugged 0.
+EXPECTED: r1 and r2 0.15 to 0.27 LSB on both sides, words correct, nothing repeats; r3 below 0.05 LSB and nothing repeats.
+STOP: volume receipt not as above, revoke, long gap, fault, latched bit, volume code not mute, any judge line not passed. Then silence and report.
+- Launcher launch-kbd3318.sh sha256 c1a0af27f644b572 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 86cda77560ebac7d8ca86479f9b1ed2a1ba11558514ab14c5d23fefad77ce654; Mu 2f460aae0592b4f0f6c1ace12798c642c72c0c70f2e7bd68dc4ba068678c9ec1; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 54f22a6f0.
