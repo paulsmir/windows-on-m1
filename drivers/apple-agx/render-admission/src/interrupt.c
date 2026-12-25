@@ -223,6 +223,7 @@ VOID AdmissionDdiDpcRoutine(
       context->Interface.DxgkCbNotifyDpc(
           context->Interface.DeviceHandle);
     AdmissionScanoutDpc(context);
+    AdmissionBrightnessDpc(context);
     AdmissionSchedulerDpc(context);
     AdmissionRenderCorrelationDpcWindows(
         context, renderFence, KeQueryInterruptTime());

@@ -2,6 +2,7 @@
 #define APPLE_AGX_RENDER_ADMISSION_H
 
 #include "apple_agx_vsync.h"
+#include "apple_agx_brightness.h"
 
 #include <ntddk.h>
 #include <windef.h>
@@ -359,6 +360,87 @@ typedef struct _ADMISSION_MPO_RECEIPT {
   volatile LONG SwapFailures, SwapRetries, SwapRetryLatched;
   volatile LONG SwapRetryExhaustedReported, LastSwapFailureResult, ForeignErrors;
 } ADMISSION_MPO_RECEIPT;
+/* C1 step 1 (instrumentation only): Wom1QueryInterface, the first
+ * ADMISSION_QUERY_INTERFACE_RECORDS DxgkDdiQueryInterface requests in call
+ * order with the status answered, written by the call itself at
+ * PASSIVE_LEVEL (dispmprt.h DXGKDDI_QUERY_INTERFACE).  Calls counts every
+ * request; NullArguments those without a QUERY_INTERFACE or GUID pointer
+ * (their record carries a zero GUID). */
+#define ADMISSION_QUERY_INTERFACE_RECEIPT_VERSION 1u
+#define ADMISSION_QUERY_INTERFACE_RECORDS 16u
+typedef struct _ADMISSION_QUERY_INTERFACE_RECORD {
+  GUID InterfaceType;
+  USHORT Size;
+  USHORT Version;
+  ULONG DeviceUid;
+  LONG Status;
+  ULONG Order; /* 1-based call ordinal */
+} ADMISSION_QUERY_INTERFACE_RECORD;
+typedef struct _ADMISSION_QUERY_INTERFACE_RECEIPT {
+  volatile LONG Version, Bytes;
+  volatile LONG Calls, Recorded, NullArguments, Reserved;
+  ADMISSION_QUERY_INTERFACE_RECORD Records[ADMISSION_QUERY_INTERFACE_RECORDS];
+} ADMISSION_QUERY_INTERFACE_RECEIPT;
+/* Wom1ColorTestReceipt: the switch Wom1ColorTest as read, the client's answer
+ * (0 = stored, 0xffffffff = the broker lacks the capability), the broker's
+ * result code, and what DCP said (0 not sent yet, 1 taken, 2 refused). */
+#define ADMISSION_COLOR_TEST_MAX_READS 64u
+typedef struct _ADMISSION_COLOR_TEST {
+  ULONG Version;
+  ULONG Bytes;
+  ULONG Requested;
+  ULONG StoreResult;
+  ULONG BrokerResult;
+  ULONG DcpStatus;
+  ULONG DcpReturn;
+  ULONG StatusReads;
+} ADMISSION_COLOR_TEST;
+
+/* C1 step 3: Wom1BrightnessReceipt, published at PASSIVE_LEVEL on bind, on every
+ * SetBrightness and on stop.  Receipt only. */
+#define ADMISSION_BRIGHTNESS_RECEIPT_VERSION 2u
+typedef struct _ADMISSION_BRIGHTNESS_RECEIPT {
+  volatile LONG Version, Bytes;
+  /* Bind: QueryInterface admitted (v1 / v2) or refused (not started, no
+   * CAP_BRIGHTNESS, broker read failed, bad range). */
+  volatile LONG BindsV1, BindsV2, BindRefusals, LastBindStatus;
+  volatile LONG References, Exposed;
+  /* Broker registers at the bind (millinits) and the seeded level. */
+  volatile LONG MinMnits, MaxMnits, TargetMnits, AppliedMnits, BootMnits;
+  volatile LONG Level;
+  /* Callbacks; submissions by outcome (ADMISSION_BRIGHTNESS_SUBMIT_*). */
+  volatile LONG Sets, Gets, SetRefusals;
+  volatile LONG Stored, Pending, Busy, Failed, Latches;
+  volatile LONG LastSubmitMnits, LastFailure;
+  /* v2: the switch Wom1Brightness; the level Windows set last, read from
+   * Wom1BrightnessLevel at the scan-out start (0 = none), and what became of
+   * it (ADMISSION_BRIGHTNESS_SUBMIT_*); swaps the broker failed. */
+  volatile LONG Enabled, SavedLevel, SavedOutcome, SwapFailures;
+} ADMISSION_BRIGHTNESS_RECEIPT;
+/* Outcome of one SET_BRIGHTNESS through the scan-out runtime. */
+#define ADMISSION_BRIGHTNESS_SUBMIT_FAILED 0u
+#define ADMISSION_BRIGHTNESS_SUBMIT_STORED 1u  /* broker took it, no swap */
+#define ADMISSION_BRIGHTNESS_SUBMIT_PENDING 2u /* one swap until its latch */
+#define ADMISSION_BRIGHTNESS_SUBMIT_BUSY 3u    /* nothing queued; retry */
+/* C1 step 3: DXGK_BRIGHTNESS_INTERFACE v1/v2 state (brightness_windows.c).
+ * Lock (DISPATCH_LEVEL) guards Range, State and Level; Rundown keeps the
+ * callbacks and the DPC out of a stopped device; Exposed is 1 between a
+ * successful bind and AdmissionBrightnessStop.  Enabled: the switch
+ * Wom1Brightness (REG_DWORD, 1 = on, absent = off) of this start.  Owed: a
+ * request met the held present gate; whatever frees the gate queues the DPC. */
+typedef struct _ADMISSION_BRIGHTNESS {
+  KSPIN_LOCK Lock;
+  EX_RUNDOWN_REF Rundown;
+  BOOLEAN RundownWaited;
+  volatile LONG Enabled;
+  volatile LONG Owed;
+  volatile LONG Exposed;
+  volatile LONG References;
+  APPLE_AGX_BRIGHTNESS_RANGE Range;
+  APPLE_AGX_BRIGHTNESS_COALESCER State;
+  UCHAR Level;
+  ADMISSION_BRIGHTNESS_RECEIPT Receipt;
+} ADMISSION_BRIGHTNESS;
 /* HOLD-2 receipt: Wom1MpoTiming, the last ADMISSION_MPO_TIMING_ENTRIES Set3
  * outcomes, commits (by source) and latches with QPC, CPU and IRQL. */
 #define ADMISSION_MPO_TIMING_VERSION 1u
@@ -1433,6 +1515,11 @@ typedef struct _ADMISSION_CONTEXT {
   ADMISSION_MPO_PLANE_STATE MpoPlanes[2];
   ADMISSION_HIDDEN_SOURCE_RECEIPT HiddenSource;
   ADMISSION_START_POLICY_RUNTIME StartPolicy;
+  /* C1 step 1: DxgkDdiQueryInterface receipt (Wom1QueryInterface). */
+  ADMISSION_QUERY_INTERFACE_RECEIPT QueryInterfaceReceipt;
+  /* C1 step 3: brightness interface (brightness_windows.c). */
+  ADMISSION_BRIGHTNESS Brightness;
+  ADMISSION_COLOR_TEST ColorTest;
 } ADMISSION_CONTEXT;
 
 typedef struct _ADMISSION_DEVICE {
@@ -2984,6 +3071,55 @@ NTSTATUS AdmissionMpoSetVidPnSourceAddress3(
     _Inout_ DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 *Args);
 /* Wom1MpoReceipt (PASSIVE_LEVEL; only while effective). */
 void AdmissionRecordMpo(_In_ ADMISSION_CONTEXT *Context);
+/* device_values_windows.c: the display functions' device-key values. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+ULONG AdmissionDeviceDword(_In_opt_ ADMISSION_CONTEXT *Context,
+                           _In_z_ PCWSTR ValueName, _In_ ULONG Default);
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS AdmissionDeviceValueWrite(_In_opt_ ADMISSION_CONTEXT *Context,
+                                   _In_z_ PCWSTR ValueName, _In_ ULONG Type,
+                                   _In_reads_bytes_(Bytes) const VOID *Data,
+                                   _In_ ULONG Bytes);
+/* C1 step 3 (brightness_windows.c).  QueryInterface: DXGK_BRIGHTNESS_
+ * INTERFACE (GUID_DEVINTERFACE_BRIGHTNESS, version 1) and _2
+ * (GUID_DEVINTERFACE_BRIGHTNESS_2, version 2) with exact Size, only on a
+ * started device whose broker advertises CAP_BRIGHTNESS; everything else
+ * (BRIGHTNESS_3 included) is STATUS_NOT_SUPPORTED. */
+VOID AdmissionBrightnessInitialize(_Inout_ ADMISSION_CONTEXT *Context);
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS AdmissionBrightnessQueryInterface(_In_opt_ ADMISSION_CONTEXT *Context,
+                                           _In_opt_ PQUERY_INTERFACE Query);
+/* Fail-closed from here on; waits for running callbacks.  PASSIVE_LEVEL. */
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionBrightnessStop(_Inout_ ADMISSION_CONTEXT *Context);
+/* Latch completion and the coalesced resend; DISPATCH_LEVEL. */
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID AdmissionBrightnessDpc(_Inout_ ADMISSION_CONTEXT *Context);
+_IRQL_requires_(PASSIVE_LEVEL)
+void AdmissionRecordBrightness(_In_ ADMISSION_CONTEXT *Context);
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionScanoutColorTestRefresh(_Inout_ ADMISSION_CONTEXT *Context);
+/* Scan-out runtime side (scanout_windows.c). */
+NTSTATUS AdmissionScanoutBrightnessInfo(
+    _In_ ADMISSION_CONTEXT *Context,
+    _Out_ APPLE_AGX_SCANOUT_BRIGHTNESS *Brightness);
+_IRQL_requires_max_(DISPATCH_LEVEL)
+ULONG AdmissionScanoutBrightnessSubmit(_Inout_ ADMISSION_CONTEXT *Context,
+                                       _In_ ULONG Mnits);
+_IRQL_requires_max_(DISPATCH_LEVEL)
+ULONG AdmissionScanoutBrightnessTakeOutcome(_Inout_ ADMISSION_CONTEXT *Context);
+/* Return values of TakeOutcome. */
+#define ADMISSION_BRIGHTNESS_SWAP_NONE 0u
+#define ADMISSION_BRIGHTNESS_SWAP_LATCHED 1u
+#define ADMISSION_BRIGHTNESS_SWAP_FAILED 2u
+_IRQL_requires_max_(DISPATCH_LEVEL)
+BOOLEAN AdmissionScanoutPresentGateFree(_In_ ADMISSION_CONTEXT *Context);
+/* C1 step 1: records one DxgkDdiQueryInterface request and the status it
+ * is answered with; publishes Wom1QueryInterface at PASSIVE_LEVEL. */
+_IRQL_requires_(PASSIVE_LEVEL)
+void AdmissionRecordQueryInterface(_In_opt_ ADMISSION_CONTEXT *Context,
+                                   _In_opt_ const QUERY_INTERFACE *Query,
+                                   _In_ NTSTATUS Status);
 void AdmissionRecordMpoPeriodic(_In_opt_ ADMISSION_CONTEXT *Context);
 /* NP-1: queue the periodic MPO publish from a path that may run above
  * PASSIVE_LEVEL (Set3); no-op above DISPATCH_LEVEL or without the work item. */
