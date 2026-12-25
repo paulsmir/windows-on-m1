@@ -37,7 +37,13 @@ class UpdateSubresourceUpOverlay(unittest.TestCase):
         body = overlay_body()
         self.assertIn("resource->owner_cookie != owner", body)
         self.assertIn("layer >= layers", body)
-        self.assertIn("pDstBox->right > width", body)
+        # right/bottom against the block-aligned level (C72), an origin outside
+        # the level refused, and the copied rectangle cut to the level itself.
+        self.assertIn("pDstBox->right > AgxD3d10CopyExtent(width,", body)
+        self.assertIn("pDstBox->bottom > AgxD3d10CopyExtent(height,", body)
+        self.assertIn("pDstBox->back > depth || pDstBox->left >= width || pDstBox->top >= height", body)
+        self.assertIn("box.width = MIN2((unsigned)pDstBox->right, width) - pDstBox->left;", body)
+        self.assertIn("box.height = MIN2((unsigned)pDstBox->bottom, height) - pDstBox->top;", body)
         # An empty box is a D3D no-op, not an error.
         self.assertIn("pDstBox->right <= pDstBox->left", body)
         self.assertNotIn("AgxD3d10WindowsFlushRetire", body)
