@@ -357,7 +357,6 @@ using D3DKMT_HANDLE=unsigned;
 #define FAILED(x) ((x)<0)
 #define SUCCEEDED(x) ((x)>=0)
 #define ARRAYSIZE(x) (sizeof(x)/sizeof((x)[0]))
-#define ADMISSION_UMD_WRITTEN_LIMIT 128u
 #define D3DDDI_MAX_WRITTEN_PRIMARIES 16u
 #define ADMISSION_UMD_ADAPTER_MAGIC 123u
 #define AppleAgxWin32BufferGpuWrite 8u

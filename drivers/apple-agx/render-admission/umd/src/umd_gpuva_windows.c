@@ -2849,18 +2849,28 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va) 
   AcquireSRWLockShared(&device->ScreenBufferLock);
   const UINT capacity = HELD_COUNT(device);
   ReleaseSRWLockShared(&device->ScreenBufferLock);
-  if (capacity > APPLE_AGX_G3_NATIVE_QUERY_BATCH_MAX) return 0;
-  const UINT bytes = (UINT)(sizeof(APPLE_AGX_G3_NATIVE_QUERY_BATCH) +
-      capacity * sizeof(APPLE_AGX_G3_NATIVE_QUERY));
-  auto *batch = (APPLE_AGX_G3_NATIVE_QUERY_BATCH *)HeapAlloc(
-      GetProcessHeap(), HEAP_ZERO_MEMORY, bytes + capacity * sizeof(UINT));
-  if (!batch) { device->GpuvaFailure = E_OUTOFMEMORY; return 0; }
-  auto *entries = (APPLE_AGX_G3_NATIVE_QUERY *)(batch + 1);
-  auto *indices = (UINT *)((unsigned char *)batch + bytes);
+  /* One escape carries at most BATCH_MAX entries: a larger set goes in
+   * several, each a header with its entries. Every entry is proved by itself,
+   * and the set is ready only after the last part. */
+  static constexpr UINT part = APPLE_AGX_G3_NATIVE_QUERY_BATCH_MAX;
+  static constexpr size_t part_bytes = sizeof(APPLE_AGX_G3_NATIVE_QUERY_BATCH) +
+      part * sizeof(APPLE_AGX_G3_NATIVE_QUERY);
+  const size_t bytes = (capacity / part + 1u) * sizeof(APPLE_AGX_G3_NATIVE_QUERY_BATCH) +
+      (size_t)capacity * sizeof(APPLE_AGX_G3_NATIVE_QUERY);
+  auto *wire = (unsigned char *)HeapAlloc(
+      GetProcessHeap(), HEAP_ZERO_MEMORY, bytes + (size_t)capacity * sizeof(UINT));
+  if (!wire) { device->GpuvaFailure = E_OUTOFMEMORY; return 0; }
+  const auto header = [wire](UINT i) {
+    return (APPLE_AGX_G3_NATIVE_QUERY_BATCH *)(wire + i / part * part_bytes);
+  };
+  const auto entry = [header](UINT i) {
+    return (APPLE_AGX_G3_NATIVE_QUERY *)(header(i) + 1) + i % part;
+  };
+  auto *indices = (UINT *)(wire + bytes);
   int ready = 0;
   unsigned rehomes = 0u, read_only_marks = 0u;
   for (unsigned attempt = 0u; attempt < 2u + ADMISSION_UMD_REHOME_ROUNDS; ++attempt) {
-    *batch = {};
+    UINT total = 0u;
     bool valid = true;
     AcquireSRWLockShared(&device->ScreenBufferLock);
     const UINT limit = HELD_COUNT(device);
@@ -2873,8 +2883,8 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va) 
         valid = false;
         break;
       }
-      indices[batch->Count] = device->ScreenBuffers.Held.Items[i];
-      auto *q = &entries[batch->Count++];
+      indices[total] = device->ScreenBuffers.Held.Items[i];
+      auto *q = entry(total++);
       *q = {};
       q->Magic = APPLE_AGX_G3_NATIVE_QUERY_MAGIC;
       q->Version = APPLE_AGX_G3_NATIVE_QUERY_CACHED_VERSION;
@@ -2887,24 +2897,37 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va) 
     }
     ReleaseSRWLockShared(&device->ScreenBufferLock);
     if (!valid) break;
-    if (!batch->Count) { ready = 1; break; }
-    batch->Magic = APPLE_AGX_G3_NATIVE_QUERY_BATCH_MAGIC;
-    batch->Version = APPLE_AGX_G3_NATIVE_QUERY_BATCH_CACHED_VERSION;
-    batch->Bytes = (UINT)(sizeof(*batch) + batch->Count * sizeof(*entries));
-    D3DDDICB_ESCAPE request = {};
-    request.hDevice = device->RuntimeDevice.handle;
-    request.hContext = device->KernelContext;
-    request.pPrivateDriverData = batch;
-    request.PrivateDriverDataSize = batch->Bytes;
-    unsigned wait = AdmissionUmdWaitBegin(AgxWaitNativeReadyEscape);
-    HRESULT hr = device->KernelCallbacks->pfnEscapeCb(
-        device->Adapter->RuntimeAdapter.handle, &request);
-    AdmissionUmdWaitEnd(wait);
-    if (SUCCEEDED(hr) && batch->Ready == 1u) {
+    if (!total) { ready = 1; break; }
+    HRESULT hr = S_OK;
+    UINT proved = 0u, hits = 0u, proofs = 0u;
+    APPLE_AGX_G3_NATIVE_QUERY_BATCH *batch;
+    for (;;) {
+      batch = header(proved);
+      *batch = {};
+      batch->Magic = APPLE_AGX_G3_NATIVE_QUERY_BATCH_MAGIC;
+      batch->Version = APPLE_AGX_G3_NATIVE_QUERY_BATCH_CACHED_VERSION;
+      batch->Count = total - proved < part ? total - proved : part;
+      batch->Bytes = (UINT)(sizeof(*batch) +
+          batch->Count * sizeof(APPLE_AGX_G3_NATIVE_QUERY));
+      D3DDDICB_ESCAPE request = {};
+      request.hDevice = device->RuntimeDevice.handle;
+      request.hContext = device->KernelContext;
+      request.pPrivateDriverData = batch;
+      request.PrivateDriverDataSize = batch->Bytes;
+      unsigned wait = AdmissionUmdWaitBegin(AgxWaitNativeReadyEscape);
+      hr = device->KernelCallbacks->pfnEscapeCb(
+          device->Adapter->RuntimeAdapter.handle, &request);
+      AdmissionUmdWaitEnd(wait);
+      if (FAILED(hr) || batch->Ready != 1u) break;
+      hits += batch->Reserved[0]; proofs += batch->Reserved[1];
+      proved += batch->Count;
+      if (proved == total) break;
+    }
+    if (proved == total) {
       AcquireSRWLockExclusive(&device->ScreenBufferLock);
-      for (UINT i = 0u; i < batch->Count; ++i) {
+      for (UINT i = 0u; i < total; ++i) {
         auto *slot = &device->ScreenBuffers[indices[i]];
-        const auto *q = &entries[i];
+        const auto *q = entry(i);
         if (slot->Active && !slot->Transition && slot->CopyHeld &&
             slot->SubmissionHolds && slot->KernelAllocation == q->Allocation &&
             slot->CanonicalGpuVa == q->GpuVa)
@@ -2912,14 +2935,15 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va) 
       }
       ReleaseSRWLockExclusive(&device->ScreenBufferLock);
       if (AdmissionUmdMeasureEnabled()) {
-        UINT values[3] = {batch->Count, batch->Reserved[0], batch->Reserved[1]};
+        UINT values[3] = {total, hits, proofs};
         AdmissionUmdDiagnostic("measure-native-ready-cache", S_OK, values, ARRAYSIZE(values));
       }
       ready = 1; break;
     }
     const bool valid_failure = batch->Ready == 0u &&
-        batch->FailedIndex < batch->Count && batch->FailedIndex < capacity;
-    const auto *q = &entries[valid_failure ? batch->FailedIndex : 0u];
+        batch->FailedIndex < batch->Count;
+    const UINT failed_index = proved + (valid_failure ? batch->FailedIndex : 0u);
+    const auto *q = entry(failed_index);
     /* EXP2208: the device opened this allocation read-only
      * (DxgkDdiOpenAllocation Flags.ReadOnly, e.g. DWM's view of a GDI
      * redirection surface), so the D3D runtime never lets it be written; the
@@ -2928,9 +2952,9 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va) 
      * held set again, at most once per slot and without using an attempt. */
     if (SUCCEEDED(hr) && valid_failure && q->Ready == 0u && q->Write &&
         q->Reason == APPLE_AGX_G3_NATIVE_QUERY_READ_ONLY &&
-        read_only_marks < batch->Count) {
+        read_only_marks < total) {
       AcquireSRWLockExclusive(&device->ScreenBufferLock);
-      auto *slot = &device->ScreenBuffers[indices[batch->FailedIndex]];
+      auto *slot = &device->ScreenBuffers[indices[failed_index]];
       const bool same = slot->Active && !slot->Transition && slot->CopyHeld &&
           slot->KernelAllocation == q->Allocation && slot->CanonicalGpuVa == q->GpuVa;
       if (same) slot->Flags &= ~(UINT)AppleAgxWin32BufferGpuWrite;
@@ -2963,7 +2987,7 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va) 
        * is paged back in (bounded); then the whole set is proved again. */
       uint64_t token = 0u;
       AcquireSRWLockShared(&device->ScreenBufferLock);
-      const auto *failed = &device->ScreenBuffers[indices[batch->FailedIndex]];
+      const auto *failed = &device->ScreenBuffers[indices[failed_index]];
       if (failed->KernelAllocation == q->Allocation &&
           failed->CanonicalGpuVa == q->GpuVa) token = failed->Token;
       ReleaseSRWLockShared(&device->ScreenBufferLock);
@@ -2985,7 +3009,7 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va) 
         values, ARRAYSIZE(values));
     break;
   }
-  HeapFree(GetProcessHeap(), 0, batch);
+  HeapFree(GetProcessHeap(), 0, wire);
   if (ready) device->GpuvaFailure = S_OK;
   return ready;
 }
@@ -3094,10 +3118,6 @@ static int g4_preflight(ADMISSION_UMD_DEVICE *device, uint64_t va,
   return ready;
 }
 
-/* Every GPU-written slot of a submission (mark_written); only the direct
- * displayable ones become WrittenPrimaries, which D3DDDI_MAX_WRITTEN_PRIMARIES
- * bounds below. Matches the winsys AGX_G4_WRITTEN_LIMIT (EXP1851, EXP1994). */
-#define ADMISSION_UMD_WRITTEN_LIMIT 1024u
 /* EXP2210 receipt-only: measure-umd-submit, one row per SubmitCommandCb.
  * Host replays that compile submit() alone leave it out. */
 #define ADMISSION_UMD_SUBMIT_RECEIPT_ON 1
@@ -3132,6 +3152,9 @@ static void submit_receipt(ADMISSION_UMD_DEVICE *device, uint64_t va,
 }
 #endif
 
+/* `written` names every GPU-written slot (mark_written), at most the
+ * submission's references (AgxWin32GpuvaSubmit); only the direct displayable
+ * ones become WrittenPrimaries, which D3DDDI_MAX_WRITTEN_PRIMARIES bounds. */
 static int submit(void *context, const uint64_t *written,
                   unsigned written_count, uint64_t va, uint32_t bytes,
                   const void *private_data, uint32_t private_bytes,
@@ -3147,7 +3170,6 @@ static int submit(void *context, const uint64_t *written,
       !device->KernelCallbacks->pfnSubmitCommandCb ||
       !device->KernelCallbacks->pfnSignalSynchronizationObjectFromGpu2Cb ||
       device->NextRenderFence > UINT64_MAX - 2 ||
-      written_count > ADMISSION_UMD_WRITTEN_LIMIT ||
       (written_count && !written)) return 0;
   /* DEFER-MAP: before the uploads, the native proof, the preflight and the
    * submission itself. 2: make_resident already holds this set. */
