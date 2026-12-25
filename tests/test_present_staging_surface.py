@@ -309,10 +309,16 @@ class PresentStagingSurface(unittest.TestCase):
         run_c(self, BLT_CASES, 'render_present.c', 'render_allocation.c')
 
     def test_off_switch_is_exact_one(self):
-        """Only REG_DWORD 1 turns the fix off; an absent or damaged value keeps it."""
+        """Only REG_DWORD 1 turns a fix off; an absent or damaged value keeps it."""
         import test_g4_pool_residency_limit as policy
-        policy.PoolResidencyLimit.check_registry_reader(
-            self, 'AdmissionPresentStagingOff', 'Wom1PresentStagingOff')
+        source = (RENDER / 'src/pool_windows.c').read_text()
+        reader = function(source, 'AdmissionPresentSwitchOff')
+        for name in ('Wom1PresentStagingOff', 'Wom1PresentSkipOff'):
+            self.assertIn(f'AdmissionPresentSwitchOff(Context, L"{name}")', source)
+            one = re.sub(r',\s*const WCHAR \*Name\)', ')', reader).replace(
+                '(&name, Name)', f'(&name, L"{name}")')
+            policy.PoolResidencyLimit.check_registry_reader(
+                self, 'AdmissionPresentSwitchOff', name, source=one)
 
     def test_flip_presents_never_reach_the_blt_receipt(self):
         """A flip has Flags.Value != 1, so it takes neither the blt nor its receipt."""

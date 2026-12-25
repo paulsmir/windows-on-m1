@@ -2815,10 +2815,13 @@ static BOOLEAN AdmissionSysmemShadowRequested(ADMISSION_CONTEXT *Context) {
   return enabled;
 }
 
-/* Correctness fix, on unless the device value is REG_DWORD 1: redirected
- * (blt-model) presents get their staging surface. 1 restores the refusal for
- * one comparison; read once at start like the switches above. */
-static BOOLEAN AdmissionPresentStagingOff(ADMISSION_CONTEXT *Context) {
+/* Correctness fixes, on unless their device value is REG_DWORD 1, which
+ * restores the refusal for one comparison; read once at start like the
+ * switches above. Wom1PresentStagingOff: redirected (blt-model) presents get
+ * their staging surface. Wom1PresentSkipOff: a present that cannot be copied
+ * now completes without a copy. */
+static BOOLEAN AdmissionPresentSwitchOff(ADMISSION_CONTEXT *Context,
+                                         const WCHAR *Name) {
   HANDLE key = NULL;
   UNICODE_STRING name;
   ULONG bytes = 0u;
@@ -2833,7 +2836,7 @@ static BOOLEAN AdmissionPresentStagingOff(ADMISSION_CONTEXT *Context) {
       !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
           PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
     return FALSE;
-  RtlInitUnicodeString(&name, L"Wom1PresentStagingOff");
+  RtlInitUnicodeString(&name, Name);
   if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation,
                                  value, sizeof(data.Buffer), &bytes)) &&
       value->Type == REG_DWORD && value->DataLength == sizeof(ULONG) &&
@@ -3148,7 +3151,10 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolStart(ADMISSION_CONTEXT *Context)
     return;
   Context->SysmemSpill = AdmissionSysmemSpillEnabled(Context);
   Context->SysmemShadow = AdmissionSysmemShadowRequested(Context);
-  Context->PresentStagingOff = AdmissionPresentStagingOff(Context);
+  Context->PresentStagingOff =
+      AdmissionPresentSwitchOff(Context, L"Wom1PresentStagingOff");
+  Context->PresentSkipOff =
+      AdmissionPresentSwitchOff(Context, L"Wom1PresentSkipOff");
   AdmissionNotePresentStaging(Context, AdmissionPresentStagingStart, 0u,
                               STATUS_SUCCESS, NULL, 0u);
   RtlZeroMemory(&receipt, sizeof(receipt));
