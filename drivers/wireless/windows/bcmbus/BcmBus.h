@@ -549,6 +549,8 @@ VOID BcmWriteReceiptBinary(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_reads_by
 VOID BcmWriteReceiptText(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_reads_bytes_(Len) const UCHAR *SrcRaw, _In_ ULONG Len);
 VOID BcmStage(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Value);
 ULONG BcmStageMask(_In_ WDFDEVICE Device);
+/* PASSIVE: a DWORD of the service's Parameters key, which no start clears (the device key loses all values in PrepareHardware) */
+ULONG BcmParamDwordOr(_In_ WDFDRIVER Driver, _In_ PCWSTR Name, _In_ ULONG Max, _In_ ULONG Default);
 NTSTATUS BcmConfigRead32(_In_ PBCM_BUS Ctx, _In_ ULONG Offset, _Out_ PULONG Value);
 /* <= DISPATCH, under CtrlLock; returns the event-buffer mask actually posted */
 ULONG BcmPostBuffers(_In_ PBCM_BUS Ctx, _In_ ULONG IoctlMask, _In_ ULONG EventMask);

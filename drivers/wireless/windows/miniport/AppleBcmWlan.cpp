@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 76u
+#define WLAN_VERSION 77u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -3615,10 +3615,11 @@ NTSTATUS WlanEvtD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device, _In_ WDF_POW
             /* W4 4b: data path hooks, then the RX pool (proven no-transmit in EXP2527) */
             PBCM_BUS bus = BcmBusGetContext(Device);
             NTSTATUS ds;
-            /* 0.1.76.0, both default to the behaviour before; read at every start of the device */
-            w->TxEarly = WlanReadVarOr(Device, L"TxEarlyDone", 1, 0);
+            /* 0.1.76.0, both default to the behaviour before; read at every start of the device.
+             * 0.1.77.0 (EXP3291): from the service's Parameters; BcmClearReceipts has emptied the device key by now */
+            w->TxEarly = BcmParamDwordOr(WdfDeviceGetDriver(Device), L"TxEarlyDone", 1, 0);
             bus->TxDeep = w->TxEarly;
-            bus->TxBellBatch = bcm_tx_bell_key(WlanReadVarOr(Device, L"TxBellBatch", BCM_TX_BELL_MAX, 1));
+            bus->TxBellBatch = bcm_tx_bell_key(BcmParamDwordOr(WdfDeviceGetDriver(Device), L"TxBellBatch", BCM_TX_BELL_MAX, 1));
             InterlockedExchange(&w->TxBlocked, 0);
             bus->DataHookCtx = Device;
             bus->RxHook = WlanRxHook;

@@ -566,7 +566,7 @@ static ULONG BcmParamDword(_In_ WDFDRIVER Driver, _In_ PCWSTR Name, _In_ ULONG M
 }
 
 /* 0.1.55.0: as BcmParamDword, but an absent or out-of-range value reads Default */
-static ULONG BcmParamDwordOr(_In_ WDFDRIVER Driver, _In_ PCWSTR Name, _In_ ULONG Max, _In_ ULONG Default)
+ULONG BcmParamDwordOr(_In_ WDFDRIVER Driver, _In_ PCWSTR Name, _In_ ULONG Max, _In_ ULONG Default)
 {
     WDFKEY key = NULL;
     UNICODE_STRING name;

@@ -117,11 +117,24 @@ class TxDepth(unittest.TestCase):
         self.assertIn("if (early) {\n                Q->Done[idx] = 1;", ok)
         hook = body(MP, "static VOID WlanTxStatusHook(")
         self.assertLess(hook.index("if (!v)"), hook.index("q->Done[idx] = 1;"))
-        self.assertIn('WlanReadVarOr(Device, L"TxEarlyDone", 1, 0)', MP)       # default: as before
-        self.assertIn('bcm_tx_bell_key(WlanReadVarOr(Device, L"TxBellBatch", BCM_TX_BELL_MAX, 1))', MP)
+        self.assertIn('BcmParamDwordOr(WdfDeviceGetDriver(Device), L"TxEarlyDone", 1, 0)', MP)       # default: as before
+        self.assertIn('bcm_tx_bell_key(BcmParamDwordOr(WdfDeviceGetDriver(Device), L"TxBellBatch", BCM_TX_BELL_MAX, 1))', MP)
         d0 = body(MP, "NTSTATUS WlanEvtD0EntryPostInterruptsEnabled(")
         self.assertLess(d0.index('L"TxEarlyDone"'), d0.index("BcmDataStart(Device, bus)"))
         self.assertLess(d0.index('L"TxBellBatch"'), d0.index("BcmDataStart(Device, bus)"))
+
+    def test_start_switches_survive_the_receipt_clear(self):
+        """EXP3291: BcmClearReceipts deletes every device-key value (but Wdf*) in PrepareHardware, so a value read from
+        that key later in the same start is always absent.  What a start reads must come from the service's Parameters."""
+        clr = body(BUS, "static VOID BcmClearReceipts(")
+        self.assertIn("PLUGPLAY_REGKEY_DEVICE", clr)
+        self.assertIn("ZwDeleteValueKey(h, &name)", clr)
+        self.assertIn("BcmClearReceipts(Device);", body(BUS, "BcmBusPrepareHardware("))
+        for sig in ("NTSTATUS WlanEvtD0EntryPostInterruptsEnabled(", "NTSTATUS WlanEvtPrepareHardware("):
+            self.assertNotRegex(body(MP, sig), r"WlanReadVar(Or)?\(", sig)
+        par = body(BUS, "ULONG BcmParamDwordOr(")
+        self.assertIn("WdfDriverOpenParametersRegistryKey(", par)
+        self.assertNotIn("PLUGPLAY_REGKEY_DEVICE", par)
 
     def test_waiting_is_bounded_by_time(self):
         al = body(BUS, "PUCHAR BcmTxSlotAlloc(")
