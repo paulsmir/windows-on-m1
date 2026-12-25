@@ -235,6 +235,7 @@ int AgxWin32GpuvaSubmit(AGX_WIN32_GPUVA_SPACE *space,
   int resident;
   unsigned found_command = 0;
   if (completion) *completion = 0;
+  if (space) ++space->Submissions;
   if (!space || !references || !count ||
       !command || !command->Bound || !command_bytes ||
       command_bytes > command->Bytes || !private_data || !private_bytes ||

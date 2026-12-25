@@ -7668,6 +7668,12 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
                 order_module = importlib.util.module_from_spec(order_spec)
                 order_spec.loader.exec_module(order_module)
                 order_module.project_sources(out, args.project, overlays)
+                # EXP3286: small shader programs share a buffer (APPLE_AGX_SHADER_PACK)
+                pack_script = args.project/'drivers/apple-agx/mesa/scripts/native-asahi-shader-pack.py'
+                pack_spec = importlib.util.spec_from_file_location('native_shader_pack', pack_script)
+                pack_module = importlib.util.module_from_spec(pack_spec)
+                pack_spec.loader.exec_module(pack_module)
+                pack_module.project_sources(out, args.project, overlays)
 
             # The last source transform is authoritative for runtime compilation.
             for key, record in overlays.items():

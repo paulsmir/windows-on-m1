@@ -120,6 +120,11 @@ typedef struct {
   struct agx_bo *TileScratch;
   /* C53 Tier 2: the zeroed BO read-only shadows map for unmapped tiles */
   struct agx_bo *TileZero;
+  /* The open buffer of small shader programs, its used bytes and the
+   * submission count it was opened at (agx_win32_shader_code.h). */
+  struct agx_bo *ShaderPack;
+  unsigned ShaderPackUsed;
+  uint64_t ShaderPackSubmissions;
   /* C53 T2D: the next agx_bo_create makes a virtual BO (a reserved
    * texture's image; AgxWin32AsahiArmVirtual) */
   int NextVirtual;
