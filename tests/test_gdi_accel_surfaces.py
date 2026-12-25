@@ -338,7 +338,7 @@ class GdiAccelSurfaces(unittest.TestCase):
 
     def test_caps_are_one_contract_and_absent_without_the_switch(self):
         source = (RENDER / 'src/lifecycle.c').read_text()
-        self.assertEqual(source.count('PresentationCaps'), 2)  # a comment, one use
+        self.assertEqual(source.count('PresentationCaps'), 3)  # the 0, a comment, one use
         self.assertRegex(source, r'if \(context->GdiAccel\)\n\s+'
                                  r'AdmissionGdiAccelCaps\(&caps->PresentationCaps\);')
         # Bit positions of the pinned WDK (d3dkmddi.h DXGK_PRESENTATIONCAPS).
