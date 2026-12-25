@@ -5266,12 +5266,6 @@ VOID AdmissionGpuvaG3BrokerRunExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
  * QWORDs: 0 version, 1 bytes, 2 switch as in use, 3 scenes such requests took,
  * 4 times they got none (no cure, or over the allowance).
  *
- * Wom1PagingPhaseReceipt, QWORDs: 0 version, 1 bytes, 2 UpdatePageTable calls
- * that got past their waits, then their us since the driver started in
- * APPLE_AGX_GPUVA_G3_PHASE_* order: 3 new tables, 4 pool placement, 5 frame
- * references, 6 leaves published, 7 records, 8 copy back to VidMm's page, 9
- * all from the lock to its release (the rest of a call is its waits).
- *
  * Wom1PagingNodeSlab (APPLE_AGX_GPUVA_G3_SLAB) is read when a process is
  * created and holds for that process. Wom1PagingNodeSlabReceipt, QWORDs: 0
  * version, 1 bytes, 2 the switch for a process created now, 3 chunks held now
@@ -5370,8 +5364,6 @@ VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, phases, sizeof(phases));
   RtlInitUnicodeString(&name, L"Wom1PrivateEvictGrownReceipt");
   (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, evict, sizeof(evict));
-  RtlInitUnicodeString(&name, L"Wom1PagingPhaseReceipt");
-  (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, phases, sizeof(phases));
   RtlInitUnicodeString(&name, L"Wom1PagingNodeSlabReceipt");
   (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, slab, sizeof(slab));
 }

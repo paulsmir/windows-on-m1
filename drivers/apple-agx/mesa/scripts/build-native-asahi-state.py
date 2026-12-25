@@ -28,6 +28,20 @@ def project_3d_pbe_base_depth(state):
                               '                              : view->u.tex.last_layer - layer + 1;', 1)
 
 
+def project_viewport_depth_range(state):
+    """Each viewport's scissor descriptor gets that viewport's depth range.
+
+    The pinned loop writes one descriptor per viewport but reads the depth
+    range of viewport 0 every time, so depth in viewports 1 to 15 is clamped to
+    the wrong range.
+    """
+    old = '      util_viewport_zmin_zmax(vp, clip_halfz, &minz, &maxz);'
+    if state.count(old) != 1:
+        raise SystemExit('Ambiguous viewport depth range anchor')
+    return state.replace(
+        old, '      util_viewport_zmin_zmax(&vp[i], clip_halfz, &minz, &maxz);')
+
+
 def project_buffer_view_offset(state):
     """Buffer views that do not start at a multiple of 16 bytes.
 
@@ -6957,6 +6971,7 @@ uint32_t AgxWin32NativeBuildPipelineTest(struct agx_batch *batch,
         state_text=state_target.read_text()
         state_text=project_3d_pbe_base_depth(state_text)
         state_text=project_buffer_view_offset(state_text)
+        state_text=project_viewport_depth_range(state_text)
         shader_ir='''   nir_shader *nir = cso->type == PIPE_SHADER_IR_NIR
                         ? cso->ir.nir
                         : tgsi_to_nir(cso->tokens, pctx->screen, false);'''
