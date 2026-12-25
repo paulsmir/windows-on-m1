@@ -711,7 +711,8 @@ binding_id(const struct dxbc_binding_map *map, unsigned kind, uint32_t id)
    return NULL;
 }
 
-/* C34: whether a range may be indexed by a register */
+/* C34: whether a range may be indexed by a register in one-dimensional slots
+ * (a constant buffer keeps its vector index beside the slot) */
 static bool
 binding_dynamic_kind(int kind)
 {
@@ -739,6 +740,13 @@ binding_operand_valid(const struct dxbc_binding_map *map, const struct dxbc_oper
    const struct dxbc_binding *binding = binding_id(map, kind, (uint32_t)o->index[0].imm);
    if (!binding)
       return false;
+   /* Only the vector offset inside a CB of one register may be relative. */
+   if (kind == DXBC_BINDING_CBV &&
+       (o->index[2].imm > UINT32_MAX ||
+        (o->index[2].representation != DXBC_INDEX_IMM32 &&
+         o->index[2].representation != DXBC_INDEX_RELATIVE &&
+         o->index[2].representation != DXBC_INDEX_IMM32_PLUS_RELATIVE)))
+      return false;
    if (binding->flags & DXBC_BINDING_HEAP)
       /* C47: any register at or above the range's first one */
       return o->index[1].imm <= UINT32_MAX && o->index[1].imm >= binding->reg &&
@@ -747,20 +755,13 @@ binding_operand_valid(const struct dxbc_binding_map *map, const struct dxbc_oper
    if (o->index[1].relative) {
       /* C34: base slot + (immediate - lower register) + register, never
        * below the range's first slot by construction of the immediate */
-      return binding_dynamic_kind(kind) && o->index[1].imm <= UINT32_MAX &&
+      return (binding_dynamic_kind(kind) || kind == DXBC_BINDING_CBV) && o->index[1].imm <= UINT32_MAX &&
              (o->index[1].representation == DXBC_INDEX_RELATIVE ||
               o->index[1].representation == DXBC_INDEX_IMM32_PLUS_RELATIVE) &&
              (int64_t)binding->slot + (int64_t)o->index[1].imm - (int64_t)binding->reg >= 0;
    }
    if (o->nonuniform || !static_index(&o->index[1]) ||
        !binding_register(map, (unsigned)kind, (uint32_t)o->index[0].imm, o->index[1].imm))
-      return false;
-   /* Only the vector offset inside the CB may be relative. */
-   if (kind == DXBC_BINDING_CBV &&
-       (o->index[2].imm > UINT32_MAX ||
-        (o->index[2].representation != DXBC_INDEX_IMM32 &&
-         o->index[2].representation != DXBC_INDEX_RELATIVE &&
-         o->index[2].representation != DXBC_INDEX_IMM32_PLUS_RELATIVE)))
       return false;
    return true;
 }
@@ -774,11 +775,14 @@ normalize_binding_operand(const struct dxbc_binding_map *map, struct dxbc_operan
    const struct dxbc_binding *binding = binding_id(map, kind, (uint32_t)o->index[0].imm);
    if (binding->flags & DXBC_BINDING_HEAP) {
       /* C47: two dimensions mark a heap range: [range][offset from its first
-       * register (+ the register)] */
+       * register (+ the register)]; a constant buffer has three, the vector
+       * last */
       o->index[0].imm = binding->slot;
       o->index[0].representation = DXBC_INDEX_IMM32;
       o->index[0].relative = NULL;
       o->index[1].imm -= binding->reg;
+      if (kind == DXBC_BINDING_CBV)
+         return;
       memset(&o->index[2], 0, sizeof(o->index[2]));
       o->index_dimension = 2;
       return;
@@ -788,8 +792,9 @@ normalize_binding_operand(const struct dxbc_binding_map *map, struct dxbc_operan
       o->index[0] = o->index[1];
       o->index[0].imm = binding->slot + o->index[1].imm - binding->reg;
       o->index[0].representation = DXBC_INDEX_IMM32_PLUS_RELATIVE;
-      memset(&o->index[1], 0, sizeof(o->index[1]));
-      o->index_dimension = 1;
+      o->index[1] = o->index[2]; /* a constant buffer's vector */
+      memset(&o->index[2], 0, sizeof(o->index[2]));
+      o->index_dimension = kind == DXBC_BINDING_CBV ? 2 : 1;
       return;
    }
    o->index[0].imm = binding_register(map, (unsigned)kind, binding->id, o->index[1].imm)->slot;
@@ -814,7 +819,7 @@ dxbc_prepare_static_bindings(struct dxbc_program *program,
    /* C47: the slot capacities without the heap-range flag, and the heap
     * ranges placed so far */
    uint32_t lim[DXBC_BINDING_KIND_COUNT] = {0}, heap_ranges = 0;
-   bool heap = false, heap_uav = false, heap_sampler = false;
+   bool heap = false, heap_uav = false, heap_sampler = false, heap_cbv = false;
    enum dxbc_status status = DXBC_ERROR_OPERAND;
    const struct dxbc_instruction *bad = NULL;
    if (error)
@@ -833,6 +838,7 @@ dxbc_prepare_static_bindings(struct dxbc_program *program,
    heap = (limits[DXBC_BINDING_SRV] & DXBC_BINDING_HEAP_RANGES) != 0;
    heap_uav = (limits[DXBC_BINDING_UAV] & DXBC_BINDING_HEAP_RANGES) != 0;
    heap_sampler = (limits[DXBC_BINDING_SAMPLER] & DXBC_BINDING_HEAP_RANGES) != 0;
+   heap_cbv = (limits[DXBC_BINDING_CBV] & DXBC_BINDING_HEAP_RANGES) != 0;
    limits = lim;
    pending.active = 1;
    for (unsigned pass = 0; pass < 2; ++pass) {
@@ -847,14 +853,16 @@ dxbc_prepare_static_bindings(struct dxbc_program *program,
              o->index_dimension != 3 || in->num_payload != payload || !in->payload ||
              !static_index(&o->index[0]) || !static_index(&o->index[1]) ||
              !static_index(&o->index[2]) || o->index[2].imm < o->index[1].imm ||
-             (!binding_dynamic_kind(kind) && !(heap_uav && kind == DXBC_BINDING_UAV) &&
-              o->index[1].imm != o->index[2].imm))
+             (kind == DXBC_BINDING_UAV && !heap_uav && o->index[1].imm != o->index[2].imm) ||
+             /* an unbounded CBV range needs binding tier 3 */
+             (kind == DXBC_BINDING_CBV && !heap_cbv && o->index[2].imm == UINT32_MAX))
             goto fail;
          uint32_t id = (uint32_t)o->index[0].imm, reg = (uint32_t)o->index[1].imm;
          const bool open = o->index[2].imm == UINT32_MAX;
          /* C47: typed SRV ranges and UAVs may live in the heap */
          const bool heap_kind = (heap && kind == DXBC_BINDING_SRV) ||
                                 (heap_uav && kind == DXBC_BINDING_UAV) ||
+                                (heap_cbv && kind == DXBC_BINDING_CBV) ||
                                 (heap_sampler && kind == DXBC_BINDING_SAMPLER);
          /* C47: a UAV range (several registers, indexed dynamically) reads
           * the heap too -- shader-buffer and image slots take no dynamic index */
@@ -931,6 +939,13 @@ dxbc_prepare_static_bindings(struct dxbc_program *program,
             o->index[1].imm = o->index[2].imm == UINT32_MAX ? UINT32_MAX : o->index[2].imm - first->reg + 1;
             o->index[0].imm = first->slot;
             memset(&o->index[2], 0, sizeof(o->index[2]));
+            if (kind == DXBC_BINDING_CBV) {
+               /* three dimensions, as its operands; the size is not needed:
+                * the view bounds the read */
+               o->index[2].representation = DXBC_INDEX_IMM32;
+               in->num_payload = 0;
+               continue;
+            }
             o->index_dimension = 2;
             --in->num_payload;
             continue;
@@ -945,6 +960,7 @@ dxbc_prepare_static_bindings(struct dxbc_program *program,
             o->index[1].imm = count; /* C34: the slots the declaration covers */
          if (kind == DXBC_BINDING_CBV) {
             o->index[1].imm = in->payload[0];
+            o->index[2].imm = count; /* the slots of an SM5.1 range */
             in->num_payload = 0;
          } else {
             --in->num_payload;

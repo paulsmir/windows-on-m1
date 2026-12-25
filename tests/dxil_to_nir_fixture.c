@@ -4,7 +4,8 @@
  * agx_preprocess_nir, validating after each step.
  * usage: dxil_to_nir_fixture <object.dxil> [--print-final]
  *        [--xfb=<position registers>;<reg>.<start>.<count>.<buffer>.<dword offset>,...;<stride dwords>]
- *        [--sm66] (heap CBVs, as an interface 0094 process translates)
+ *        [--sm66] (heap CBVs, as a binding tier 3 process translates)
+ *        [--srv-ssbo] (raw SRV slots as shader buffers, the owner's default)
  * (--xfb: agx_dxil_nir_xfb with that stream-output declaration, XFB line) */
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,12 +29,14 @@ int
 main(int argc, char **argv)
 {
    bool print_final = false, print_raw = false;
-   uint32_t cbv_heap = 0;
+   uint32_t cbv_heap = 0, srv_ssbo = 0;
    const char *xfb_arg = NULL;
    for (int a = 2; a < argc; ++a) {
       print_final |= !strcmp(argv[a], "--print-final");
       if (!strcmp(argv[a], "--sm66")) /* binding tier 3 and dynamic resources */
          cbv_heap = DXBC_BINDING_HEAP_RANGES;
+      if (!strcmp(argv[a], "--srv-ssbo"))
+         srv_ssbo = DXBC_BINDING_SRV_SSBO;
       print_raw |= !strcmp(argv[a], "--print-raw"); /* the frontend's NIR */
       if (!strncmp(argv[a], "--xfb=", 6))
          xfb_arg = argv[a] + 6;
@@ -51,7 +54,7 @@ main(int argc, char **argv)
 
    glsl_type_singleton_init_or_ref();
    /* the owner's capacities (agx_d3d12_windows.cpp) */
-   const uint32_t limits[DXBC_BINDING_KIND_COUNT] = {14 | cbv_heap, 128 | DXBC_BINDING_HEAP_RANGES, 8 | DXBC_BINDING_HEAP_RANGES,
+   const uint32_t limits[DXBC_BINDING_KIND_COUNT] = {14 | cbv_heap, 128 | DXBC_BINDING_HEAP_RANGES | srv_ssbo, 8 | DXBC_BINDING_HEAP_RANGES,
                                                            16 | DXBC_BINDING_HEAP_RANGES};
    struct agx_dxil_nir_result r;
    const enum agx_dxil_nir_status status = agx_dxil_to_nir(bytes, (size_t)size, limits, &agx_nir_options, &r);

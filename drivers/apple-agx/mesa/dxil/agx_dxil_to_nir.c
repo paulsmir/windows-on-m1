@@ -38,6 +38,7 @@ struct job {
    unsigned decls;
    unsigned ranges; /* heap ranges numbered so far */
    uint32_t limits[DXBC_BINDING_KIND_COUNT];
+   bool texel_ranges; /* raw and structured SRV ranges are texel buffers (agx_dxil_to_nir) */
    enum agx_dxil_nir_status refusal;
    struct dxbc_binding_map map;
    char *error;
@@ -273,8 +274,11 @@ remap_srv(void *u, const dxil_spv_d3d_binding *b, dxil_spv_srv_vulkan_binding *v
    v->buffer_binding.binding = d->heap ? HEAP_BINDING + d->slot : d->slot;
    /* SRV-1 (DXBC_BINDING_SRV_SSBO): a raw/structured SRV range below
     * DXBC_NIR_MAX_SRV_SSBOS is a read-only storage buffer at shader-buffer
-    * slot DXBC_NIR_SRV_SSBO_SLOT + slot, which dxil-spirv vectorizes */
+    * slot DXBC_NIR_SRV_SSBO_SLOT + slot, which dxil-spirv vectorizes; a
+    * range indexed at run time keeps its texel-buffer views (shader-buffer
+    * slots take no dynamic index), as in the DXBC frontend */
    if ((job->limits[DXBC_BINDING_SRV] & DXBC_BINDING_SRV_SSBO) && !d->heap && raw_buffer(b->kind) &&
+       !(job->texel_ranges && d->range > 1) &&
        d->slot + d->range <= DXBC_NIR_MAX_SRV_SSBOS) {
       v->buffer_binding.binding = DXBC_NIR_SRV_SSBO_SLOT + d->slot;
       v->buffer_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO;
@@ -606,26 +610,8 @@ lower_heap_tex(nir_builder *b, nir_tex_instr *tex, void *data)
    return progress;
 }
 
-/* tier 3 and SM 6.6: load_ubo of a heap CBV -> fetches of its rows through
- * the heap form's texture descriptor (a texel per 16-byte register; a read
- * past the view returns 0, as D3D12 wants of a CBV descriptor) */
-static nir_def *
-heap_cbv_row(nir_builder *b, nir_def *heap, nir_def *row)
-{
-   nir_def *bytes = nir_iadd_imm(b, nir_imul_imm(b, heap, DXBC_HEAP_DESCRIPTOR_STRIDE), DXBC_HEAP_DESCRIPTOR_AGX_OFFSET);
-   nir_tex_instr *tex = nir_tex_instr_create(b->shader, 2);
-   tex->op = nir_texop_txf;
-   tex->sampler_dim = GLSL_SAMPLER_DIM_BUF;
-   tex->coord_components = 1;
-   tex->dest_type = nir_type_uint32;
-   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, row);
-   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle,
-                                     nir_bindless_image_agx(b, bytes, .desc_set = DXBC_HEAP_HANDLE_MARK));
-   nir_def_init(&tex->instr, &tex->def, 4, 32);
-   nir_builder_instr_insert(b, &tex->instr);
-   return &tex->def;
-}
-
+/* tier 3 and SM 6.6: load_ubo of a heap CBV -> fetches of its rows
+ * (dxbc_nir_heap_cbv_row) */
 static bool
 lower_heap_cbv(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -651,7 +637,7 @@ lower_heap_cbv(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       for (unsigned w = 0; w < words; ++w) {
          const unsigned at = first + w;
          if (!row || !(at & 3))
-            row = heap_cbv_row(b, heap, nir_iadd_imm(b, base, at / 4));
+            row = dxbc_nir_heap_cbv_row(b, heap, nir_iadd_imm(b, base, at / 4));
          word[w] = nir_channel(b, row, at & 3);
       }
       nir_def *all = nir_vec(b, word, words);
@@ -660,7 +646,7 @@ lower_heap_cbv(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       nir_def *out[NIR_MAX_VEC_COMPONENTS];
       for (unsigned c = 0; c < components; ++c) {
          nir_def *at = nir_iadd_imm(b, offset, c * (bits / 8));
-         nir_def *low = nir_vector_extract(b, heap_cbv_row(b, heap, nir_ushr_imm(b, at, 4)),
+         nir_def *low = nir_vector_extract(b, dxbc_nir_heap_cbv_row(b, heap, nir_ushr_imm(b, at, 4)),
                                            nir_iand_imm(b, nir_ushr_imm(b, at, 2), 3));
          if (bits == 16) {
             out[c] = nir_u2u16(b, nir_ushr(b, low, nir_ishl_imm(b, nir_iand_imm(b, at, 2), 3)));
@@ -668,7 +654,7 @@ lower_heap_cbv(nir_builder *b, nir_intrinsic_instr *intr, void *data)
             out[c] = low;
          } else {
             nir_def *next = nir_iadd_imm(b, at, 4);
-            out[c] = nir_pack_64_2x32_split(b, low, nir_vector_extract(b, heap_cbv_row(b, heap, nir_ushr_imm(b, next, 4)),
+            out[c] = nir_pack_64_2x32_split(b, low, nir_vector_extract(b, dxbc_nir_heap_cbv_row(b, heap, nir_ushr_imm(b, next, 4)),
                                                                        nir_iand_imm(b, nir_ushr_imm(b, next, 2), 3)));
          }
       }
@@ -738,7 +724,7 @@ record_slots(nir_shader *nir)
 
 /* num_ssbos spans every shader-buffer slot the code names (counters at
  * DXBC_NIR_UAV_COUNTER_SLOT + u included), as the DXBC frontend sets it;
- * false for a dynamic buffer index (not translated yet) */
+ * false for a dynamic buffer index (agx_dxil_to_nir translates again) */
 static bool
 count_ssbos(nir_shader *nir)
 {
@@ -1149,12 +1135,12 @@ agx_dxil_drop_index_masks(nir_shader *nir)
       NIR_PASS(_, nir, nir_opt_dce);
 }
 
-enum agx_dxil_nir_status
-agx_dxil_to_nir(const void *data, size_t bytes, const uint32_t limits[DXBC_BINDING_KIND_COUNT],
-                const struct nir_shader_compiler_options *options, struct agx_dxil_nir_result *result)
+static enum agx_dxil_nir_status
+translate(const void *data, size_t bytes, const uint32_t limits[DXBC_BINDING_KIND_COUNT],
+          const struct nir_shader_compiler_options *options, bool texel_ranges, bool *dynamic,
+          struct agx_dxil_nir_result *result)
 {
-   if (!result)
-      return AGX_DXIL_NIR_INVALID;
+   *dynamic = false;
    memset(result, 0, sizeof(*result));
    struct agx_dxil_program program;
    const enum agx_dxil_parse_status framing =
@@ -1170,6 +1156,7 @@ agx_dxil_to_nir(const void *data, size_t bytes, const uint32_t limits[DXBC_BINDI
       return AGX_DXIL_NIR_OUT_OF_MEMORY;
    job->error = result->error;
    memcpy(job->limits, limits, sizeof(job->limits));
+   job->texel_ranges = texel_ranges;
    dxil_spv_parsed_blob blob = NULL;
    dxil_spv_converter converter = NULL;
    nir_shader *nir = NULL;
@@ -1424,6 +1411,7 @@ agx_dxil_to_nir(const void *data, size_t bytes, const uint32_t limits[DXBC_BINDI
       _mesa_set_destroy(levels, NULL);
    }
    if (!count_ssbos(nir)) {
+      *dynamic = true;
       status = AGX_DXIL_NIR_UNSUPPORTED;
       snprintf(result->error, sizeof(result->error), "dynamically indexed shader buffer");
       goto done;
@@ -1448,5 +1436,22 @@ done:
       memset(&result->bindings, 0, sizeof(result->bindings));
    }
    free(job);
+   return status;
+}
+
+/* SM 5.1 and later index a range of buffers at run time (HLSL "Dynamic
+ * indexing using HLSL 5.1"). Only the finished translation tells which
+ * shaders do: such a shader is translated again with its raw and structured
+ * SRV ranges as texel buffers, every other one is left as it is. */
+enum agx_dxil_nir_status
+agx_dxil_to_nir(const void *data, size_t bytes, const uint32_t limits[DXBC_BINDING_KIND_COUNT],
+                const struct nir_shader_compiler_options *options, struct agx_dxil_nir_result *result)
+{
+   if (!result)
+      return AGX_DXIL_NIR_INVALID;
+   bool dynamic;
+   enum agx_dxil_nir_status status = translate(data, bytes, limits, options, false, &dynamic, result);
+   if (dynamic)
+      status = translate(data, bytes, limits, options, true, &dynamic, result);
    return status;
 }

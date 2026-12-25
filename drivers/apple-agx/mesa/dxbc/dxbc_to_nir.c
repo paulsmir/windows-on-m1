@@ -250,6 +250,7 @@ static nir_def *load_patch_constant(struct ctx *c, const struct dxbc_instruction
 static nir_deref_instr *hs_pc_reg(struct ctx *c, const struct dxbc_instruction *insn,
                                   const struct dxbc_index *index);
 static void hs_store_cp_outputs(struct ctx *c);
+static nir_def *heap_first(struct ctx *c, unsigned h);
 
 /* imm + relative register component, as a 32-bit integer */
 static nir_def *
@@ -288,16 +289,40 @@ range_slots(const struct ctx *c, const struct dxbc_operand *o)
              ? (unsigned)o->index[1].imm : 1u;
 }
 
+nir_def *
+dxbc_nir_heap_cbv_row(nir_builder *b, nir_def *heap, nir_def *row)
+{
+   nir_def *bytes = nir_iadd_imm(b, nir_imul_imm(b, heap, DXBC_HEAP_DESCRIPTOR_STRIDE), DXBC_HEAP_DESCRIPTOR_AGX_OFFSET);
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, 2);
+   tex->op = nir_texop_txf;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_BUF;
+   tex->coord_components = 1;
+   tex->dest_type = nir_type_uint32;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, row);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle,
+                                     nir_bindless_image_agx(b, bytes, .desc_set = DXBC_HEAP_HANDLE_MARK));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   return &tex->def;
+}
+
 static nir_def *
 load_cb(struct ctx *c, const struct dxbc_instruction *insn,
         const struct dxbc_operand *o)
 {
    nir_def *slot, *offset;
-   if (o->index_dimension != 2 || !index_direct(&o->index[0])) {
+   if (c->p->heap_ranges && o->index_dimension == 3 && o->index[0].imm < DXBC_HEAP_RANGE_MAX) {
+      /* binding tier 3: [heap range][register offset][vector] */
+      nir_def *heap = nir_iadd(&c->b, heap_first(c, (unsigned)o->index[0].imm), index_value(c, insn, &o->index[1]));
+      return dxbc_nir_heap_cbv_row(&c->b, heap, index_value(c, insn, &o->index[2]));
+   }
+   /* the slot of an SM5.1 range may be indexed by a register */
+   if (o->index_dimension != 2 ||
+       (!index_direct(&o->index[0]) && !(c->p->major == 5 && c->p->minor == 1))) {
       fail(c, insn, "constant buffer operand form");
       return zero4(c);
    }
-   slot = nir_imm_int(&c->b, (int)o->index[0].imm);
+   slot = index_value(c, insn, &o->index[0]);
    offset = nir_ishl_imm(&c->b, index_value(c, insn, &o->index[1]), 4);
    return nir_load_ubo(&c->b, 4, 32, slot, offset, .align_mul = 16,
                        .align_offset = 0, .range_base = 0, .range = ~0u);
@@ -1117,11 +1142,13 @@ declare(struct ctx *c, const struct dxbc_instruction *insn)
       }
       return; /* comments, debug info */
    case DXBC_OP_DCL_CONSTANT_BUFFER:
-      if (!o || o->index_dimension != 2 || o->index[0].imm >= 15) {
+      if (o && c->p->heap_ranges && o->index_dimension == 3 && o->index[0].imm < DXBC_HEAP_RANGE_MAX)
+         return; /* read through the heap */
+      if (!o || o->index_dimension != 2 || o->index[0].imm >= 15 || o->index[2].imm > 15 - o->index[0].imm) {
          fail(c, insn, "constant buffer declaration");
          return;
       }
-      b->shader->info.num_ubos = MAX2(b->shader->info.num_ubos, (uint8_t)(o->index[0].imm + 1));
+      b->shader->info.num_ubos = MAX2(b->shader->info.num_ubos, (uint8_t)(o->index[0].imm + MAX2(o->index[2].imm, 1u)));
       return;
    case DXBC_OP_DCL_SAMPLER:
       if (o && heap_operand(c, o)) {

@@ -41,7 +41,8 @@ enum dxbc_binding_kind {
  * bound CBV/SRV/UAV (or sampler) heap. space and reg are UINT32_MAX. */
 #define DXBC_BINDING_DIRECT 4u
 /* binding tier 3 and dynamic resources: with DXBC_BINDING_HEAP_RANGES in the
- * CBV limit the DXIL frontend also places CBV ranges in the heap. A heap CBV
+ * CBV limit both frontends place a CBV range that is unbounded or does not fit
+ * the free slots in the heap (without it an unbounded one is refused). A heap CBV
  * is read through the texture descriptor of its heap form, one R32G32B32A32
  * texel per constant register, so whoever sets the flag must also have the
  * CBVs written with that form. */
