@@ -113190,3 +113190,15 @@ EXP3324 HARDWARE BEFORE 2026-12-25T22:59:25Z: OpenGL for 64-bit programs, step A
 - Files (sha256): forwarder e42ed424810c7f07f43ba316119bc67c0d790c5caa94f7d0b00b333a5af33388, ARM64 ICD e4f3e18ecf0c42f2c034a3b1214de87546a1432b75afdb85adfdf55a98e2eea1, x64 ICD a969efa332414654a3f47ab00839b056175534075e737f4e89339d1314e1bca9, test ARM64 edbad8c9b6a7eb8ff4041840cb897c295d02fd798176bae8b7ef28bc3371ff9d, test x64 ee7e7fd077cdea9e5a1e1478a0d8a1038cb805f1625a5a9a29c95ca859d44016.
 - EXPECTED for each: ANSWERS names the ICD of its own architecture, then ICD_LOAD_PASS, pointer 64 bit, 19 exports, 0 wrong. FAILURE: any FAIL line or a load error; then step B is not worth a run.
 - RECOVERY: delete the folder. Evidence .local/experiments/EXP3324-gl64/.
+
+EXP3324 HARDWARE ACTUAL 2026-12-25T22:59:54Z: OpenGL for 64-bit programs, step A: PASS for both architectures.
+- ARM64 process: answered by AppleAgxOpenGLArm64.dll, ICD_LOAD_PASS, pointer 64 bit, 19 exports, 0 wrong, exit 0.
+- x64 process: answered by AppleAgxOpenGLX64.dll, ICD_LOAD_PASS, pointer 64 bit, 19 exports, 0 wrong, exit 0.
+- File hashes on the guest equal the registered ones. dwm 1404 running. Nothing was drawn: this proves the loader path only.
+- Verdict: confirmed. Next: step B, rendering, needs package 30.0.3133.0. Evidence .local/experiments/EXP3324-gl64/evidence/stepA.txt.
+
+EXP3322 NOTE 2026-12-25T22:59:54Z: the hung job of draw 1 was a compute job, and the reset gave up waiting for it.
+- Process 8036 is icd_smoke.exe, read from the dump. This closes the open point of the earlier note.
+- Wom1GpuReset decoded: queue mask 4 (compute only), job kind 3 (compute), ring read 0x3b5, write 0x3b5, done 0x3b3, expected done 0x3b5, stamp 0x2ad1000, expected 0x2ad1100. The TA and 3D queues of this job are empty.
+- All three resets ended in stage Quiesce with outcome Timeout after 1000 to 1002 ms. Before that the firmware reported a timeout and was resumed once, and the job still did not retire (failure class F1). The warm firmware restart was not attempted.
+- So the KMD has no way to end a job of class F1, and any such hang ends in bugcheck 0x116. Which command of draw 1 made the compute job and why it hung are open.
