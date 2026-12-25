@@ -204,10 +204,11 @@ int main() {
         static std::atomic<int> low, own;
         device = t.device.get();
         for (;;) { // both workers are in a compile of the list
+            bool mapped = true;
+            for (auto &x : p) mapped = mapped && now(x->maps->done);
             AcquireSRWLockExclusive(&device->async_pso.lock);
-            bool busy = device->async_pso.running[0] && device->async_pso.running[1];
+            const bool busy = mapped && device->async_pso.running[0] && device->async_pso.running[1];
             ReleaseSRWLockExclusive(&device->async_pso.lock);
-            for (auto &x : p) busy = busy && x->maps->done;
             if (busy) break;
             std::this_thread::yield();
         }
