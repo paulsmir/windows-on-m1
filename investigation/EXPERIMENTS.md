@@ -112640,3 +112640,12 @@ EXP3301 OBSERVATION 2026-12-25T10:26:03Z: the idle window ran as a diagnostic (a
 EXP3303 HARDWARE BEFORE 2026-12-25T10:26:03Z: Portal 2, one level in full screen, started and played by the owner (architect order P1, 2026-12-25), in the boot EXP3301-vis: 30.0.3123.0, m1n1 876f8529 + Mu 2f460aae, amplifiers off, headset out, no sound. STANDING stays 3119.
 SINGLE VARIABLE: 30.0.3123.0 under a real game played by a person. HYPOTHESIS: the picture is right and smooth for one level, no device loss, no reset. WHY THIS HYPOTHESIS: Portal 2 ran on 3122 and 3123 in earlier short runs without a reset; the GPU wait is on by default in 3123.
 WHAT IS STILL UNKNOWN: a level played by hand in full screen. Bench only records (EXP3286-games/owner.sh, tag o3303, 900 s); it starts and closes no game and touches no saved game. STOP: reset, frozen desktop, bugcheck. RECOVERY: ordered restart, standing pair with 3123.
+
+EXP3303 HARDWARE ACTUAL 2026-12-25T10:38:07Z: Portal 2 played by the owner on 30.0.3123.0: FAILED, the game loses its graphics while a level loads. Verdict: hypothesis rejected; a driver defect in our submission path is found.
+- Owner: crashed at level load in windowed mode (menu 10 fps) and in full screen (menu 60 fps). A Steam notification showed only its lower half in windowed mode (picture kept in .local/experiments/EXP3303-photo).
+- Run 1 (10:29:03Z): Steam dump 10:30:06Z, access violation c0000005, write to 0x7e30be10 in d3d9on12.dll+0x7c9d8 (SyChpe32 10.0.26100.9974). Runs 2 and 3 left no dump.
+- Run 4 with the UMD trace (tag o3303b, pid 2224, 10:35:30Z): the kernel preflight refused a compute batch: c000000d, parse result unmapped, access kind CPU envelope, ordinal 9, VA 0x112eaf0000, 0x118 bytes, read. Then reject-batch, device removed 887a0005, and the main thread repeats d3d9on12 exceptions at full load of one core without a picture.
+- That run 1 had the same refusal first is likely and not proven (no trace).
+- No GPU reset, same dwm process 1392, no event 4101, video memory far from its limits. SSH, network and desktop alive the whole time.
+- Evidence: .local/experiments/EXP3286-games/evidence/o3303 and o3303b; full process dump on the guest in EXP3276/o3303b (1608 MB, made without a debugger).
+- Next: the GPU line looks for the owner of that address; the wake test EXP3304 follows now.
