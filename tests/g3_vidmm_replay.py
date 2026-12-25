@@ -54,6 +54,7 @@ FUNCTIONS = {
         "AdmissionG3MapPagingIpa", "AdmissionG3FillPattern", "AdmissionG3ExecuteVirtualPaging",
         "AdmissionG3NotePagingWait", "AdmissionG3SnapPagingWait", "AdmissionG3LiveWaitSnapshot", "AdmissionG3LiveTable", "AdmissionG3LiveUpdateReason", "AdmissionGpuvaG3NoteAllocationPaging", "AdmissionGpuvaG3BuildPagingBuffer",
     ],
+    "work_queue_windows.c": ["AdmissionGdiCpuHoldsContext"],
     "callbacks.c": ["AdmissionDdiEscape", "AdmissionDdiCreateContext", "AdmissionDdiDestroyContext"],
     "render_paging.c": ["AdmissionPagingContiguousRun", "AdmissionPagingRecordsValid"],
 }
