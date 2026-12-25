@@ -112275,3 +112275,8 @@ CORRECTION 2026-12-25T05:55:29Z to EXP3250 and EXP3272 (30.0.3119.0), EXP3277 (3
 - These packages do not turn the wait on by themselves. Without the variable 30.0.3122.0 was 11.6 % slower in the short run (EXP3289, one pair: 62.734 and 55.429 frames per second). 3119 and 3120 were not measured without it, and no FULL run exists without it.
 - The old results stay as they are; they are valid for a machine with the variable set.
 - Decision of the architect: 30.0.3123.0 is built from 0bc88ffac1ad0c029f6e04b063942a3fd7cb72a5, where the wait is on by default and exactly 0 turns it off. The finished build of 3edb38cf4 is an unused artifact and is never staged.
+
+NOTE 2026-12-25T05:59:01Z to EXP3288 (30.0.3122.0) and the coming EXP3290 (30.0.3123.0), GPU wait of the D3D12 queue:
+- The four stored suite logs of EXP3288 (arm64, x64, x86 and arm64 with the switches at 0) were read. Each has 103 measure-d3d12-queue-sync lines and all of them are 1 1. The 126 / 0 results of 3122 were therefore made WITH the GPU wait. No suite result of 3122 without it exists.
+- KNOWN LIMITATION, stated by the independent review: two D3D12 devices that share a texture and a fence (C84, EXP2994 QWAIT OTHERQ and CPULATE) can read an unfinished texture, now also in the common order producer Execute, consumer Execute. Way back per process: APPLE_AGX_D3D12_GPU_WAIT=0.
+- EXP3290 gets the full D3D12 probe suite (arm64, x64, x86) once with the variable absent. A cross-device probe that passed on 3122 and fails on 3123 is reported before the KEEP kit.
