@@ -1180,12 +1180,27 @@ static void ReadBackAll(struct ss_ctx *ss, const struct ss_amp_bus *bus, uint32_
     }
 }
 
+/* The values just read against what the amps must hold.  Louder is a smaller volume code; a code past mute has no
+ * defined attenuation, and with an unknown held volume nothing is quiet enough. */
+static int LevelWrong(const struct ss_ctx *ss)
+{
+    uint32_t i;
+
+    for (i = 0; i < ss->amp_count; i++) {
+        uint32_t dvc = ss->rb.amp[i][SS_RB_DVC];
+        if (dvc < ss->held_dvc || dvc > ss->amp->dvc_max_atten ||
+            ss->rb.amp[i][SS_RB_GAIN] != ss->amp->amp_gain_reg(ss->cfg[i].gain_step, ss->cfg[i].gain_cap))
+            return 1;
+    }
+    return 0;
+}
+
 static int ReadBack(struct ss_ctx *ss, const struct ss_amp_bus *bus, uint32_t why, uint64_t now)
 {
     static const uint32_t roles[SS_RB_REGS] = {AA_AMP_REG_DVC, AA_AMP_REG_GAIN, AA_AMP_REG_MODE, AA_AMP_REG_LAT0,
                                                AA_AMP_REG_LAT1};
     struct ss_amp_rb *r = &ss->rb;
-    uint32_t i, k, v, named = 0, fresh = 0;
+    uint32_t i, k, v, named = 0, fresh = 0, level;
 
     r->version = SS_RB_VERSION;
     r->stage = AA_SPK_STAGE_ID;
@@ -1236,18 +1251,18 @@ static int ReadBack(struct ss_ctx *ss, const struct ss_amp_bus *bus, uint32_t wh
         }
         if (NamedFault(ss))
             named = 1; /* read now, or by any reader before */
-        else if (why != SS_RB_PRE_ACTIVE && ((r->amp[i][SS_RB_LAT0] & ~r->base_lat[i][0]) ||
-                                             (r->amp[i][SS_RB_LAT1] & ~r->base_lat[i][1])))
-            fresh = 1; /* a bit the reference does not name (a clock error, say), new since ACTIVE */
+        else if (why != SS_RB_PRE_ACTIVE && (r->amp[i][SS_RB_LAT0] || r->amp[i][SS_RB_LAT1]))
+            fresh = 1; /* a bit the reference does not name (a clock error, say); the read before ACTIVE cleared older ones */
     }
     r->held_dvc = ss->held_dvc;
     r->prot_state = ss->prot.state;
-    if (named || fresh) {
+    level = (uint32_t)LevelWrong(ss);
+    if (named || fresh || level) {
         struct aa_spk_ev f = Ev(AA_SE_PROT_FAULT, 0);
         r->faults++;
         if (fresh && !named)
             r->unnamed_new++;
-        r->last_result = SS_RB_FAULT;
+        r->last_result = (named || fresh) ? SS_RB_FAULT : SS_RB_LEVEL;
         SpAmpFault(&ss->prot);
         (void)AaSpkEvent(&ss->model, &f);
         r->model = ModelWord(ss);

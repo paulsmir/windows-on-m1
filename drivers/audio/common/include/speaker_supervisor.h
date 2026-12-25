@@ -58,7 +58,8 @@ struct ss_amp_rb2_slot {
     uint8_t val[AA_MAX_AMPS][SS_RB2_REGS]; /* the byte read */
 };
 enum ss_rb_why { SS_RB_NONE = 0, SS_RB_PRE_ACTIVE = 1, SS_RB_ACTIVE = 2, SS_RB_PERIODIC = 3, SS_RB_STOP = 4 };
-enum ss_rb_result { SS_RB_OK = 0, SS_RB_SKIPPED = 1, SS_RB_IO = 2, SS_RB_REVOKED = 3, SS_RB_FAULT = 4, SS_RB_REFUSED = 5 };
+enum ss_rb_result { SS_RB_OK = 0, SS_RB_SKIPPED = 1, SS_RB_IO = 2, SS_RB_REVOKED = 3, SS_RB_FAULT = 4, SS_RB_REFUSED = 5,
+                    SS_RB_LEVEL = 6 /* an amp louder than held, or not at the programmed gain: a protection fault */ };
 enum ss_rb_reg { SS_RB_DVC = 0, SS_RB_GAIN = 1, SS_RB_MODE = 2, SS_RB_LAT0 = 3, SS_RB_LAT1 = 4, SS_RB_REGS = 5 };
 #define SS_RB_PERIOD (1000ull * 10000ull) /* at most one periodic read-back a second (100 ns) */
 /* model word: [0] sdz [1] fault [2] sense [3] sdz_denied [4] drop_failed [5] i2c_failed [6] dvc_dirty [7] fresh,
@@ -73,7 +74,7 @@ struct ss_amp_rb {
     uint32_t last_why, last_result;       /* enum ss_rb_why, enum ss_rb_result */
     uint32_t time_lo, time_hi;            /* clock of the last read-back, 100 ns */
     uint32_t amp[AA_MAX_AMPS][SS_RB_REGS]; /* enum ss_rb_reg */
-    uint32_t base_lat[AA_MAX_AMPS][2];    /* LAT_INT0/1 before ACTIVE */
+    uint32_t base_lat[AA_MAX_AMPS][2];    /* LAT_INT0/1 read before ACTIVE: a record, it masks nothing */
     uint32_t model;                       /* the model word above */
     uint32_t held_dvc;                    /* the volume value the supervisor believes held */
     uint32_t prot_state;                  /* speaker_protection state */
@@ -178,7 +179,8 @@ int SsAmpExecute(struct ss_ctx *ss, const struct ss_amp_bus *bus, const struct a
 int SsAmpBusPowered(const struct ss_ctx *ss);
 /* C3: the read-back hooks of the glue's drain (before an action: the latched baseline before AMP_ACTIVE and
  * the stop read before AMP_SHUTDOWN; after AMP_ACTIVE: the registers) and of the protection timer (at most
- * SS_RB_PERIOD apart while ACTIVE).  A named latched fault, or a latched bit new since the baseline, is a
+ * SS_RB_PERIOD apart while ACTIVE).  A named latched fault, any latched bit read after ACTIVE (the read before it
+ * cleared the older ones), a volume louder than held or a gain other than the programmed one (SS_RB_LEVEL) is a
  * protection fault (SpAmpFault + PROT_FAULT); a failed read is a fault too, or SDZ_LOST when m1n1 revoked the
  * grant meanwhile.  1 = the model changed (the caller re-plans / drains); the receipt is ss->rb. */
 int SsReadBackBefore(struct ss_ctx *ss, const struct ss_amp_bus *bus, struct aa_spk_act a, uint64_t now);

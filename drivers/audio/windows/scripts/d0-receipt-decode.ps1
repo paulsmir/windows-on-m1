@@ -333,13 +333,14 @@ $ar = $p.SpkAmpRcpt
 if ($ar) {
     $w = 0..(($ar.Length / 4) - 1) | ForEach-Object { [int64][BitConverter]::ToUInt32($ar, 4 * $_) }
     $RbWhy = @('NONE', 'PRE_ACTIVE', 'ACTIVE', 'PERIODIC', 'STOP')
-    $RbRes = @('OK', 'SKIPPED(no grant)', 'IO', 'REVOKED(ask again)', 'FAULT(latched)', 'REFUSED(gate)')
+    $RbRes = @('OK', 'SKIPPED(no grant)', 'IO', 'REVOKED(ask again)', 'FAULT(latched)', 'REFUSED(gate)',
+        'LEVEL(volume louder than held or wrong gain, amps down)')
     $AmpSt = @('OFF', 'SHUT', 'ACTIVE')
     $DvcSt = @('UNKNOWN', 'FLOOR', 'OPEN', 'CEIL')
     function RbHex($v) { if ($v -eq 0xffffffffL) { return 'not read' } return '0x' + $v.ToString('x2') }
     'SpkAmpRcpt v' + $w[0] + ' stage=' + (StageName $w[1]) +
         ' reads=' + $w[2] + ' readFail=' + $w[3] + ' faults=' + $w[4] + ' unnamedNew=' + $w[5] +
-        ' last=' + $RbWhy[[int][Math]::Min($w[6], 4)] + '/' + $RbRes[[int][Math]::Min($w[7], 5)] +
+        ' last=' + $RbWhy[[int][Math]::Min($w[6], 4)] + '/' + $RbRes[[int][Math]::Min($w[7], 6)] +
         ' t=' + ((($w[9] -shl 32) -bor $w[8]) / 10000) + 'ms'
     for ($a = 0; $a -lt 2; $a++) {
         $o = 10 + 5 * $a
