@@ -228,7 +228,8 @@ class Ov2NoHazardLead(unittest.TestCase):
         batch = (ROOT / 'drivers/apple-agx/mesa/winsys/agx_win32_gpuva_batch.c').read_text()
         self.assertEqual(batch.count('DRM_ASAHI_BARRIER_NONE : 0,0);'), 1)
         self.assertIn('AgxWin32BatchKindHook(2u | agx_win32_fold_kind(batch) | agx_win32_expansion_kind(batch) |\n'
-                      '          (batch->windows_cdm_stream_unexplained ? AGX_WIN32_BATCH_KIND_UNEXPLAINED : 0u)) &&\n'
+                      '          (batch->windows_cdm_stream_unexplained ? AGX_WIN32_BATCH_KIND_UNEXPLAINED : 0u) |\n'
+                      '          (batch->windows_cdm_stream_unnamed ? AGX_WIN32_BATCH_KIND_UNNAMED : 0u)) &&\n'
                       '      (AgxWin32Ov2Feature || AgxWin32Ov2CrossFeature) ?', batch)
 
     def test_start_publishes_feature_after_reset(self):

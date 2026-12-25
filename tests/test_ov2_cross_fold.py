@@ -83,6 +83,34 @@ int main(void) {
   draw(&W, 1024, 1044, ARGS, 1u);
   draw(&A, 0, 20, ARGS, 1u);
   assert(AgxD3d12JobCrossFold(&j, F, 0) == 2u);
+  /* a shareable surface may have a second identity, but only among shareable surfaces: the back buffer alone does not
+   * refuse, one on each side does, on every path into the compute's sets */
+  for (ended = 0; ended < 4u; ++ended) {
+    AgxD3d12JobBarriersInit(&j);
+    AgxD3d12JobBarrierExecution(&j, 1);
+    AgxD3d12JobCrossBegin(&j, 0);
+    AgxD3d12JobBarrierBegin(&j, DRAW);
+    AgxD3d12JobBarrierDrawRange(&j, &RT, 0, 4096, TARGET | (ended ? AGX_D3D12_JOB_SHARED : 0u));
+    AgxD3d12JobBarrierEnd(&j);
+    batch(1u, 1u);
+    AgxD3d12JobCrossEnd(&j, 1);
+    AgxD3d12JobBarrierExecution(&j, 1);
+    AgxD3d12JobCrossBegin(&j, 0);
+    AgxD3d12JobBarrierBegin(&j, DISPATCH);
+    AgxD3d12JobBarrierDispatchRange(&j, &A, 0, 64, 1u | VIEW | (ended == 2u ? AGX_D3D12_JOB_SHARED : 0u));
+    if (ended == 3u) AgxD3d12JobCrossTableRange(&j, 1u, &C, 0, 64, VIEW | AGX_D3D12_JOB_SHARED);
+    AgxD3d12JobBarrierEnd(&j);
+    assert(AgxD3d12JobCrossRefusal(&j, &detail) == 0u); /* different identities */
+    assert(AgxD3d12JobCrossFold(&j, 0, 0) == (ended >= 2u ? 4u : 0u));
+    draw(&A, 0, 20, ARGS | AGX_D3D12_JOB_SHARED, 1u); /* a kernel input */
+    assert(AgxD3d12JobCrossFold(&j, F, 0) == (ended ? 4u : 0u));
+  }
+  /* memory of a reserved resource comes unplaced: the ranges verdict refuses on either side */
+  previous();
+  AgxD3d12JobBarrierBegin(&j, DISPATCH);
+  AgxD3d12JobBarrierDispatchRange(&j, 0, 0, 64, VIEW);
+  AgxD3d12JobBarrierEnd(&j);
+  assert(AgxD3d12JobCrossRefusal(&j, &detail) == 11u);
   puts("CROSS-FOLD PASS");
   return 0;
 }
@@ -103,13 +131,48 @@ class CrossFold(unittest.TestCase):
         hook = hook[:hook.index('static void owner_batch_deps(')]
         first = hook[hook.index('if (AgxD3d12JobCrossFirst(&owner_job_barriers)) {'):]
         self.assertLess(first.index('independent = AgxD3d12JobCrossApply('), first.index(
-            'const unsigned fold = AgxD3d12JobCrossFold(&owner_job_barriers, folded, unexplained);'))
+            'const unsigned fold = AgxD3d12JobCrossFold(&owner_job_barriers, folded, unnamed);'))
         self.assertIn('      if (owner_ov2_cross_execution()) {\n        if (fold) independent = 0u;\n'
                       '        cross_fold = independent;\n      }\n', first)
+        self.assertIn('const unsigned unnamed = kind & 0x8000u;', hook)
         self.assertEqual(hook.count('cross_fold = '), 2)  # its declaration (0) and this one
         create = owner[owner.index('owner->Screen = AgxWin32AsahiScreenCreateForWindows('):]
         self.assertLess(create.index('if (owner_ov2_cross_off()) AgxWin32Ov2CrossFeature = 0u;'),
                         create.index('owner->Context = AgxWin32AsahiContextCreate('))
+
+    def test_identities(self):
+        """Every range the owner hands to the cross sets goes through the alias rule; run on the real function."""
+        owner = OWNER.read_text()
+        for sink in ('BarrierDrawRange', 'BarrierDispatchRange', 'CrossTableRange', 'BarrierResolveRange', 'CrossCopy',
+                     'CrossPlace'):
+            calls = owner.split('AgxD3d12Job%s(&owner_job_barriers, ' % sink)[1:]
+            self.assertTrue(calls, sink)
+            for call in calls:
+                self.assertRegex(call[:call.index(';')], r'^(\du, )?(identity|owner_job_identity\()', sink)
+        at = owner.index('static const void *owner_job_identity(')
+        fn = owner[at:owner.index('\n}\n', at) + 3]
+        run = build_run(COMMON + r"""
+#include <assert.h>
+#define AGX_D3D12_TA_HEAP_TILED 1u
+#define AGX_D3D12_TA_HEAP_SHARED 2u
+static unsigned AgxWin32Ov2CrossFeature, alias;
+static unsigned owner_ta_alias(const void *heap) { return heap ? alias : 0u; }
+""" + fn + r"""
+int main(void) {
+  unsigned f = 1u;
+  alias = 3u;
+  assert(owner_job_identity(&A, &f) == &A && owner_job_identity(&A, NULL) == &A && f == 1u); /* feature off */
+  AgxWin32Ov2CrossFeature = 1u;
+  assert(!owner_job_identity(&A, &f) && !owner_job_identity(&A, NULL));
+  alias = 2u;
+  assert(owner_job_identity(&A, &f) == &A && f == (1u | AGX_D3D12_JOB_SHARED) && !owner_job_identity(&A, NULL));
+  alias = 0u; f = 0u;
+  assert(owner_job_identity(&A, &f) == &A && !f && owner_job_identity(&A, NULL) == &A);
+  puts("IDENTITY PASS");
+  return 0;
+}
+""", [], [D3D12])
+        self.assertIn('IDENTITY PASS', run.stdout, run.stderr)
 
 
 if __name__ == '__main__':

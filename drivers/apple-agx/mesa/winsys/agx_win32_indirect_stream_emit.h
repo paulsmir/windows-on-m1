@@ -614,6 +614,7 @@ agx_win32_emit_indirect_stream(struct agx_batch *batch,
     * Gallium's agx_launch_precomp ignores both; agx_launch_internal ends
     * this internal launch with the full CDM barrier in either batch, and the
     * KMD's compute -> render barrier orders R's VDM fetch after E ends. */
+   ctx->windows_cdm_named = 1; /* agx_win32_cdm_unnamed */
    /* braces: the generated launch macros are whole statements */
    if (one_launch) {
       libagx_win32_indirect_stream_multi(launcher, agx_grid_indirect(table.gpu),
@@ -624,6 +625,7 @@ agx_win32_emit_indirect_stream(struct agx_batch *batch,
                                    expand ? AGX_BARRIER_ALL : AGX_BARRIER_ALL | AGX_PREGFX,
                                    args);
    }
+   ctx->windows_cdm_named = 0;
    if (!AgxWin32AsahiBatchComputeLeave(launcher))
       goto fail;
    if (ctx->any_faults)

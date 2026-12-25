@@ -817,6 +817,16 @@ static BOOL owner_expand_before_on(void) { return AgxWin32Ov5Feature || owner_ex
 static unsigned owner_ta_alias(const void *heap) {
   return heap && owner_ta_heap_alias ? owner_ta_heap_alias(heap) : 0u;
 }
+/* CROSS-FOLD, only with the cross-lead feature: the identity under which the tracker takes an access of heap. The
+ * mark is taken now: the heap may be gone when the next execution compares the range. A command that only names
+ * buffers (copy, resolve; flags NULL) has no use for a shareable surface: unplaced too. */
+static const void *owner_job_identity(const void *heap, unsigned *flags) {
+  if (!AgxWin32Ov2CrossFeature) return heap;
+  const unsigned alias = owner_ta_alias(heap);
+  if ((alias & AGX_D3D12_TA_HEAP_TILED) || (alias && !flags)) return NULL;
+  if (alias) *flags |= AGX_D3D12_JOB_SHARED;
+  return heap;
+}
 extern "C" void AgxD3d12OwnerJobHeapAlias(unsigned (*alias)(const void *Heap)) {
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
   owner_ta_heap_alias = alias;
@@ -961,14 +971,15 @@ static BOOL owner_ov2_cross_off(void) {
  * independent, refused by the ranges verdict (AgxD3d12JobCrossRefusal), then
  * refused by AgxD3d12JobCrossFold 1 (input not placed), 2 (the kept render may
  * write an input), 3 (unnamed driver launches), batches with folded kernels,
- * batches both verdicts would let lead}. */
-static UINT owner_cross_lead[9];
+ * batches both verdicts would let lead, and refused by 4 (a shareable surface
+ * on both sides)}. */
+static UINT owner_cross_lead[10];
 static void owner_cross_lead_note(unsigned shadow, unsigned fold, unsigned folded, unsigned sent) {
   ++owner_cross_lead[0];
   owner_cross_lead[1] = owner_ov2_cross_execution() ? 1u : 0u;
   if (sent) ++owner_cross_lead[2];
   if (shadow) ++owner_cross_lead[3];
-  else if (fold && fold < AGX_D3D12_JOB_CROSS_FOLD_REASONS) ++owner_cross_lead[3u + fold];
+  else if (fold && fold < AGX_D3D12_JOB_CROSS_FOLD_REASONS) ++owner_cross_lead[fold == 4u ? 9u : 3u + fold];
   if (folded) ++owner_cross_lead[7];
   if (!shadow && !fold) ++owner_cross_lead[8];
 }
@@ -1210,7 +1221,9 @@ static void owner_ov2_receipt_locked(void) {
 extern "C" void AgxD3d12OwnerJobDrawRange(const void *heap, unsigned long long lo, unsigned long long hi,
                                           unsigned uav) {
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
-  AgxD3d12JobBarrierDrawRange(&owner_job_barriers, heap, lo, hi, uav);
+  unsigned flags = uav;
+  const void *const identity = owner_job_identity(heap, &flags);
+  AgxD3d12JobBarrierDrawRange(&owner_job_barriers, identity, lo, hi, flags);
   if (owner_expand_before_on()) AgxD3d12TaDraw(&owner_ta, heap, lo, hi, uav, owner_ta_alias(heap));
   owner_heap_bo_locked(heap); /* N4c-v4 receipt */
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
@@ -1224,14 +1237,16 @@ extern "C" void AgxD3d12OwnerJobBarrierRange(unsigned type, unsigned id, const v
 extern "C" void AgxD3d12OwnerJobDispatchRange(const void *heap, unsigned long long lo, unsigned long long hi,
                                               unsigned flags) {
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
-  AgxD3d12JobBarrierDispatchRange(&owner_job_barriers, heap, lo, hi, flags);
+  unsigned marked = flags;
+  const void *const identity = owner_job_identity(heap, &marked);
+  AgxD3d12JobBarrierDispatchRange(&owner_job_barriers, identity, lo, hi, marked);
   if (owner_expand_before_on()) AgxD3d12TaCompute(&owner_ta, heap, lo, hi, flags, owner_ta_alias(heap));
   owner_heap_bo_locked(heap); /* N4c-v4 receipt */
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
 }
 extern "C" void AgxD3d12OwnerJobResolveRange(const void *heap, unsigned long long lo, unsigned long long hi) {
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
-  AgxD3d12JobBarrierResolveRange(&owner_job_barriers, heap, lo, hi);
+  AgxD3d12JobBarrierResolveRange(&owner_job_barriers, owner_job_identity(heap, NULL), lo, hi);
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
 }
 /* N4c-v2 copy rule: only with the cross-lead feature */
@@ -1239,7 +1254,8 @@ extern "C" void AgxD3d12OwnerJobCopyRange(const void *dst_heap, unsigned long lo
                                           const void *src_heap, unsigned long long slo, unsigned long long shi) {
   if (!AgxWin32Ov2CrossFeature) return;
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
-  AgxD3d12JobCrossCopy(&owner_job_barriers, dst_heap, dlo, dhi, src_heap, slo, shi);
+  AgxD3d12JobCrossCopy(&owner_job_barriers, owner_job_identity(dst_heap, NULL), dlo, dhi,
+                       owner_job_identity(src_heap, NULL), slo, shi);
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
 }
 /* N4c-v3 table placement: only with the cross-lead feature (like the copy
@@ -1302,7 +1318,9 @@ static int owner_expand_before_verdict(void) {
 extern "C" void AgxD3d12OwnerJobDrawTableRange(const void *heap, unsigned long long lo, unsigned long long hi,
                                                unsigned flags) {
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
-  AgxD3d12JobCrossTableRange(&owner_job_barriers, 0u, heap, lo, hi, flags);
+  unsigned marked = flags;
+  const void *const identity = owner_job_identity(heap, &marked);
+  AgxD3d12JobCrossTableRange(&owner_job_barriers, 0u, identity, lo, hi, marked);
   if (owner_expand_before_on()) AgxD3d12TaDraw(&owner_ta, heap, lo, hi, flags, owner_ta_alias(heap));
   owner_heap_bo_locked(heap); /* N4c-v4 receipt */
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
@@ -1310,7 +1328,9 @@ extern "C" void AgxD3d12OwnerJobDrawTableRange(const void *heap, unsigned long l
 extern "C" void AgxD3d12OwnerJobDispatchTableRange(const void *heap, unsigned long long lo, unsigned long long hi,
                                                    unsigned flags) {
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
-  AgxD3d12JobCrossTableRange(&owner_job_barriers, 1u, heap, lo, hi, flags);
+  unsigned marked = flags;
+  const void *const identity = owner_job_identity(heap, &marked);
+  AgxD3d12JobCrossTableRange(&owner_job_barriers, 1u, identity, lo, hi, marked);
   if (owner_expand_before_on()) AgxD3d12TaComputeTable(&owner_ta, heap, lo, hi, flags, owner_ta_alias(heap));
   owner_heap_bo_locked(heap); /* N4c-v4 receipt */
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
@@ -1491,7 +1511,7 @@ static const void *owner_job_resolve_take(void) {
  * batch (or the CPU) writing [lo, hi) of heap (AgxD3d12JobCrossPlace) */
 static void owner_job_place(const void *heap, unsigned long long lo, unsigned long long hi) {
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
-  AgxD3d12JobCrossPlace(&owner_job_barriers, heap, lo, hi);
+  AgxD3d12JobCrossPlace(&owner_job_barriers, owner_job_identity(heap, NULL), lo, hi);
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
 }
 #endif
@@ -1587,6 +1607,7 @@ static unsigned owner_batch_kind(unsigned kind) {
   const unsigned seal = (kind >> 10) & 7u;
   /* R5 overlap: agx_win32_expand_ahead.h AGX_WIN32_BATCH_KIND_* */
   const unsigned expansion = kind & 0x2000u, unexplained = kind & 0x4000u;
+  const unsigned unnamed = kind & 0x8000u; /* CROSS-FOLD */
   kind &= 0xffu;
   if (!AgxD3d12OwnerJobBarriersEnabled()) return 0u;
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
@@ -1663,7 +1684,7 @@ static unsigned owner_batch_kind(unsigned kind) {
       /* apply (opt-in): this batch takes the shadow verdict */
       independent = AgxD3d12JobCrossApply(owner_ov2_cross_execution() ? 1u : 0u, 1u, shadow, independent);
       /* CROSS-FOLD: the expansion kernels' own inputs against the kept render */
-      const unsigned fold = AgxD3d12JobCrossFold(&owner_job_barriers, folded, unexplained);
+      const unsigned fold = AgxD3d12JobCrossFold(&owner_job_barriers, folded, unnamed);
       if (owner_ov2_cross_execution()) {
         if (fold) independent = 0u;
         cross_fold = independent;
@@ -2285,6 +2306,9 @@ extern "C" HRESULT AgxD3d12OwnerMapReservedTiles(AGX_D3D12_OWNER *owner, const A
 static uint32_t selftest_texel(unsigned x, unsigned y, unsigned level) {
   return 0xff000000u | (level << 16) | ((y & 0xffu) << 8) | (x & 0xffu);
 }
+static HRESULT owner_copy_buffer(AGX_D3D12_OWNER *owner, const AGX_D3D12_BUFFER *dst, unsigned long long dst_offset,
+                                 const AGX_D3D12_BUFFER *src, unsigned long long src_offset, unsigned long long bytes,
+                                 int named);
 static HRESULT ReservedTextureSelfTest(AGX_D3D12_OWNER *owner) {
   const unsigned long long tile = 0x10000ull;
   const unsigned size = 256, pitch = size * 4;
@@ -2408,7 +2432,7 @@ extern "C" HRESULT AgxD3d12OwnerReservedSelfTest(AGX_D3D12_OWNER *owner) {
   for (unsigned pass = 0; SUCCEEDED(hr) && pass < 2; ++pass) {
     stage = 4 + pass;
     if (pass) hr = AgxD3d12OwnerMapReservedTiles(owner, &reserved, 1, 1, &heap, 1); /* remap tile 1 */
-    if (SUCCEEDED(hr)) hr = AgxD3d12OwnerCopy(owner, &readback, 0, &reserved, 0, 3 * tile);
+    if (SUCCEEDED(hr)) hr = owner_copy_buffer(owner, &readback, 0, &reserved, 0, 3 * tile, 0);
     if (SUCCEEDED(hr)) hr = AgxD3d12OwnerSubmitAndWait(owner);
     if (SUCCEEDED(hr)) {
       const uint32_t *out = static_cast<const uint32_t *>(readback.Cpu);
@@ -2473,9 +2497,11 @@ extern "C" HRESULT AgxD3d12OwnerReadBuffer(AGX_D3D12_OWNER *owner, const AGX_D3D
   return S_OK;
 }
 
-extern "C" HRESULT AgxD3d12OwnerCopy(AGX_D3D12_OWNER *owner, const AGX_D3D12_BUFFER *dst,
-                                     unsigned long long dst_offset, const AGX_D3D12_BUFFER *src,
-                                     unsigned long long src_offset, unsigned long long bytes) {
+/* named: the replay fed the copy's ranges to the tracker (AgxD3d12OwnerJobCopyRange), which compares them or refuses
+ * the batch as other owner work; a copy of the driver's own stays an unnamed launch (agx_win32_cdm_unnamed) */
+static HRESULT owner_copy_buffer(AGX_D3D12_OWNER *owner, const AGX_D3D12_BUFFER *dst, unsigned long long dst_offset,
+                                 const AGX_D3D12_BUFFER *src, unsigned long long src_offset, unsigned long long bytes,
+                                 int named) {
   OwnerLock lock(owner);
   if (!owner || !owner->Context || !dst || !src || !dst->Resource || !src->Resource || !bytes ||
       dst_offset > dst->Bytes || bytes > dst->Bytes - dst_offset || src_offset > src->Bytes ||
@@ -2486,11 +2512,18 @@ extern "C" HRESULT AgxD3d12OwnerCopy(AGX_D3D12_OWNER *owner, const AGX_D3D12_BUF
   box.width = static_cast<int>(bytes);
   box.height = 1;
   box.depth = 1;
+  AgxWin32AsahiContextNamed(owner->Context, named);
   owner->Context->resource_copy_region(owner->Context, static_cast<struct pipe_resource *>(dst->Resource), 0,
                                        static_cast<unsigned>(dst_offset), 0, 0,
                                        static_cast<struct pipe_resource *>(src->Resource), 0, &box);
+  AgxWin32AsahiContextNamed(owner->Context, 0);
   ++owner->PendingCopies;
   return S_OK;
+}
+extern "C" HRESULT AgxD3d12OwnerCopy(AGX_D3D12_OWNER *owner, const AGX_D3D12_BUFFER *dst,
+                                     unsigned long long dst_offset, const AGX_D3D12_BUFFER *src,
+                                     unsigned long long src_offset, unsigned long long bytes) {
+  return owner_copy_buffer(owner, dst, dst_offset, src, src_offset, bytes, 1);
 }
 
 /* K48G: the slot buffers, created on first use. READBACK intent (rc99) so
@@ -2551,7 +2584,7 @@ extern "C" unsigned AgxD3d12OwnerDiagIndirectArgs(AGX_D3D12_OWNER *owner, const 
   const UINT w = static_cast<UINT>(k % AGX_D3D12_DIAG_ARGS_SLOTS);
   owner->DiagArgsWritten[w] = 0ull;
   if (!AgxWin32AsahiResourceBusy(owner->Context, static_cast<struct pipe_resource *>(owner->DiagArgs[w].Resource)) &&
-      SUCCEEDED(AgxD3d12OwnerCopy(owner, &owner->DiagArgs[w], 0u, args, offset, 12u)))
+      SUCCEEDED(owner_copy_buffer(owner, &owner->DiagArgs[w], 0u, args, offset, 12u, 0)))
     owner->DiagArgsWritten[w] = k + 1u;
   return source;
 }

@@ -49,7 +49,7 @@ struct agx_context {
  struct agx_batch *batch;unsigned windows_indirect_path;
  struct agx_bo *windows_stream_feedback;
  /* PF1 (agx_win32_expand_ahead.h) */
- unsigned windows_indirect_fold,windows_fold_counts[20];unsigned windows_one_launch_counts[3];unsigned windows_expand_before;
+ unsigned windows_indirect_fold,windows_fold_counts[20];unsigned windows_one_launch_counts[3];unsigned windows_expand_before;unsigned windows_cdm_named;
 };
 struct agx_batch {struct agx_context *ctx;struct agx_pool pool,windows_stream_pool,windows_stream_usc_pool;struct agx_encoder cdm,vdm;
  /* IE1a (agx_win32_expand_ahead.h); test_active/test_submitted model the batch bitsets */

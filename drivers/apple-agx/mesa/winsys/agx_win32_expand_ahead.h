@@ -256,6 +256,8 @@ agx_win32_fold_kind(const struct agx_batch *batch)
  * no application work; it holds driver launches nobody named. */
 #define AGX_WIN32_BATCH_KIND_EXPANSION 0x2000u
 #define AGX_WIN32_BATCH_KIND_UNEXPLAINED 0x4000u
+/* CROSS-FOLD: as UNEXPLAINED, without the launches agx_win32_cdm_unnamed leaves out */
+#define AGX_WIN32_BATCH_KIND_UNNAMED 0x8000u
 static inline unsigned
 agx_win32_expansion_kind(const struct agx_batch *batch)
 {

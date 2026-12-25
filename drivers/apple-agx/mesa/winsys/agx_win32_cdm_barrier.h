@@ -313,6 +313,8 @@ agx_win32_cdm_before_launch(struct agx_batch *batch, uint32_t *out,
    ++batch->ctx->windows_cdm_total;
    if (!(cls & AGX_WIN32_CDM_APP) && batch->ctx->windows_cdm_resolve)
       ++batch->windows_cdm_job_resolves;
+   else if (!(cls & AGX_WIN32_CDM_APP) && batch->ctx->windows_cdm_named)
+      ++batch->windows_cdm_job_named;
    if (cls & AGX_WIN32_CDM_APP)
       ++batch->windows_cdm_job_apps;
    else if (agx_win32_cdm_job_receipt())
@@ -374,6 +376,17 @@ agx_win32_cdm_unexplained(const struct agx_batch *batch)
    return batch->windows_cdm_job_launches - batch->windows_cdm_job_apps - batch->windows_cdm_job_resolves;
 }
 
+/* CROSS-FOLD (AgxD3d12JobCrossFold): the unexplained launches less those whose
+ * accesses the cross-execution verdict compares under another name
+ * (ctx->windows_cdm_named, set around the launch only): the stream-expansion
+ * kernels and the copy of a CopyBufferRegion. The R5 overlap proof does not
+ * know them and keeps the count above. */
+static inline unsigned
+agx_win32_cdm_unnamed(const struct agx_batch *batch)
+{
+   return agx_win32_cdm_unexplained(batch) - batch->windows_cdm_job_named;
+}
+
 /* The job's counts into the receipt ring (APPLE_AGX_D3D12_CDM_JOB_RECEIPT). */
 static inline void
 agx_win32_cdm_record_job(struct agx_batch *batch)
@@ -422,7 +435,8 @@ agx_win32_cdm_finish(struct agx_batch *batch, enum agx_chip chip)
    agx_win32_cdm_record_job(batch);
    /* the submission of this stream reads it after this reset */
    batch->windows_cdm_stream_unexplained = agx_win32_cdm_unexplained(batch);
-   batch->windows_cdm_job_resolves = 0;
+   batch->windows_cdm_stream_unnamed = agx_win32_cdm_unnamed(batch);
+   batch->windows_cdm_job_resolves = batch->windows_cdm_job_named = 0;
    batch->windows_cdm_job_launches = 0;
    batch->windows_cdm_job_apps = 0;
    batch->windows_cdm_job_omitted = 0;

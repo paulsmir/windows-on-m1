@@ -195,6 +195,8 @@ typedef struct AGX_D3D12_JOB_BARRIERS {
 #define AGX_D3D12_JOB_SRC_CLEAR 0x400u
 #define AGX_D3D12_JOB_SRC_TARGET 0x800u
 #define AGX_D3D12_JOB_SRC_MASK 0xff8u
+/* CROSS-FOLD: another heap identity may name the same surface (outside SRC_MASK: no other verdict reads it) */
+#define AGX_D3D12_JOB_SHARED 0x2000u
 static inline void AgxD3d12JobRangeClear(AGX_D3D12_JOB_RANGE_SET *s) { s->Count = s->Overflow = s->Uav = 0u; }
 /* append [lo, hi) of heap (merged into an entry of the same heap and kind
  * it overlaps or touches); NULL heap or a full set -> Overflow */
@@ -559,7 +561,7 @@ static inline void AgxD3d12JobBarrierDrawRange(AGX_D3D12_JOB_BARRIERS *j, const 
 /* OV5: the active dispatch accesses [lo, hi) of heap (uav: may write) */
 static inline void AgxD3d12JobBarrierDispatchRange(AGX_D3D12_JOB_BARRIERS *j, const void *heap,
                                                    unsigned long long lo, unsigned long long hi, unsigned uav) {
-  AgxD3d12JobRangeAdd(&j->RangeDispatch, heap, lo, hi, uav & (1u | AGX_D3D12_JOB_SRC_MASK));
+  AgxD3d12JobRangeAdd(&j->RangeDispatch, heap, lo, hi, uav & (1u | AGX_D3D12_JOB_SRC_MASK | AGX_D3D12_JOB_SHARED));
 }
 /* OV2 ranges: a ResolveQueryData destination [lo, hi) of heap */
 static inline void AgxD3d12JobBarrierResolveRange(AGX_D3D12_JOB_BARRIERS *j, const void *heap,
@@ -1051,7 +1053,8 @@ static inline void AgxD3d12JobCrossPlace(AGX_D3D12_JOB_BARRIERS *j, const void *
  * command ends */
 static inline void AgxD3d12JobCrossTableRange(AGX_D3D12_JOB_BARRIERS *j, unsigned dispatch, const void *heap,
                                               unsigned long long lo, unsigned long long hi, unsigned flags) {
-  if (dispatch) AgxD3d12JobRangeAdd(&j->Cross.TableDispatchSet, heap, lo, hi, flags & (1u | AGX_D3D12_JOB_SRC_MASK));
+  if (dispatch) AgxD3d12JobRangeAdd(&j->Cross.TableDispatchSet, heap, lo, hi,
+                                    flags & (1u | AGX_D3D12_JOB_SRC_MASK | AGX_D3D12_JOB_SHARED));
   else AgxD3d12JobRangeAdd(&j->Cross.TableDrawSet, heap, lo, hi, flags);
 }
 /* N4c-v4 receipt: the active draw left skipped bound vertex-buffer slots out
@@ -1460,14 +1463,30 @@ static inline unsigned AgxD3d12JobCrossApply(unsigned enabled, unsigned first, u
  *   context's feedback words, which only expansion kernels access (atomics).
  * So the batch may lead the kept render when no such input overlaps what the
  * kept render may write. Valid only next to a zero AgxD3d12JobCrossRefusal.
+ * The tracker compares heap identities. Memory of a reserved resource belongs
+ * to other heaps, so the owner feeds such an access as unplaced (NULL heap);
+ * a shareable surface can only be named twice by two shareable surfaces, so
+ * one on each side refuses whatever its identity.
  * 0 no conflict; 1 an input is not placed, or none was recorded; 2 the kept
- * render may write an input; 3 the batch holds driver launches nobody named. */
-#define AGX_D3D12_JOB_CROSS_FOLD_REASONS 4u
-static inline unsigned AgxD3d12JobCrossFold(const AGX_D3D12_JOB_BARRIERS *j, unsigned folded, unsigned unexplained) {
+ * render may write an input; 3 the batch holds driver launches nobody named;
+ * 4 a shareable surface on both sides. */
+#define AGX_D3D12_JOB_CROSS_FOLD_REASONS 5u
+static inline unsigned AgxD3d12JobRangeSetFlagged(const AGX_D3D12_JOB_RANGE_SET *s, unsigned flags) {
+  unsigned i;
+  for (i = 0; i < s->Count; ++i)
+    if (s->R[i].Uav & flags) return 1u;
+  return 0u;
+}
+static inline unsigned AgxD3d12JobCrossFold(const AGX_D3D12_JOB_BARRIERS *j, unsigned folded, unsigned unnamed) {
   const unsigned inputs = AGX_D3D12_JOB_SRC_IND_ARGS | AGX_D3D12_JOB_SRC_IND_CNT | AGX_D3D12_JOB_SRC_IB;
   const AGX_D3D12_JOB_RANGE_SET *kept = &j->Cross.KeptRender;
+  const unsigned shared = AgxD3d12JobRangeSetFlagged(kept, AGX_D3D12_JOB_SHARED);
   unsigned s, i, k, any = 0u;
-  if (unexplained) return 3u;
+  if (unnamed) return 3u;
+  if (shared &&
+      (AgxD3d12JobRangeSetFlagged(&j->RangeCompute, AGX_D3D12_JOB_SHARED) ||
+       AgxD3d12JobRangeSetFlagged(&j->Cross.Compute, AGX_D3D12_JOB_SHARED)))
+    return 4u;
   if (!AgxD3d12JobFoldRefusal(folded)) return 0u;
   for (s = 0; s < 2u; ++s) {
     const AGX_D3D12_JOB_RANGE_SET *set = s ? &j->RangeDraw : &j->Cross.Render;
@@ -1477,6 +1496,7 @@ static inline unsigned AgxD3d12JobCrossFold(const AGX_D3D12_JOB_BARRIERS *j, uns
       const AGX_D3D12_JOB_RANGE *x = &set->R[i];
       if (!(x->Uav & inputs)) continue;
       any = 1u;
+      if (shared && (x->Uav & AGX_D3D12_JOB_SHARED)) return 4u;
       for (k = 0; k < kept->Count; ++k) {
         const AGX_D3D12_JOB_RANGE *y = &kept->R[k];
         if (y->Heap == x->Heap && x->Lo < y->Hi && y->Lo < x->Hi && AgxD3d12JobCrossRenderWrites(y)) return 2u;

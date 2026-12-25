@@ -751,6 +751,14 @@ unsigned AgxWin32AsahiContextUnexplained(struct pipe_context *ctx) {
   return ~0u;
 #endif
 }
+void AgxWin32AsahiContextNamed(struct pipe_context *ctx,int on) {
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  if(ctx) agx_context(ctx)->windows_cdm_named=on ? 1u : 0u;
+#else
+  (void)ctx;
+  (void)on;
+#endif
+}
 void AgxWin32AsahiContextResolving(struct pipe_context *ctx,int on) {
 #ifdef APPLE_AGX_GPUVA_WINSYS
   if(ctx) agx_context(ctx)->windows_cdm_resolve=on ? 1u : 0u;
