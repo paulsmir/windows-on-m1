@@ -72,6 +72,26 @@ static void r137_reservation_cases(void) {
         APPLE_AGX_G3_PRIVATE_EXTENT kept=p->PresentArena;
         expect_ok("HW2b present arena again",AdmissionGpuvaG3EnsurePresentArena(&context));
         assert(replay_arena_receipts==receipts && !memcmp(&kept,&p->PresentArena,sizeof(kept)));
+        /* A GDI context's process gets the larger arena of the GDI kernels,
+         * beside the present arena, under the same rules. */
+        p->Graph.JobInFlight=true;
+        assert(AdmissionGpuvaG3EnsureGdiArena(&context)==STATUS_DEVICE_BUSY);
+        p->Graph.JobInFlight=false;
+        assert(!p->GdiArena.Generation && a.GdiJobs[AdmissionGdiJobArena]==10);
+        expect_ok("GDI arena",AdmissionGpuvaG3EnsureGdiArena(&context));
+        va=p->PrivateVa+p->GdiArena.VaOffset;
+        assert(p->GdiArena.Bytes==APPLE_AGX_GDI_ARENA_BYTES && !(va&0xffffULL) &&
+               va>=APPLE_AGX_G4_USC_EXECUTION_BASE &&
+               va+APPLE_AGX_GDI_ARENA_BYTES<=APPLE_AGX_G4_USC_EXECUTION_BASE+
+                   APPLE_AGX_G4_USC_WINDOW_BYTES);
+        assert(p->GdiArena.VaOffset>=kept.VaOffset+kept.Bytes ||
+               kept.VaOffset>=p->GdiArena.VaOffset+p->GdiArena.Bytes);
+        assert(AppleAgxGpuvaG3GraphContainsRangeAccess(&p->Graph,va,
+                   APPLE_AGX_GDI_ARENA_BYTES,true));
+        assert(!memcmp(&kept,&p->PresentArena,sizeof(kept)));
+        kept=p->GdiArena;
+        expect_ok("GDI arena again",AdmissionGpuvaG3EnsureGdiArena(&context));
+        assert(!memcmp(&kept,&p->GdiArena,sizeof(kept)));
       }
       AdmissionGpuvaG3DetachContext(&context);
     }
