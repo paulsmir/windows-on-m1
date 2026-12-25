@@ -11,7 +11,8 @@ destination); a single-sampled back buffer is blitted exactly as before.
 10-bit and half-float back buffers of D3D10/11 lost the device at creation
 (reject-primary). Invariants: they render into their own texture in both present
 models; half-float values, which DXGI defines as linear, are sRGB-encoded on the
-way into 8 bits and nothing else is; APPLE_AGX_D3D_BACK_BUFFER_FORMATS=0 refuses.
+way into 8 bits and nothing else is; an RGBA8 sRGB buffer is stored as UNORM;
+APPLE_AGX_D3D_BACK_BUFFER_FORMATS=0 refuses.
 """
 import re
 import unittest
@@ -29,7 +30,7 @@ SHIM = r'''
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
-using UINT=unsigned; using LONG=int; using DWORD=unsigned; using BOOL=int; using HRESULT=int;
+using DXGI_FORMAT=unsigned; using UINT=unsigned; using LONG=int; using DWORD=unsigned; using BOOL=int; using HRESULT=int;
 #define VOID void
 #define TRUE 1
 #define FALSE 0
@@ -61,6 +62,7 @@ enum {AgxD3d10DeviceReady=1};
 struct AGX_D3D10_WINDOWS_DEVICE {int Stage;pipe_context *Context;};
 struct AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE {AGX_D3D10_WINDOWS_DEVICE *Device;struct{unsigned Magic;}Resource;pipe_resource *RenderResource,*Private;};
 struct AGX_D3D10_WINDOWS_BLT_RECT {UINT Left,Top,Right,Bottom;};
+static void AdmissionUmdDiagnostic(const char *stage,HRESULT,const UINT *,UINT){assert(!strcmp(stage,"measure-srgb-presentation"));}
 static HRESULT AgxD3d10WindowsFlushStatus(AGX_D3D10_WINDOWS_DEVICE *){return S_OK;}
 '''
 
@@ -76,6 +78,7 @@ int main(){
  Environment="0";assert(AgxD3d10WindowsMsaaProbe()==0u);assert(!admitted(back));
  Wide="0";back.SampleDesc.Count=1;
  for(unsigned f : {DXGI_FORMAT_R10G10B10A2_UNORM,DXGI_FORMAT_R16G16B16A16_FLOAT}){back.Format=f;assert(!admitted(back));}
+ back.Format=DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;assert(presentation_storage_format(&back)==back.Format);
  return 0;
 #elif defined(CAPS_TRACED)
  Environment="20";assert(AgxD3d10WindowsMsaaProbe()==(0x20u|AGX_D3D10_MSAA_TRACE));
@@ -92,9 +95,14 @@ int main(){
  r=back;r.MiscFlags=D3D10_DDI_RESOURCE_MISC_SHARED;assert(!admitted(r));
  r=back;r.pPrimaryDesc=&r;assert(!admitted(r));
  r=back;r.BindFlags=D3D10_DDI_BIND_RENDER_TARGET;assert(!admitted(r));
+ /* RGBA8 sRGB: UNORM storage, and only for a back buffer */
+ r=back;r.Format=DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;assert(admitted(r,PIPE_FORMAT_R8G8B8A8_UNORM));
+ assert(presentation_storage_format(&r)==DXGI_FORMAT_R8G8B8A8_UNORM);
+ r.BindFlags=D3D10_DDI_BIND_RENDER_TARGET;assert(presentation_storage_format(&r)==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+ r=back;assert(presentation_storage_format(&r)==back.Format);
  /* flip model: a shared primary, one sample */
  r=back;r.SampleDesc.Count=1;r.pPrimaryDesc=&r;r.MiscFlags=0x20002u;
- for(unsigned f : {DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_FORMAT_B8G8R8A8_UNORM_SRGB})
+ for(unsigned f : {DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_FORMAT_B8G8R8A8_UNORM_SRGB})
   {r.Format=f;assert(!admitted(r));}
  r.Format=DXGI_FORMAT_R10G10B10A2_UNORM;assert(admitted(r,PIPE_FORMAT_R10G10B10A2_UNORM));
  r.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;assert(admitted(r,PIPE_FORMAT_R16G16B16A16_FLOAT));
@@ -145,6 +153,7 @@ class MsaaBackBuffer(unittest.TestCase):
         source = ''.join(function(s) for s in (
             'UINT AgxD3d10WindowsMsaaProbe', 'static BOOL presentation_pipe_format',
             'static BOOL presentation_convert', 'static BOOL presentation_formats_enabled',
+            'static DXGI_FORMAT presentation_storage_format',
             r'static struct pipe_resource \*presentation_rendered',
             'static BOOL presentation_private_format', 'static void presentation_resolve',
             'static BOOL presentation_blt_box', 'HRESULT AgxD3d10WindowsPresentationBlt'))

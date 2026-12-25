@@ -401,7 +401,7 @@ static struct pipe_resource *presentation_rendered(
 }
 
 /* APPLE_AGX_D3D_BACK_BUFFER_FORMATS=0 in the application's environment refuses
- * 10-bit and half-float back buffers, as before; read once per process, only
+ * 10-bit, half-float and RGBA8 sRGB back buffers, as before; read once per process, only
  * when such a buffer is created. */
 static BOOL presentation_formats_enabled(VOID) {
   static volatile LONG cached=-1;
@@ -413,6 +413,19 @@ static BOOL presentation_formats_enabled(VOID) {
     InterlockedExchange(&cached,value);
   }
   return value!=0;
+}
+
+/* The storage of an sRGB back buffer (blt model; DXGI refuses sRGB in the flip
+ * model) is the UNORM one, as BGRA8's already is: its render target views
+ * encode and a present copies the bytes. */
+static DXGI_FORMAT presentation_storage_format(
+    const D3D10DDIARG_CREATERESOURCE *r) {
+  if(r->Format!=DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+     !(r->BindFlags & D3D10_DDI_BIND_PRESENT) || !presentation_formats_enabled())
+    return r->Format;
+  const UINT values[2]={r->BindFlags,r->MiscFlags};
+  AdmissionUmdDiagnostic("measure-srgb-presentation",S_OK,values,2u);
+  return DXGI_FORMAT_R8G8B8A8_UNORM;
 }
 
 /* A back buffer the 8-bit single-sampled presentation storage cannot be:
@@ -439,6 +452,7 @@ static BOOL presentation_private_format(
   case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
     *format=PIPE_FORMAT_B8G8R8A8_UNORM;return !single;
   case DXGI_FORMAT_R8G8B8A8_UNORM:
+  case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
     *format=PIPE_FORMAT_R8G8B8A8_UNORM;return !single;
   case DXGI_FORMAT_R10G10B10A2_UNORM: /* no 2x/4x levels reported */
     *format=PIPE_FORMAT_R10G10B10A2_UNORM;
@@ -1178,7 +1192,7 @@ HRESULT AgxD3d10WindowsPresentationCreate(
   create.ResourceDimension=CreateResource->ResourceDimension;
   create.Usage=CreateResource->Usage;create.BindFlags=CreateResource->BindFlags;
   create.MapFlags=CreateResource->MapFlags;create.MiscFlags=CreateResource->MiscFlags;
-  create.Format=CreateResource->Format;create.SampleDesc=CreateResource->SampleDesc;
+  create.Format=presentation_storage_format(CreateResource);create.SampleDesc=CreateResource->SampleDesc;
   create.MipLevels=CreateResource->MipLevels;create.ArraySize=CreateResource->ArraySize;
   create.pPrimaryDesc=CreateResource->pPrimaryDesc;
   /* A multisampled, 10-bit or half-float back buffer gets its own texture and a
