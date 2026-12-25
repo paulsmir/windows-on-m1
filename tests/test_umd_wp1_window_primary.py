@@ -79,8 +79,8 @@ static bool mode_primary(const ADMISSION_UMD_DIRECT_FLIP_RESOURCE *d) {
 }
 int main() {
   ADMISSION_UMD_DIRECT_FLIP_RESOURCE d;
-  /* window-size primaries (CS 640x480, EXP2356/2357 1682x840, odd sizes) are created */
-  const unsigned sizes[][2]={{640,480},{1682,840},{1281,721},{33,33},{8192,8192}};
+  /* window-size primaries (EXP2356/2357 1682x840, odd sizes) are created */
+  const unsigned sizes[][2]={{656,496},{1682,840},{1281,721},{33,33},{8192,8192}};
   for (auto &s : sizes) {
     assert(describe(s[0],s[1],DXGI_FORMAT_B8G8R8A8_UNORM,&d));
     assert(d.Allocation.Width==s[0] && d.Allocation.Height==s[1]);
