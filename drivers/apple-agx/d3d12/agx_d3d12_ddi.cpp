@@ -95,11 +95,13 @@ template<> struct TableOf<D3D12DDI_DEVICE_FUNCS_CORE_0033> { static constexpr UI
 template<> struct TableOf<D3D12DDI_DEVICE_FUNCS_CORE_0040> { static constexpr UINT value = D3D12DDI_TABLE_TYPE_DEVICE_CORE; };
 template<> struct TableOf<D3D12DDI_DEVICE_FUNCS_CORE_0070> { static constexpr UINT value = D3D12DDI_TABLE_TYPE_DEVICE_CORE; };
 template<> struct TableOf<D3D12DDI_DEVICE_FUNCS_CORE_0075> { static constexpr UINT value = D3D12DDI_TABLE_TYPE_DEVICE_CORE; };
+template<> struct TableOf<D3D12DDI_DEVICE_FUNCS_CORE_0088> { static constexpr UINT value = D3D12DDI_TABLE_TYPE_DEVICE_CORE; };
 template<> struct TableOf<D3D12DDI_COMMAND_LIST_FUNCS_3D_0003> { static constexpr UINT value = D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D; };
 template<> struct TableOf<D3D12DDI_COMMAND_LIST_FUNCS_3D_0033> { static constexpr UINT value = D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D; };
 template<> struct TableOf<D3D12DDI_COMMAND_LIST_FUNCS_3D_0040> { static constexpr UINT value = D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D; };
 template<> struct TableOf<D3D12DDI_COMMAND_LIST_FUNCS_3D_0062> { static constexpr UINT value = D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D; };
 template<> struct TableOf<D3D12DDI_COMMAND_LIST_FUNCS_3D_0074> { static constexpr UINT value = D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D; };
+template<> struct TableOf<D3D12DDI_COMMAND_LIST_FUNCS_3D_0094> { static constexpr UINT value = D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D; };
 template<> struct TableOf<D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001> { static constexpr UINT value = D3D12DDI_TABLE_TYPE_COMMAND_QUEUE_3D; };
 static void ReportRejectedDeviceError(D3D12DDI_HDEVICE handle, HRESULT error);
 static void ReportRejectedListError(D3D12DDI_HCOMMANDLIST handle, HRESULT error);
@@ -248,13 +250,18 @@ static const UINT64 kScanVersions[] = {
  * at 0042, 107/107 at 0076 on ARM64 and x64; samples and MiniEngine through
  * 0042), interface 0076 with SM 6.5 is the default of an SM6 process;
  * APPLE_AGX_D3D12_DDI=0012 keeps R1 build 2 (SM 6.0), 0033/0042 the
- * intermediate interfaces, APPLE_AGX_D3D12_SM6=0 the 0003 interface. */
+ * intermediate interfaces, APPLE_AGX_D3D12_SM6=0 the 0003 interface.
+ * R8 build 94 (0094) is the lowest interface that can express SM 6.6 (0082),
+ * enhanced barriers (0089) and SM 6.7 (0093): CORE_0088 and 3D_0094. The
+ * interface is negotiated before any shader is known, so it stays an opt-in
+ * (APPLE_AGX_D3D12_DDI=0094) until hardware validates its tables. */
 static UINT64 InterfaceOptIn() {
     static const UINT64 offered = [] {
         char value[5] = {};
         if (!ShaderModel6Enabled()) return UINT64{0};
         if (GetEnvironmentVariableA("APPLE_AGX_D3D12_DDI", value, sizeof(value)) != 4) return D3D12DDI_SUPPORTED_0076;
         return !memcmp(value, "scan", 4) || ScanBound() ? kInterfaceScan
+               : !memcmp(value, "0094", 4) ? D3D12DDI_SUPPORTED_0094
                : !memcmp(value, "0076", 4) ? D3D12DDI_SUPPORTED_0076
                : !memcmp(value, "0042", 4) ? D3D12DDI_SUPPORTED_0042
                : !memcmp(value, "0033", 4) ? D3D12DDI_SUPPORTED_0033
@@ -266,6 +273,7 @@ static UINT64 InterfaceOptIn() {
 static bool Negotiated0033() { return adapter_object.negotiated == D3D12DDI_SUPPORTED_0033; }
 static bool Negotiated0042() { return adapter_object.negotiated == D3D12DDI_SUPPORTED_0042; }
 static bool Negotiated0076() { return adapter_object.negotiated == D3D12DDI_SUPPORTED_0076; }
+static bool Negotiated0094() { return adapter_object.negotiated == D3D12DDI_SUPPORTED_0094; }
 static bool NegotiatedR2() { return adapter_object.negotiated >= D3D12DDI_SUPPORTED_0021; }
 /* C48: R1 build 2 (0012) adds the wave caps (D3D12DDI_SHADER_CAPS_0012) and
  * one device entry, pfnGetDebugAllocationInfo; SM6 processes negotiate it. */
@@ -276,6 +284,7 @@ static HRESULT APIENTRY GetVersions(D3D12DDI_HADAPTER, UINT32 *count, UINT64 *ve
         for (UINT64 v : kScanVersions)
             if (!ScanBound() || InterfaceNumber(v) <= ScanBound()) scan[scanned++] = v;
     const UINT offered = scanned                                       ? scanned + 5u
+                         : InterfaceOptIn() == D3D12DDI_SUPPORTED_0094 ? 7u
                          : InterfaceOptIn() == D3D12DDI_SUPPORTED_0076 ? 6u
                          : InterfaceOptIn() == D3D12DDI_SUPPORTED_0042 ? 5u
                          : InterfaceOptIn() == D3D12DDI_SUPPORTED_0033 ? 4u
@@ -288,7 +297,8 @@ static HRESULT APIENTRY GetVersions(D3D12DDI_HADAPTER, UINT32 *count, UINT64 *ve
     if (*count < offered) { *count = offered; return E_INVALIDARG; }
     UINT n = 0;
     for (UINT i = 0; i < scanned; ++i) versions[n++] = scan[i];
-    if (offered == 6u) versions[n++] = D3D12DDI_SUPPORTED_0076;
+    if (!scanned && offered == 7u) versions[n++] = D3D12DDI_SUPPORTED_0094;
+    if (!scanned && offered >= 6u) versions[n++] = D3D12DDI_SUPPORTED_0076;
     if (offered >= 5u) versions[n++] = D3D12DDI_SUPPORTED_0042;
     if (offered >= 4u) versions[n++] = D3D12DDI_SUPPORTED_0033;
     if (offered >= 3u) {
@@ -436,7 +446,7 @@ static HRESULT APIENTRY GetCaps(D3D12DDI_HADAPTER, const D3D12DDIARG_GETCAPS *ar
                                                            D3D12DDI_SHADER_MODEL_6_3_RELEASE_0054,
                                                            D3D12DDI_SHADER_MODEL_6_4_RELEASE_0062,
                                                            D3D12DDI_SHADER_MODEL_6_5_RELEASE_0071};
-            const UINT offered = Negotiated0076() ? 7u : Negotiated0042() ? 4u : Negotiated0033() ? 3u : 2u;
+            const UINT offered = Negotiated0094() || Negotiated0076() ? 7u : Negotiated0042() ? 4u : Negotiated0033() ? 3u : 2u;
             auto *data = static_cast<D3D12DDI_D3D12_SHADER_MODELS_DATA_0011 *>(arg->pData);
             if (!data->pNumShaderModelsSupported) {
                 hr = E_INVALIDARG;
@@ -472,6 +482,19 @@ static HRESULT APIENTRY GetCaps(D3D12DDI_HADAPTER, const D3D12DDIARG_GETCAPS *ar
             d.OutputMergerLogicOp = TRUE; /* C57 */
             d.ResourceHeapTier = D3D12DDI_RESOURCE_HEAP_TIER_1;
         });
+        break;
+    /* from 0090 each release has its own options structure, asked one by one:
+     * no relaxed format casting; none of the relaxed copy pitch, vertex
+     * alignment or inverted viewport rules; no SM 6.7 advanced texture
+     * operations or writable MSAA textures */
+    case D3D12DDICAPS_TYPE_OPTIONS_0090:
+        if (Negotiated0094()) hr = Answer<D3D12DDI_OPTIONS_DATA_0090>(arg, [](auto &) {});
+        break;
+    case D3D12DDICAPS_TYPE_OPTIONS_0091:
+        if (Negotiated0094()) hr = Answer<D3D12DDI_OPTIONS_DATA_0091>(arg, [](auto &) {});
+        break;
+    case D3D12DDICAPS_TYPE_OPTIONS_0093:
+        if (Negotiated0094()) hr = Answer<D3D12DDI_OPTIONS_DATA_0093>(arg, [](auto &) {});
         break;
     /* EXP1869: an R2+ runtime failed device creation on the unanswered
      * UMD-based queue priority caps (1062) after the tables; the R2+ caps
@@ -8814,6 +8837,62 @@ static_assert(std::is_same_v<decltype(&CreatePipelineState0075), PFND3D12DDI_CRE
 static_assert(std::is_same_v<decltype(&CalcPrivateHeapAndResourceSizes0075), PFND3D12DDI_CALCPRIVATEHEAPANDRESOURCESIZES_0075>);
 static_assert(std::is_same_v<decltype(&CreateHeapAndResource0075), PFND3D12DDI_CREATEHEAPANDRESOURCE_0075>);
 static_assert(std::is_same_v<decltype(&CheckResourceAllocationInfo0075), PFND3D12DDI_CHECKRESOURCEALLOCATIONINFO_0075>);
+/* 0094 (CORE_0088/3D_0094): resources name their initial barrier layout in
+ * place of the initial state (this driver keeps neither) and a list of
+ * castable formats, which needs RelaxedFormatCastingSupported (0). */
+static bool ProjectR8Resource(const D3D12DDIARG_CREATERESOURCE_0088 &arg, D3D12DDIARG_CREATERESOURCE_0075 *legacy) {
+    constexpr size_t members = offsetof(D3D12DDIARG_CREATERESOURCE_0075, InitialResourceState);
+    static_assert(offsetof(D3D12DDIARG_CREATERESOURCE_0088, InitialBarrierLayout) == members);
+    if (arg.NumCastableFormats) {
+        const UINT receipt[] = {arg.NumCastableFormats, static_cast<UINT>(arg.Format)};
+        AdmissionUmdDiagnostic("measure-d3d12-castable-formats", E_INVALIDARG, receipt, 2);
+        return false;
+    }
+    *legacy = {};
+    memcpy(legacy, &arg, members);
+    legacy->InitialResourceState = D3D12DDI_RESOURCE_STATE_COMMON;
+    legacy->pRowMajorLayout = arg.pRowMajorLayout;
+    legacy->SamplerFeedbackMipRegion = arg.SamplerFeedbackMipRegion;
+    return true;
+}
+static D3D12DDI_HEAP_AND_RESOURCE_SIZES APIENTRY CalcPrivateHeapAndResourceSizes0088(
+    D3D12DDI_HDEVICE device, const D3D12DDIARG_CREATEHEAP_0001 *heap, const D3D12DDIARG_CREATERESOURCE_0088 *resource,
+    D3D12DDI_HPROTECTEDRESOURCESESSION_0030 session) {
+    D3D12DDIARG_CREATERESOURCE_0075 legacy = {};
+    if (resource && !ProjectR8Resource(*resource, &legacy)) return {};
+    return CalcPrivateHeapAndResourceSizes0075(device, heap, resource ? &legacy : nullptr, session);
+}
+static HRESULT APIENTRY CreateHeapAndResource0088(D3D12DDI_HDEVICE device, const D3D12DDIARG_CREATEHEAP_0001 *heap,
+                                                  D3D12DDI_HHEAP heap_handle, D3D12DDI_HRTRESOURCE runtime_resource,
+                                                  const D3D12DDIARG_CREATERESOURCE_0088 *resource,
+                                                  const D3D12DDI_CLEAR_VALUES *clear,
+                                                  D3D12DDI_HPROTECTEDRESOURCESESSION_0030 session,
+                                                  D3D12DDI_HRESOURCE resource_handle) {
+    D3D12DDIARG_CREATERESOURCE_0075 legacy = {};
+    if (resource && !ProjectR8Resource(*resource, &legacy)) return E_INVALIDARG;
+    return CreateHeapAndResource0075(device, heap, heap_handle, runtime_resource, resource ? &legacy : nullptr, clear,
+                                     session, resource_handle);
+}
+static VOID APIENTRY CheckResourceAllocationInfo0088(D3D12DDI_HDEVICE device, const D3D12DDIARG_CREATERESOURCE_0088 *arg,
+                                                     D3D12DDI_RESOURCE_OPTIMIZATION_FLAGS flags, UINT32 alignment,
+                                                     UINT mask, D3D12DDI_RESOURCE_ALLOCATION_INFO_0022 *info) {
+    D3D12DDIARG_CREATERESOURCE_0075 legacy = {};
+    if (arg && !ProjectR8Resource(*arg, &legacy)) {
+        if (info) {
+            memset(info, 0, sizeof(*info));
+            info->ResourceDataSize = ~0ULL;
+            info->Layout = D3D12DDI_TL_UNDEFINED;
+        }
+        return;
+    }
+    CheckResourceAllocationInfo0075(device, arg ? &legacy : nullptr, flags, alignment, mask, info);
+}
+/* 0080: DriverManagedShaderCachePresent is 0, there is nothing to control */
+static VOID APIENTRY ImplicitShaderCacheControl0080(D3D12DDI_HDEVICE, D3D12DDI_IMPLICIT_SHADER_CACHE_CONTROL_FLAGS_0080) {}
+static_assert(std::is_same_v<decltype(&CalcPrivateHeapAndResourceSizes0088), PFND3D12DDI_CALCPRIVATEHEAPANDRESOURCESIZES_0088>);
+static_assert(std::is_same_v<decltype(&CreateHeapAndResource0088), PFND3D12DDI_CREATEHEAPANDRESOURCE_0088>);
+static_assert(std::is_same_v<decltype(&CheckResourceAllocationInfo0088), PFND3D12DDI_CHECKRESOURCEALLOCATIONINFO_0088>);
+static_assert(std::is_same_v<decltype(&ImplicitShaderCacheControl0080), PFND3D12DDI_IMPLICITSHADERCACHECONTROL_0080>);
 /* C50: 3D_0033 = 3D_0003 with two retyped members and seven appended */
 static void FillD3D12DDI_COMMAND_LIST_FUNCS_3D_0033(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033 &f) {
     static_assert(offsetof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnAtomicCopyBufferRegion) ==
@@ -8856,6 +8935,14 @@ static void FillD3D12DDI_COMMAND_LIST_FUNCS_3D_0074(D3D12DDI_COMMAND_LIST_FUNCS_
     static_assert(offsetof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074, pfnDispatchMesh) == sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0062));
     FillD3D12DDI_COMMAND_LIST_FUNCS_3D_0062(reinterpret_cast<D3D12DDI_COMMAND_LIST_FUNCS_3D_0062 &>(f));
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074, pfnDispatchMesh, AGX_REJECT(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074, pfnDispatchMesh));
+}
+/* 3D_0094 = 3D_0074 with the enhanced barrier entry (called only with
+ * EnhancedBarriersSupported) and the alpha blend factor (unused at 0094) */
+static void FillD3D12DDI_COMMAND_LIST_FUNCS_3D_0094(D3D12DDI_COMMAND_LIST_FUNCS_3D_0094 &f) {
+    static_assert(offsetof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0094, pfnBarrier) == sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074));
+    FillD3D12DDI_COMMAND_LIST_FUNCS_3D_0074(reinterpret_cast<D3D12DDI_COMMAND_LIST_FUNCS_3D_0074 &>(f));
+    AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0094, pfnBarrier, AGX_REJECT(D3D12DDI_COMMAND_LIST_FUNCS_3D_0094, pfnBarrier));
+    AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0094, pfnOmSetAlphaBlendFactor, AGX_REJECT(D3D12DDI_COMMAND_LIST_FUNCS_3D_0094, pfnOmSetAlphaBlendFactor));
 }
 static void FillD3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001(D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 &f) {
     AGX_ASSIGN(D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001, pfnExecuteCommandLists, ExecuteCommandLists);
@@ -9006,6 +9093,17 @@ static void FillD3D12DDI_DEVICE_FUNCS_CORE_0075(D3D12DDI_DEVICE_FUNCS_CORE_0075 
     AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0075, pfnCreateMeshShader, AGX_REJECT(D3D12DDI_DEVICE_FUNCS_CORE_0075, pfnCreateMeshShader));
     AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0075, pfnCalcPrivateMeshShaderSize, AGX_REJECT(D3D12DDI_DEVICE_FUNCS_CORE_0075, pfnCalcPrivateMeshShaderSize));
 }
+/* CORE_0088 = CORE_0075 with the 0088 resource forms and the implicit
+ * shader cache control appended */
+static void FillD3D12DDI_DEVICE_FUNCS_CORE_0088(D3D12DDI_DEVICE_FUNCS_CORE_0088 &f) {
+    static_assert(offsetof(D3D12DDI_DEVICE_FUNCS_CORE_0088, pfnImplicitShaderCacheControl) ==
+                  sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0075));
+    FillD3D12DDI_DEVICE_FUNCS_CORE_0075(reinterpret_cast<D3D12DDI_DEVICE_FUNCS_CORE_0075 &>(f));
+    AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0088, pfnCalcPrivateHeapAndResourceSizes, CalcPrivateHeapAndResourceSizes0088);
+    AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0088, pfnCreateHeapAndResource, CreateHeapAndResource0088);
+    AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0088, pfnCheckResourceAllocationInfo, CheckResourceAllocationInfo0088);
+    AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0088, pfnImplicitShaderCacheControl, ImplicitShaderCacheControl0080);
+}
 /* EXP1868: after the 0033 core and list tables the runtime asked for
  * D3D12DDI_TABLE_TYPE_0020_EXTENDED_FEATURES (0x20 bytes, the _0021 table)
  * although GetOptionalDDITables lists nothing, and failed device creation
@@ -9046,7 +9144,7 @@ template<class T> static HRESULT FillTable(void *table, SIZE_T size, void (*fill
 static HRESULT APIENTRY FillDDITable(D3D12DDI_HADAPTER, D3D12DDI_TABLE_TYPE type, void *table,
                                      SIZE_T size, UINT table_num, D3D12DDI_HRTTABLE rt_table) {
     HRESULT hr = E_NOTIMPL;
-    const bool tabled = !NegotiatedR2() || Negotiated0033() || Negotiated0042() || Negotiated0076();
+    const bool tabled = !NegotiatedR2() || Negotiated0033() || Negotiated0042() || Negotiated0076() || Negotiated0094();
     /* C4a/0003: a command list names the first successful runtime list table.
      * table_num is an instance index, not a DDI version; R1's second table
      * instance needs a separate selection/lifetime contract before admission. */
@@ -9055,7 +9153,9 @@ static HRESULT APIENTRY FillDDITable(D3D12DDI_HADAPTER, D3D12DDI_TABLE_TYPE type
         /* C44: the runtime sizes the table of the interface it negotiated
          * (GetVersions): R1 (0011) takes CORE_0010, 0012 CORE_0012; C50:
          * CORE_0033 has CORE_0012's size, the negotiated version decides */
-        hr = Negotiated0076()
+        hr = Negotiated0094()
+                 ? FillTable<D3D12DDI_DEVICE_FUNCS_CORE_0088>(table, size, FillD3D12DDI_DEVICE_FUNCS_CORE_0088)
+             : Negotiated0076()
                  ? FillTable<D3D12DDI_DEVICE_FUNCS_CORE_0075>(table, size, FillD3D12DDI_DEVICE_FUNCS_CORE_0075)
              : Negotiated0042()
                  ? FillTable<D3D12DDI_DEVICE_FUNCS_CORE_0040>(table, size, FillD3D12DDI_DEVICE_FUNCS_CORE_0040)
@@ -9068,7 +9168,9 @@ static HRESULT APIENTRY FillDDITable(D3D12DDI_HADAPTER, D3D12DDI_TABLE_TYPE type
                  : FillTable<D3D12DDI_DEVICE_FUNCS_CORE_0003>(table, size, FillD3D12DDI_DEVICE_FUNCS_CORE_0003);
         break;
     case D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D:
-        hr = Negotiated0076()
+        hr = Negotiated0094()
+                 ? FillTable<D3D12DDI_COMMAND_LIST_FUNCS_3D_0094>(table, size, FillD3D12DDI_COMMAND_LIST_FUNCS_3D_0094)
+             : Negotiated0076()
                  ? FillTable<D3D12DDI_COMMAND_LIST_FUNCS_3D_0074>(table, size, FillD3D12DDI_COMMAND_LIST_FUNCS_3D_0074)
              : Negotiated0042()
                  ? FillTable<D3D12DDI_COMMAND_LIST_FUNCS_3D_0040>(table, size, FillD3D12DDI_COMMAND_LIST_FUNCS_3D_0040)
