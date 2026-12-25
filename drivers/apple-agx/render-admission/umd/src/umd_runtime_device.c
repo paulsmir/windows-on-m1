@@ -74,8 +74,9 @@ static PCWSTR AdmissionUmdTraceConfig(BOOL *RefusalsOnly) {
 }
 
 /* The lines level 2 keeps: refusals, errors, device lifetime, every failed
- * status, the frame's own lines (present, wait, frame), shader statistics
- * and two receipts written once or rarely. */
+ * status, the frame's own lines (present, wait, frame), shader statistics,
+ * the calls left out (dropped-call, unbound-root, predication) and lines
+ * written once, rarely or once per pipeline or shader. */
 static BOOL AdmissionUmdTraceLightStage(PCSTR Stage, HRESULT Status) {
   return FAILED(Status) || strncmp(Stage, "reject-", 7u) == 0 ||
          strncmp(Stage, "device-", 7u) == 0 ||
@@ -84,7 +85,12 @@ static BOOL AdmissionUmdTraceLightStage(PCSTR Stage, HRESULT Status) {
          strstr(Stage, "frame") != NULL ||
          strstr(Stage, "shader-stats") != NULL ||
          strcmp(Stage, "measure-d3d12-view-mismatch") == 0 ||
-         strcmp(Stage, "measure-d3d12-clear-rect") == 0;
+         strcmp(Stage, "measure-d3d12-clear-rect") == 0 ||
+         strcmp(Stage, "measure-d3d12-dropped-call") == 0 ||
+         strcmp(Stage, "measure-d3d12-unbound-root") == 0 ||
+         strcmp(Stage, "measure-d3d12-predication") == 0 ||
+         strcmp(Stage, "measure-d3d12-pso-eager") == 0 ||
+         strcmp(Stage, "measure-d3d12-translation") == 0;
 }
 
 /* Opt-in, process-local diagnostics for standard-runtime admission. Never

@@ -6979,6 +6979,17 @@ static UINT ResolveRoot(AgxD3d12CommandList *list, const AgxD3d12RootSignature *
 /* a receipt an application can cause in every frame: the first 256 of the
  * process, then one in 256 */
 static bool ReceiptDue(UINT count) { return count <= 256u || !(count & 255u); }
+/* A recorded call that does nothing, and why; the device stays. A name of its
+ * own, because trace level 2 leaves the per-call receipts out.
+ * measure-d3d12-dropped-call {0 draw | 1 dispatch, reason (6 nothing to draw
+ * without an index buffer, 12 a table without its heap), the call's first two
+ * counts, shader tag, dropped so far} (ReceiptDue) */
+static void DroppedCall(UINT dispatch, UINT reason, UINT x, UINT y, UINT tag) {
+    static volatile LONG calls;
+    const UINT count = static_cast<UINT>(InterlockedIncrement(&calls));
+    const UINT receipt[] = {dispatch, reason, x, y, tag, count};
+    if (ReceiptDue(count)) AdmissionUmdDiagnostic("measure-d3d12-dropped-call", S_OK, receipt, 6);
+}
 /* A root UAV or SRV the shader accesses without bounds checks and that the
  * application never set, or whose memory it released: the access would leave
  * Mesa's 16-byte sink for unbound buffers. The shader may still never reach
@@ -7016,7 +7027,10 @@ static void RecordDispatch(AgxD3d12CommandList *list, UINT x, UINT y, UINT z, co
     /* RC74: the 6th value names the compute shader (cs_tag) for a per-shader ranking */
     const UINT receipt[] = {refusal, x, y, z, root ? root->parameters : 0u, pso ? pso->cs_tag : 0u};
     AdmissionUmdDiagnostic("measure-d3d12-dispatch", refusal && refusal != kUnboundTable ? E_NOTIMPL : S_OK, receipt, 6);
-    if (refusal == kUnboundTable) return;
+    if (refusal == kUnboundTable) {
+        DroppedCall(1u, refusal, x, y, pso->cs_tag);
+        return;
+    }
     if (refusal) {
         ListError(list, refusal == 3u || refusal == 6u ? E_INVALIDARG : E_NOTIMPL);
         return;
@@ -7114,6 +7128,7 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
     const UINT receipt[] = {nothing ? 6u : refusal, vertices, instances, list->rtvs, list->topology, indexed ? list->index_size : 0u,
                             pso ? pso->ps_tag : 0u};
     AdmissionUmdDiagnostic("measure-d3d12-draw", refusal && refusal != kUnboundTable ? E_NOTIMPL : S_OK, receipt, 7);
+    if (nothing || refusal == kUnboundTable) DroppedCall(0u, nothing ? 6u : refusal, vertices, instances, pso->ps_tag);
     if (refusal) {
         list->commands = first_slot;
         if (refusal == kUnboundTable) return;

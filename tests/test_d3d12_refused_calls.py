@@ -91,7 +91,10 @@ static AgxD3d12CommandList *ListOf(D3D12DDI_HCOMMANDLIST handle) { return static
 static UINT errors, compiled;
 static void ListError(AgxD3d12CommandList *, HRESULT) { ++errors; }
 static UINT unbound[8], unbounds; /* {stage, missing} of measure-d3d12-unbound-root */
-static void AdmissionUmdDiagnostic(const char *name, HRESULT, const UINT *v, UINT) {
+static UINT dropped[6], drops; /* measure-d3d12-dropped-call, the name trace level 2 keeps */
+typedef int LONG; static LONG InterlockedIncrement(volatile LONG *v) { return *v = *v + 1; }
+static void AdmissionUmdDiagnostic(const char *name, HRESULT, const UINT *v, UINT n) {
+  if (!strcmp(name, "measure-d3d12-dropped-call")) { assert(n == 6); memcpy(dropped, v, sizeof(dropped)); ++drops; }
   if (!strcmp(name, "measure-d3d12-unbound-root")) { unbound[0] = v[0]; unbound[1] = v[1]; ++unbounds; } }
 static AgxD3d12Command *AppendCommand(AgxD3d12CommandList *l) {
   assert(l->commands < 64); AgxD3d12Command *c = &l->command[l->commands++]; memset(c, 0, sizeof(*c)); return c; }
@@ -109,7 +112,7 @@ static AgxD3d12Heap heap = {0x10000, 0x1000, true};
 static AgxD3d12Device device = {&heap};
 static AgxD3d12CommandList list;
 static const D3D12DDI_HCOMMANDLIST h = {&list};
-static void reset() { memset(&list, 0, sizeof(list)); list.device = &device; errors = compiled = unbounds = 0; memset(bound, 0, sizeof(bound)); memset(table, 0, sizeof(table)); }
+static void reset() { memset(&list, 0, sizeof(list)); list.device = &device; errors = compiled = unbounds = drops = 0; memset(bound, 0, sizeof(bound)); memset(table, 0, sizeof(table)); }
 /* every rectangle once and in order, no command over 8, state repeated */
 template <class F> static void pieces(UINT rects, UINT kind, F clear) {
   UINT seen = 0;
@@ -186,6 +189,7 @@ int main() {
   for (UINT t : {2u, 3u, 4u, 5u, 10u, 11u, 12u, 13u}) for (UINT access : {0u, 1u, 2u}) {
     reset(); list.pso = &pso; list.topology = t; pso.graphics.VsMemoryAccess = access; draw(true);
     assert(!errors && compiled == 1 && list.commands == (access == 2 ? 1 : 0));
+    assert(drops == (access == 2 ? 0 : 1) && (access == 2 || (!dropped[0] && dropped[1] == 6 && dropped[2] == 3 && dropped[3] == 1)));
   }
   pso.graphics.VsMemoryAccess = 0;
   const auto zeros = [&](UINT commands) { /* the last command draws 9 zero indices with the base vertex */
@@ -239,6 +243,7 @@ int main() {
   for (UINT reason : {5u, 6u, 12u}) {
     reset(); list.pso = &cs; list.compute_root = &root; table[0] = reason; RecordDispatch(&list, 1, 1, 1, nullptr);
     assert(!list.commands && errors == (reason == kUnboundTable ? 0u : 1u));
+    assert(drops == (reason == kUnboundTable ? 1u : 0u) && (!drops || (dropped[0] == 1 && dropped[1] == 12)));
   }
   cs.compute.Unchecked = {0xffffffffu, 0}; assert(!checked(~0u, nullptr, ~0u, nullptr)); /* constant buffers read zeros */
   AgxD3d12PipelineState full = {}; full.vs_dwords = full.gs_dwords = full.hs_dwords = full.ds_dwords = 1;
@@ -253,13 +258,18 @@ int main() {
     for (UINT reason : {5u, 6u, 12u}) {
       reset(); table[visibility[s]] = reason; list.pso = &full; list.topology = 35; draw(false);
       assert(!list.commands && errors == (reason == kUnboundTable ? 0u : 1u));
+      assert(drops == (reason == kUnboundTable ? 1u : 0u) && (!drops || (!dropped[0] && dropped[1] == 12)));
     }
   }
+  /* a call dropped in every frame does not flood the trace */
+  reset(); table[0] = kUnboundTable; list.pso = &cs; list.compute_root = &root;
+  for (UINT i = 0; i < 2000; ++i) RecordDispatch(&list, 1, 1, 1, nullptr);
+  assert(drops > 200 && drops < 270);
 }
 '''
 TYPES = ['static constexpr UINT kClearRects = 8;', 'struct AgxD3d12Clear {', 'struct AgxD3d12ClearDepth {', 'struct AgxD3d12ClearUav {']
 FUNCTIONS = ['static UINT ClearPieces(', 'static AgxD3d12VertexBuffer &SetVertexSlot(', 'static AgxD3d12VertexBuffer VertexSlot(',
-             'static UINT DrawTargets(', 'static bool UnboundRoot(', 'static void RecordDispatch(', 'static VOID APIENTRY CopyBufferRegion(', 'static VOID APIENTRY AtomicCopyBufferRegion(', 'static VOID APIENTRY ClearRenderTargetView(',
+             'static UINT DrawTargets(', 'static bool ReceiptDue(', 'static void DroppedCall(', 'static bool UnboundRoot(', 'static void RecordDispatch(', 'static VOID APIENTRY CopyBufferRegion(', 'static VOID APIENTRY AtomicCopyBufferRegion(', 'static VOID APIENTRY ClearRenderTargetView(',
              'static VOID APIENTRY ClearDepthStencilView(', 'static void RecordClearUav(', 'static VOID APIENTRY IASetVertexBuffers(',
              'static VOID APIENTRY SoSetTargets(', 'static VOID APIENTRY IASetIndexBuffer(', 'static bool DegenerateDraw(', 'static void RecordDraw(', 'static VOID APIENTRY ExecuteIndirect(']
 
