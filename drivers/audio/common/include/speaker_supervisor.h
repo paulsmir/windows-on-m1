@@ -219,6 +219,47 @@ struct ss_b3_rcpt {
     uint32_t gate_refused_plans, gate_io_failed;
 };
 int SsB3Prepare(struct ss_ctx *ss, const struct ss_amp_bus *bus, int pulse, struct ss_b3_rcpt *r);
+#ifdef AA_SPK_GUARD_TEST
+/*
+ * Guard checkpoints 2 and 3 (SPEAKER_GUARD_DEEP_IDLE.md section 6), test package only (/p:AaSpkGuardTest=true),
+ * never with a ceiling above the silent one.
+ * SsLeaseTest (speaker model OFF, no stream): RELEASE with a 250 ms lease -> per amp the init plan and the floor ->
+ *   no page access and no renewal for SS_GT_SILENT_US -> one look at the page.  Pass: m1n1 holds SDZ low, reason
+ *   EXPIRED.  The look itself would also end an expired lease, so WHEN the pin went low is read from m1n1's own
+ *   report (transition times), never from this receipt.  Never ACTIVE.  Ends with SDZ low in every case.
+ * SsClockTest (a running silent stream with the endpoint muted): the amps' latched bits and mode, the speaker
+ *   clock off for SS_GT_STOP_US, the same registers, the clock on again (always tried), twice the same registers.
+ *   A measurement: SS_GT_OK = the sequence ran; the samples are the answer.  set() returns 0 when done.
+ */
+#if !defined(AA_SPK_STAGE_SILENT)
+#error "AA_SPK_GUARD_TEST needs the silent stage"
+#endif
+#define SS_GT_RCPT_VERSION 1u
+#define SS_GT_SILENT_US 400000u
+#define SS_GT_STOP_US 20000u
+#define SS_GT_LEASE 2u /* checkpoint 2 */
+#define SS_GT_CLOCK 3u /* checkpoint 3 */
+enum ss_gt_result {
+    SS_GT_OK = 0, SS_GT_NOT_ALLOWED = 1, SS_GT_REFUSED = 2, SS_GT_IO = 3, SS_GT_GATE = 4, SS_GT_ARMED = 5,
+    SS_GT_NOT_EXPIRED = 6, SS_GT_OTHER_REASON = 7
+};
+enum ss_gt_sample { SS_GT_BEFORE = 0, SS_GT_STOPPED = 1, SS_GT_RESTARTED = 2, SS_GT_SETTLED = 3, SS_GT_SAMPLES = 4 };
+struct ss_gt_rcpt {
+    uint32_t version, stage, which, result;
+    uint32_t release, release_reason;          /* checkpoint 2: page class / reason of the RELEASE */
+    uint32_t dvc[AA_MAX_AMPS];                 /* the volume code read back before the test (0xffffffff: not read) */
+    uint32_t setup_us;                         /* checkpoint 2: grant to the start of the silence */
+    uint32_t silent_us;                        /* checkpoint 2: measured time without a page access */
+    uint32_t end_low, end_reason;              /* checkpoint 2: SDZ held low by m1n1, and why */
+    uint32_t stopped_us, restored;             /* checkpoint 3: clock off time; 1 = the clock is on again */
+    uint32_t sample[SS_GT_SAMPLES][AA_MAX_AMPS][3]; /* checkpoint 3: LAT0, LAT1, MODE (0xffffffff: not read) */
+};
+int SsLeaseTest(struct ss_ctx *ss, const struct ss_amp_bus *bus, struct ss_gt_rcpt *r);
+int SsClockTestReady(const struct ss_ctx *ss);
+int SsClockTest(struct ss_ctx *ss, const struct ss_amp_bus *bus, int (*set)(void *ctx, int on), void *ctx,
+                struct ss_gt_rcpt *r);
+void SsGuardTestReset(struct ss_gt_rcpt *r, uint32_t which, uint32_t result);
+#endif /* AA_SPK_GUARD_TEST */
 /* F7: link bring-up (FSM_PREPARE / FSM_START / SENSE_START) allowed: not while FAULT is latched, and
  * not within SS_SDZ_DROP_BOUND_MS after the model's lease belief ran out on its own. */
 int SsLinkAllowed(const struct ss_ctx *ss, uint64_t now);

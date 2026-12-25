@@ -795,6 +795,18 @@ int AaMcaPlanSenseClocksOff(const struct aa_link_config *link, struct aa_plan *p
     return CL_M(link->fe_cluster, AA_MCA_REG_SYNCGEN_STATUS, AA_MCA_SYNCGEN_EN, 0);
 }
 
+#ifdef AA_SPK_GUARD_TEST
+int AaMcaPlanProviderFrameClock(const struct aa_link_config *link, int on, struct aa_plan *plan)
+{
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    if (!AaProviderAllowed(link))
+        return -1;
+    return CL_M(link->fe_cluster, AA_MCA_REG_SYNCGEN_STATUS, AA_MCA_SYNCGEN_EN, on ? AA_MCA_SYNCGEN_EN : 0u);
+}
+#endif
+
 int AaMcaPlanRxArm(const struct aa_link_config *link, struct aa_plan *plan)
 {
     uint32_t c, conf, st;

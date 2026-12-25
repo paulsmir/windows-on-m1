@@ -516,8 +516,40 @@ $ci = InstOf $CurInst
 'AaInstance ' + $(if ($ci) { '0x' + $ci[0].ToString('x16') + ' boot=' + [DateTime]::FromFileTimeUtc([int64]$ci[1]).ToString('yyyy-MM-ddTHH:mm:ssZ') } else { 'none (a package before 0.1.12.18)' })
 'Receipt instances:'
 foreach ($n in 'StreamRcptTx', 'StreamRcptRx', 'StreamRcptSpk', 'PosRcptTx', 'PosRcptRx', 'PosRcptSpk', 'JackRcpt', 'SdzGuardRcpt',
-               'SpkB3Rcpt', 'SpkAmpRcpt', 'SpkCircuitRcpt', 'SpkVolRcpt', 'SpkLinkRcpt', 'SpkPcmRcpt', 'SpkSenseRcpt', 'SpkShadowRcpt', 'SpkFeedRcpt') {
+               'SpkB3Rcpt', 'SpkAmpRcpt', 'SpkCircuitRcpt', 'SpkVolRcpt', 'SpkLinkRcpt', 'SpkPcmRcpt', 'SpkSenseRcpt', 'SpkShadowRcpt', 'SpkFeedRcpt', 'SpkGuardTestRcpt') {
     if ($p.$n) { '  ' + $n.PadRight(15) + ' ' + (InstText $p.$n) }
+}
+# SpkGuardTestRcpt (guard test package only): guard checkpoints 2 and 3 (struct ss_gt_rcpt, speaker_supervisor.h).
+$gt = $p.SpkGuardTestRcpt
+if ($gt -and $gt.Length -ge 152 -and [BitConverter]::ToUInt32($gt, 0) -eq 1) {
+    $g = 0..37 | ForEach-Object { [int64][BitConverter]::ToUInt32($gt, 4 * $_) }
+    $GtRes = @('OK', 'NOT_ALLOWED', 'REFUSED', 'IO', 'GATE', 'ARMED', 'NOT_EXPIRED', 'OTHER_REASON')
+    function GtHex($v) { if ($v -eq 0xffffffffL) { return 'not read' } return '0x' + $v.ToString('x2') }
+    'SpkGuardTestRcpt v1 checkpoint=' + $g[2] + ' stage=' + (StageName $g[1]) + ' result=' + $GtRes[[int][Math]::Min($g[3], 7)] +
+        ' volume amp0=' + (GtHex $g[6]) + ' amp1=' + (GtHex $g[7]) + ' ' + (InstText $gt)
+    $gtOk = ((InstState $gt) -eq 'CURRENT' -and $g[1] -eq 2 -and $g[3] -eq 0)
+    foreach ($v in $g[6], $g[7]) { if ($v -eq 0xffffffffL -or $v -lt 0xc8) { $gtOk = $false } }
+    if ($g[2] -eq 2) {
+        '  release=' + $SdzClass[[int][Math]::Min($g[4], 4)] + '(' + (SdzName $g[5]) + ') setup=' + $g[8] + ' us; no page access for ' + $g[9] +
+            ' us; then m1n1 holds SDZ low=' + $g[10] + ' reason=' + (SdzName $g[11])
+        if ($g[9] -lt 400000 -or $g[10] -ne 1 -or $g[11] -ne 8) { $gtOk = $false }
+        '  the time to mute is NOT in this receipt: read it from the transition lines of the m1n1 report'
+    } else {
+        '  clock off for ' + $g[12] + ' us, back on=' + $g[13]
+        $GtS = @('before', 'stopped', 'restarted', 'settled')
+        for ($n = 0; $n -lt 4; $n++) {
+            '  ' + $GtS[$n].PadRight(9) + ' ' + (@(0, 1 | ForEach-Object { $b = 14 + 6 * $n + 3 * $_
+                'amp' + $_ + ' INT_LTCH0=' + (GtHex $g[$b]) + ' INT_LTCH1=' + (GtHex $g[$b + 1]) + ' PWR_CTRL=' + (GtHex $g[$b + 2]) }) -join '; ')
+        }
+        if ($g[13] -ne 1) { $gtOk = $false }
+        for ($a = 0; $a -lt 2; $a++) {
+            $s0 = $g[14 + 6 + 3 * $a]; $s1 = $g[14 + 18 + 3 * $a]; $m1 = $g[14 + 18 + 3 * $a + 2]
+            '  amp' + $a + ': clock error latched while stopped=' + $(if ($s0 -eq 0xffffffffL) { 'not read' } else { [bool]($s0 -band 4) }) +
+                ', still latching after the restart=' + $(if ($s1 -eq 0xffffffffL) { 'not read' } else { [bool]($s1 -band 4) }) +
+                ', mode after the restart=' + (GtHex $m1)
+        }
+    }
+    'GUARD TEST VERDICT: ' + $(if ($gtOk) { 'PASS (sequence ran as planned)' } else { 'FAIL' })
 }
 # A receipt from another driver instance (or without an identity) is not judged: one FAIL, then SKIP.
 function GateLine($name, $st) { return '  ' + $name + ': ' + $st + ' - not this driver instance; its checks are not counted ' + (RcptMark $false) }

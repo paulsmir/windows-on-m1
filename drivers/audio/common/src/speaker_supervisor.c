@@ -910,6 +910,161 @@ int SsB3Prepare(struct ss_ctx *ss, const struct ss_amp_bus *bus, int pulse, stru
     return 0;
 }
 
+#ifdef AA_SPK_GUARD_TEST
+/* ------------------------------------------------------------------ guard checkpoints 2 and 3 */
+void SsGuardTestReset(struct ss_gt_rcpt *r, uint32_t which, uint32_t result)
+{
+    uint32_t i, k, n;
+
+    for (i = 0; i < sizeof(*r); i++)
+        ((unsigned char *)r)[i] = 0;
+    r->version = SS_GT_RCPT_VERSION;
+    r->stage = AA_SPK_STAGE_ID;
+    r->which = which;
+    r->result = result;
+    for (i = 0; i < AA_MAX_AMPS; i++) {
+        r->dvc[i] = 0xffffffffu;
+        for (n = 0; n < SS_GT_SAMPLES; n++)
+            for (k = 0; k < 3; k++)
+                r->sample[n][i][k] = 0xffffffffu;
+    }
+}
+
+/* Every failure of the lease test ends here: SDZ low. */
+static int GtLeaseFail(struct ss_ctx *ss, struct ss_gt_rcpt *r, uint32_t result)
+{
+    (void)SdzpDrop(&ss->page);
+    AgPowerLost(&ss->gate);
+    r->result = result;
+    return -1;
+}
+
+int SsLeaseTest(struct ss_ctx *ss, const struct ss_amp_bus *bus, struct ss_gt_rcpt *r)
+{
+    struct sdzp_res g;
+    struct aa_plan plan;
+    struct aa_spk_act a;
+    uint64_t t0, t1;
+    uint32_t i, v;
+    int res;
+
+    if (!r)
+        return -1;
+    SsGuardTestReset(r, SS_GT_LEASE, SS_GT_NOT_ALLOWED);
+    if (!ss || !bus || !bus->now_us || ss->model.enabled || ss->model.sdz || !ss->amp || !ss->amp_count ||
+        !ss->page.attached)
+        return -1;
+    g = SdzpRelease(&ss->page, AA_SPK_LEASE_UNITS * SS_TICK_MS);
+    r->release = g.cls;
+    r->release_reason = g.reason;
+    if (g.cls != SDZP_OK) {
+        r->result = SS_GT_REFUSED;
+        return -1;
+    }
+    t0 = bus->now_us(bus->ctx);
+    AgPowerLost(&ss->gate); /* fresh power: defaults, the 2 ms power-up first */
+    for (i = 0; i < ss->amp_count; i++) {
+        if (SsAmpInitPlan(ss, i, &plan))
+            return GtLeaseFail(ss, r, SS_GT_GATE);
+        if ((res = SsAmpExecute(ss, bus, &plan)) != SS_AMP_OK)
+            return GtLeaseFail(ss, r, res == SS_AMP_REFUSED ? SS_GT_GATE : SS_GT_IO);
+    }
+    a.kind = AA_SA_AMP_DVC;
+    a.arg = 0; /* the floor */
+    if (SsAmpPlan(ss, a, &plan) || SsAmpExecute(ss, bus, &plan) != SS_AMP_OK)
+        return GtLeaseFail(ss, r, SS_GT_IO);
+    for (i = 0; i < ss->amp_count; i++) {
+        if (SsAmpRead(ss, bus, i, ss->amp->reg[AA_AMP_REG_DVC], &v) != SS_AMP_OK)
+            return GtLeaseFail(ss, r, SS_GT_IO);
+        r->dvc[i] = v;
+        if (v < ss->amp->dvc_lock_floor)
+            return GtLeaseFail(ss, r, SS_GT_GATE); /* not at the floor: no test */
+    }
+    t1 = bus->now_us(bus->ctx);
+    r->setup_us = (uint32_t)(t1 - t0);
+    r->silent_us = (uint32_t)Wait(bus, SS_GT_SILENT_US); /* no page access, no amp access, no renewal */
+    g = SdzpCheck(&ss->page); /* a lease m1n1 ended: refused with the reason, and dropped by the protocol */
+    r->end_low = g.low ? 1u : 0u;
+    r->end_reason = g.reason;
+    if (ss->page.granted)
+        (void)SdzpDrop(&ss->page);
+    AgPowerLost(&ss->gate);
+    if (g.cls == SDZP_OK || !g.low)
+        r->result = SS_GT_NOT_EXPIRED;
+    else if (g.reason != SDZP_R_EXPIRED)
+        r->result = SS_GT_OTHER_REASON;
+    else
+        r->result = r->silent_us >= SS_GT_SILENT_US ? SS_GT_OK : SS_GT_IO;
+    return r->result == SS_GT_OK ? 0 : -1;
+}
+
+int SsClockTestReady(const struct ss_ctx *ss)
+{
+    return ss && ss->amp && ss->amp_count && ss->model.enabled && ss->model.sdz && !ss->model.fault &&
+           ss->model.amp == AA_AMP_ACTIVE && ss->model.fsm.hw == AA_HW_STREAMING && ss->model.lease >= 4u &&
+           ss->held_dvc != 0xffffffffu && ss->held_dvc >= ss->amp->dvc_lock_floor;
+}
+
+static int GtSample(struct ss_ctx *ss, const struct ss_amp_bus *bus, struct ss_gt_rcpt *r, uint32_t n)
+{
+    static const uint32_t roles[3] = {AA_AMP_REG_LAT0, AA_AMP_REG_LAT1, AA_AMP_REG_MODE};
+    uint32_t i, k, v;
+
+    for (i = 0; i < ss->amp_count; i++)
+        for (k = 0; k < 3; k++) {
+            if (SsAmpRead(ss, bus, i, ss->amp->reg[roles[k]], &v) != SS_AMP_OK)
+                return -1;
+            r->sample[n][i][k] = v;
+        }
+    return 0;
+}
+
+int SsClockTest(struct ss_ctx *ss, const struct ss_amp_bus *bus, int (*set)(void *ctx, int on), void *ctx,
+                struct ss_gt_rcpt *r)
+{
+    uint32_t i, v;
+    uint64_t t0;
+    int bad;
+
+    if (!r)
+        return -1;
+    SsGuardTestReset(r, SS_GT_CLOCK, SS_GT_NOT_ALLOWED);
+    if (!bus || !bus->now_us || !set || !SsClockTestReady(ss))
+        return -1;
+    r->restored = 1u; /* the clock runs: nothing touched yet */
+    r->result = SS_GT_IO;
+    for (i = 0; i < ss->amp_count; i++) {
+        if (SsAmpRead(ss, bus, i, ss->amp->reg[AA_AMP_REG_DVC], &v) != SS_AMP_OK)
+            return -1;
+        r->dvc[i] = v;
+        if (v < ss->amp->dvc_lock_floor) {
+            r->result = SS_GT_GATE; /* the amp itself says it is not muted: the clock stays on */
+            return -1;
+        }
+    }
+    if (GtSample(ss, bus, r, SS_GT_BEFORE))
+        return -1;
+    t0 = bus->now_us(bus->ctx);
+    bad = set(ctx, 0) != 0;
+    if (!bad) {
+        bad |= Wait(bus, SS_GT_STOP_US) < SS_GT_STOP_US;
+        bad |= GtSample(ss, bus, r, SS_GT_STOPPED) != 0;
+    }
+    r->restored = set(ctx, 1) == 0 ? 1u : 0u; /* whatever happened above */
+    r->stopped_us = (uint32_t)(bus->now_us(bus->ctx) - t0);
+    bad |= !r->restored;
+    if (!bad) {
+        (void)Wait(bus, 2000u);
+        bad |= GtSample(ss, bus, r, SS_GT_RESTARTED) != 0; /* takes the bits latched up to the restart */
+        (void)Wait(bus, SS_GT_STOP_US);
+        bad |= GtSample(ss, bus, r, SS_GT_SETTLED) != 0; /* what still latches with the clock back */
+    }
+    if (!bad)
+        r->result = SS_GT_OK;
+    return bad ? -1 : 0;
+}
+#endif /* AA_SPK_GUARD_TEST */
+
 /* ------------------------------------------------------------------ C3: stream-path read-back */
 static uint32_t ModelWord(const struct ss_ctx *ss)
 {

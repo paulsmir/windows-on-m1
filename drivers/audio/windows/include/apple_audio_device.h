@@ -333,6 +333,12 @@ typedef struct _AA_DEVICE_CONTEXT {
     struct ss_amp_bus SpkAmpBus; /* the amp I2C adapter (speaker.c), handed only to the gated executor */
     BOOLEAN SpkB3Armed;       /* SpeakerB3Prepare = 1 at PrepareHardware (model off): run once at D0 entry */
     struct ss_b3_rcpt SpkB3;  /* its receipt (SpkB3Rcpt) */
+#ifdef AA_SPK_GUARD_TEST
+    BOOLEAN SpkGtLease;       /* SpeakerGuardTest = 2 taken at PrepareHardware (model off): once at D0 entry */
+    BOOLEAN SpkGtClock;       /* SpeakerGuardTest = 3 taken at PrepareHardware (model on): once in the timer */
+    ULONG SpkGtTicks;         /* consecutive timer ticks with a muted, running stream */
+    struct ss_gt_rcpt SpkGt;  /* SpkGuardTestRcpt */
+#endif
     ULONG SpkRcptPublishes;   /* SdzGuardRcpt writes */
     /* Sense stage 1 (speaker_sense.c; diagnostic, the protection model never reads it).  SenseBuf: the device model
      * (LinkLock) with the speaker direction's packets; SenseMapped, SenseRunning, SenseLink*, the counters and
@@ -399,6 +405,9 @@ C_ASSERT(sizeof(AA_RCPT_TRAILER) == 24);
 VOID AaRcptInstanceInit(_In_ PVOID ContextAddress);
 NTSTATUS AaRcptAssign(_In_ WDFKEY Key, _In_ PCUNICODE_STRING Name, _In_reads_bytes_(Len) const VOID *Data, _In_ ULONG Len);
 #ifdef AA_SPEAKER_PROTECTION
+#ifdef AA_SPK_GUARD_TEST
+NTSTATUS AaSpeakerClockGate(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ BOOLEAN On);
+#endif
 VOID AaSpeakerCircuitReceipt(_In_ NTSTATUS Status);
 #endif
 #define AA_ADD_STEP(n, call)                                                                     \

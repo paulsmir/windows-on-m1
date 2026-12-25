@@ -233,6 +233,10 @@ int AaMcaPlanRxStop(const struct aa_link_config *link, struct aa_plan *plan);
 int AaMcaPlanSenseConfigure(const struct aa_link_config *link, struct aa_plan *plan);
 int AaMcaPlanSenseClocksOn(const struct aa_link_config *link, struct aa_plan *plan);
 int AaMcaPlanSenseClocksOff(const struct aa_link_config *link, struct aa_plan *plan);
+#ifdef AA_SPK_GUARD_TEST
+/* Guard checkpoint 3: SYNCGEN_EN of a provider FE off or on, no other register. */
+int AaMcaPlanProviderFrameClock(const struct aa_link_config *link, int on, struct aa_plan *plan);
+#endif
 
 /* ------------------------------------------------------------------------
  * Apple GPIO pin registers (one 32-bit word per pin at base + 4*pin).

@@ -220,6 +220,47 @@ static VOID B3ReceiptWrite(PAA_DEVICE_CONTEXT Ctx)
     }
 }
 
+#ifdef AA_SPK_GUARD_TEST
+/* Guard checkpoints 2 and 3 (test package, silent ceiling only). */
+#define AA_GT_CLOCK_TICKS 40u /* 2 s of a muted, running stream before the clock test */
+
+static VOID GuardTestReceiptWrite(PAA_DEVICE_CONTEXT Ctx)
+{
+    DECLARE_CONST_UNICODE_STRING(vRcpt, L"SpkGuardTestRcpt");
+    WDFKEY key;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        (VOID)AaRcptAssign(key, &vRcpt, &Ctx->SpkGt, (ULONG)(sizeof(Ctx->SpkGt)));
+        WdfRegistryClose(key);
+    }
+}
+
+/* The one-shot value: read, deleted, and only then used.  0 when absent or when the delete failed. */
+static ULONG GuardTestTake(PAA_DEVICE_CONTEXT Ctx)
+{
+    DECLARE_CONST_UNICODE_STRING(vTest, L"SpeakerGuardTest");
+    WDFKEY key;
+    ULONG v = 0;
+
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ | KEY_WRITE,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return 0;
+    if (!NT_SUCCESS(WdfRegistryQueryULong(key, &vTest, &v)))
+        v = 0;
+    else if (!NT_SUCCESS(WdfRegistryRemoveValue(key, &vTest)))
+        v = 0; /* it would run again: not at all */
+    WdfRegistryClose(key);
+    return v;
+}
+
+static int GuardTestClock(void *C, int On)
+{
+    return NT_SUCCESS(AaSpeakerClockGate((PAA_DEVICE_CONTEXT)C, On ? TRUE : FALSE)) ? 0 : -1;
+}
+#endif /* AA_SPK_GUARD_TEST */
+
 /* The only amp executor: SsAmpExecute gates every plan (SPEAKER_STAGE3.md 4.8: write list, stage
  * ceiling, protection clamps; a refused op refuses the whole plan), writes only the gated copy
  * through the adapter and reports every transfer to the gate ("volume written" = completed). */
@@ -365,6 +406,16 @@ VOID AaSpeakerEvent(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind)
         WdfWaitLockRelease(Ctx->SpkLock);
         B3ReceiptWrite(Ctx);
     }
+#ifdef AA_SPK_GUARD_TEST
+    if (Kind == AA_SE_D0_ENTRY && Ctx->SpkGtLease) {
+        /* checkpoint 2: SpkLock is held through the silence, so no other path touches the page */
+        Ctx->SpkGtLease = FALSE;
+        WdfWaitLockAcquire(Ctx->SpkLock, NULL);
+        (VOID)SsLeaseTest(&Ctx->Spk, AmpBus(Ctx), &Ctx->SpkGt);
+        WdfWaitLockRelease(Ctx->SpkLock);
+        GuardTestReceiptWrite(Ctx);
+    }
+#endif
     WdfWaitLockAcquire(Ctx->SpkLock, NULL);
     SubmitLocked(Ctx, ev);
     if (Kind == AA_SE_D0_EXIT)
@@ -429,6 +480,18 @@ VOID AaSpeakerPrepare(_In_ PAA_DEVICE_CONTEXT Ctx)
         WdfRegistryClose(key);
     }
     Ctx->SpkB3Armed = (b3 == 1u && on != 1u) ? TRUE : FALSE;
+#ifdef AA_SPK_GUARD_TEST
+    {
+        ULONG gt = GuardTestTake(Ctx);
+        Ctx->SpkGtLease = (gt == SS_GT_LEASE && on != 1u && b3 != 1u) ? TRUE : FALSE;
+        Ctx->SpkGtClock = (gt == SS_GT_CLOCK && on == 1u) ? TRUE : FALSE;
+        Ctx->SpkGtTicks = 0;
+        if (gt) {
+            SsGuardTestReset(&Ctx->SpkGt, gt, Ctx->SpkGtLease || Ctx->SpkGtClock ? SS_GT_ARMED : SS_GT_NOT_ALLOWED);
+            GuardTestReceiptWrite(Ctx);
+        }
+    }
+#endif
     WdfWaitLockAcquire(Ctx->SpkLock, NULL);
     /* Cold-boot proof (volatile marker) is not implemented yet: always the warm, worst-case
      * start (coil at its limit), the conservative choice. */
@@ -498,6 +561,22 @@ VOID AaSpeakerTimer(_In_ WDFTIMER Timer)
         SubmitLocked(ctx, none); /* a fault or a lost SDZ: the model's teardown now */
     if (ctx->Spk.rb.reads + ctx->Spk.rb.read_fail != reads)
         AmpReceiptWrite(ctx);
+#ifdef AA_SPK_GUARD_TEST
+    if (ctx->SpkGtClock) {
+        /* checkpoint 3: right after this tick's renewal, about 50 ms of a 250 ms lease */
+        ctx->SpkGtTicks = SsClockTestReady(&ctx->Spk) ? ctx->SpkGtTicks + 1u : 0u;
+        if (ctx->SpkGtTicks >= AA_GT_CLOCK_TICKS) {
+            ctx->SpkGtClock = FALSE;
+            if (SsClockTest(&ctx->Spk, AmpBus(ctx), GuardTestClock, ctx, &ctx->SpkGt) && !ctx->SpkGt.restored) {
+                /* the clock did not come back: the amps off, as after any fault */
+                struct aa_spk_ev f = {AA_SE_PROT_FAULT, 0};
+                SpAmpFault(&ctx->Spk.prot);
+                SubmitLocked(ctx, f);
+            }
+            GuardTestReceiptWrite(ctx);
+        }
+    }
+#endif
     if (ctx->Spk.model.enabled && ctx->Spk.model.res_wanted)
         WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(SS_TICK_MS));
     WdfWaitLockRelease(ctx->SpkLock);

@@ -95,6 +95,25 @@ static NTSTATUS RunBuilt(PAA_DEVICE_CONTEXT Ctx, int Built, const struct aa_plan
     return Built ? STATUS_NOT_SUPPORTED : AaRunPlan(Ctx, Plan);
 }
 
+#ifdef AA_SPK_GUARD_TEST
+/* Checkpoint 3 (SpkLock held): the speaker FE's frame clock generator off or on, nothing else.  One read-modify-write
+ * of the bit TxConfigure / TxShutdown own; the speaker model, their only caller, waits for the same lock. */
+NTSTATUS AaSpeakerClockGate(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ BOOLEAN On)
+{
+    struct aa_link_config l;
+    struct aa_plan plan;
+    BOOLEAN valid;
+
+    WdfSpinLockAcquire(Ctx->StreamLock);
+    valid = Ctx->SpkLinkValid;
+    l = Ctx->SpkLink;
+    WdfSpinLockRelease(Ctx->StreamLock);
+    if (!valid)
+        return STATUS_DEVICE_NOT_READY;
+    return RunBuilt(Ctx, AaMcaPlanProviderFrameClock(&l, On ? 1 : 0, &plan), &plan);
+}
+#endif
+
 /* Data off: Running cleared first (the DPC stops draining), TX SERDES of the speaker FE, the channel. */
 static VOID DataStop(PAA_DEVICE_CONTEXT Ctx, const struct aa_link_config *L)
 {
