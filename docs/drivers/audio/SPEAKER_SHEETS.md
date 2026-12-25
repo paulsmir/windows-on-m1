@@ -672,6 +672,13 @@ read with music: voltage, current, distortion. For these, steps 3 and 4 and the 
 
 **m1n1 report only while muted and with no stream open**, so after the mute, never during a tone or music.
 
+**`FAULT` with LAT_INT0/1 = 0x00 is still a real fault.** The driver keeps a fault bit it saw earlier, but the receipt shows only
+the last reading. Stop as for any fault.
+
+**Known gap in 0.1.12.26 (rated low):** if amplifier 0 shows a bit without a name (a clock error, for example) and m1n1 revokes
+the grant before amplifier 1 is read, that bit is not judged. The revoke has already taken the amplifiers' power. It shows as
+REVOKE, which is a stop value anyway.
+
 Counters count from the reading **before** the step: checkpoint 2 leaves an EXPIRED on purpose in the same boot.
 
 **Any stop ends the ladder for today.** No repeat at the same or a higher level, except the one BETWEEN repeat.
