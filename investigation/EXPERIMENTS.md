@@ -112555,3 +112555,12 @@ WHAT IS STILL UNKNOWN: whether the 128 GiB reservation and the unmapping with No
 STEPS: event id, faults and resets before; run-step1.ps1 once in the user session; the same reads after; D3D12 suite arm64 126 / 0.
 STOP: the first failure, a new fault or reset, a frozen desktop, a bugcheck. No second try.
 RECOVERY: end the test programs, leave the folder; restart when a process cannot be ended. Run: experiments/EXP3298-vk1/run.sh, evidence beside it.
+
+EXP3297 NOTE 2026-12-25T09:55:31Z: verdict of the architect: no regression seen on 3124, new functions 2 of 8, REJECTED as a package and superseded by 3125; the 0.18 frames per second are a hint inside the spread and are judged again on 3125.
+
+EXP3298 HARDWARE ACTUAL 2026-12-25T09:55:31Z: Vulkan step 1 NOT PASSED: the first allocation was refused.
+- wddm_test (model, no GPU) PASS; icd_smoke without a device PASS. kernel_smoke wddm 10 found the adapter (G13G, 8 cores, mask 0xfe) and stopped at its first GEM_CREATE: CreateAllocation2 returned status 0xc000000d, errno 19. No reservation, map or unmap was reached; kernel_smoke wddm 1000 and icd_smoke wddm did not run.
+- The hypothesis is rejected for the allocation call as it is made now. Whether Windows itself or our kernel driver refuses it is not known from this run.
+- No new fault, reset, 4101 or display event, dwm the same process, no test process left, D3D12 suite afterwards 126 / 0.
+- The test programs ran once. Two earlier starts of my script (run-try1.out, run-try2.out) stopped in the script's own checks before any test program was started.
+VERDICT: rejected; not repeated, the architect has the files. Evidence: experiments/EXP3298-vk1.
