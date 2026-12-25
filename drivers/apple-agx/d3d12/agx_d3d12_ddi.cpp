@@ -177,10 +177,12 @@ static BOOL RovEnabled() {
 /* The vertex and domain shaders may select the render target slice and the
  * viewport: AGX vertex outputs carry both (Asahi vs_layer_viewport,
  * tes_layer_viewport), so no geometry shader is needed.
- * APPLE_AGX_D3D12_VPRT=0 answers "not supported" for one process. */
+ * Off by default: the kernel driver accepts scenes of one layer only
+ * (gpuva_g3_windows.c, Layers != 1), so a draw into several slices removes the
+ * device (EXP3297). APPLE_AGX_D3D12_VPRT=1 offers it for one process. */
 static BOOL LayerViewportFromAnyShader() {
     char value[2] = {};
-    return !(GetEnvironmentVariableA("APPLE_AGX_D3D12_VPRT", value, sizeof(value)) == 1 && value[0] == '0');
+    return GetEnvironmentVariableA("APPLE_AGX_D3D12_VPRT", value, sizeof(value)) == 1 && value[0] == '1';
 }
 
 /* SV_StencilRef: the pixel shader's stencil value takes the place of the
