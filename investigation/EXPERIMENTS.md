@@ -112423,3 +112423,14 @@ BENCH ADDENDUM (EXP3293):
 - No GPU reset is provoked, the display stays on.
 - EXP3292 left open failures that GravityMark does not touch: D3D11 window to full screen loses the device, D3D11On12 shows only the clear colour, 16-bit back buffers are refused. The architect does not hold this kit for them.
 - Launcher launch-kbd3293.sh sha256 b920dd2b0e1bb263 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD d3bb8e02a.
+
+EXP3293 HARDWARE ACTUAL 2026-12-25T07:59:27Z: 30.0.3123.0 (0bc88ffac) passed its KEEP kit on the standing pair, without the GPU wait variable. STD_3123 PASS at 07:51:26Z, chain end rc=0 at 07:58:54Z.
+- Boot: kit launched 06:53:12Z, 3123 bound, first gate step passed 06:57:41Z, settled 07:14:53Z (18.8 min after the boot).
+- FULL f1 10155, f2 10143, mean 10149.0 (limit 10128.0, reference 3119 10158.5, 3122 10152.0). No frame above 0.2 s in mid-scene.
+- Short runs p1 62.965, p2 62.870, p3 62.765; the gate takes the worst of p1 and p2, 62.870 against 62.661, +0.33 %. Picture runs s1 62.679, s2 62.614, 14 frames, largest difference 0.9 % (limit 3 %).
+- Compile work 2974.5 ms after p1 and p2, above the limit of 2838.0, so p3 ran by the rule; minimum over three 2567.6 ms, PASS. Span of p1 8952.1 ms.
+- Proof of the new default: measure-d3d12-queue-sync ends with 1 1 in the driver log of p1; the variable was absent before the boot and is absent after the chain.
+- Suites 126 PASS and 0 FAIL on arm64, x64, x86 and on arm64 with the switches at 0. SRV steps eight times 7 / 0. D3D11 smoke ok, D3D9 6 / 6, ModelViewer 45 s alive, application errors 0. 17 driver logs, no reject line.
+- No reset, no 4101, no GPU fault, dwm.exe the same process (1316). Extra run 62.863, peak of the local memory 150 of 311 MiB.
+- Not checked: Portal 2, Counter-Strike. Open and known from EXP3292: the D3D11 device loss at the change to full screen, D3D11On12, 16-bit back buffers.
+Evidence: .local/experiments/EXP3293-std, chain output bench-state/chain3293.out. Verdict: confirmed, 3123 stays bound. No promotion: STANDING stays 3119 until the wake test and the word of the owner.
