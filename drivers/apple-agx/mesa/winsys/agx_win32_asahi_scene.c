@@ -122,7 +122,7 @@ struct pipe_context *AgxWin32AsahiContextCreate(struct pipe_screen *screen,void 
 struct pipe_resource *AgxWin32AsahiImportLinearColor32(
     struct pipe_screen *screen,const AGX_WIN32_SCREEN_BUFFER *buffer,
     APPLE_AGX_U32 width,APPLE_AGX_U32 height,APPLE_AGX_U32 pitch,
-    APPLE_AGX_U64 bytes,AGX_WIN32_ASAHI_LINEAR_FORMAT format) {
+    APPLE_AGX_U64 bytes,AGX_WIN32_ASAHI_LINEAR_FORMAT format,int contents) {
   AGX_WIN32_ASAHI_BACKEND *backend=screen?
       agx_device(screen)->windows_private:NULL;
   if(!screen || !buffer || !width || !height ||
@@ -170,6 +170,7 @@ struct pipe_resource *AgxWin32AsahiImportLinearColor32(
   if(backend->Failed) {
     agx_bo_unreference(agx_device(screen),imported);free(resource);return NULL;
   }
+  if(contents) BITSET_SET(resource->data_valid,0);
   return &resource->base;
 }
 /* EXP1330: Asahi has no pipe->clear_render_target (and no scissored
