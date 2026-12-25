@@ -109,7 +109,7 @@ template<> struct TableOf<D3D12DDI_COMMAND_LIST_FUNCS_3D_0074> { static constexp
 template<> struct TableOf<D3D12DDI_COMMAND_LIST_FUNCS_3D_0094> { static constexpr UINT value = D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D; };
 template<> struct TableOf<D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001> { static constexpr UINT value = D3D12DDI_TABLE_TYPE_COMMAND_QUEUE_3D; };
 static void ReportRejectedDeviceError(D3D12DDI_HDEVICE handle, HRESULT error);
-static void ReportRejectedListError(D3D12DDI_HCOMMANDLIST handle, HRESULT error);
+static void ReportRejectedListError(D3D12DDI_HCOMMANDLIST handle, HRESULT error, UINT line = __builtin_LINE());
 
 static void ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE handle, HRESULT error);
 template<class T, UINT Table, UINT Offset> struct Rejected;
@@ -4886,12 +4886,23 @@ static VOID APIENTRY ResetCommandList(D3D12DDI_HCOMMANDLIST handle, const D3D12D
  * list records heap-relative ranges; ExecuteCommandLists replays them on the
  * device's native owner (libagx copy kernels) and waits for completion, so
  * the runtime's later queue signal follows finished work. */
-static void ListError(AgxD3d12CommandList *list, HRESULT error) {
+/* a receipt an application can cause in every frame: the first 256 of the
+ * process, then one in 256 */
+static bool ReceiptDue(UINT count) { return count <= 256u || !(count & 255u); }
+/* Every refusal of a list call leaves a line that names its place:
+ * measure-d3d12-list-error {source line, 1 during a replay (the runtime is
+ * not told), commands recorded, refusals so far} (ReceiptDue). A list that
+ * fails at Close without one was refused by the runtime itself. */
+static void ListError(AgxD3d12CommandList *list, HRESULT error, UINT line = __builtin_LINE()) {
+    static volatile LONG calls;
+    const UINT count = static_cast<UINT>(InterlockedIncrement(&calls));
+    const UINT receipt[] = {line, list ? list->replay : 0u, list ? list->commands : 0u, count};
+    if (ReceiptDue(count)) AdmissionUmdDiagnostic("measure-d3d12-list-error", error, receipt, 4);
     if (list && !list->replay && list->device && list->device->callbacks && list->device->callbacks->pfnSetCommandListErrorCb)
         list->device->callbacks->pfnSetCommandListErrorCb(list->runtime, error);
 }
-static void ReportRejectedListError(D3D12DDI_HCOMMANDLIST handle, HRESULT error) {
-    ListError(static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate), error);
+static void ReportRejectedListError(D3D12DDI_HCOMMANDLIST handle, HRESULT error, UINT line) {
+    ListError(static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate), error, line);
 }
 /* C8a: the next command slot, growing the array by doubling; NULL (and a
  * list error) when the heap refuses. */
@@ -5028,6 +5039,9 @@ static VOID APIENTRY ClearRenderTargetView(D3D12DDI_HCOMMANDLIST handle, D3D12DD
  * textures (every common mip and layer) */
 /* C32: ResolveSubresource of a multisampled 2D subresource into a
  * single-sampled one of the same size; the owner checks sample counts. */
+/* The runtime calls this with an ALLOW_DEPTH_STENCIL source or target only
+ * when ProgrammableSamplePositionsTier is 1 or more (D3D12Core: message
+ * RESOLVESUBRESOURCE_RESOURCE_FLAGS_NOT_SUPPORTED, E_INVALIDARG at Close). */
 static VOID APIENTRY ResolveSubresource(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HRESOURCE dst_handle, UINT dst_sub,
                                         D3D12DDI_HRESOURCE src_handle, UINT src_sub, DXGI_FORMAT format) {
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
@@ -6987,9 +7001,6 @@ static UINT ResolveRoot(AgxD3d12CommandList *list, const AgxD3d12RootSignature *
 }
 #endif
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
-/* a receipt an application can cause in every frame: the first 256 of the
- * process, then one in 256 */
-static bool ReceiptDue(UINT count) { return count <= 256u || !(count & 255u); }
 /* A recorded call that does nothing, and why; the device stays. A name of its
  * own, because trace level 2 leaves the per-call receipts out.
  * measure-d3d12-dropped-call {0 draw | 1 dispatch, reason (6 nothing to draw

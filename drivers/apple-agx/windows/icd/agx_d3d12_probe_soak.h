@@ -334,7 +334,8 @@ static int soak_4x(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence 
 
 /* MSRES: resolves of one layer of a three-layer 2x and 4x array into another layer of a cleared three-layer 1x array. Every
  * sample of every pixel and layer has its own value; all three target layers are compared, thus also what must not change.
- *   AVERAGE  ResolveSubresource, whole layer: colour, and depth (R32_TYPELESS, resolved as R32_FLOAT)
+ *   AVERAGE  ResolveSubresource, whole layer: colour, and depth (R32_TYPELESS, resolved as R32_FLOAT). The runtime takes a
+ *            resource with ALLOW_DEPTH_STENCIL here only with ProgrammableSamplePositionsTier 1, else Close gives E_INVALIDARG
  *   MIN, MAX ResolveSubresourceRegion, a rectangle to another place: colour and depth. The runtime takes the call only with
  *            ProgrammableSamplePositionsTier 1 (format R32_FLOAT for depth too: WARP removes the device with D32_FLOAT); without it these cases are NOT_OFFERED and the step says INCOMPLETE. */
 enum { MSRES_W = 48, MSRES_H = 40, MSRES_LAYERS = 3 };
@@ -373,7 +374,7 @@ static int ms_resolve(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fen
             const int depth_target = depth && mode;
             const D3D12_RESOURCE_STATES clear = depth_target ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
             snprintf(name, sizeof(name), "%ux %s %s", samples, depth ? "depth" : "colour", modes[mode]);
-            if (mode && !offered) { printf("MSRES %s: NOT_OFFERED (ProgrammableSamplePositionsTier 0)\n", name); ++left_out; continue; }
+            if ((mode || depth) && !offered) { printf("MSRES %s: NOT_OFFERED (ProgrammableSamplePositionsTier 0)\n", name); ++left_out; continue; }
             const N24Texture target = n24_texture(&t, depth_target ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_R32_FLOAT, MSRES_W, MSRES_H, MSRES_LAYERS, 1, 1,
                 depth_target ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, clear, NULL);
             D3D12_CPU_DESCRIPTOR_HANDLE from[MSRES_LAYERS], to[MSRES_LAYERS];
