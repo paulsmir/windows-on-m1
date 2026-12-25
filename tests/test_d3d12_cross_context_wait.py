@@ -245,7 +245,8 @@ int main() {
         execute = body(ddi, 'static VOID APIENTRY ExecuteCommandLists(')
         self.assertNotIn('WaitForSingleObject', HEADER.read_text())
         self.assertNotIn('WaitForSynchronizationObjectFromCpu', HEADER.read_text())
-        self.assertIn('AgxD3d12OwnerSubmitForQueue(owner, queue->context)', ddi)
+        # C84: only a deferred replay names another context (test_d3d12_queue_ingress)
+        self.assertIn('AgxD3d12OwnerSubmitForQueue(owner, wait_context ? wait_context : queue->context)', ddi)
         # EXP3289: the default without any variable is the GPU wait; only "0" turns it off
         self.assertRegex(ddi, r'enabled = !\(GetEnvironmentVariableA\("APPLE_AGX_D3D12_GPU_WAIT", option, '
                               r"sizeof\(option\)\) == 1 &&\s+option\[0\] == '0'\);")
