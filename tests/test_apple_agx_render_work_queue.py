@@ -75,6 +75,7 @@ typedef struct _INTERRUPT_DATA {int InterruptType;struct {UINT SubmissionFenceId
  struct {UINT PreemptionFenceId,LastCompletedFenceId,NodeOrdinal,EngineOrdinal;} DmaPreempted;} DXGKARGCB_NOTIFY_INTERRUPT_DATA;
 enum {DXGK_INTERRUPT_DMA_COMPLETED=1,DXGK_INTERRUPT_DMA_PREEMPTED};
 #define _In_
+#define _Inout_
 struct _ADMISSION_CONTEXT {
  int Started,InterfaceValid,PagingLock,SchedulerLock,PagingIdle;
  volatile LONG SchedulerInitialized,SchedulerFaulted,SchedulerDpcPending,RenderDpcFence;
@@ -288,6 +289,8 @@ int main(void){
  c=calloc(1,sizeof(*c));assert(c);c->Started=c->SchedulerInitialized=1;
  c->PagingWorkItem=c;c->Interface.DeviceHandle=c;
  c->Interface.DxgkCbNotifyDpc=notify_dpc;
+ c->InterfaceValid=1;c->Interface.DxgkCbSynchronizeExecution=synchronize;
+ c->Interface.DxgkCbNotifyInterrupt=notify_interrupt;c->Interface.DxgkCbQueueDpc=queue_dpc;
  AppleAgxSchedulerInitialize(&c->Scheduler);
  unsigned char pagingRecord[sizeof(ADMISSION_PAGING_RECORD)]={0};
  a.hContext=NULL;a.Flags.Resubmission=0;a.SubmissionFenceId=20;
