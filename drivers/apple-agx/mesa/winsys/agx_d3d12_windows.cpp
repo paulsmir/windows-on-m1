@@ -4438,10 +4438,20 @@ extern "C" HRESULT AgxD3d12OwnerCopyTextureRegion(AGX_D3D12_OWNER *owner, const 
   return S_OK;
 }
 
-/* C32: a whole-level resolve blit; Gallium averages colour samples */
+/* C32: the region of a resolve: a whole level needs equal extents, a
+ * rectangle must lie inside both levels */
+static bool resolve_region_valid(unsigned dst_width, unsigned dst_height, unsigned src_width, unsigned src_height,
+                                 const AGX_D3D12_RESOLVE_REGION *region) {
+  if (!region) return dst_width == src_width && dst_height == src_height;
+  return region->Width && region->Height && region->SrcX <= src_width && region->Width <= src_width - region->SrcX &&
+         region->SrcY <= src_height && region->Height <= src_height - region->SrcY && region->DstX <= dst_width &&
+         region->Width <= dst_width - region->DstX && region->DstY <= dst_height &&
+         region->Height <= dst_height - region->DstY;
+}
+/* C32: a resolve blit; Gallium averages colour samples */
 extern "C" HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *owner, const AGX_D3D12_BUFFER *dst, unsigned dst_level,
                                         unsigned dst_layer, const AGX_D3D12_BUFFER *src, unsigned src_layer,
-                                        DXGI_FORMAT format) {
+                                        DXGI_FORMAT format, const AGX_D3D12_RESOLVE_REGION *region) {
   OwnerLock lock(owner);
   if (!owner || !owner->Context || !dst || !dst->Resource || !src || !src->Resource) return E_INVALIDARG;
   struct pipe_resource *d = static_cast<struct pipe_resource *>(dst->Resource);
@@ -4450,7 +4460,8 @@ extern "C" HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *owner, const AGX_D3D12_
   const struct util_format_description *desc = view != PIPE_FORMAT_NONE ? util_format_description(view) : NULL;
   if (!desc || desc->colorspace == UTIL_FORMAT_COLORSPACE_ZS || s->nr_samples <= 1 || d->nr_samples > 1 ||
       d->target == PIPE_BUFFER || dst_level > d->last_level || dst_layer >= d->array_size || src_layer >= s->array_size ||
-      level_extent(d->width0, dst_level) != s->width0 || level_extent(d->height0, dst_level) != s->height0)
+      !resolve_region_valid(level_extent(d->width0, dst_level), level_extent(d->height0, dst_level), s->width0,
+                            s->height0, region))
     return E_INVALIDARG;
   /* the formats u_blitter needs (is_blit_generic_supported): agx_blit
    * traps on an unsupported blit instead of failing */
@@ -4474,6 +4485,14 @@ extern "C" HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *owner, const AGX_D3D12_
   blit.src.format = view;
   blit.src.box = blit.dst.box;
   blit.src.box.z = static_cast<int16_t>(src_layer);
+  if (region) {
+    blit.dst.box.x = static_cast<int>(region->DstX);
+    blit.dst.box.y = static_cast<int>(region->DstY);
+    blit.src.box.x = static_cast<int>(region->SrcX);
+    blit.src.box.y = static_cast<int>(region->SrcY);
+    blit.src.box.width = blit.dst.box.width = static_cast<int>(region->Width);
+    blit.src.box.height = blit.dst.box.height = static_cast<int>(region->Height);
+  }
   blit.mask = PIPE_MASK_RGBA;
   blit.filter = PIPE_TEX_FILTER_NEAREST;
   owner->Context->blit(owner->Context, &blit);

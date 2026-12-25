@@ -377,9 +377,14 @@ HRESULT AgxD3d12OwnerMapReservedTextureTile(AGX_D3D12_OWNER *Owner, const AGX_D3
  * blocks */
 int AgxD3d12FormatMultisample(DXGI_FORMAT Format, unsigned Samples);
 /* C32: ResolveSubresource -- the average of a multisampled level's samples
- * into a single-sampled level of the same size (a Gallium resolve blit) */
+ * into a single-sampled level of the same size (a Gallium resolve blit), or of
+ * one source rectangle into a place of any level that holds it (Region) */
+typedef struct {
+  unsigned DstX, DstY, SrcX, SrcY, Width, Height;
+} AGX_D3D12_RESOLVE_REGION;
 HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Dst, unsigned DstLevel, unsigned DstLayer,
-                             const AGX_D3D12_BUFFER *Src, unsigned SrcLayer, DXGI_FORMAT Format);
+                             const AGX_D3D12_BUFFER *Src, unsigned SrcLayer, DXGI_FORMAT Format,
+                             const AGX_D3D12_RESOLVE_REGION *Region);
 /* C21 LIMITED: POT square1..32,depth1..2048,levels1/2,R32_UINT/RGBA8.
  * Pure allocation query; no owner/Screen/device creation.
  * Actual creation uses the same uncompressed one-BO modifier and64KiB size. */

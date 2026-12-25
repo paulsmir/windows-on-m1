@@ -4107,6 +4107,8 @@ struct AgxD3d12Resolve {
     AgxD3d12Heap *dst, *src;
     UINT dst_level, dst_layer, src_layer;
     DXGI_FORMAT format;
+    UINT region; /* 0: the whole level; 1: the source rectangle below */
+    UINT dst_x, dst_y, src_x, src_y, width, height;
 };
 /* C31: list->indirect_states[state] holds the list state and the command
  * signature at the ExecuteIndirect call */
@@ -4397,11 +4399,12 @@ static VOID APIENTRY ClearRenderTargetView(D3D12DDI_HCOMMANDLIST handle, D3D12DD
 /* C8b: CopyResource -- whole buffers (the smaller size) or whole 2D
  * textures (every common mip and layer) */
 /* C32: ResolveSubresource of a multisampled 2D subresource into a
- * single-sampled one of the same size; the owner checks sample counts. */
-static VOID APIENTRY ResolveSubresource(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HRESOURCE dst_handle, UINT dst_sub,
-                                        D3D12DDI_HRESOURCE src_handle, UINT src_sub, DXGI_FORMAT format) {
-    auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
-    if (!list) return;
+ * single-sampled one of the same size; the owner checks sample counts.
+ * ResolveSubresourceRegion (R2) in AVERAGE mode is the same resolve of one
+ * source rectangle placed at (x, y) of the destination. */
+static VOID RecordResolve(AgxD3d12CommandList *list, D3D12DDI_HRESOURCE dst_handle, UINT dst_sub,
+                          D3D12DDI_HRESOURCE src_handle, UINT src_sub, DXGI_FORMAT format, const RECT *rect, UINT x,
+                          UINT y) {
     auto *d = static_cast<AgxD3d12Resource *>(dst_handle.pDrvPrivate);
     auto *s = static_cast<AgxD3d12Resource *>(src_handle.pDrvPrivate);
     const UINT refusal = !d || !s || !d->heap || !s->heap || !d->heap->native || !s->heap->native ? 1u
@@ -4424,6 +4427,79 @@ static VOID APIENTRY ResolveSubresource(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_H
     r.dst_layer = dst_sub / d->levels;
     r.src_layer = src_sub / s->levels;
     r.format = format;
+    if (rect) {
+        r.region = 1;
+        r.dst_x = x;
+        r.dst_y = y;
+        r.src_x = static_cast<UINT>(rect->left);
+        r.src_y = static_cast<UINT>(rect->top);
+        r.width = static_cast<UINT>(rect->right - rect->left);
+        r.height = static_cast<UINT>(rect->bottom - rect->top);
+    }
+}
+static VOID APIENTRY ResolveSubresource(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HRESOURCE dst_handle, UINT dst_sub,
+                                        D3D12DDI_HRESOURCE src_handle, UINT src_sub, DXGI_FORMAT format) {
+    auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
+    if (list) RecordResolve(list, dst_handle, dst_sub, src_handle, src_sub, format, nullptr, 0, 0);
+}
+/* AVERAGE resolves colour samples; DECOMPRESS is a copy between equal sample
+ * counts (AGX compression is invisible to D3D12, so in place it is nothing).
+ * MIN and MAX, and the sampler feedback modes, have no implementation. */
+static VOID APIENTRY ResolveSubresourceRegion(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HRESOURCE dst_handle, UINT dst_sub,
+                                              UINT x, UINT y, D3D12DDI_HRESOURCE src_handle, UINT src_sub,
+                                              D3D12DDI_RECT *source, DXGI_FORMAT format, D3D12DDI_RESOLVE_MODE mode) {
+    auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
+    if (!list) return;
+    auto *d = static_cast<AgxD3d12Resource *>(dst_handle.pDrvPrivate);
+    auto *s = static_cast<AgxD3d12Resource *>(src_handle.pDrvPrivate);
+    if (mode != D3D12DDI_RESOLVE_MODE_AVERAGE && mode != D3D12DDI_RESOLVE_MODE_DECOMPRESS) {
+        const UINT receipt[] = {6u, dst_sub, src_sub, static_cast<UINT>(format), static_cast<UINT>(mode)};
+        AdmissionUmdDiagnostic("measure-d3d12-resolve-record", E_NOTIMPL, receipt, 5);
+        ListError(list, E_NOTIMPL);
+        return;
+    }
+    if (!d || !s || !s->levels || !d->levels || dst_sub >= d->levels * d->layers || src_sub >= s->levels * s->layers) {
+        ListError(list, E_INVALIDARG);
+        return;
+    }
+    const UINT level = src_sub % s->levels;
+    const UINT64 whole_w = s->width >> level ? s->width >> level : 1u, whole_h = s->height >> level ? s->height >> level : 1u;
+    RECT rect = {0, 0, static_cast<LONG>(whole_w), static_cast<LONG>(whole_h)};
+    if (source) rect = {source->left, source->top, source->right, source->bottom};
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return; /* an empty rectangle resolves nothing */
+    if (rect.left < 0 || rect.top < 0 || static_cast<UINT64>(rect.right) > whole_w ||
+        static_cast<UINT64>(rect.bottom) > whole_h) {
+        ListError(list, E_INVALIDARG);
+        return;
+    }
+    if (mode == D3D12DDI_RESOLVE_MODE_AVERAGE) {
+        RecordResolve(list, dst_handle, dst_sub, src_handle, src_sub, format, &rect, x, y);
+        return;
+    }
+    if (d == s && dst_sub == src_sub && x == static_cast<UINT>(rect.left) && y == static_cast<UINT>(rect.top)) return;
+    if (!d->heap || !s->heap || !d->heap->native || !s->heap->native || d->type != D3D12DDI_RT_TEXTURE2D ||
+        s->type != D3D12DDI_RT_TEXTURE2D || list->commands >= kListCommands) {
+        ListError(list, E_INVALIDARG);
+        return;
+    }
+    AgxD3d12Command *slot = AppendCommand(list);
+    if (!slot) return;
+    slot->kind = kCommandTextureRegionCopy;
+    AgxD3d12TextureRegionCopy &rc = slot->region_copy;
+    rc = {};
+    rc.dst = d->heap;
+    rc.src = s->heap;
+    rc.dst_level = dst_sub % d->levels;
+    rc.dst_layer = dst_sub / d->levels;
+    rc.dst_x = x;
+    rc.dst_y = y;
+    rc.src_level = level;
+    rc.src_layer = src_sub / s->levels;
+    rc.src_x = static_cast<UINT>(rect.left);
+    rc.src_y = static_cast<UINT>(rect.top);
+    rc.width = static_cast<UINT>(rect.right - rect.left);
+    rc.height = static_cast<UINT>(rect.bottom - rect.top);
+    rc.layers = 1;
 }
 static VOID APIENTRY ResourceCopy(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HRESOURCE dst_handle, D3D12DDI_HRESOURCE src_handle) {
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
@@ -7511,7 +7587,9 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
             } else if (command.kind == kCommandResolve) {
                 const AgxD3d12Resolve &r = command.resolve;
                 AGX_D3D12_BUFFER dst = HeapBuffer(r.dst), src = HeapBuffer(r.src);
-                hr = AgxD3d12OwnerResolve(owner, &dst, r.dst_level, r.dst_layer, &src, r.src_layer, r.format);
+                const AGX_D3D12_RESOLVE_REGION region = {r.dst_x, r.dst_y, r.src_x, r.src_y, r.width, r.height};
+                hr = AgxD3d12OwnerResolve(owner, &dst, r.dst_level, r.dst_layer, &src, r.src_layer, r.format,
+                                          r.region ? &region : nullptr);
             } else if (TakeOptionalBind(command, &pending)) { /* C27/C37: consumed by the next draw */
             } else if (command.kind == kCommandDraw) {
                 if (!draw_scratch) draw_scratch = NewDrawScratch();
@@ -8811,7 +8889,7 @@ static void FillD3D12DDI_COMMAND_LIST_FUNCS_3D_0033(D3D12DDI_COMMAND_LIST_FUNCS_
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnAtomicCopyBufferRegion, AGX_REJECT(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnAtomicCopyBufferRegion));
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnOMSetDepthBounds, OMSetDepthBounds);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnSetSamplePositions, SetSamplePositions);
-    AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnResourceResolveSubresourceRegion, AGX_REJECT(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnResourceResolveSubresourceRegion));
+    AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnResourceResolveSubresourceRegion, ResolveSubresourceRegion);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnSetProtectedResourceSession, SetProtectedResourceSession);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnWriteBufferImmediate, AGX_REJECT(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnWriteBufferImmediate));
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnSetViewInstanceMask, SetViewInstanceMask);
