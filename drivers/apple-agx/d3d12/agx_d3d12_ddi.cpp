@@ -4649,6 +4649,7 @@ struct AgxD3d12Resolve {
     AgxD3d12Heap *dst, *src;
     UINT dst_level, dst_layer, src_layer;
     UINT dst_plane, src_plane;
+    D3D12DDI_RESOLVE_MODE mode; /* AVERAGE, MIN or MAX */
     DXGI_FORMAT format;
     UINT dst_x, dst_y, src_x, src_y, width, height; /* width 0: the whole level */
 };
@@ -5033,12 +5034,13 @@ static VOID APIENTRY ResolveSubresource(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_H
     r.src_layer = src_layer;
     r.dst_plane = dst_plane;
     r.src_plane = src_plane;
+    r.mode = D3D12DDI_RESOLVE_MODE_AVERAGE;
     r.format = format;
 }
 /* ResolveSubresourceRegion. AVERAGE is ResolveSubresource of a rectangle.
  * DECOMPRESS is a copy between equal sample counts, and nothing in place: the
- * AGX's own compression is not visible to a D3D reader. MIN and MAX need a
- * shader over the samples that this driver does not have: refused, reason 6. */
+ * AGX's own compression is not visible to a D3D reader. MIN and MAX take any
+ * plane; a stencil has no average (reason 5). Sampler feedback: reason 6. */
 static VOID APIENTRY ResolveSubresourceRegion(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HRESOURCE dst_handle, UINT dst_sub,
                                               UINT dst_x, UINT dst_y, D3D12DDI_HRESOURCE src_handle, UINT src_sub,
                                               D3D12DDI_RECT *rect, DXGI_FORMAT format, D3D12DDI_RESOLVE_MODE mode) {
@@ -5051,8 +5053,9 @@ static VOID APIENTRY ResolveSubresourceRegion(D3D12DDI_HCOMMANDLIST handle, D3D1
                  : d->type != D3D12DDI_RT_TEXTURE2D || s->type != D3D12DDI_RT_TEXTURE2D ? 4u
                  : !TextureSubresource(d, dst_sub, &dst_level, &dst_layer, &dst_plane) ||
                    !TextureSubresource(s, src_sub, &src_level, &src_layer, &src_plane) ||
-                   ((dst_plane || src_plane) && mode != D3D12DDI_RESOLVE_MODE_DECOMPRESS) ? 5u
-                 : mode != D3D12DDI_RESOLVE_MODE_AVERAGE && mode != D3D12DDI_RESOLVE_MODE_DECOMPRESS ? 6u
+                   ((dst_plane || src_plane) && mode == D3D12DDI_RESOLVE_MODE_AVERAGE) ? 5u
+                 : mode != D3D12DDI_RESOLVE_MODE_AVERAGE && mode != D3D12DDI_RESOLVE_MODE_DECOMPRESS &&
+                   mode != D3D12DDI_RESOLVE_MODE_MIN && mode != D3D12DDI_RESOLVE_MODE_MAX ? 6u
                  : list->commands >= kListCommands ? 3u : 0u;
     UINT x = 0, y = 0, width = 0, height = 0;
     if (!refusal) {
@@ -5114,6 +5117,7 @@ static VOID APIENTRY ResolveSubresourceRegion(D3D12DDI_HCOMMANDLIST handle, D3D1
     r.src_layer = src_layer;
     r.dst_plane = dst_plane;
     r.src_plane = src_plane;
+    r.mode = mode;
     r.format = format;
     r.dst_x = dst_x;
     r.dst_y = dst_y;
@@ -8690,7 +8694,10 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                 AGX_D3D12_BUFFER dst = HeapBuffer(r.dst), src = HeapBuffer(r.src);
                 const AGX_D3D12_RESOLVE_REGION region = {r.dst_x, r.dst_y, r.src_x, r.src_y, r.width, r.height};
                 hr = AgxD3d12OwnerResolve(owner, &dst, r.dst_level, r.dst_layer, r.dst_plane, &src, r.src_layer,
-                                          r.src_plane, r.format, r.width ? &region : nullptr);
+                                          r.src_plane, r.format, r.width ? &region : nullptr,
+                                          r.mode == D3D12DDI_RESOLVE_MODE_MIN   ? AgxD3d12ResolveMin
+                                          : r.mode == D3D12DDI_RESOLVE_MODE_MAX ? AgxD3d12ResolveMax
+                                                                                : AgxD3d12ResolveAverage);
             } else if (TakeOptionalBind(command, &pending)) { /* C27/C37: consumed by the next draw */
             } else if (command.kind == kCommandDraw) {
                 if (!draw_scratch) draw_scratch = NewDrawScratch();

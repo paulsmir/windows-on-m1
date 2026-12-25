@@ -136,6 +136,17 @@ APPLE_AGX_U64 AgxWin32AsahiBufferGpuAddress(struct pipe_resource *);
 APPLE_AGX_U32 AgxWin32AsahiResourceLayoutFacts(struct pipe_resource *);
 /* the S8 resource Asahi keeps beside a combined depth/stencil one, or NULL */
 struct pipe_resource *AgxWin32AsahiStencilPlane(struct pipe_resource *);
+/* A fragment shader for AgxWin32AsahiBlitWithShader that gives the smallest
+ * or, with Max, the largest of a texel's Samples in the type of Format. The
+ * caller deletes it. NULL: not made. */
+void *AgxWin32AsahiMinmaxResolveShader(
+    struct pipe_context *, enum pipe_format Format, unsigned Samples,
+    int Array, int Max);
+/* pipe->blit with the caller's fragment shader, for one that the blitter has
+ * not; 0 when the blitter cannot draw or sample the formats. */
+struct pipe_blit_info;
+int AgxWin32AsahiBlitWithShader(
+    struct pipe_context *, const struct pipe_blit_info *, void *Shader);
 #ifdef APPLE_AGX_GPUVA_WINSYS
 /* C53 B1: reserved buffers over virtual BOs (agx_win32_asahi_bo.h) */
 struct pipe_resource *AgxWin32AsahiCreateReservedBuffer(struct pipe_screen *, APPLE_AGX_U64 Bytes);

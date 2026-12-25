@@ -137,6 +137,7 @@ struct AGX_D3D12_OWNER {
   /* EXP1829 (Multithreading's shadow pass): a PSO without a pixel shader
    * draws with this empty one -- Asahi always reads the bound FS */
   void *EmptyFs;
+  void *ResolveFs[2][3][2][2]; /* max; float, uint, sint; 2 or 4 samples; array */
   /* EXP1891B: a PSO without an input layout draws with this empty vertex
    * elements state -- Asahi's agx_update_vs always reads the bound one */
   void *EmptyVelems;
@@ -1914,6 +1915,10 @@ extern "C" HRESULT AgxD3d12OwnerDestroy(AGX_D3D12_OWNER *owner) {
     owner->Context->bind_fs_state(owner->Context, NULL);
     owner->Context->delete_fs_state(owner->Context, owner->EmptyFs);
     owner->EmptyFs = NULL;
+  }
+  for (void **fs = &owner->ResolveFs[0][0][0][0], **end = fs + sizeof(owner->ResolveFs) / sizeof(*fs); owner->Context && fs < end; ++fs) {
+    if (*fs) owner->Context->delete_fs_state(owner->Context, *fs);
+    *fs = NULL;
   }
   if (owner->Context && owner->NoDepthDsa) {
     owner->Context->bind_depth_stencil_alpha_state(owner->Context, NULL);
@@ -4692,10 +4697,19 @@ static bool resolve_region_valid(unsigned dst_width, unsigned dst_height, unsign
          region->Height <= dst_height - region->DstY;
 }
 /* C32: a resolve blit; Gallium averages colour samples */
+/* the kept shader that gives the smallest or largest sample, made on first use */
+static void *resolve_shader(AGX_D3D12_OWNER *owner, enum pipe_format format, const struct pipe_resource *source, bool max) {
+  if (source->nr_samples != 2 && source->nr_samples != 4) return NULL;
+  const bool array = source->target == PIPE_TEXTURE_2D_ARRAY;
+  void **fs = &owner->ResolveFs[max][util_format_is_pure_uint(format) ? 1 : util_format_is_pure_sint(format) ? 2 : 0]
+                               [source->nr_samples == 4][array];
+  if (!*fs) *fs = AgxWin32AsahiMinmaxResolveShader(owner->Context, format, source->nr_samples, array, max);
+  return *fs;
+}
 extern "C" HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *owner, const AGX_D3D12_BUFFER *dst, unsigned dst_level,
                                         unsigned dst_layer, unsigned dst_plane, const AGX_D3D12_BUFFER *src,
                                         unsigned src_layer, unsigned src_plane, DXGI_FORMAT format,
-                                        const AGX_D3D12_RESOLVE_REGION *region) {
+                                        const AGX_D3D12_RESOLVE_REGION *region, AGX_D3D12_RESOLVE_KIND kind) {
   OwnerLock lock(owner);
   if (!owner || !owner->Context || !dst || !dst->Resource || !src || !src->Resource) return E_INVALIDARG;
   struct pipe_resource *d = static_cast<struct pipe_resource *>(dst->Resource);
@@ -4754,7 +4768,13 @@ extern "C" HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *owner, const AGX_D3D12_
   }
   blit.mask = PIPE_MASK_RGBA;
   blit.filter = PIPE_TEX_FILTER_NEAREST;
-  owner->Context->blit(owner->Context, &blit);
+  if (kind == AgxD3d12ResolveAverage) {
+    owner->Context->blit(owner->Context, &blit);
+  } else {
+    void *fs = resolve_shader(owner, view, s, kind == AgxD3d12ResolveMax);
+    if (!fs) return E_OUTOFMEMORY;
+    if (!AgxWin32AsahiBlitWithShader(owner->Context, &blit, fs)) return E_NOTIMPL;
+  }
   ++owner->PendingCopies;
   receipt("measure-d3d12-resolve", S_OK, s->nr_samples, s->width0 | (s->height0 << 16), static_cast<UINT>(view));
   return S_OK;

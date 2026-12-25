@@ -482,6 +482,60 @@ struct pipe_resource *AgxWin32AsahiStencilPlane(struct pipe_resource *resource) 
   struct agx_resource *stencil=resource && resource->target!=PIPE_BUFFER ? agx_resource(resource)->separate_stencil : NULL;
   return stencil ? &stencil->base : NULL;
 }
+/* The blitter's varying holds the source texel in x and y and the layer in z. */
+static nir_shader *minmax_resolve_shader(enum pipe_format format,unsigned samples,int array,int max) {
+  const int is_uint=util_format_is_pure_uint(format),is_sint=util_format_is_pure_sint(format);
+  const enum glsl_base_type type=is_uint?GLSL_TYPE_UINT:is_sint?GLSL_TYPE_INT:GLSL_TYPE_FLOAT;
+  const nir_op op=is_uint?(max?nir_op_umax:nir_op_umin):is_sint?(max?nir_op_imax:nir_op_imin):(max?nir_op_fmax:nir_op_fmin);
+  nir_builder b=nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,&agx_nir_options,"Windows min max resolve");
+  nir_variable *in=nir_variable_create(b.shader,nir_var_shader_in,glsl_vec4_type(),"texel");
+  in->data.location=VARYING_SLOT_VAR0;
+  in->data.interpolation=INTERP_MODE_NOPERSPECTIVE;
+  nir_variable *out=nir_variable_create(b.shader,nir_var_shader_out,glsl_vector_type(type,4),"value");
+  out->data.location=FRAG_RESULT_DATA0;
+  nir_def *at=nir_load_var(&b,in);
+  /* pixel centres, but a whole layer number */
+  nir_def *x=nir_f2i32(&b,nir_ffloor(&b,nir_channel(&b,at,0))),*y=nir_f2i32(&b,nir_ffloor(&b,nir_channel(&b,at,1)));
+  nir_def *texel=array?nir_vec3(&b,x,y,nir_f2i32(&b,nir_ffloor(&b,nir_fadd_imm(&b,nir_channel(&b,at,2),0.5)))):nir_vec2(&b,x,y);
+  nir_def *value=NULL;
+  for(unsigned i=0;i<samples;++i) {
+    nir_def *sample=nir_txf_ms(&b,texel,nir_imm_int(&b,(int)i),.dim=GLSL_SAMPLER_DIM_MS,.is_array=array!=0,
+                               .dest_type=nir_get_nir_type_for_glsl_base_type(type));
+    value=value?nir_build_alu2(&b,op,value,sample):sample;
+  }
+  nir_store_var(&b,out,value,0xf);
+  nir_shader_gather_info(b.shader,nir_shader_get_entrypoint(b.shader));
+  /* gather_info counts texture variables only; without these the driver binds
+   * no texture (as agx_blit.c, asahi_blit_compute_shader) */
+  b.shader->info.num_textures=1;
+  BITSET_SET(b.shader->info.textures_used,0);
+  BITSET_SET(b.shader->info.textures_used_by_txf,0);
+  BITSET_SET(b.shader->info.samplers_used,0);
+  return b.shader;
+}
+void *AgxWin32AsahiMinmaxResolveShader(struct pipe_context *pctx,enum pipe_format format,unsigned samples,int array,int max) {
+  if(!pctx || samples<2) return NULL;
+  struct pipe_shader_state state={0};
+  state.type=PIPE_SHADER_IR_NIR;
+  state.ir.nir=minmax_resolve_shader(format,samples,array,max);
+  void *shader=pctx->create_fs_state(pctx,&state);
+  if(!shader) ralloc_free(state.ir.nir);
+  return shader;
+}
+int AgxWin32AsahiBlitWithShader(struct pipe_context *pctx,const struct pipe_blit_info *info,void *shader) {
+  if(!pctx || !info || !shader) return 0;
+  struct agx_context *ctx=agx_context(pctx);
+  if(!ctx->blitter || !util_blitter_is_blit_supported(ctx->blitter,info)) return 0;
+  /* as agx_blit: the blitter must not be entered twice, and a resolve inside
+   * one resource reads what was drawn before */
+  agx_legalize_compression(ctx,agx_resource(info->dst.resource),info->dst.format);
+  agx_legalize_compression(ctx,agx_resource(info->src.resource),info->src.format);
+  if(ctx->any_faults) return 0;
+  agx_flush_writer(ctx,agx_resource(info->dst.resource),"Blit");
+  agx_blitter_save(ctx,ctx->blitter,ASAHI_BLIT|ASAHI_DISABLE_RENDER_COND);
+  util_blitter_blit(ctx->blitter,info,shader);
+  return 1;
+}
 int AgxWin32AsahiResourceBusy(struct pipe_context *ctx,struct pipe_resource *resource) {
   if(!ctx || !resource || resource->screen!=ctx->screen) return 1;
   struct agx_context *native=agx_context(ctx);

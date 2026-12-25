@@ -398,10 +398,11 @@ int AgxD3d12FormatMultisample(DXGI_FORMAT Format, unsigned Samples);
 typedef struct {
   unsigned DstX, DstY, SrcX, SrcY, Width, Height;
 } AGX_D3D12_RESOLVE_REGION;
+typedef enum { AgxD3d12ResolveAverage, AgxD3d12ResolveMin, AgxD3d12ResolveMax } AGX_D3D12_RESOLVE_KIND;
 /* DstPlane, SrcPlane: 1 = the stencil of a combined depth/stencil texture. */
 HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Dst, unsigned DstLevel, unsigned DstLayer,
                              unsigned DstPlane, const AGX_D3D12_BUFFER *Src, unsigned SrcLayer, unsigned SrcPlane, DXGI_FORMAT Format,
-                             const AGX_D3D12_RESOLVE_REGION *Region);
+                             const AGX_D3D12_RESOLVE_REGION *Region, AGX_D3D12_RESOLVE_KIND Kind);
 /* C21 LIMITED: POT square1..32,depth1..2048,levels1/2,R32_UINT/RGBA8.
  * Pure allocation query; no owner/Screen/device creation.
  * Actual creation uses the same uncompressed one-BO modifier and64KiB size. */
