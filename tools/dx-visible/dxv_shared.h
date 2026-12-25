@@ -26,6 +26,12 @@ typedef struct {
     volatile LONG width, height;
     volatile LONG64 hwnd;
     char adapter[128];
+    volatile LONG full_mode[2]; /* the display mode which the child saw while it was in full screen */
+    volatile LONG focus;        /* DXV_ALT_TAB: 1 the child asks the runner to take the foreground, 2 taken, 3 the child is back */
+    volatile LONG lost;         /* DXV_ALT_TAB: the runtime reported the loss */
+    volatile LONG hdr10;        /* CheckColorSpaceSupport(HDR10): 0 not asked, 1 no, 2 yes */
+    volatile LONG compared;     /* DXV_RENDER: 1 all tiles as the reference, 2 a tile differs */
+    char tiles[640];            /* DXV_RENDER: "name=difference/tolerance ..." */
 } dxv_shared;
 
 typedef enum {
@@ -41,6 +47,10 @@ typedef struct {
     UINT width, height;     /* the back buffer: the client size but for DXV_SMALL_BACK */
     uint16_t nonce;
     int fault;              /* after five presents: 1 crash, 2 hang, 3 refuse, 4 stop counting; 5 transparent window (GDI) */
+    float view[4];          /* where the picture lies in the back buffer: left, top, width, height, 0..1 */
+    HWND second;            /* DXV_OTHER_WINDOW, DXV_TWO_CHAINS: a small window of its own */
+    RECT place;             /* the window's own place, for the way back from full screen */
+    LONG style;
     int offline;            /* no runner, no screen: only the drawing is checked */
     dxv_vertex vertices[DXV_MAX_VERTICES];
     unsigned vertex_count;
@@ -62,6 +72,7 @@ typedef struct {
 } dxv_module;
 
 extern const dxv_module dxv_module_d3d9;
+extern const dxv_module dxv_module_d3d8;
 extern const dxv_module dxv_module_dxgi; /* D3D10, D3D11, D3D12 */
 extern const dxv_module dxv_module_gl;
 extern const dxv_module dxv_module_gdi;
@@ -72,6 +83,21 @@ void dxv_adapter(dxv_context *x, const char *name, DWORD vendor, DWORD device, i
 void dxv_count_stats(dxv_context *x, HRESULT hr, UINT presents, UINT refreshes);
 /* gives the window the foreground, as exclusive full screen needs it */
 void dxv_foreground(HWND hwnd);
+void dxv_wait(DWORD ms); /* answers messages */
+/* DXV_ALT_TAB: the runner's window takes the focus, or gives it back */
+void dxv_focus_away(dxv_context *x);
+void dxv_focus_back(dxv_context *x);
+/* the case is in full screen: the display mode as this process sees it */
+void dxv_note_mode(dxv_context *x);
+void dxv_window_back(dxv_context *x); /* place, size and frame as before full screen */
+HWND dxv_second_window(dxv_context *x);
+/* the full-screen size which the case asks for, else the desktop's */
+void dxv_full_size(const dxv_case *c, UINT *width, UINT *height);
+int dxv_goes_full(const dxv_case *c);
+/* the picture by the processor: 32 bits per pixel, blue in the lowest byte, or red if swap */
+void dxv_raster(const dxv_context *x, void *bits, size_t pitch, UINT width, UINT height, int swap);
+/* DXV_RENDER, dxv_render.c and dxv_render9.c */
+HRESULT dxv_render(dxv_context *x);
 void dxv_pump(void);
 
 int dxv_child_main(int argc, wchar_t **argv);

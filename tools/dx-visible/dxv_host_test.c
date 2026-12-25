@@ -74,6 +74,10 @@ static void expect(const dxv_evidence *e, dxv_verdict_code code, const char *rea
 }
 #define EXPECT(e, code, reason) expect(&(e), code, reason, __LINE__)
 
+static int dxv_goes_full_row(const dxv_case *c) {
+    return c->screen == DXV_EXCLUSIVE || (c->special & (DXV_TOGGLE | DXV_ALT_TAB | DXV_ALT_ENTER));
+}
+
 int main(void) {
     dxv_evidence e;
     picture p;
@@ -154,31 +158,48 @@ int main(void) {
     e = evidence("d3d9-discard-x8-win", 10, 9); e.presents = 0; EXPECT(e, DXV_REFUSED, "not-ten-presents-in-time");
 
     /* exit codes */
-    { unsigned n[6] = {3, 0, 0, 0, 0, 0}; CHECK(dxv_exit_code(n) == 0); n[DXV_NOT_PROVABLE] = 1; CHECK(dxv_exit_code(n) == 3);
+    { unsigned n[DXV_VERDICTS] = {3, 0, 0, 0, 0, 0}; CHECK(dxv_exit_code(n) == 0); n[DXV_NOT_PROVABLE] = 1; CHECK(dxv_exit_code(n) == 3);
       n[DXV_INVISIBLE] = 1; CHECK(dxv_exit_code(n) == 1); }
-    { unsigned n[6] = {3, 0, 0, 0, 0, 1}; CHECK(dxv_exit_code(n) == 1); }
-    { unsigned n[6] = {0}; CHECK(dxv_exit_code(n) == 1); }
+    { unsigned n[DXV_VERDICTS] = {3, 0, 0, 0, 0, 1}; CHECK(dxv_exit_code(n) == 1); }
+    { unsigned n[DXV_VERDICTS] = {0}; CHECK(dxv_exit_code(n) == 1); }
+
+    { unsigned n[DXV_VERDICTS] = {3}; n[DXV_WRONG] = 1; CHECK(dxv_exit_code(n) == 1); }
+
+    /* drawing against the reference: a missing reference is no pass */
+    e = evidence("render-d3d11", 0, 0); e.presents = 0; e.compared = 1; EXPECT(e, DXV_PASS, "as-the-reference");
+    e.compared = 2; EXPECT(e, DXV_WRONG, "differs-from-the-reference");
+    e.compared = 0; EXPECT(e, DXV_NOT_PROVABLE, "no-reference");
+    e.compared = 1; e.software_adapter = 1; EXPECT(e, DXV_REFUSED, "software-adapter");
+    e = evidence("d3d9-exclusive-1280x720", 10, 9); e.other_mode = 1; EXPECT(e, DXV_NOT_PROVABLE, "exclusive-in-another-mode");
 
     /* case table */
-    unsigned smoke = 0, full = 0;
+    unsigned smoke = 0, full = 0, games = 0;
     for (unsigned i = 0; i < dxv_case_count; ++i) {
         const dxv_case *c = &dxv_cases[i];
         CHECK(dxv_find_case(c->name) == c);
         if (c->api == DXV_GDI) { CHECK(!c->archs && !c->smoke_archs && !c->extra); continue; }
         CHECK(!(c->smoke_archs & ~c->archs) && !(c->smoke_archs && (c->extra || c->screen == DXV_EXCLUSIVE)));
         CHECK(c->samples == 1 || c->present == DXV_BLT_DISCARD);
-        CHECK(!(c->special & (c->special - 1)) && c->special <= DXV_NO_VSYNC && (!c->special || c->screen == DXV_WINDOWED));
+        CHECK(!(c->games & ~c->archs));
+        CHECK(!(c->special & (c->special - 1)) && c->special <= DXV_LAST_SPECIAL);
+        CHECK(!c->special || c->screen == DXV_WINDOWED || (c->special & (DXV_OLD_CREATE | DXV_ANY_MODE)));
+        CHECK(!c->size || dxv_goes_full_row(c));
+        CHECK(!c->level || c->api == DXV_D3D10 || c->api == DXV_D3D11);
+        CHECK(c->api != DXV_D3D8 || c->archs == DXV_X86);
+        CHECK((c->special == DXV_RENDER) == (c->present == DXV_NO_PRESENT));
+        CHECK(!(c->special & (DXV_ALT_ENTER | DXV_WAITABLE | DXV_COMPOSITION | DXV_GETDC | DXV_ON12 | DXV_DEFERRED | DXV_COMPUTE_ONLY)) || c->api >= DXV_D3D10);
+        CHECK(!(c->special & (DXV_LOCKABLE | DXV_OTHER_WINDOW)) || c->api == DXV_D3D9);
         CHECK(c->special != DXV_SMALL_BACK || dxv_is_blt(c));
         CHECK(c->special != DXV_OWN_RESOLVE || (c->api == DXV_D3D11 && c->samples == 1));
-        CHECK(c->api != DXV_D3D12 || !dxv_is_blt(c));
-        CHECK((c->api == DXV_D3D9 || c->api == DXV_D3D9EX) == (c->format <= DXV_R5G6B5));
+        CHECK(c->api != DXV_D3D12 || !dxv_is_blt(c) || c->special == DXV_RENDER);
+        CHECK((c->api <= DXV_D3D9EX) == (c->format <= DXV_R5G6B5));
         /* DXGI refuses sRGB buffers in the flip model; the drawing of these exists in Direct3D 11 only */
         CHECK(c->format != DXV_RGBA8_SRGB || dxv_is_blt(c));
         CHECK(!(c->special & (DXV_SRGB_VIEW | DXV_COMPUTE)) || (c->api == DXV_D3D11 && c->samples == 1 && c->format == DXV_RGBA8));
-        CHECK(c->special != DXV_TOGGLE || c->format > DXV_R5G6B5);
-        for (unsigned a = 1; a <= 4; a <<= 1) { smoke += dxv_in_set(c, "smoke", a); full += dxv_in_set(c, "full", a); }
+        for (unsigned a = 1; a <= 4; a <<= 1) { smoke += dxv_in_set(c, "smoke", a); full += dxv_in_set(c, "full", a); games += dxv_in_set(c, "games", a); }
     }
-    printf("smoke %u full %u\n", smoke, full);
+    printf("smoke %u full %u games %u\n", smoke, full, games);
+    CHECK(games <= 80 && dxv_is_set("games") && !dxv_is_set("game"));
     CHECK(smoke <= 24); /* 2 minutes at 5 s */
     /* left-out cases: exactly the named ones, and a pattern without a case is refused */
     CHECK(dxv_matches("d3d9ex-flipex-x8-win", "d3d9ex-flipex*") && !dxv_matches("d3d9-discard-x8-win", "d3d9ex-flipex*"));

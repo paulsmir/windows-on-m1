@@ -12,14 +12,78 @@ static struct {
     IDirect3DDevice9 *device;
     IDirect3DDevice9Ex *deviceex;
     D3DPRESENT_PARAMETERS pp;
+    IDirect3DSwapChain9 *extra;  /* DXV_TWO_CHAINS: ours; the device's own chain has the second window */
     D3DDISPLAYMODEEX modeex;
     vertex9 v[DXV_MAX_VERTICES];
 } g;
+
+/* The display mode of a full-screen game: its own size if the adapter lists it, as games check it. */
+static HRESULT pick_mode(dxv_context *x, D3DDISPLAYMODE *mode) {
+    UINT w = mode->Width, h = mode->Height, count, best = 0;
+    dxv_full_size(x->c, &w, &h);
+    if (w == mode->Width && h == mode->Height) return S_OK;
+    count = IDirect3D9_GetAdapterModeCount(g.d3d, D3DADAPTER_DEFAULT, mode->Format);
+    for (UINT i = 0; i < count; ++i) {
+        D3DDISPLAYMODE m;
+        if (SUCCEEDED(IDirect3D9_EnumAdapterModes(g.d3d, D3DADAPTER_DEFAULT, mode->Format, i, &m)) && m.Width == w && m.Height == h &&
+            m.RefreshRate >= best) {
+            best = m.RefreshRate;
+            *mode = m;
+        }
+    }
+    return best ? S_OK : D3DERR_NOTAVAILABLE;
+}
+
+static void fill_modeex(const D3DDISPLAYMODE *mode) {
+    g.modeex.Size = sizeof(g.modeex);
+    g.modeex.Width = mode->Width;
+    g.modeex.Height = mode->Height;
+    g.modeex.RefreshRate = mode->RefreshRate;
+    g.modeex.Format = mode->Format;
+    g.modeex.ScanLineOrdering = D3DSCANLINEORDERING_PROGRESSIVE;
+}
+
+static HRESULT reset9(void) {
+    return g.deviceex ? IDirect3DDevice9Ex_ResetEx(g.deviceex, &g.pp, g.pp.Windowed ? NULL : &g.modeex) : IDirect3DDevice9_Reset(g.device, &g.pp);
+}
+
+/* window <-> full screen on a living device */
+static HRESULT switch9(dxv_context *x, BOOL full) {
+    HRESULT hr;
+    dxv_stage_set(x, DXV_STAGE_FULLSCREEN);
+    if (full) {
+        D3DDISPLAYMODE mode;
+        hr = IDirect3D9_GetAdapterDisplayMode(g.d3d, D3DADAPTER_DEFAULT, &mode);
+        if (SUCCEEDED(hr)) hr = pick_mode(x, &mode);
+        if (FAILED(hr)) return hr;
+        fill_modeex(&mode);
+        SetWindowLongW(x->hwnd, GWL_STYLE, (LONG)(WS_POPUP | WS_VISIBLE)); /* as games do before the reset */
+        dxv_foreground(x->hwnd);
+        g.pp.BackBufferWidth = mode.Width;
+        g.pp.BackBufferHeight = mode.Height;
+        g.pp.FullScreen_RefreshRateInHz = mode.RefreshRate;
+    } else {
+        g.pp.BackBufferWidth = (UINT)x->s->width;
+        g.pp.BackBufferHeight = (UINT)x->s->height;
+        g.pp.FullScreen_RefreshRateInHz = 0;
+    }
+    g.pp.Windowed = !full;
+    hr = reset9();
+    if (SUCCEEDED(hr)) {
+        ++x->s->resets;
+        x->width = g.pp.BackBufferWidth;
+        x->height = g.pp.BackBufferHeight;
+        if (full) dxv_note_mode(x);
+        else dxv_window_back(x);
+    }
+    return hr;
+}
 
 static HRESULT open9(dxv_context *x) {
     typedef IDirect3D9 *(WINAPI *create9)(UINT);
     typedef HRESULT (WINAPI *create9ex)(UINT, IDirect3D9Ex **);
     const BOOL ex = x->c->api == DXV_D3D9EX, exclusive = x->c->screen == DXV_EXCLUSIVE;
+    HWND own;
     const D3DFORMAT format = x->c->format == DXV_A8R8G8B8 ? D3DFMT_A8R8G8B8
                            : x->c->format == DXV_R5G6B5 ? D3DFMT_R5G6B5 : D3DFMT_X8R8G8B8;
     HMODULE dll;
@@ -47,6 +111,10 @@ static HRESULT open9(dxv_context *x) {
     if (FAILED(hr)) return hr;
     /* exclusive: the display mode has the back buffer's format */
     if (exclusive && format == D3DFMT_R5G6B5) mode.Format = format;
+    if (exclusive) {
+        hr = pick_mode(x, &mode);
+        if (FAILED(hr)) return hr;
+    }
     hr = IDirect3D9_CheckDeviceType(g.d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, mode.Format, format, !exclusive);
     if (FAILED(hr)) return hr;
     if (x->c->samples > 1) {
@@ -61,23 +129,20 @@ static HRESULT open9(dxv_context *x) {
     g.pp.MultiSampleType = x->c->samples > 1 ? (D3DMULTISAMPLE_TYPE)x->c->samples : D3DMULTISAMPLE_NONE;
     g.pp.SwapEffect = x->c->present == DXV_FLIP_EX ? D3DSWAPEFFECT_FLIPEX
                     : x->c->present == DXV_BLT_COPY ? D3DSWAPEFFECT_COPY : D3DSWAPEFFECT_DISCARD;
-    g.pp.hDeviceWindow = x->hwnd;
+    own = x->c->special & (DXV_OTHER_WINDOW | DXV_TWO_CHAINS) ? dxv_second_window(x) : x->hwnd;
+    g.pp.hDeviceWindow = own;
+    g.pp.Flags = x->c->special == DXV_LOCKABLE ? D3DPRESENTFLAG_LOCKABLE_BACKBUFFER : 0;
     g.pp.Windowed = !exclusive;
     g.pp.FullScreen_RefreshRateInHz = exclusive ? mode.RefreshRate : 0;
     g.pp.PresentationInterval = x->c->special == DXV_NO_VSYNC ? D3DPRESENT_INTERVAL_IMMEDIATE : D3DPRESENT_INTERVAL_ONE;
-    g.modeex.Size = sizeof(g.modeex);
-    g.modeex.Width = mode.Width;
-    g.modeex.Height = mode.Height;
-    g.modeex.RefreshRate = mode.RefreshRate;
-    g.modeex.Format = mode.Format;
-    g.modeex.ScanLineOrdering = D3DSCANLINEORDERING_PROGRESSIVE;
+    fill_modeex(&mode);
     dxv_stage_set(x, DXV_STAGE_DEVICE);
     for (int attempt = 0; attempt < 5; ++attempt) {
         /* exclusive needs the foreground; ask again if another window took it */
         const DWORD flags = D3DCREATE_HARDWARE_VERTEXPROCESSING;
-        if (ex) hr = IDirect3D9Ex_CreateDeviceEx(g.d3dex, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, x->hwnd, flags, &g.pp,
+        if (ex) hr = IDirect3D9Ex_CreateDeviceEx(g.d3dex, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, own, flags, &g.pp,
                                                  exclusive ? &g.modeex : NULL, &g.deviceex);
-        else hr = IDirect3D9_CreateDevice(g.d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, x->hwnd, flags, &g.pp, &g.device);
+        else hr = IDirect3D9_CreateDevice(g.d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, own, flags, &g.pp, &g.device);
         if (!exclusive || (hr != D3DERR_DEVICELOST && hr != D3DERR_NOTAVAILABLE)) break;
         Sleep(200);
         dxv_foreground(x->hwnd);
@@ -87,15 +152,51 @@ static HRESULT open9(dxv_context *x) {
     x->width = g.pp.BackBufferWidth;
     x->height = g.pp.BackBufferHeight;
     x->s->fullscreen = exclusive;
+    if (exclusive) dxv_note_mode(x);
+    if (x->c->special == DXV_TWO_CHAINS) {
+        D3DPRESENT_PARAMETERS pp = g.pp;
+        dxv_stage_set(x, DXV_STAGE_SWAPCHAIN);
+        pp.hDeviceWindow = x->hwnd;
+        return IDirect3DDevice9_CreateAdditionalSwapChain(g.device, &pp, &g.extra);
+    }
+    if (x->c->special == DXV_RECTS) { /* the picture lies in a corner of the back buffer */
+        x->view[0] = x->view[1] = 0.25f;
+        x->view[2] = x->view[3] = 0.75f;
+    }
     return S_OK;
+}
+
+static HRESULT back9(IDirect3DSurface9 **back) {
+    return g.extra ? IDirect3DSwapChain9_GetBackBuffer(g.extra, 0, D3DBACKBUFFER_TYPE_MONO, back)
+                   : IDirect3DDevice9_GetBackBuffer(g.device, 0, 0, D3DBACKBUFFER_TYPE_MONO, back);
 }
 
 static HRESULT draw9(dxv_context *x) {
     const D3DCOLOR alpha = (D3DCOLOR)x->c->alpha << 24;
     HRESULT hr;
+    if (x->c->special == DXV_LOCKABLE) {
+        IDirect3DSurface9 *back = NULL;
+        D3DLOCKED_RECT lock = {0};
+        hr = back9(&back);
+        if (FAILED(hr)) return hr;
+        hr = IDirect3DSurface9_LockRect(back, &lock, NULL, 0);
+        if (SUCCEEDED(hr)) {
+            dxv_raster(x, lock.pBits, (size_t)lock.Pitch, x->width, x->height, 0);
+            hr = IDirect3DSurface9_UnlockRect(back);
+        }
+        IDirect3DSurface9_Release(back);
+        return hr;
+    }
+    if (g.extra) { /* the chain hands out another surface after each present */
+        IDirect3DSurface9 *back = NULL;
+        hr = back9(&back);
+        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetRenderTarget(g.device, 0, back);
+        if (back) IDirect3DSurface9_Release(back);
+        if (FAILED(hr)) return hr;
+    }
     for (unsigned i = 0; i < x->vertex_count; ++i) {
-        g.v[i].x = x->vertices[i].x * (float)x->width - 0.5f;
-        g.v[i].y = x->vertices[i].y * (float)x->height - 0.5f;
+        g.v[i].x = (x->view[0] + x->vertices[i].x * x->view[2]) * (float)x->width - 0.5f;
+        g.v[i].y = (x->view[1] + x->vertices[i].y * x->view[3]) * (float)x->height - 0.5f;
         g.v[i].z = 0.5f;
         g.v[i].rhw = 1.0f;
         g.v[i].color = alpha | x->vertices[i].rgb;
@@ -115,8 +216,41 @@ static HRESULT draw9(dxv_context *x) {
 }
 
 static HRESULT present9(dxv_context *x) {
-    HRESULT hr = g.deviceex ? IDirect3DDevice9Ex_PresentEx(g.deviceex, NULL, NULL, NULL, NULL, 0)
-                            : IDirect3DDevice9_Present(g.device, NULL, NULL, NULL, NULL);
+    HRESULT hr;
+    if (g.extra) {
+        hr = IDirect3DDevice9_Present(g.device, NULL, NULL, NULL, NULL); /* the unseen window */
+        if (SUCCEEDED(hr)) hr = IDirect3DSwapChain9_Present(g.extra, NULL, NULL, NULL, NULL, 0);
+        return hr;
+    }
+    if (x->c->special == DXV_RECTS) { /* two halves, each enlarged by 4/3 */
+        const LONG w = (LONG)x->width, h = (LONG)x->height;
+        const RECT from[2] = {{w / 4, h / 4, w, h / 4 + h * 3 / 8}, {w / 4, h / 4 + h * 3 / 8, w, h}}, to[2] = {{0, 0, w, h / 2}, {0, h / 2, w, h}};
+        hr = IDirect3DDevice9_Present(g.device, &from[0], &to[0], NULL, NULL);
+        return FAILED(hr) ? hr : IDirect3DDevice9_Present(g.device, &from[1], &to[1], NULL, NULL);
+    }
+    hr = g.deviceex ? IDirect3DDevice9Ex_PresentEx(g.deviceex, NULL, NULL, NULL, NULL, 0)
+                    : IDirect3DDevice9_Present(g.device, NULL, NULL, x->c->special == DXV_OTHER_WINDOW ? x->hwnd : NULL, NULL);
+    if (SUCCEEDED(hr) && (x->c->special & (DXV_TOGGLE | DXV_ALT_TAB))) {
+        if (x->s->presents == 2) return switch9(x, TRUE);
+        if (x->s->presents == 8) return switch9(x, FALSE);
+        if (x->s->presents == 5 && x->c->special == DXV_ALT_TAB) {
+            /* another program takes the focus: the device is lost until the game has it again */
+            dxv_focus_away(x);
+            for (int i = 0; i < 40 && !x->s->lost; ++i) {
+                hr = g.deviceex ? IDirect3DDevice9Ex_CheckDeviceState(g.deviceex, x->hwnd) : IDirect3DDevice9_TestCooperativeLevel(g.device);
+                if (hr != S_OK) x->s->lost = 1;
+                else dxv_wait(50);
+            }
+            dxv_focus_back(x);
+            hr = g.deviceex ? S_OK : IDirect3DDevice9_TestCooperativeLevel(g.device);
+            for (int i = 0; i < 40 && hr == D3DERR_DEVICELOST; ++i) {
+                dxv_wait(50);
+                hr = IDirect3DDevice9_TestCooperativeLevel(g.device);
+            }
+            if (SUCCEEDED(hr) && !x->s->lost) return hr;
+            return hr == D3DERR_DEVICELOST ? hr : switch9(x, TRUE);
+        }
+    }
     if (SUCCEEDED(hr) && x->c->special == DXV_RESIZE && (x->s->presents == 2 || x->s->presents == 5)) {
         const BOOL shrink = x->s->presents == 2;
         x->width = g.pp.BackBufferWidth = (UINT)x->s->width * (shrink ? 3 : 4) / 4;
@@ -133,7 +267,7 @@ static HRESULT present9(dxv_context *x) {
         }
         if (hr == D3DERR_DEVICENOTRESET) {
             ++x->s->resets;
-            hr = IDirect3DDevice9_Reset(g.device, &g.pp);
+            hr = reset9();
         }
         if (SUCCEEDED(hr)) hr = S_FALSE; /* this frame was not shown */
     }
@@ -143,7 +277,7 @@ static HRESULT present9(dxv_context *x) {
 static HRESULT readback9(dxv_context *x) {
     IDirect3DSurface9 *back = NULL, *plain = NULL, *sys = NULL;
     D3DLOCKED_RECT lock = {0};
-    HRESULT hr = IDirect3DDevice9_GetBackBuffer(g.device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &back);
+    HRESULT hr = back9(&back);
     if (SUCCEEDED(hr) && x->c->samples > 1) {
         hr = IDirect3DDevice9_CreateRenderTarget(g.device, x->width, x->height, g.pp.BackBufferFormat, D3DMULTISAMPLE_NONE,
                                                  0, FALSE, &plain, NULL);
@@ -187,6 +321,7 @@ static void stats9(dxv_context *x, LONG phase) {
 
 static void close9(dxv_context *x) {
     (void)x;
+    if (g.extra) IDirect3DSwapChain9_Release(g.extra);
     if (g.device) IDirect3DDevice9_Release(g.device);
     if (g.d3d) IDirect3D9_Release(g.d3d);
 }

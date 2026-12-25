@@ -41,9 +41,14 @@ dxv_verdict dxv_judge(const dxv_evidence *e) {
     if (e->child == DXV_CHILD_CRASHED) return verdict(DXV_CRASH, "process-died");
     if (e->child == DXV_CHILD_HUNG) return verdict(DXV_CRASH, "process-hung");
     if (e->child == DXV_CHILD_REFUSED) return verdict(DXV_REFUSED, "call-failed");
+    if (e->c->special == DXV_RENDER) {
+        if (e->software_adapter) return verdict(DXV_REFUSED, "software-adapter");
+        if (e->compared == 1) return verdict(DXV_PASS, "as-the-reference");
+        return e->compared ? verdict(DXV_WRONG, "differs-from-the-reference") : verdict(DXV_NOT_PROVABLE, "no-reference");
+    }
     if (e->software_adapter) return verdict(DXV_REFUSED, "software-adapter");
     if (!e->presents) return verdict(DXV_REFUSED, "not-ten-presents-in-time");
-    if (e->c->screen == DXV_EXCLUSIVE) return verdict(DXV_NOT_PROVABLE, "exclusive-full-screen");
+    if (e->c->screen == DXV_EXCLUSIVE) return verdict(DXV_NOT_PROVABLE, e->other_mode ? "exclusive-in-another-mode" : "exclusive-full-screen");
     if (e->covered) return verdict(DXV_NOT_PROVABLE, "covered-by-another-window");
     for (unsigned i = 0; i < 2; ++i) {
         dxv_pic p;
@@ -70,12 +75,12 @@ dxv_verdict dxv_judge(const dxv_evidence *e) {
 }
 
 const char *dxv_verdict_name(dxv_verdict_code code) {
-    static const char *const names[] = {"PASS", "INVISIBLE", "REFUSED", "CRASH", "NOT_PROVABLE", "NOT_RUN"};
-    return (unsigned)code < 6u ? names[code] : "?";
+    static const char *const names[] = {"PASS", "INVISIBLE", "REFUSED", "CRASH", "NOT_PROVABLE", "NOT_RUN", "WRONG"};
+    return (unsigned)code < (unsigned)DXV_VERDICTS ? names[code] : "?";
 }
 
-int dxv_exit_code(const unsigned counts[6]) {
-    if (counts[DXV_INVISIBLE] || counts[DXV_REFUSED] || counts[DXV_CRASH] || counts[DXV_NOT_RUN]) return 1;
+int dxv_exit_code(const unsigned counts[DXV_VERDICTS]) {
+    if (counts[DXV_INVISIBLE] || counts[DXV_REFUSED] || counts[DXV_CRASH] || counts[DXV_NOT_RUN] || counts[DXV_WRONG]) return 1;
     if (counts[DXV_NOT_PROVABLE]) return 3;
     return counts[DXV_PASS] ? 0 : 1;
 }

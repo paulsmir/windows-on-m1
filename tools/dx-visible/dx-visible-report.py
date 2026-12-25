@@ -8,7 +8,7 @@ The exit code is that of the suite itself; an expected failure is still a failur
 import re
 import sys
 
-LINE = re.compile(r"^DXV RESULT (\S+) (\S+) (PASS|INVISIBLE|REFUSED|CRASH|NOT_PROVABLE|NOT_RUN)\b(.*)$")
+LINE = re.compile(r"^DXV RESULT (\S+) (\S+) (PASS|INVISIBLE|REFUSED|CRASH|NOT_PROVABLE|NOT_RUN|WRONG)\b(.*)$")
 
 
 def parse(text):

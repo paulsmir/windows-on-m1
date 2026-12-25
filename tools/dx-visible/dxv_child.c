@@ -43,10 +43,91 @@ void dxv_foreground(HWND hwnd) {
     /* the runner allowed it (AllowSetForegroundWindow); the Alt tap is the
      * fallback the existing full screen probe uses */
     if (SetForegroundWindow(hwnd) && GetForegroundWindow() == hwnd) return;
+    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
     keybd_event(VK_MENU, 0, 0, 0);
     keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
     SetForegroundWindow(hwnd);
     dxv_pump();
+}
+
+void dxv_wait(DWORD ms) {
+    const ULONGLONG end = GetTickCount64() + ms;
+    do {
+        dxv_pump();
+        Sleep(10);
+    } while (GetTickCount64() < end);
+}
+
+void dxv_focus_away(dxv_context *x) {
+    if (x->offline) return;
+    AllowSetForegroundWindow(ASFW_ANY);
+    InterlockedExchange(&x->s->focus, 1);
+    for (int i = 0; i < 150 && x->s->focus == 1; ++i) dxv_wait(10);
+    dxv_wait(300);
+}
+
+void dxv_focus_back(dxv_context *x) {
+    if (x->offline) return;
+    InterlockedExchange(&x->s->focus, 3);
+    if (IsIconic(x->hwnd)) ShowWindow(x->hwnd, SW_RESTORE);
+    dxv_foreground(x->hwnd);
+    dxv_wait(200);
+}
+
+void dxv_note_mode(dxv_context *x) {
+    DEVMODEW m;
+    memset(&m, 0, sizeof(m));
+    m.dmSize = sizeof(m);
+    if (!EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &m)) return;
+    x->s->full_mode[0] = (LONG)m.dmPelsWidth;
+    x->s->full_mode[1] = (LONG)m.dmPelsHeight;
+}
+
+void dxv_window_back(dxv_context *x) {
+    if (IsIconic(x->hwnd)) ShowWindow(x->hwnd, SW_RESTORE);
+    SetWindowLongW(x->hwnd, GWL_STYLE, x->style | WS_VISIBLE);
+    SetWindowPos(x->hwnd, HWND_TOPMOST, x->place.left, x->place.top, x->place.right - x->place.left, x->place.bottom - x->place.top,
+                 SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    dxv_foreground(x->hwnd);
+    dxv_pump();
+}
+
+void dxv_full_size(const dxv_case *c, UINT *width, UINT *height) {
+    if (!c->size) return;
+    *width = c->size >> 16;
+    *height = c->size & 0xFFFFu;
+}
+
+int dxv_goes_full(const dxv_case *c) {
+    return c->screen == DXV_EXCLUSIVE || (c->special & (DXV_TOGGLE | DXV_ALT_TAB | DXV_ALT_ENTER)) != 0;
+}
+
+void dxv_raster(const dxv_context *x, void *bits, size_t pitch, UINT width, UINT height, int swap) {
+    const uint32_t alpha = 0xFF000000u;
+    for (UINT y = 0; y < height; ++y)
+        for (UINT i = 0; i < width; ++i) ((uint32_t *)((BYTE *)bits + y * pitch))[i] = alpha | DXV_RGB_CLEAR; /* grey: no order */
+    for (unsigned n = 0; n + 2 < x->vertex_count; n += 3) {
+        const dxv_vertex *v = &x->vertices[n];
+        float px[3], py[3], left = 1e9f, top = 1e9f, right = 0, bottom = 0;
+        const uint32_t c = alpha | (swap ? (v->rgb & 255) << 16 | (v->rgb & 0xFF00) | v->rgb >> 16 : v->rgb);
+        for (int k = 0; k < 3; ++k) {
+            px[k] = v[k].x * (float)width; py[k] = v[k].y * (float)height;
+            if (px[k] < left) left = px[k];
+            if (px[k] > right) right = px[k];
+            if (py[k] < top) top = py[k];
+            if (py[k] > bottom) bottom = py[k];
+        }
+        for (UINT y = (UINT)top; y < height && (float)y < bottom; ++y)
+            for (UINT i = (UINT)left; i < width && (float)i < right; ++i) {
+                const float cx = (float)i + 0.5f, cy = (float)y + 0.5f;
+                int inside = 1;
+                for (int k = 0; k < 3 && inside; ++k) {
+                    const int m = (k + 1) % 3;
+                    inside = (px[m] - px[k]) * (cy - py[k]) - (py[m] - py[k]) * (cx - px[k]) >= 0.0f;
+                }
+                if (inside) ((uint32_t *)((BYTE *)bits + y * pitch))[i] = c;
+            }
+    }
 }
 
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
@@ -57,7 +138,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
 
 static uint32_t read_pixel(void *user, double nx, double ny) {
     const dxv_context *x = (const dxv_context *)user;
-    UINT px = (UINT)(nx * x->width), py = (UINT)(ny * x->height);
+    UINT px = (UINT)((x->view[0] + nx * x->view[2]) * x->width), py = (UINT)((x->view[1] + ny * x->view[3]) * x->height);
     if (px >= x->width) px = x->width - 1;
     if (py >= x->height) py = x->height - 1;
     return x->pixels[(size_t)py * x->width + px];
@@ -88,6 +169,8 @@ static HRESULT make_window(dxv_context *x, int left, int top) {
     x->hwnd = CreateWindowExW(WS_EX_TOPMOST, wc.lpszClassName, L"dx-visible", style, r.left, r.top,
                               r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
     if (!x->hwnd) return HRESULT_FROM_WIN32(GetLastError());
+    x->place = r;
+    x->style = (LONG)style;
     ShowWindow(x->hwnd, SW_SHOW);
     dxv_foreground(x->hwnd);
     dxv_pump();
@@ -100,12 +183,25 @@ static HRESULT make_window(dxv_context *x, int left, int top) {
     return x->width && x->height ? S_OK : E_UNEXPECTED;
 }
 
+HWND dxv_second_window(dxv_context *x) {
+    if (!x->second) x->second = CreateWindowExW(0, L"DxVisibleTest", L"dx-visible second", WS_POPUP, 0, 0, 640, 360, NULL, NULL,
+                                                GetModuleHandleW(NULL), NULL); /* never shown */
+    return x->second;
+}
+
 static HRESULT run_case(dxv_context *x, int left, int top, int offline_frames) {
-    const dxv_module *m = x->c->api == DXV_D3D9 || x->c->api == DXV_D3D9EX ? &dxv_module_d3d9
+    const dxv_module *m = x->c->api == DXV_D3D9 || x->c->api == DXV_D3D9EX ? &dxv_module_d3d9 : x->c->api == DXV_D3D8 ? &dxv_module_d3d8
                         : x->c->api == DXV_GL ? &dxv_module_gl : x->c->api == DXV_GDI ? &dxv_module_gdi : &dxv_module_dxgi;
     HRESULT hr;
     LONG phase;
     uint16_t counter = 0;
+    x->view[2] = x->view[3] = 1.0f;
+    if (x->c->special == DXV_RENDER) {
+        hr = dxv_render(x);
+        x->s->hr = (LONG)hr;
+        if (SUCCEEDED(hr)) dxv_stage_set(x, DXV_STAGE_DONE);
+        return hr;
+    }
     dxv_stage_set(x, DXV_STAGE_WINDOW);
     hr = make_window(x, left, top);
     if (x->c->special == DXV_SMALL_BACK) {
@@ -150,6 +246,7 @@ static HRESULT run_case(dxv_context *x, int left, int top, int offline_frames) {
         const LONG failed_stage = x->s->stage;
         if (SUCCEEDED(hr)) dxv_stage_set(x, DXV_STAGE_CLOSE);
         m->close(x);
+        if (x->second) DestroyWindow(x->second);
         if (x->hwnd) DestroyWindow(x->hwnd);
         dxv_stage_set(x, SUCCEEDED(hr) ? DXV_STAGE_DONE : (dxv_stage)failed_stage);
     }
@@ -199,12 +296,16 @@ int dxv_offline_main(int argc, wchar_t **argv) {
     x.s = &s;
     x.c = case_option(argc, argv);
     if (!x.c) return 3;
-    CloseHandle(CreateThread(NULL, 0, watchdog, (void *)(ULONG_PTR)20, 0, NULL));
+    CloseHandle(CreateThread(NULL, 0, watchdog, (void *)(ULONG_PTR)60, 0, NULL));
     x.nonce = 0xA35C;
     x.offline = 1;
     x.width = 1280;
     x.height = 720;
     (void)run_case(&x, 0, 0, 20);
+    if (x.c->special == DXV_RENDER) {
+        printf("DXV OFFLINE %s hr=0x%08lx stage=%ld compared=%ld %s adapter=\"%s\"\n", x.c->name, (unsigned long)s.hr, s.stage, s.compared, s.tiles, s.adapter);
+        return s.compared == 1 ? 0 : 1;
+    }
     printf("DXV OFFLINE %s hr=0x%08lx stage=%ld presents=%ld occluded=%ld own-frame=%s own-frame-hr=0x%08lx software=%ld adapter=\"%s\"\n",
            x.c->name, (unsigned long)s.hr, s.stage, s.presents, s.occluded, dxv_pic_name((dxv_pic)s.readback),
            (unsigned long)s.readback_hr, s.software, s.adapter);

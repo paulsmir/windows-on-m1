@@ -26,6 +26,8 @@
 #define TOKEN_BITS 8
 #define CASE_SECONDS 15     /* the hard limit of one case */
 #define START_SECONDS 8     /* to the first ten presents */
+#define LONG_CASE_SECONDS 30 /* with changes of the display mode, or with the software renderer */
+#define LONG_START_SECONDS 22
 #define TOKEN_ONE 0xE0E020u
 #define TOKEN_ZERO 0x2020E0u
 
@@ -80,7 +82,7 @@ static int restore_mode(void) {
 
 static DWORD WINAPI runner_watchdog(void *unused) {
     (void)unused;
-    while (GetTickCount64() < deadline + (CASE_SECONDS + 5) * 1000ull) Sleep(500);
+    while (GetTickCount64() < deadline + (LONG_CASE_SECONDS + 5) * 1000ull) Sleep(500);
     say("DXV ABORT runner watchdog");
     TerminateJobObject(job, DXV_EXIT_WATCHDOG);
     restore_mode();
@@ -523,9 +525,30 @@ static const char *mode_text(LONG m) {
 static const char *const stage_text[DXV_STAGE_COUNT] = {"start", "window", "load", "device", "check", "shaders", "swapchain",
     "fullscreen", "targets", "draw", "present", "readback", "close", "done"};
 
+/* DXV_ALT_TAB: the curtain is the other program */
+static void serve(dxv_shared *s, const dxv_case *c, LONG seen[2]) {
+    if (s->focus == 1) {
+        SetForegroundWindow(curtain);
+        dxv_pump();
+        if (GetForegroundWindow() == curtain) InterlockedExchange(&s->focus, 2);
+    }
+    if (dxv_goes_full(c)) { /* the mode as another process sees it; the child may be told a story */
+        DEVMODEW m;
+        read_mode(&m);
+        if (!seen[0] || m.dmPelsWidth != saved_mode.dmPelsWidth || m.dmPelsHeight != saved_mode.dmPelsHeight) {
+            seen[0] = (LONG)m.dmPelsWidth;
+            seen[1] = (LONG)m.dmPelsHeight;
+        }
+    }
+    rest(20);
+}
+
 static dxv_verdict run_one(const char *label, const dxv_case *c, unsigned arch, uint16_t nonce) {
     const dxv_verdict not_run = {DXV_NOT_RUN, ""};
     const int whole = c->screen != DXV_WINDOWED;
+    const int slow = dxv_goes_full(c) || c->special == DXV_RENDER;
+    const ULONGLONG limit = (slow ? LONG_CASE_SECONDS : CASE_SECONDS) * 1000ull, start = (slow ? LONG_START_SECONDS : START_SECONDS) * 1000ull;
+    LONG seen[2] = {0, 0};
     const ULONGLONG begin = GetTickCount64();
     const char *arch_name = dxv_arch_name(arch);
     wchar_t command[1024], exe[MAX_PATH], map_name[64];
@@ -564,7 +587,7 @@ static dxv_verdict run_one(const char *label, const dxv_case *c, unsigned arch, 
     if (whole) check_methods(&e.gdi, &e.dup);
     before = read_receipts();
     swprintf_s(command, 1024, L"\"%ls\" child --case %hs --nonce %u --map %ls --parent %lu --watchdog %d --x %d --y %d --width %d --height %d --fault %d",
-               exe, c->name, nonce, map_name, GetCurrentProcessId(), CASE_SECONDS,
+               exe, c->name, nonce, map_name, GetCurrentProcessId(), (int)(limit / 1000),
                whole ? 0 : curtain_area.x + MARGIN, whole ? 0 : curtain_area.y + 60, whole ? screen_area.w : TEST_W, whole ? screen_area.h : TEST_H, fault);
     si.cb = sizeof(si);
     if (!CreateProcessW(exe, command, NULL, NULL, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW, NULL, out_dir, &si, &pi)) {
@@ -579,9 +602,14 @@ static dxv_verdict run_one(const char *label, const dxv_case *c, unsigned arch, 
     ResumeThread(pi.hThread);
 
     /* phase 0: until the picture has been presented for a while, nobody captures */
-    while (!child_gone(pi.hProcess) && s->presents < 10 && GetTickCount64() - begin < START_SECONDS * 1000ull) rest(20);
+    while (!child_gone(pi.hProcess) && s->presents < 10 && GetTickCount64() - begin < start) serve(s, c, seen);
     if (!child_gone(pi.hProcess) && s->presents >= 10) {
         rest(400);
+        if (dxv_goes_full(c) && !whole) { /* a smaller desktop may have pushed the curtain about */
+            SetWindowPos(curtain, NULL, curtain_area.x, curtain_area.y, curtain_area.w, curtain_area.h, SWP_NOZORDER | SWP_NOACTIVATE);
+            InvalidateRect(curtain, NULL, FALSE);
+            UpdateWindow(curtain);
+        }
         hwnd = (HWND)(ULONG_PTR)s->hwnd;
         if (client_area(hwnd, &client)) e.covered = covered(hwnd, &client);
         InterlockedExchange(&s->phase, 1);
@@ -594,7 +622,7 @@ static dxv_verdict run_one(const char *label, const dxv_case *c, unsigned arch, 
     }
     /* phase 2: the child reads its own frame, closes and ends */
     InterlockedExchange(&s->phase, 2);
-    while (!child_gone(pi.hProcess) && GetTickCount64() - begin < CASE_SECONDS * 1000ull) rest(20);
+    while (!child_gone(pi.hProcess) && GetTickCount64() - begin < limit) serve(s, c, seen);
     if (!child_gone(pi.hProcess)) {
         e.child = DXV_CHILD_HUNG;
         TerminateProcess(pi.hProcess, DXV_EXIT_WATCHDOG);
@@ -608,6 +636,9 @@ static dxv_verdict run_one(const char *label, const dxv_case *c, unsigned arch, 
     }
     after = read_receipts();
     e.software_adapter = s->software != 0;
+    e.compared = s->compared;
+    if (c->size && c->special != DXV_ANY_MODE)
+        e.other_mode = seen[0] != (LONG)(c->size >> 16) || seen[1] != (LONG)(c->size & 0xFFFFu);
     e.mode_before = (uint32_t)s->mode[0];
     e.mode_during = (uint32_t)s->mode[1];
     v = dxv_judge(&e);
@@ -639,13 +670,18 @@ static dxv_verdict run_one(const char *label, const dxv_case *c, unsigned arch, 
         gdi_text, dup_text, mode_text(s->mode[0]), mode_text(s->mode[1]),
         FAILED((HRESULT)s->readback_hr) ? "failed" : dxv_pic_name((dxv_pic)s->readback), GetTickCount64() - begin);
     say("DXV DETAIL %s %s adapter=\"%s\" vendor=%08lx size=%ldx%ld resets=%ld fullscreen=%ld stats-hr=0x%08lx frame-count=%ld refresh-count=%ld"
-        " own-frame-hr=0x%08lx kernel-flips=%s%ld kernel-two-plane=%ld kernel-blt=%s mode-restored=%d",
+        " full-mode=%ldx%ld full-mode-of-the-process=%ldx%ld lost=%ld hdr10=%s own-frame-hr=0x%08lx kernel-flips=%s%ld kernel-two-plane=%ld kernel-blt=%s mode-restored=%d",
         arch_name, c->name, s->adapter, (unsigned long)s->vendor, s->width, s->height, s->resets, s->fullscreen, (unsigned long)s->stats_hr,
         s->stats_count ? s->present_count_last - s->present_count_first : 0L, s->stats_count ? s->refresh_last - s->refresh_first : 0L,
+        seen[0], seen[1], s->full_mode[0], s->full_mode[1], s->lost, s->hdr10 == 1 ? "no" : s->hdr10 ? "yes" : "not-asked",
         (unsigned long)s->readback_hr, after.mpo_ok && before.mpo_ok ? "" : "no-receipt-", after.set3 - before.set3,
         after.two_plane - before.two_plane,
         after.blt_ok && (!before.blt_ok || after.blt_calls != before.blt_calls) ? (after.blt_pid == pi.dwProcessId ? "this-process" : "other-process") : "none",
         restored);
+    if (s->tiles[0]) {
+        s->tiles[sizeof(s->tiles) - 1] = 0;
+        say("DXV TILES %s %s %s", arch_name, c->name, s->tiles);
+    }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     UnmapViewOfFile((void *)s);
@@ -698,7 +734,7 @@ static int runner_main(int argc, wchar_t **argv) {
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {0};
     const wchar_t *w = option(argc, argv, L"--set");
     char set[16] = "smoke", only[64] = "", exclude[256] = "";
-    unsigned archs = 0, counts[6] = {0}, skipped = 0;
+    unsigned archs = 0, counts[DXV_VERDICTS] = {0}, skipped = 0;
     int seconds, code;
     const char *problem;
     wchar_t path[MAX_PATH + 32];
@@ -706,7 +742,7 @@ static int runner_main(int argc, wchar_t **argv) {
     SYSTEMTIME t;
     if (w) WideCharToMultiByte(CP_ACP, 0, w, -1, set, sizeof(set), NULL, NULL);
     if ((w = option(argc, argv, L"--case")) != NULL) WideCharToMultiByte(CP_ACP, 0, w, -1, only, sizeof(only), NULL, NULL);
-    if ((strcmp(set, "smoke") && strcmp(set, "full") && strcmp(set, "extra")) || (only[0] && !dxv_find_case(only))) {
+    if (!dxv_is_set(set) || (only[0] && !dxv_find_case(only))) {
         puts("DXV USAGE unknown set or case");
         return 2;
     }
@@ -723,7 +759,7 @@ static int runner_main(int argc, wchar_t **argv) {
         }
     }
     w = option(argc, argv, L"--deadline");
-    seconds = w ? _wtoi(w) : !strcmp(set, "smoke") && !only[0] ? 120 : 1200;
+    seconds = w ? _wtoi(w) : !strcmp(set, "smoke") && !only[0] ? 120 : !strcmp(set, "full") ? 1800 : 1200;
     use_dup = flag(argc, argv, L"--dup");
     allow_wer = flag(argc, argv, L"--wer");
     verbose_crops = flag(argc, argv, L"--crops");
@@ -779,7 +815,7 @@ static int runner_main(int argc, wchar_t **argv) {
                 ++skipped;
                 continue;
             }
-            if (GetTickCount64() + 6000 > deadline) {
+            if (GetTickCount64() + (dxv_goes_full(c) ? 12000 : 6000) > deadline) {
                 say("DXV RESULT %s %s NOT_RUN reason=deadline", dxv_arch_name(arch), c->name);
                 ++counts[DXV_NOT_RUN];
                 continue;
@@ -794,8 +830,8 @@ static int runner_main(int argc, wchar_t **argv) {
             rest(150);
         }
     code = mechanics ? 5 : dxv_exit_code(counts); /* a mechanics run is never a result */
-    say("DXV SUMMARY pass=%u invisible=%u refused=%u crash=%u not-provable=%u not-run=%u skipped=%u mode-restored=%d seconds=%llu exit=%d",
-        counts[DXV_PASS], counts[DXV_INVISIBLE], counts[DXV_REFUSED], counts[DXV_CRASH], counts[DXV_NOT_PROVABLE], counts[DXV_NOT_RUN],
+    say("DXV SUMMARY pass=%u invisible=%u refused=%u crash=%u not-provable=%u not-run=%u wrong=%u skipped=%u mode-restored=%d seconds=%llu exit=%d",
+        counts[DXV_PASS], counts[DXV_INVISIBLE], counts[DXV_REFUSED], counts[DXV_CRASH], counts[DXV_NOT_PROVABLE], counts[DXV_NOT_RUN], counts[DXV_WRONG],
         skipped, restore_mode(), (GetTickCount64() - begin) / 1000, code);
     say("DXV END");
     fclose(results);
@@ -810,12 +846,12 @@ int wmain(int argc, wchar_t **argv) {
     if (argc > 1 && !wcscmp(argv[1], L"offline")) return dxv_offline_main(argc, argv);
     if (argc > 1 && !wcscmp(argv[1], L"list")) {
         for (unsigned i = 0; i < dxv_case_count; ++i)
-            printf("%s smoke=%u full=%u extra=%u\n", dxv_cases[i].name, dxv_cases[i].smoke_archs,
-                   dxv_cases[i].extra ? 0 : dxv_cases[i].archs, dxv_cases[i].extra);
+            printf("%s smoke=%u full=%u extra=%u games=%u\n", dxv_cases[i].name, dxv_cases[i].smoke_archs,
+                   dxv_cases[i].extra ? 0 : dxv_cases[i].archs, dxv_cases[i].extra, dxv_cases[i].games);
         return 0;
     }
     if (argc > 1 && !wcscmp(argv[1], L"run")) return runner_main(argc, argv);
-    puts("agx_dx_visible run [--set smoke|full|extra] [--case NAME] [--exclude PATTERN,...] [--arch x86,x64,arm64] [--out DIR] [--dup] [--crops] [--wer] [--deadline S]\n"
+    puts("agx_dx_visible run [--set smoke|games|full|extra] [--case NAME] [--exclude PATTERN,...] [--arch x86,x64,arm64] [--out DIR] [--dup] [--crops] [--wer] [--deadline S]\n"
          "agx_dx_visible list\n"
          "exit: 0 all PASS, 1 a failure or a case not run, 2 refused to run or the controls failed, 3 only NOT_PROVABLE beside PASS, 4 aborted by the watchdog");
     return 2;
