@@ -1,5 +1,6 @@
 """Assisted launch must retry the AGX receipt after installing stage-2 RAM."""
 
+import unittest
 import ast
 import os
 from pathlib import Path
@@ -51,3 +52,9 @@ def test_agx_local_receipt_after_stage2_ram():
 
 if __name__ == "__main__":
     test_agx_local_receipt_after_stage2_ram()
+
+
+def load_tests(loader, tests, pattern):
+    """`python3 -m unittest` finds only TestCase classes by itself."""
+    return unittest.TestSuite(unittest.FunctionTestCase(test) for test in (
+        test_agx_local_receipt_after_stage2_ram,))

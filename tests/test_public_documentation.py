@@ -163,7 +163,8 @@ class PublicDocumentationTests(unittest.TestCase):
         ):
             self.assertIn(token, guide)
 
-        self.assertIn("built-in Apple keyboard and Precision Touchpad", readme)
+        self.assertIn("built-in keyboard and Precision Touchpad", readme)
+        self.assertIn("[Built-in Apple keyboard and Precision Touchpad](documentation/APPLE_INPUT.md)", readme)
         self.assertNotIn("built-in Apple keyboard/trackpad, and GPU acceleration remain", readme)
         self.assertNotIn("internal keyboard/trackpad driver", limitations)
 
