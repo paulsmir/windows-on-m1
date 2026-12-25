@@ -49,7 +49,7 @@ struct AgxD3d12Device { AgxD3d12Heap *heap; };
 struct AgxD3d12Resource { AgxD3d12Heap *heap; int type; UINT width, height, levels, layers; DXGI_FORMAT format; };
 PLANES
 struct AgxD3d12Descriptor { UINT kind; AgxD3d12Heap *heap; UINT64 offset, bytes; };
-struct AgxD3d12ClearUav { AgxD3d12Descriptor view; UINT values[4], is_float, marker_out, rects; };
+struct AgxD3d12ClearUav { AgxD3d12Descriptor view; UINT values[4], is_float, marker_out, immediate, rects; };
 struct AgxD3d12Resolve { AgxD3d12Heap *dst, *src; UINT dst_level, dst_layer, src_layer; DXGI_FORMAT format; UINT dst_x, dst_y, src_x, src_y, width, height; };
 struct AgxD3d12TextureRegionCopy { AgxD3d12Heap *dst, *src; UINT dst_level, dst_layer, dst_x, dst_y, src_level, src_layer, src_x, src_y, width, height, layers, planar, dst_plane, src_plane; };
 struct AgxD3d12Command { UINT kind; AgxD3d12ClearUav clear_uav; AgxD3d12Resolve resolve; AgxD3d12TextureRegionCopy region_copy; };

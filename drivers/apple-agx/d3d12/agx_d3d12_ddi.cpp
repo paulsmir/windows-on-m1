@@ -4608,6 +4608,7 @@ struct AgxD3d12ClearUav {
     UINT values[4]; /* UINTs, or FLOAT bits when is_float */
     UINT is_float;
     UINT marker_out; /* WriteBufferImmediate: only after all earlier commands completed */
+    UINT immediate;  /* WriteBufferImmediate, which predication does not stop */
     UINT rects;
     RECT rect[kClearRects];
 };
@@ -4641,7 +4642,14 @@ enum : UINT { kCommandCopy = 1, kCommandDispatch = 2, kCommandClear = 3, kComman
               kCommandQuery = 9, kCommandGsBind = 10 /* C27: the GS bindings of the next draw */,
               kCommandIndirectExpand = 11 /* C31: ExecuteIndirect with root or IA arguments */,
               kCommandResolve = 12 /* C32: ResolveSubresource */,
-              kCommandHsBind = 13, kCommandDsBind = 14 /* C37: the HS and DS bindings of the next draw */ };
+              kCommandHsBind = 13, kCommandDsBind = 14 /* C37: the HS and DS bindings of the next draw */,
+              kCommandPredicate = 15 /* SetPredication */ };
+/* a recorded SetPredication: heap null ends predication */
+struct AgxD3d12Predicate {
+    AgxD3d12Heap *heap;
+    UINT64 offset;
+    UINT op; /* D3D12DDI_PREDICATION_OP */
+};
 /* C32: a recorded ResolveSubresource (subresources decoded at record time) */
 struct AgxD3d12Resolve {
     AgxD3d12Heap *dst, *src;
@@ -4669,6 +4677,7 @@ struct AgxD3d12Command {
         AgxD3d12QueryCommand query;
         AgxD3d12IndirectExpand indirect_expand;
         AgxD3d12Resolve resolve;
+        AgxD3d12Predicate predicate;
     };
 };
 /* C8a: commands live in a growing process-heap array owned by the list
@@ -4732,6 +4741,7 @@ struct AgxD3d12CommandList {
     /* OV2: a ResourceBarrier of this recording was not logged (logging off
      * when recorded, or the log could not grow): its executions never pair */
     UINT job_barriers_lost;
+    UINT predicated; /* the last SetPredication named a buffer */
     UINT immediates, immediates_out; /* receipt: WriteBufferImmediate values, MARKER_OUT ones */
     /* slots 16..31; the last member: CopyListState leaves it out while it is
      * not live, so lists that use 16 slots or fewer copy what they did */
@@ -4842,6 +4852,7 @@ static VOID APIENTRY ResetCommandList(D3D12DDI_HCOMMANDLIST handle, const D3D12D
     list->job_barrier_count = 0;
     list->job_barriers_lost = 0;
     list->immediates = list->immediates_out = 0;
+    list->predicated = 0;
     list->state = 0;
     list->pso = nullptr;
     list->compute_root = nullptr;
@@ -5142,6 +5153,7 @@ static VOID APIENTRY WriteBufferImmediate(D3D12DDI_HCOMMANDLIST handle, UINT cou
         clear.view.offset = offset;
         clear.view.bytes = 4;
         clear.values[0] = clear.values[1] = clear.values[2] = clear.values[3] = params[done].Value;
+        clear.immediate = 1;
         clear.marker_out = modes && modes[done] == D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
         ++list->immediates;
         list->immediates_out += clear.marker_out;
@@ -5376,6 +5388,35 @@ static VOID APIENTRY ResolveQueryData(D3D12DDI_HCOMMANDLIST list, D3D12DDI_HQUER
     const bool buffer = dst && dst->heap && dst->type == D3D12DDI_RT_BUFFER;
     RecordQuery(list, heap, kQueryResolve, type, start, count, buffer ? dst->heap : nullptr,
                 buffer ? dst->gpuva - dst->heap->gpuva + offset : 0);
+}
+/* SetPredication: the replay reads the 64 bits when it reaches this command
+ * (PredicationStep). The runtime sets NULL on every new list; a list that
+ * never names a buffer records nothing. A bundle inherits predication
+ * because ExecuteBundle records its calls into the calling list, and cannot
+ * set it. */
+static VOID APIENTRY SetPredication(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HRESOURCE resource, UINT64 offset,
+                                    D3D12DDI_PREDICATION_OP op) {
+    auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
+    AGX_LIST_STATE(pfnSetPredication)(handle, resource, offset, op);
+    if (!list || IsBundle(list)) return;
+    const auto *buffer = static_cast<const AgxD3d12Resource *>(resource.pDrvPrivate);
+    if (!buffer && !list->predicated) return;
+    const UINT refusal = list->commands >= kListCommands ? 1u
+                       : !buffer ? 0u
+                       : !buffer->heap || !buffer->heap->native || buffer->type != D3D12DDI_RT_BUFFER ? 2u
+                       : (offset & 7u) || buffer->bytes < 8u || offset > buffer->bytes - 8u ? 3u
+                       : op != D3D12DDI_PREDICATION_OP_EQUAL_ZERO && op != D3D12DDI_PREDICATION_OP_NOT_EQUAL_ZERO ? 4u : 0u;
+    if (refusal) {
+        const UINT receipt[] = {refusal, static_cast<UINT>(op), static_cast<UINT>(offset)};
+        AdmissionUmdDiagnostic("measure-d3d12-predication-refused", E_INVALIDARG, receipt, 3);
+        ListError(list, E_INVALIDARG);
+        return;
+    }
+    AgxD3d12Command *slot = AppendCommand(list);
+    if (!slot) return;
+    slot->kind = kCommandPredicate;
+    if (buffer) slot->predicate = {buffer->heap, buffer->gpuva - buffer->heap->gpuva + offset, static_cast<UINT>(op)};
+    list->predicated = buffer ? 1u : 0u;
 }
 /* C10: DiscardResource only declares the contents undefined -- keeping
  * them is a valid implementation; SetMarker is for tools (PIX). */
@@ -8431,6 +8472,32 @@ static unsigned ReplayTimingBucket(UINT kind) {
     }
 }
 #endif
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+/* Predication (D3D12 "Predication"): true when the replay is done with this
+ * command -- a SetPredication, or a command *Off stops. The value is read on
+ * the CPU like a counted ExecuteIndirect's (C31): the read submits and waits
+ * for the work before it that writes the buffer, so it is the value at this
+ * point of the queue, and later writes do not change it. "Equal to the
+ * operation" is not performed. Queries and WriteBufferImmediate are not
+ * predicated. Receipt measure-d3d12-predication {op, low, high, stopped}. */
+static bool PredicationStep(AGX_D3D12_OWNER *owner, const AgxD3d12Command &command, bool job, bool *off, HRESULT *hr) {
+    if (command.kind != kCommandPredicate)
+        return *off && command.kind != kCommandQuery && !(command.kind == kCommandClearUav && command.clear_uav.immediate);
+    const AgxD3d12Predicate &p = command.predicate;
+    *off = false;
+    if (!p.heap) return true;
+    UINT64 value = 0;
+    AGX_D3D12_BUFFER buffer = HeapBuffer(p.heap);
+    AgxD3d12OwnerUploadBoundary(owner, 0); /* rc94: deferred upload copies first */
+    if (job) AgxD3d12OwnerJobCommand(command.kind);
+    *hr = AgxD3d12OwnerReadBuffer(owner, &buffer, p.offset, sizeof(value), &value);
+    if (job) AgxD3d12OwnerJobCommand(0);
+    *off = (value == 0) == (p.op == D3D12DDI_PREDICATION_OP_EQUAL_ZERO);
+    const UINT receipt[] = {p.op, static_cast<UINT>(value), static_cast<UINT>(value >> 32), *off ? 1u : 0u};
+    AdmissionUmdDiagnostic(FAILED(*hr) ? "reject-d3d12-predication" : "measure-d3d12-predication", *hr, receipt, 4);
+    return true;
+}
+#endif
 /* wait_context: where the wait for the submission goes, the queue's own context without one */
 static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3D12DDI_HCOMMANDLIST *lists,
                                HANDLE wait_context = nullptr) {
@@ -8487,6 +8554,7 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
         AgxD3d12OptionalBinds pending = {}; /* C27/C37 */
         UINT deferred_first = 0, deferred_end = 0, deferred_draw = 0; /* rc76: clears the draw at deferred_draw runs */
         UINT job_barrier = 0; /* OV1 receipt-only: the next list->job_barriers entry */
+        bool predicated = false; /* SetPredication stops the commands; a list starts without */
         for (UINT c = 0; SUCCEEDED(hr) && c < list->commands; ++c) {
             const AgxD3d12Command &command = list->command[c];
             for (; job_barrier < list->job_barrier_count && list->job_barriers[job_barrier].position <= c; ++job_barrier) {
@@ -8505,6 +8573,10 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
             device = list->device;
             auto *owner = static_cast<AGX_D3D12_OWNER *>(device->owner);
             AgxD3d12OwnerRefCommand(owner,i,c+1);
+            if (PredicationStep(owner, command, job_receipt, &predicated, &hr)) {
+                AgxD3d12CopyRunsBreak(runs);
+                continue;
+            }
             /* rc94: deferred upload copies stay ahead of every other command */
             AgxD3d12OwnerUploadBoundary(owner, command.kind == kCommandDispatch ? 1 : 0);
             if ((command.kind == kCommandClear || command.kind == kCommandClearDepth) && c >= deferred_end) {
@@ -10163,7 +10235,7 @@ static void FillD3D12DDI_COMMAND_LIST_FUNCS_3D_0003(D3D12DDI_COMMAND_LIST_FUNCS_
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0003, pfnBeginQuery, BeginQuery);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0003, pfnEndQuery, EndQuery);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0003, pfnResolveQueryData, ResolveQueryData);
-    AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0003, pfnSetPredication, AGX_LIST_STATE(pfnSetPredication));
+    AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0003, pfnSetPredication, SetPredication);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0003, pfnIaSetTopology, Bundled<IaSetTopology>::call);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0003, pfnRsSetViewports, RsSetViewports);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0003, pfnRsSetScissorRects, RsSetScissorRects);
