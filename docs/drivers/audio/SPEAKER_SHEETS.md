@@ -492,6 +492,11 @@ harsh tone of EXP2770, and it can be repeated after every change.
 | HALF LEVEL | -6 +-1.5 dB, harmonics below 30 % | word one bit early: a clean tone at half level. Same next step |
 | INCONCLUSIVE | anything else, or noise above 1/8 of the level | repeat once with 120 s, then report. No conclusion |
 
+- **Result (EXP3308, 2026-12-25): INCONCLUSIVE on both sides, no tone in the V sense.** 0.0027 and 0.0024 LSB peak where 0.351
+  was expected, noise per bin 0.008 and 0.005. The incoherent average, which needs no phase, also shows no tone. DMA data and
+  registers were right during the tone. **Nothing follows about the words:** this method has never yet seen a tone on this
+  machine. The amplifier or its V sense may pass nothing at this level (not known). Do **not** repeat it with 120 s: that
+  gains 3 dB, and about 40 dB are missing. The method first needs a level at which the tone is visible (louder, so only with Pavel).
 - **What it cannot show:** faults that appear only at a higher level (limiter, output stage), and mechanical rattle.
 - **Stop:** as S-SENSE v2: FAULT, REVOKE class or HARD outcome, a rail hit in an ACTIVE chunk, `appliedCdB` above -9550.
 - **Rollback:** as S-SENSE v2.
@@ -618,7 +623,7 @@ limit: it collects the old ones and names who mutes. Nothing here has run with 0
    supply fault, or a wrong level, mutes the amplifiers, and they stay muted until the audio device restarts. A fault
    already present before the start prevents the start.
 2. S-SILENT: **WORDS CORRECT on both sides**, and the muted control fell by 4.5 +-1.5 dB. WORD ERROR, HALF LEVEL or
-   INCONCLUSIVE: nobody listens; report.
+   INCONCLUSIVE: nobody listens; report. **Not met: EXP3308 was INCONCLUSIVE. The architect decides what replaces it.**
 3. Pavel at the Mac, headset out, stop word "Стоп" / "Stop" agreed, each step announced with a clock time.
 4. Steam, games, browser and players closed: only `spk.exe` may play. The endpoint also carries game and system sounds.
 5. **0.1.12.26** installed, pinned by the hash of the installed file, not by its version: `AppleAudio.sys` sha256
@@ -633,7 +638,12 @@ limit: it collects the old ones and names who mutes. Nothing here has run with 0
 ### The steps
 
 Tone = `spk.exe tone <s>`: 1 kHz, full scale, both speakers, 48 kHz, shared mode. Set the volume, read `appliedCdB`, **then**
-play. One stream per step. Mute after each step; the next one starts only after the reading. **Never skip a step.**
+play. **Restart the audio device before every step.** The driver clears the noise, voltage, distortion and rail numbers of the sense receipt
+only at a device start, not at a new tone. Without the restart they are averages over all steps so far: with correct levels
+step 3 would read 4.7 dB and step 4 7.7 dB too low, so a level that is too loud could look right. The decoder must show `starts=1`.
+After each restart the endpoint is back at -30 dB: lower it at once and wait for a **CURRENT** `SpkVolRcpt` (the driver writes it
+only at a volume or mute call, so it can be missing at first). Only then play.
+One stream per step. Mute after each step; the next one starts only after the reading. **Never skip a step.**
 **"No sound" is a reading, not a reason to go louder:** read the receipt; never repeat at, or go to, a louder step to hear something.
 
 | # | Level | Play | `appliedCdB` | PLAY_CFG2 | Voltage, current per speaker | Decoder | Next step only if |
@@ -673,6 +683,12 @@ play. One stream per step. Mute after each step; the next one starts only after 
 
 **Steps 5 and 6 use this whole table too**, power and calculated temperature included. Only three rows need a sine and cannot be
 read with music: voltage, current, distortion. For these, steps 3 and 4 and the 10 dB rule stand in.
+
+**`S-RCPT VERDICT: FAIL (131 pass, 10 fail)` after a stop is known and harmless** if the ten are FE.STATUS, FE.SYNCGEN_STATUS,
+FE.TX_STATUS, ENABLES, CLOCK_SEL and DATA_SEL of P0 and P1, and NCO.CTRL, each read as expected with `written=` 0: the stop
+sequence has already written its zeros over the start values. The same ten appeared in EXP2780; during play it passed there.
+
+**Clear the m1n1 gap counters before step 1.** In EXP3308 they held an uncovered 96 ms gap since before S1, above the 40 ms stop value.
 
 **m1n1 report only while muted and with no stream open**, so after the mute, never during a tone or music.
 
