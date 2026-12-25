@@ -548,7 +548,7 @@ class D3d12AbiGate(unittest.TestCase):
                         p.index('create.Format = format;'))
         self.assertIn('bytes, &converted, samples);', p)
         clear = fn('static VOID APIENTRY ClearRenderTargetView(')
-        self.assertIn('command.clear.rtv = *rtv;', clear)
+        self.assertIn('clear.rtv = *rtv;', clear)
         self.assertIn('rtv->kind != kDescriptorRtv', clear)
         copy = fn('static VOID APIENTRY CopyTextureRegion(')
         self.assertIn('dst.footprint && src.footprint ? 4u /* buffer <-> buffer footprints */', copy)
@@ -779,7 +779,7 @@ class D3d12AbiGate(unittest.TestCase):
         rt = fn('static VOID APIENTRY OMSetRenderTargets(')
         self.assertIn('if (view->kind == kDescriptorDsv) list->dsv = *view;', rt)
         clear = fn('static VOID APIENTRY ClearDepthStencilView(')
-        self.assertIn('command.clear_depth.dsv = *dsv;', clear)
+        self.assertIn('clear.dsv = *dsv;', clear)
         self.assertIn('!(flags & 3u)', clear)
         self.assertIn("list->dsv.kind != kDescriptorDsv ? 5u", fn('static void RecordDraw('))
         owner = (ROOT / 'drivers/apple-agx/mesa/winsys/agx_d3d12_windows.cpp').read_text()
@@ -885,7 +885,7 @@ class D3d12AbiGate(unittest.TestCase):
     def test_c10_uav_clears(self):
         # C10 invariants: UAV clears read the CPU descriptor at record time
         # (it may be reused afterwards), refuse float clears of untyped views
-        # and more rects than recorded; replay converts the descriptor with
+        # and split more rects than a command holds; replay converts the descriptor with
         # the dispatch path's DescriptorUav; the owner clears untyped views
         # word-wise and typed views with one pixel of their format.
         source = SOURCE.read_text()
@@ -895,7 +895,7 @@ class D3d12AbiGate(unittest.TestCase):
         record = fn('static void RecordClearUav(')
         self.assertIn('clear.view = *view;', record)
         self.assertIn('is_float && view->kind == kDescriptorUavBuffer ? 4u', record)
-        self.assertIn('rects > kClearRects', record)
+        self.assertIn('ClearPieces(rects)', record)  # more rects: several commands (test_d3d12_refused_calls)
         self.assertIn('DescriptorUav(*view, &o->uav_buffers[u], &o->uavs[u])', fn('static void OwnerBindings('))
         self.assertIn('AgxD3d12OwnerClearUav(owner, &uav, clear.values', source)
         owner = (ROOT / 'drivers/apple-agx/mesa/winsys/agx_d3d12_windows.cpp').read_text()

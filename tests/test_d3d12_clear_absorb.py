@@ -14,7 +14,7 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
   context on any colour buffer but COLOR0, so a draw pass could not take the
   clears of its other render targets; it must accept COLORn exactly when
   colour buffer n's nibble of color_clear_mask is whole, and keep refusing
-  stencil without depth and partial masks.
+  partial masks (stencil without depth is a clear of one plane).
 - clear_absorb_plan (agx_d3d12_windows.cpp) may turn clears into one
   pipe->clear on the draw framebuffer only when that equals running them one
   by one on one-layer framebuffers: whole level, one layer, exactly one
@@ -92,10 +92,11 @@ int main(void) {
   /* rc76: a draw pass's four render targets and its depth-stencil at once */
   assert(run((0xfu << 2) | PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL, 0xffffffffu));
   assert(run(PIPE_CLEAR_COLOR0 << 7, 0xf0000000u));
-  /* a colour buffer whose nibble is not whole, stencil alone */
+  /* stencil alone: refusing it faulted the context (D3D clears one plane) */
+  assert(run(PIPE_CLEAR_STENCIL, 0));
+  /* a colour buffer whose nibble is not whole */
   assert(!run(PIPE_CLEAR_COLOR0 << 1, 0xf));
   assert(!run(PIPE_CLEAR_COLOR0 | (PIPE_CLEAR_COLOR0 << 1), 0x7f));
-  assert(!run(PIPE_CLEAR_STENCIL, 0));
   assert(!run(1u << 10, 0xffffffffu));
   return 0;
 }
@@ -220,7 +221,7 @@ int main() {
     AGX_D3D12_DRAW_CLEAR c = rtv(&p.buf[0], DXGI_FORMAT_R8G8B8A8_UNORM, 0.0f);
     assert(plan(p, &c, 1, &buffers, &color, &z, &s) == AGX_D3D12_ABSORB_ATTACHMENT);
   }
-  { /* depth-stencil: stencil alone is refused by the Windows agx_clear */
+  { /* depth-stencil: stencil alone keeps its one-layer path */
     Pass p; AGX_D3D12_DRAW_CLEAR c = dsv(&p.dbuf, DXGI_FORMAT_D24_UNORM_S8_UINT, 2u, 0.0f, 1u);
     assert(plan(p, &c, 1, &buffers, &color, &z, &s) == AGX_D3D12_ABSORB_STENCIL);
     AGX_D3D12_DRAW_CLEAR two[2] = {c, dsv(&p.dbuf, DXGI_FORMAT_D24_UNORM_S8_UINT, 1u, -1.0f, 0u)};
