@@ -3001,7 +3001,7 @@ static VOID AdmissionG3TvbGrow(ADMISSION_G3_PROCESS *p,
     ADMISSION_BACKEND_MEMORY_VIEW *view, UINT size_blocks) {
   APPLE_AGX_G3_PRIVATE_MANAGER *m=&p->PrivateManager;
   ULONGLONG now=AdmissionG3TvbNowMs();
-  UINT target, step=0u, before, reason=APPLE_AGX_G3_TVB_FAIL_NONE, offset=0u;
+  UINT target, step=0u, before, counted, reason=APPLE_AGX_G3_TVB_FAIL_NONE, offset=0u;
   BOOLEAN stocked=FALSE;
   if (!m->Generation || p->Poisoned || p->Graph.Uncertain ||
       p->Graph.JobInFlight || !p->PrivateLeafIpa) return;
@@ -3013,6 +3013,7 @@ static VOID AdmissionG3TvbGrow(ADMISSION_G3_PROCESS *p,
       !NT_SUCCESS(AdmissionG3GrowPrivateHeap(p,view,
           AppleAgxG3TvbStep(m->Blocks,target),&offset)))
     reason=APPLE_AGX_G3_TVB_FAIL_FLOOR;
+  counted=m->Blocks; /* AdmissionG3GrowPrivateHeap counted its own growth */
   if (!reason && target>m->Blocks) {
     step=AppleAgxG3TvbStep(m->Blocks,target);
     if (!p->TvbVa) reason=APPLE_AGX_G3_TVB_FAIL_NO_WINDOW;
@@ -3034,12 +3035,12 @@ static VOID AdmissionG3TvbGrow(ADMISSION_G3_PROCESS *p,
     if (!reason && m->Blocks<target) {
       /* One window step per call; keep the target due for the next one. */
       AppleAgxG3TvbNoteResult(&p->Tvb,target,before,m->Blocks,reason,now);
-      if (m->Blocks>before) ++p->State->PrivateStats[ADMISSION_G3_PRIVATE_STAT_HEAP_GROW];
+      if (m->Blocks>counted) ++p->State->PrivateStats[ADMISSION_G3_PRIVATE_STAT_HEAP_GROW];
       return;
     }
   }
   AppleAgxG3TvbNoteResult(&p->Tvb,target,before,m->Blocks,reason,now);
-  if (m->Blocks>before) ++p->State->PrivateStats[ADMISSION_G3_PRIVATE_STAT_HEAP_GROW];
+  if (m->Blocks>counted) ++p->State->PrivateStats[ADMISSION_G3_PRIVATE_STAT_HEAP_GROW];
 }
 
 /* Manager teardown (no job or lease of this process): unmap every window

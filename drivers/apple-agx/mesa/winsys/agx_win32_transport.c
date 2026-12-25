@@ -11,6 +11,23 @@
   ((APPLE_AGX_U32)AppleAgxWin32BufferCpuRead |                         \
    (APPLE_AGX_U32)AppleAgxWin32BufferCpuWrite)
 
+/* The largest command each limit allows must fit the wire bound, or a full
+ * batch is refused here as a bad argument instead of by the capture's limit. */
+#define AGX_WIN32_DRAW_BYTES(references, relocations)                   \
+  (sizeof(APPLE_AGX_WIN32_COMMAND_HEADER) +                             \
+   (references) * sizeof(APPLE_AGX_WIN32_ALLOCATION_REFERENCE) +        \
+   sizeof(APPLE_AGX_WIN32_DRAW_PAYLOAD) +                               \
+   sizeof(APPLE_AGX_WIN32_NATIVE_BATCH_METADATA) +                      \
+   (relocations) * sizeof(APPLE_AGX_WIN32_RELOCATION))
+typedef char agx_win32_mixed_command_fits[
+    AGX_WIN32_DRAW_BYTES(APPLE_AGX_WIN32_COMMAND_MAX_REFERENCES,
+        APPLE_AGX_WIN32_COMMAND_MAX_RELOCATIONS) <=
+    APPLE_AGX_WIN32_COMMAND_MAX_BYTES ? 1 : -1];
+typedef char agx_win32_textured_command_fits[
+    AGX_WIN32_DRAW_BYTES(APPLE_AGX_WIN32_COMMAND_TEXTURED_MAX_REFERENCES,
+        APPLE_AGX_WIN32_COMMAND_TEXTURED_MAX_RELOCATIONS) <=
+    APPLE_AGX_WIN32_COMMAND_MAX_BYTES ? 1 : -1];
+
 typedef struct _AGX_WIN32_CLEAR_COMMAND {
   APPLE_AGX_WIN32_COMMAND_HEADER Header;
   APPLE_AGX_WIN32_ALLOCATION_REFERENCE Reference;
