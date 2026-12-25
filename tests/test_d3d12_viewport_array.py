@@ -98,7 +98,8 @@ class ViewportArray(unittest.TestCase):
             'static void FreeViewportSets(', 'static bool CaptureViewportSet(',
             'static VOID APIENTRY RsSetViewports(', 'static VOID APIENTRY RsSetScissorRects('))
         context = '\n'.join(block(owner, name) for name in (
-            'static struct pipe_viewport_state d3d_viewport(', 'static struct pipe_scissor_state d3d_scissor(',
+            'static struct pipe_viewport_state d3d_viewport(', 'static unsigned scissor_edge(',
+            'static struct pipe_scissor_state d3d_scissor(',
             'static void set_more_viewports('))
         text = FIXTURE.replace('/* SET */', record).replace('/* DDI */', setters).replace('/* OWNER */', context)
         with tempfile.TemporaryDirectory() as directory:

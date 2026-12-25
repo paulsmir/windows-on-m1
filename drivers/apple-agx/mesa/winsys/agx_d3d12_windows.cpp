@@ -6639,12 +6639,14 @@ static struct pipe_viewport_state d3d_viewport(const float v[6]) {
   viewport.swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
   return viewport;
 }
+/* The scissor descriptor has 16 bits for each edge: 65536 must not become 0. */
+static unsigned scissor_edge(LONG edge) { return edge < 0 ? 0u : edge > 65535 ? 65535u : static_cast<unsigned>(edge); }
 static struct pipe_scissor_state d3d_scissor(const RECT *rect) {
   struct pipe_scissor_state scissor = {};
-  scissor.minx = static_cast<uint16_t>(rect->left < 0 ? 0 : rect->left);
-  scissor.miny = static_cast<uint16_t>(rect->top < 0 ? 0 : rect->top);
-  scissor.maxx = static_cast<uint16_t>(rect->right < 0 ? 0 : rect->right);
-  scissor.maxy = static_cast<uint16_t>(rect->bottom < 0 ? 0 : rect->bottom);
+  scissor.minx = scissor_edge(rect->left);
+  scissor.miny = scissor_edge(rect->top);
+  scissor.maxx = scissor_edge(rect->right);
+  scissor.maxy = scissor_edge(rect->bottom);
   return scissor;
 }
 /* Viewports 1..15 of a draw; those a previous draw left and this one does not

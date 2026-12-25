@@ -2555,6 +2555,11 @@ void APIENTRY
    if (FAILED(result)) SetError(hDevice, result);''')
     change('src/gallium/frontends/d3d10umd/Rasterizer.cpp',
         'ac147983d5e22231be020606d395278a07fd7f8222297102ba5fd5baf237cd0d',[
+        # The scissor descriptor has 16 bits for each edge: a left or top edge
+        # of 65536 became 0, so an empty rectangle showed the whole target.
+        *[(f'      states[i].{to} = pRect->{edge}< 0 ? 0 : pRect->{edge.strip()};',
+           f'      states[i].{to} = pRect->{edge}< 0 ? 0 : pRect->{edge.strip()} > 65535 ? 65535 : pRect->{edge.strip()};')
+          for to, edge in (('minx', 'left   '), ('miny', 'top    '), ('maxx', 'right  '), ('maxy', 'bottom '))],
         ('''   state.line_smooth = (pRasterizerDesc->AntialiasedLineEnable ? 1 : 0);''',
          '''   /* D3D10.1+/11: MultisampleEnable selects the line algorithm.
     * D3D10.0 keeps its legacy all-primitives switch. */
