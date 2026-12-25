@@ -557,6 +557,9 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertIn('L"SpeakerGuardTest"', arm)
         self.assertLess(arm.index("WdfRegistryQueryULong"), arm.index("WdfRegistryRemoveValue"))
         self.assertIn("if (!NT_SUCCESS(WdfRegistryRemoveValue(key, &vTest)))", arm)
+        # the delete is on disk before the test runs: a crash must not bring the value back
+        self.assertIn("else if (!NT_SUCCESS(ZwFlushKey(WdfRegistryWdmGetHandle(key))))\n        v = 0;", arm)
+        self.assertLess(arm.index("WdfRegistryRemoveValue"), arm.index("ZwFlushKey"))
         self.assertIn("Ctx->SpkGtLease = (gt == SS_GT_LEASE && on != 1u && b3 != 1u)", glue)
         self.assertIn("Ctx->SpkGtClock = (gt == SS_GT_CLOCK && on == 1u)", glue)
         self.assertEqual(glue.count("SsLeaseTest("), 1)
@@ -573,6 +576,10 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
         self.assertIn("$p.SpkGuardTestRcpt", ps)
         self.assertIn("'GUARD TEST VERDICT: '", ps)
+        # a real amplifier fault in any sample fails the verdict (review condition B)
+        self.assertIn("-band 0x03", ps[ps.index("$p.SpkGuardTestRcpt"):])
+        self.assertIn("-band 0x0e", ps[ps.index("$p.SpkGuardTestRcpt"):])
+        self.assertIn("'AMP_FAULT', 'LOOK_LOST'", ps)
         self.assertNotIn("SpeakerGuardTest", (WIN / "AppleAudio.inf").read_text())
 
     def test_speaker_lock_bound_never_looser_than_asahi(self):

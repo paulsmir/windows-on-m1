@@ -843,6 +843,11 @@ static int BusPowered(void)
     return 1;
 }
 
+static int g_lat_cor;                 /* latched registers clear when read, as on the part */
+static unsigned g_lat_reads;          /* reads of the two latched registers, both amps */
+static unsigned g_lat_at, g_lat_amp;  /* after this many more reads amp g_lat_amp latches g_lat_bits */
+static uint32_t g_lat_bits;
+static int g_lat_revoke;              /* and m1n1 revokes the grant at the same moment */
 static unsigned g_bus_calls; /* every adapter call, powered or not (F-A2: none without a grant) */
 static int BusRead(void *ctx, uint32_t amp, uint32_t reg, uint32_t *value)
 {
@@ -858,6 +863,16 @@ static int BusRead(void *ctx, uint32_t amp, uint32_t reg, uint32_t *value)
         return -1;
     b->reads_total++;
     *value = b->reg[amp][reg];
+    if (reg == TAS2770_REG_LAT_INT0 || reg == TAS2770_REG_LAT_INT1) {
+        g_lat_reads++;
+        if (g_lat_cor)
+            b->reg[amp][reg] = 0; /* the part: reading a latched-interrupt register clears it */
+    }
+    if (g_lat_at && !--g_lat_at) { /* a short fault right after this read */
+        b->reg[g_lat_amp][TAS2770_REG_LAT_INT0] |= g_lat_bits;
+        if (g_lat_revoke)
+            FRevoke(g_io.ctx, SDZP_R_LINK_OFF);
+    }
     return 0;
 }
 
@@ -1286,6 +1301,7 @@ static void TestB3Prepare(void)
 #ifdef AA_SPK_GUARD_TEST
 /* Guard checkpoints 2 and 3 (SPEAKER_GUARD_DEEP_IDLE.md section 6): test package only, stage silent. */
 static uint8_t g_gt_expire = SDZP_R_EXPIRED; /* why the page ends the lease at its deadline, as m1n1's poll does; 0 = never */
+static int g_gt_lose;             /* 1: the first look at the page is lost, 2: all of them */
 static unsigned g_gt_page_n;      /* page accesses seen so far */
 static uint32_t g_gt_quiet, g_gt_quiet_max; /* waited since the last page access; the longest such stretch */
 static void GtDelay(void *ctx, uint32_t us)
@@ -1295,6 +1311,10 @@ static void GtDelay(void *ctx, uint32_t us)
         g_gt_quiet = 0;
     g_gt_page_n = f->n;
     BusDelay(ctx, us);
+    if (us > 100000u && g_gt_lose)
+        f->lose_nth = 1; /* the first look after the silence is dropped (guard lock busy) */
+    if (us > 100000u && g_gt_lose > 1)
+        f->lose_reads = 1; /* and every later one */
     g_gt_quiet += us;
     if (g_gt_quiet > g_gt_quiet_max)
         g_gt_quiet_max = g_gt_quiet;
@@ -1334,6 +1354,16 @@ static void TestLeaseTest(void)
     g_gt_expire = 0;
     CHECK(SsLeaseTest(&ss, &g_gt_bus, &r) == -1 && r.result == SS_GT_NOT_EXPIRED && r.end_low == 0u);
     CHECK(f.state == SDZP_LOW && !ss.page.granted);
+    /* a dropped read is no answer: counted, asked again */
+    B3Setup(&ss, &f, 0);
+    g_gt_expire = SDZP_R_EXPIRED;
+    g_gt_lose = 1;
+    CHECK(SsLeaseTest(&ss, &g_gt_bus, &r) == 0 && r.result == SS_GT_OK && r.lost_looks == 1u && r.end_reason == SDZP_R_EXPIRED);
+    /* no look got through: not "the lease did not end" */
+    B3Setup(&ss, &f, 0);
+    g_gt_lose = 2;
+    CHECK(SsLeaseTest(&ss, &g_gt_bus, &r) == -1 && r.result == SS_GT_LOOK_LOST && r.lost_looks == SS_GT_LOOKS);
+    g_gt_lose = 0;
     /* low, but for another reason: not a pass */
     B3Setup(&ss, &f, 0);
     g_gt_expire = SDZP_R_LINK_OFF;
@@ -1360,7 +1390,7 @@ static void TestLeaseTest(void)
     CHECK(SsLeaseTest(&ss, &g_gt_bus, &r) == -1 && r.result == SS_GT_NOT_ALLOWED && f.n == i);
 }
 
-struct gt_clk { int on, offs, ons, fail_off, fail_on, revoke; };
+struct gt_clk { int on, offs, ons, fail_off, fail_on, revoke; uint32_t oce; };
 static int GtClock(void *ctx, int on)
 {
     struct gt_clk *c = ctx;
@@ -1371,6 +1401,8 @@ static int GtClock(void *ctx, int on)
     on ? c->ons++ : c->offs++;
     for (a = 0; a < 2; a++)
         g_bus.reg[a][TAS2770_REG_LAT_INT0] = on ? 0u : 4u; /* TDM clock error while the clock stands */
+    if (!on)
+        g_bus.reg[1][TAS2770_REG_LAT_INT0] |= c->oce;
     if (!on && c->revoke)
         FRevoke(g_io.ctx, SDZP_R_LINK_OFF);
     return 0;
@@ -1388,7 +1420,7 @@ static void TestClockTest(void)
     static struct ss_ctx ss;
     struct fake f;
     struct ss_gt_rcpt r;
-    struct gt_clk c = {1, 0, 0, 0, 0, 0};
+    struct gt_clk c = {1, 0, 0, 0, 0, 0, 0};
     unsigned a;
 
     Up(&ss, &f, 0);
@@ -1406,6 +1438,17 @@ static void TestClockTest(void)
         CHECK(r.sample[SS_GT_BEFORE][a][0] == 0u && r.sample[SS_GT_STOPPED][a][0] == 4u && r.sample[SS_GT_SETTLED][a][0] == 0u);
         CHECK(r.sample[SS_GT_SETTLED][a][2] == TAS2770_PWR_CTRL_ACTIVE);
     }
+    /* a named amplifier fault in any sample: protection fault, and the clock comes back first */
+    g_lat_cor = 1;
+    c.oce = 2u;
+    CHECK(SsClockTest(&ss, &g_amp_bus, GtClock, &c, &r) == -1 && r.result == SS_GT_AMP_FAULT && c.on == 1 && r.restored == 1u);
+    CHECK((r.sample[SS_GT_STOPPED][1][0] & 2u) && ss.model.fault && ss.prot.state == SP_STATE_FAULT);
+    (void)Drain(&ss, f.now, NULL, NULL);
+    CHECK(!ss.model.sdz && f.state == SDZP_LOW);
+    g_lat_cor = 0;
+    c.oce = 0;
+    Up(&ss, &f, 0);
+    MuteAndDrain(&ss, &f);
     /* m1n1 mutes on the stopped link: the clock comes back all the same */
     c.revoke = 1;
     CHECK(SsClockTest(&ss, &g_amp_bus, GtClock, &c, &r) == -1 && r.result == SS_GT_IO && c.on == 1 && r.restored == 1u);
@@ -1884,9 +1927,6 @@ static void TestAmpReadBack(void)
     CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now + SDZP_MS(5000)) == 0 && ss.rb.last_result == SS_RB_REVOKED);
 }
 
-/* Receipts package after EXP2770 (analysis 5.2): SpkAmpRcpt v2 - every listed amp register read back into its
- * own slot (before ACTIVE, the latest periodic read, at a stop), the bytes the executed plans wrote, and a
- * failed extra read is counted, never a fault.  The v1 fields and their decisions are unchanged. */
 static int RegIdx(const struct ss_ctx *ss, uint32_t reg)
 {
     uint32_t i;
@@ -1896,6 +1936,56 @@ static int RegIdx(const struct ss_ctx *ss, uint32_t reg)
     return -1;
 }
 
+/* Review of 0.1.12.24 (2026-12-25): the latched-interrupt registers clear when they are read, so every read of them
+ * must be judged.  The 32-register receipt read must not take them a second time behind the check. */
+static void TestLatchNeverLost(void)
+{
+    static struct ss_ctx ss;
+    struct fake f;
+    unsigned a;
+    const uint32_t both = (1u << 19) | (1u << 20);
+
+    g_lat_cor = 1;
+    /* one read of each register per amp and poll; the receipt slot carries the judged values */
+    UpLat(&ss, &f, 0);
+    CHECK(ss.rb.slot[SS_RB2_PRE_ACTIVE].ok[0] == 0xffffffffu && ss.rb.slot[SS_RB2_PRE_ACTIVE].ok[1] == 0xffffffffu);
+    CHECK(RegIdx(&ss, TAS2770_REG_LAT_INT0) == 19 && RegIdx(&ss, TAS2770_REG_LAT_INT1) == 20);
+    g_lat_reads = 0;
+    f.now += SDZP_MS(1000);
+    CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now) == 0 && g_lat_reads == 4u);
+    for (a = 0; a < 2u; a++)
+        CHECK((ss.rb.slot[SS_RB2_PERIODIC].ok[a] & both) == both && ss.rb.slot[SS_RB2_PERIODIC].val[a][19] == 0u &&
+              ss.rb.slot[SS_RB2_PERIODIC].val[a][20] == 0u);
+    /* a short over-current between the check and the receipt read: caught by the next poll */
+    g_lat_amp = 0;
+    g_lat_bits = 0x02u;
+    g_lat_at = 10u; /* after the last of the five protective reads of both amps */
+    f.now += SDZP_MS(1000);
+    CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now) == 0 && g_lat_at == 0u);
+    f.now += SDZP_MS(1000);
+    CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now) == 1 && ss.rb.last_result == SS_RB_FAULT && ss.rb.amp[0][SS_RB_LAT0] == 0x02u);
+    (void)Drain(&ss, f.now, NULL, NULL);
+    CHECK(ss.model.fault && !ss.model.sdz && f.state == SDZP_LOW && ss.prot.state == SP_STATE_FAULT);
+    /* a fault latched before the start survives the snapshot before the start: never ACTIVE */
+    UpLat(&ss, &f, 0x02u);
+    CHECK(ss.model.fault && ss.model.amp != AA_AMP_ACTIVE && !ss.model.sdz && ss.prot.state == SP_STATE_FAULT);
+    /* amp 0 reports a fault, then m1n1 revokes and amp 1 no longer answers: the fault is not dropped */
+    UpLat(&ss, &f, 0);
+    f.now += SDZP_MS(1000);
+    g_bus.reg[0][TAS2770_REG_LAT_INT0] = 0x01u;
+    g_lat_bits = 0;
+    g_lat_revoke = 1;
+    g_lat_at = 5u;
+    CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now) == 1 && ss.rb.last_result == SS_RB_FAULT && ss.rb.faults == 1u);
+    g_lat_revoke = 0;
+    (void)Drain(&ss, f.now, NULL, NULL);
+    CHECK(ss.model.fault && !ss.model.sdz && ss.prot.state == SP_STATE_FAULT);
+    g_lat_cor = 0;
+}
+
+/* Receipts package after EXP2770 (analysis 5.2): SpkAmpRcpt v2 - every listed amp register read back into its
+ * own slot (before ACTIVE, the latest periodic read, at a stop), the bytes the executed plans wrote, and a
+ * failed extra read is counted, never a fault.  The v1 fields and their decisions are unchanged. */
 static void TestAmpReadBackV2(void)
 {
     static struct ss_ctx ss;
@@ -2042,6 +2132,7 @@ int main(void)
     TestPauseRunCycles();
     TestAmpReadBack();
     TestAmpReadBackV2();
+    TestLatchNeverLost();
     TestLateLandingCorrected();
     TestGateResetOnPowerEdges();
     TestSenseFromTheFuture();
