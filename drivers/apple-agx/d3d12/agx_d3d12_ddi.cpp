@@ -4629,8 +4629,8 @@ static VOID APIENTRY ResolveSubresourceRegion(D3D12DDI_HCOMMANDLIST handle, D3D1
  * store of the GPU. DEFAULT behaves as a copy: like every copy and dispatch of
  * this driver it goes into the compute batch, in order with those, and may
  * land before draws of the list that no barrier or resource ties to it.
- * MARKER_IN promises only that earlier commands have started, which it treats
- * the same. MARKER_OUT waits for all earlier commands (marker_out).
+ * MARKER_IN (after earlier commands have started) is written the same way: it
+ * is not honoured against open draws. MARKER_OUT waits for all earlier commands (marker_out).
  * measure-d3d12-write-immediate: {refusal, values, done} at a refusal,
  * {0, values, MARKER_OUT ones} when a list that has any is closed. */
 static VOID APIENTRY WriteBufferImmediate(D3D12DDI_HCOMMANDLIST handle, UINT count,
