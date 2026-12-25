@@ -840,7 +840,7 @@ Report left and right separately. No step after part B, whatever it shows.
 
 Order of the acting architect, 2026-12-25, after EXP3314 (S-RING, part A4). 0.1.12.29 moves the audio window to 0x400000, away
 from the SIO firmware. Part 1 is silent and needs nobody; **it passed in EXP3318.** **Part 2 is closed until Pavel's own yes, given in the chat of the bench
-session, with Pavel at the machine.** Part 2 has not run.
+session, with Pavel at the machine.** Of part 2 only step 1 (-80 dB) has run; it passed.
 
 | Slots | Device address |
 |---|---|
@@ -935,6 +935,23 @@ replaced by part 1 and the gates above.
 
 REPEATS every 16 frames with the tone present: that is distortion of our tone, not the old block. Report, no louder step.
 A clear tone at -80 dB, or any harsh sound: mute at once.
+
+**Result of step 1 (EXP3318, 2026-12-25, 19:31 to 19:32Z, Pavel's yes in the bench chat): PASSED.** LSB peak:
+
+| | Left | Right | Limit |
+|---|---|---|---|
+| 1 kHz in V, expected 2.09 | 2.1527 | 2.0829 | 1.48 to 2.95 |
+| Largest of 3, 6, 9 kHz in V | 0.0145 | 0.0083 | 0.10 |
+| Harmonics 2 to 10 | 0.4 % | 0 % | 30 % |
+| 1 kHz in I | 1.7812 | 1.8308 | 2.25 |
+
+- WORDS CORRECT, NOTHING REPEATS, the SIO firmware bytes not found, PLAY_CFG2 0xa0 in all 57 readings, no fault, one grant and one drop.
+- From mute (-100 dB) to -80 dB the tone rose by 20.0 dB left and 19.4 dB right (mean of runs 1 and 2). **The volume really works there.**
+- V over I gives about 4.5 ohm left and 4.2 ohm right, inside 2.45 to 7.35.
+- **The single peak on the right is no reason to stop.** Loudest ACTIVE I chunk 25.8 LSB rms, V 15.6, shadow power maximum 507 microwatt. It is in all nine
+  muted runs of EXP3312, EXP3314 and EXP3318 too, with zeros as well: 24.0 to 26.8 LSB rms and 435 to 578 microwatt. So it does not come from what is
+  played. It is already in the reading 5 s after the start and does not come back: the right amplifier's start [inference]. It is one 50 ms chunk, 16
+  times below the 8.1 mW of the ceiling. It counts as new only above 30 LSB rms, on the left side, or later in a stream.
 
 **Step 2 also judges the level.** "fundamental avg" of the L V and R V lines: about 15 LSB rms (6.3 mV) per side. **Above 29 LSB rms (12.6 mV,
 +6 dB) on either side: stop.** Read it yourself, the decoder does not judge it.
