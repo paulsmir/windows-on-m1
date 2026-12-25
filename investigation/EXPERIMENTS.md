@@ -113041,3 +113041,14 @@ EXP3318 HARDWARE ACTUAL 2026-12-25 (S-FIRST parts 1 and 2, audio 0.1.12.29 on GP
 - m1n1 guard after every step: violations 0, link faults 0, expiries 0. End state muted, speaker model off.
 
 Verdict: CONFIRMED that at device address 0x500000 both speakers get our data at the calculated level, up to -60 dB. NOT PASSED for step 2 because of the left harmonics; no louder step before the cause is known.
+
+EXP3319 HARDWARE BEFORE 2026-12-25T19:41:54Z:
+Way back from the speaker boot EXP3318 and the desktop for the owner. Package 30.0.3131.0 (AGX-S131-a2b540d0d-signed, a2b540d0d5047f28b94c49cd4aa880c4f83f81e2) over 30.0.3123.0, installed by KIT-BACK3131-a2b540d0d; pair m1n1 750619fa + Mu 170a91b4, the standing pair; every audio package is removed first. Base of the driver line is STANDING 30.0.3119.0. Recovery: 3123 with all 8 files and a restart; emergency only 3113.
+SINGLE VARIABLE: the GPU package against EXP3316 (3123 on the same pair). 3131 itself ran in EXP3315.
+HYPOTHESIS: Portal 2, played by the owner through the journal start file, runs without the refused screen creation seen on 3129 and the journal shows whether the device buffer slots grow by demand or by a leak.
+WHY THIS HYPOTHESIS: 1. 3130 and 3131 hold the change for the buffer slots and pass the 72 games cases; 2. the smoke set, the load test and the wide colour windows passed on 3131 in EXP3315; 3. the owner has not played on either package yet.
+STEPS: checks after the boot, health, journal empty, watcher on; the owner starts and plays, then the recorded walk, then Counter-Strike 1.6 once. No speed run in this boot.
+EXPECTED: no refused screen creation, no reset, no hang; the line device-buffer-slots in the journal with live, most at once, created and released.
+STOP: a bugcheck, a GPU reset, dwm restarted, a dead desktop: evidence first, then the way back.
+Launch: CAND_DIR=AGX-S131-a2b540d0d-signed/package promo-boot.sh 3319 3318 EXP3318-vis bef3319body.txt, started by chain3319.sh.
+- Launcher launch-kbd3319.sh sha256 9c129070eb12596b (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD e5617e20a.
