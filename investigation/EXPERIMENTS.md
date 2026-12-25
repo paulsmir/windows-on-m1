@@ -113119,3 +113119,13 @@ EXP3320 NOTE 2026-12-25 (Mac load and new KEEP rule)
 
 - The stray Mac program named in the EXP3317 ACTUAL ran during EXP3315 and EXP3320 and not during the morning runs of EXP3293. It is a candidate for the lower FULL scores of the evening, not proven.
 - KEEP rule from now on, architect: a package is judged against a control run of the same evening with the same m1n1 and Windows state. FULL mean at least the control mean minus 0.2 percent, no short run worse than the worst short run of the control by more than 0.3 percent. One control serves all packages of that evening. The limits 62.034 and 10128 are history; old verdicts are not rewritten.
+
+EXP3321 HARDWARE BEFORE 2026-12-25: Vulkan step 3, first compute job on the GPU over WDDM (architect order 2026-12-25), in the boot EXP3317-vis after its series, DRAM rule follow: 30.0.3131.0, m1n1 275fec7a + Mu 170a91b4. Base of the driver line is STANDING 30.0.3119.0.
+
+- SINGLE VARIABLE against EXP3300: a compute job is sent. Files handoff/vulkan/step3, source arch/vulkan 25df7a2291ca20d6db35bc6eea6483cf5cd01aaf, vulkan_asahi.dll 339e3000575ba298f5a8d389fcb135f4fa61dc7f0350f5f17e202ce8f6ad5f9d, SHA256SUMS 78c93379687303cfbf85d18e84372abc3cedf5830a67c8726b074a34aae3e46e. User-mode files only, nothing installed.
+- HYPOTHESIS: the KMD and the firmware run a Honeykrisp compute job as they run ours from D3D12 and OpenGL.
+- WHY THIS HYPOTHESIS: 1. memory, mappings and the fence of this layer passed in EXP3300; 2. the parser of the KMD accepts every job of the smoke test offline; 3. envelope and launch are those of the shipped compute path.
+- WINDOWS CONTRACT, AGX/ASAHI CONTRACT, TRANSLATION: SHEET-step3.md. WHAT IS STILL UNKNOWN: whether the KMD says yes for the real mappings (check), whether the job runs and the CPU sees its result (one).
+- Order: check, one, all, each in its own folder, the next only after a pass. EXPECTED: STEP3 PASS for each.
+- STOP: any STOP, CHANGED or FAIL line, wrong data, a new fault or reset, dwm restarted, a frozen desktop; no second try. RECOVERY: end the test program, ordered restart to the standing pair 750619fa + 170a91b4; emergency only 3113.
+- Run: experiments/EXP3321-vk3/run.sh.
