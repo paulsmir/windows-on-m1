@@ -3507,17 +3507,17 @@ _Present('''),
    if (!records) return E_OUTOFMEMORY;
    HRESULT result = S_OK;
    UINT viewCount=0;
+   /* The runtime has already exchanged its side and does not undo it on a
+    * failure: with known resources the identities move in every case. */
+   bool known=true;
    for (UINT i = 0; i < count; ++i) {
       Resource *resource = CastResource(RotateResourceIdentities->pResources[i]);
       if (!resource || resource->owner_device != device ||
-          !resource->presentation || !resource->resource) {
-         result = E_INVALIDARG;
-         break;
-      }
+          !resource->presentation || !resource->resource) known=false;
       for(UINT j=0;j<i;++j)
          if(RotateResourceIdentities->pResources[j]==
-            RotateResourceIdentities->pResources[i]) result=E_INVALIDARG;
-      if(FAILED(result)) break;
+            RotateResourceIdentities->pResources[i]) known=false;
+      if(!known) { result=E_INVALIDARG;break; }
       records[i] = resource->presentation;
       for(RenderTargetView *view=resource->first_presentation_rtv;
           view;view=view->next_presentation)
@@ -3530,7 +3530,6 @@ _Present('''),
             viewCount==~0u) result=E_INVALIDARG;
          else ++viewCount;
       }
-      if(FAILED(result)) break;
    }
    struct PreparedView {
       ShaderResourceView *View;
@@ -3555,9 +3554,13 @@ _Present('''),
          prepared[preparedCount++]={view,view->handle,candidate};
       }
    }
-   if(SUCCEEDED(result)) result=AgxD3d10WindowsPresentationRotate(
-      device->windows,records,count);
-   if (SUCCEEDED(result)) {
+   BOOL moved=FALSE;
+   if(known) {
+      const HRESULT rotated=AgxD3d10WindowsPresentationRotate(
+         device->windows,records,count,&moved);
+      if(SUCCEEDED(result)) result=rotated;
+   }
+   if (moved) {
       bool framebufferChanged=false;
       for(UINT slot=0;slot<device->fb.nr_cbufs;++slot) {
          struct pipe_resource *old=device->fb.cbufs[slot].texture;

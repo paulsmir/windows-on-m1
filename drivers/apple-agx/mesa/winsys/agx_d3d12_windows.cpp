@@ -3542,6 +3542,7 @@ extern "C" HRESULT AgxD3d12OwnerClearRenderTarget(AGX_D3D12_OWNER *owner, const 
 
 /* C7b: the D3D10 frontend's presentation resources for D3D12 swapchain
  * buffers (AgxD3d10WindowsPresentationCreate + attach_presentation_render_resource) */
+static_assert(AGX_D3D12_PRESENTATION_MAX_EXTENT == ADMISSION_PRESENTATION_MAX_EXTENT, "one presentation contract");
 extern "C" HRESULT AgxD3d12OwnerCreatePresentationTexture(AGX_D3D12_OWNER *owner, DXGI_FORMAT format, unsigned width,
                                                           unsigned height, int shader_resource, unsigned samples,
                                                           unsigned long long bytes, HANDLE runtime_resource,
@@ -3568,8 +3569,9 @@ extern "C" HRESULT AgxD3d12OwnerCreatePresentationTexture(AGX_D3D12_OWNER *owner
    * same as a 10-bit one, but its linear values are sRGB-encoded. */
   const bool wide = format == DXGI_FORMAT_R10G10B10A2_UNORM || format == DXGI_FORMAT_R16G16B16A16_FLOAT;
   const bool bgrx = format == DXGI_FORMAT_B8G8R8X8_UNORM || format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
-  /* EXP3292: D3D9On12 presents an R5G6B5 back buffer the same way. */
-  const bool packed = format == DXGI_FORMAT_B5G6R5_UNORM;
+  /* EXP3292: D3D9On12 presents its 16-bit back buffers the same way
+   * (B5G5R5A1 is X1R5G5B5 and A1R5G5B5). */
+  const bool packed = format == DXGI_FORMAT_B5G6R5_UNORM || format == DXGI_FORMAT_B5G5R5A1_UNORM;
   AGX_D3D12_BUFFER converted = {};
   if (wide || bgrx || packed || samples > 1u) {
     const HRESULT made = AgxD3d12OwnerCreateTexture2D(owner, format, width, height, 1u, 1u,
@@ -4330,7 +4332,11 @@ extern "C" HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *owner, void *pre
      * the RGBA8 storage encoded */
     struct pipe_blit_info blit = {};
     blit.src.resource = record->Converted;
-    blit.src.format = record->Converted->format;
+    /* Direct3D 9 leaves the fourth byte or bit of an X format undefined and
+     * the window stays opaque. The DDI has one format for X1R5G5B5 and
+     * A1R5G5B5, so its bit is never shown as transparency. */
+    blit.src.format = record->Converted->format == PIPE_FORMAT_B5G5R5A1_UNORM ? PIPE_FORMAT_B5G5R5X1_UNORM
+                                                                              : record->Converted->format;
     blit.dst.resource = record->RenderResource;
     blit.dst.format = record->Converted->format == PIPE_FORMAT_R16G16B16A16_FLOAT ? PIPE_FORMAT_R8G8B8A8_SRGB
                                                                                  : record->RenderResource->format;

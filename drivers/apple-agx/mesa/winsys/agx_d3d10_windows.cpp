@@ -1586,35 +1586,53 @@ UINT AgxD3d10WindowsPresentationFormat(
 }
 
 /* What each resource shows AFTER the rotation: {count, mixed (window and
- * full-screen buffers in one rotation), device low/high, then for the first
- * eight resources allocation, release class (AdmissionUmdRetirementClass),
- * hRTResource low}.  An exclusive DISCARD chain rotates at every present, so
- * the first 8 rotations of a process are written and the first 64 mixed. */
+ * full-screen buffers in one rotation) | reasons, device low/high, then for the
+ * first eight resources allocation, release class (AdmissionUmdRetirementClass),
+ * hRTResource low}; the status is what the runtime gets.  An exclusive DISCARD
+ * chain rotates at every present, so the first 8 plain rotations of a process
+ * are written and the first 64 which are mixed or have a reason. */
+enum {
+  ROTATE_FLUSH=0x100u,  /* the wait for the GPU failed: a lost device */
+  ROTATE_RECORD=0x200u, /* a resource without a release record: nothing moved */
+  ROTATE_FORMAT=0x400u, /* the buffers differ in format */
+  ROTATE_SLOT=0x800u,   /* a buffer's slot is gone or names another allocation */
+  ROTATE_HELD=0x1000u   /* a slot is still held; no reason to refuse */
+};
 static void rotation_receipt(const AGX_D3D10_WINDOWS_DEVICE *Device,
     AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *const *Resources,UINT Count,
-    BOOL Mixed) {
-  static volatile LONG uniform,mixed;
-  if(Mixed ? InterlockedIncrement(&mixed)>64 : InterlockedIncrement(&uniform)>8)
+    UINT Notes,HRESULT Status) {
+  static volatile LONG uniform,noted;
+  if(Notes ? InterlockedIncrement(&noted)>64 : InterlockedIncrement(&uniform)>8)
     return;
-  UINT values[28]={Count,Mixed?1u:0u,(UINT)(ULONG_PTR)&Device->Runtime,
+  UINT values[28]={Count,Notes,(UINT)(ULONG_PTR)&Device->Runtime,
       (UINT)(((ULONG_PTR)&Device->Runtime>>16)>>16)};
-  const UINT shown=Count<8u?Count:8u;
+  const UINT shown=(Notes & ROTATE_RECORD) ? 0u : Count<8u?Count:8u;
   for(UINT i=0;i<shown;++i) {
     const ADMISSION_UMD_RETIREMENT *record=Resources[i]->Resource.Retirement;
     values[4u+3u*i]=(UINT)record->KernelAllocation;
     values[5u+3u*i]=(UINT)AdmissionUmdRetirementClass(record);
     values[6u+3u*i]=(UINT)(ULONG_PTR)record->RuntimeResource;
   }
-  AdmissionUmdDiagnostic("measure-rotate-identities",S_OK,values,4u+3u*shown);
+  AdmissionUmdDiagnostic("measure-rotate-identities",Status,values,4u+3u*shown);
 }
 
+/* The runtime exchanges the KM resources before it calls the driver.  On any
+ * failure it marks the device as removed and does not exchange them back
+ * (d3d11.dll 26100), and the application then destroys these resources.  So
+ * whatever else is wrong, everything that names an allocation moves here too,
+ * and the failure is reported after that.  The exchange touches no slot: held
+ * or queued work names its slot by token and stays with its allocation. */
 HRESULT AgxD3d10WindowsPresentationRotate(
     AGX_D3D10_WINDOWS_DEVICE *Device,
-    AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE **Resources,UINT Count) {
-  if(!Device || Device->Stage!=AgxD3d10DeviceReady || !Resources || Count<2u)
+    AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE **Resources,UINT Count,
+    BOOL *Moved) {
+  if(Moved) *Moved=FALSE;
+  if(!Device || Device->Stage!=AgxD3d10DeviceReady || !Resources || Count<2u ||
+     !Moved)
     return E_INVALIDARG;
+  UINT notes=0;
   HRESULT result=AgxD3d10WindowsFlushRetire(Device);
-  if(FAILED(result)) return result;
+  if(FAILED(result)) notes|=ROTATE_FLUSH;
   enum pipe_format rotationFormat=PIPE_FORMAT_NONE;
   AcquireSRWLockExclusive(&Device->Runtime.ScreenBufferLock);
   for(UINT i=0;i<Count;++i) {
@@ -1623,35 +1641,35 @@ HRESULT AgxD3d10WindowsPresentationRotate(
     enum pipe_format format;
     if(!r || r->Device!=Device ||
        r->Resource.Magic!=ADMISSION_UMD_RESOURCE_MAGIC ||
-       !r->Resource.Retirement || !r->RenderBuffer.Transport.Token ||
-       !presentation_pipe_format(r->RenderResource,&format) ||
-       (i && format!=rotationFormat)) {
-      ReleaseSRWLockExclusive(&Device->Runtime.ScreenBufferLock);return E_INVALIDARG;
+       !r->Resource.Retirement) {
+      ReleaseSRWLockExclusive(&Device->Runtime.ScreenBufferLock);
+      rotation_receipt(Device,Resources,Count,notes|ROTATE_RECORD,E_INVALIDARG);
+      return E_INVALIDARG;
     }
-    if(!i) rotationFormat=format;
+    if(!presentation_pipe_format(r->RenderResource,&format) ||
+       (i && format!=rotationFormat)) notes|=ROTATE_FORMAT;
+    else if(!i) rotationFormat=format;
     for(UINT j=0;j<ADMISSION_UMD_SCREEN_BUFFER_SCAN(&Device->Runtime);++j)
-      if(Device->Runtime.ScreenBuffers[j].Active &&
+      if(r->RenderBuffer.Transport.Token && Device->Runtime.ScreenBuffers[j].Active &&
          Device->Runtime.ScreenBuffers[j].Token==r->RenderBuffer.Transport.Token)
         slot=&Device->Runtime.ScreenBuffers[j];
-    if(!slot || !slot->Borrowed || slot->Transition || slot->SubmissionHolds ||
-       slot->SourceHolds ||
+    if(!slot || !slot->Borrowed ||
 #ifdef APPLE_AGX_GPUVA_WINSYS
        (slot->Direct ? slot->KernelAllocation : slot->StagingAllocation)!=
            r->Resource.KernelAllocation
 #else
        slot->KernelAllocation!=r->Resource.KernelAllocation
 #endif
-       ) {
-      ReleaseSRWLockExclusive(&Device->Runtime.ScreenBufferLock);
-      return HRESULT_FROM_WIN32(ERROR_BUSY);
-    }
+       ) notes|=ROTATE_SLOT;
+    else if(slot->Transition || slot->SubmissionHolds || slot->SourceHolds)
+      notes|=ROTATE_HELD;
   }
+  if(SUCCEEDED(result) && (notes & (ROTATE_FORMAT|ROTATE_SLOT))) result=E_INVALIDARG;
   /* X,Y,Z -> Y,Z,X as exchanges of neighbours, the runtime's own order. */
-  BOOL mixed=FALSE;
   for(UINT i=0;i+1u<Count;++i) {
     AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *a=Resources[i],*b=Resources[i+1u];
     if(AdmissionUmdRetirementClass(a->Resource.Retirement)!=
-       AdmissionUmdRetirementClass(b->Resource.Retirement)) mixed=TRUE;
+       AdmissionUmdRetirementClass(b->Resource.Retirement)) notes|=1u;
     AdmissionUmdResourceExchangeIdentity(&a->Resource,&b->Resource);
     const AGX_WIN32_SCREEN_BUFFER buffer=a->RenderBuffer;
     a->RenderBuffer=b->RenderBuffer;b->RenderBuffer=buffer;
@@ -1659,9 +1677,10 @@ HRESULT AgxD3d10WindowsPresentationRotate(
     a->RenderResource=b->RenderResource;b->RenderResource=target;
     target=a->Private;a->Private=b->Private;b->Private=target;
   }
+  *Moved=TRUE;
   ReleaseSRWLockExclusive(&Device->Runtime.ScreenBufferLock);
-  rotation_receipt(Device,Resources,Count,mixed);
-  return S_OK;
+  rotation_receipt(Device,Resources,Count,notes,result);
+  return result;
 }
 
 static HRESULT resource_allocation(
