@@ -696,6 +696,10 @@ static dxv_verdict run_one(const char *label, const dxv_case *c, unsigned arch, 
         s->tiles[sizeof(s->tiles) - 1] = 0;
         say("DXV TILES %s %s %s", arch_name, c->name, s->tiles);
     }
+    if (s->modes[0]) {
+        s->modes[sizeof(s->modes) - 1] = 0;
+        say("DXV MODES %s %s%s", arch_name, c->name, s->modes);
+    }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     UnmapViewOfFile((void *)s);

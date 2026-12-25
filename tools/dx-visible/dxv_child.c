@@ -3,6 +3,7 @@
  * visibility; it only reads back its last frame, so that a wrong drawing can be
  * told from a lost present. */
 #include "dxv_shared.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -81,6 +82,15 @@ void dxv_note_mode(dxv_context *x) {
     if (!EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &m)) return;
     x->s->full_mode[0] = (LONG)m.dmPelsWidth;
     x->s->full_mode[1] = (LONG)m.dmPelsHeight;
+}
+
+void dxv_mode_word(dxv_context *x, const char *format, ...) {
+    const size_t used = strnlen_s(x->s->modes, sizeof(x->s->modes));
+    va_list list;
+    if (used + 1 >= sizeof(x->s->modes)) return;
+    va_start(list, format);
+    _vsnprintf_s(x->s->modes + used, sizeof(x->s->modes) - used, _TRUNCATE, format, list);
+    va_end(list);
 }
 
 /* The runner photographs a frame which takes two presents only when both are done. */

@@ -34,6 +34,27 @@ static HRESULT pick_mode(dxv_context *x, D3DDISPLAYMODE *mode) {
     return best ? S_OK : D3DERR_NOTAVAILABLE;
 }
 
+/* The exclusive R5G6B5 cases: what the runtime lists, whether the case passes or not. */
+static void note_modes9(dxv_context *x) {
+    static const struct { D3DFORMAT format; const char *name; } all[] = {
+        {D3DFMT_X8R8G8B8, "x8r8g8b8"}, {D3DFMT_X1R5G5B5, "x1r5g5b5"}, {D3DFMT_R5G6B5, "r5g6b5"}};
+    for (unsigned f = 0; f < ARRAYSIZE(all); ++f) {
+        const UINT count = IDirect3D9_GetAdapterModeCount(g.d3d, D3DADAPTER_DEFAULT, all[f].format);
+        dxv_mode_word(x, " %s=%u", all[f].name, count);
+        for (UINT i = 0; i < count && all[f].format == D3DFMT_R5G6B5; ++i) {
+            D3DDISPLAYMODE m;
+            const HRESULT hr = IDirect3D9_EnumAdapterModes(g.d3d, D3DADAPTER_DEFAULT, all[f].format, i, &m);
+            if (FAILED(hr)) dxv_mode_word(x, "%c0x%08lx", i ? ',' : ':', (unsigned long)hr);
+            else dxv_mode_word(x, "%c%ux%u@%u", i ? ',' : ':', m.Width, m.Height, m.RefreshRate);
+        }
+    }
+}
+
+static HRESULT failed9(dxv_context *x, const char *call, HRESULT hr) {
+    if (x->s->modes[0] && FAILED(hr)) dxv_mode_word(x, " failed-call=%s", call);
+    return hr;
+}
+
 static void fill_modeex(const D3DDISPLAYMODE *mode) {
     g.modeex.Size = sizeof(g.modeex);
     g.modeex.Width = mode->Width;
@@ -111,12 +132,13 @@ static HRESULT open9(dxv_context *x) {
     if (FAILED(hr)) return hr;
     /* exclusive: the display mode has the back buffer's format */
     if (exclusive && format == D3DFMT_R5G6B5) mode.Format = format;
+    if (exclusive && format == D3DFMT_R5G6B5) note_modes9(x);
     if (exclusive) {
-        hr = pick_mode(x, &mode);
+        hr = failed9(x, "none:size-not-listed", pick_mode(x, &mode));
         if (FAILED(hr)) return hr;
     }
     hr = IDirect3D9_CheckDeviceType(g.d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, mode.Format, format, !exclusive);
-    if (FAILED(hr)) return hr;
+    if (FAILED(failed9(x, "CheckDeviceType", hr))) return hr;
     if (x->c->samples > 1) {
         hr = IDirect3D9_CheckDeviceMultiSampleType(g.d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, format, !exclusive,
                                                    (D3DMULTISAMPLE_TYPE)x->c->samples, NULL);
@@ -147,7 +169,7 @@ static HRESULT open9(dxv_context *x) {
         Sleep(200);
         dxv_foreground(x->hwnd);
     }
-    if (FAILED(hr)) return hr;
+    if (FAILED(failed9(x, "CreateDevice", hr))) return hr;
     if (ex) g.device = (IDirect3DDevice9 *)g.deviceex;
     x->width = g.pp.BackBufferWidth;
     x->height = g.pp.BackBufferHeight;
