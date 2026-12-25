@@ -379,6 +379,8 @@ the machine for S2 and later.
 
 ## S-SENSE v2: one sitting with Pavel - 1a again, 1a', 1b (package 0.1.12.21; architect order after EXP2780)
 
+**BLOCKED 2026-12-25: do not install 0.1.12.23 for sound** (it can lose a short amplifier fault, see the entry gates of S-LADDER).
+
 **Update 2026-12-25:** S-SILENT (below) runs first. The sitting then uses package **0.1.12.23** (stage S), which is 0.1.12.21
 plus the coherent sums of S-SILENT. All lines of this sheet stay as they are. 0.1.12.21 was never run.
 
@@ -464,7 +466,7 @@ harsh tone of EXP2770, and it can be repeated after every change.
   the guard image **b016a77a** (sha256 b016a77ae8436d1e5ab64508484303c016892aa6a23f7acf4528e5b96ad70d2f). The former pair 90d06dc0 / 876f8529 was
   built without `APPLE_AUDIO_AMP_BUS=1`; its guard refuses every release, so no speaker step can work on it.
 - **Gate (architect's decision, 2026-12-25):** allowed after checkpoint 1 (B2) and B3/S1 have passed, **without** checkpoints 2 and
-  3, which no built package can trigger. Reason: the ceiling is compiled in, so a hang would only repeat a tone at -95.5 dB.
+  3, which the packages before 0.1.12.24 cannot trigger. Reason: the ceiling is compiled in, so a hang would only repeat a tone at -95.5 dB.
   **S-SILENT proves nothing about the lease.** Whatever its result, the automatic mute stays unproven and S-LADDER stays closed.
 - **Before:** m1n1 86cda775 + MUAUDSPK002. Headset out.
   `tools/audio_m1n1_preflight.py --level release` must say PASS for the image before the boot, and with `--log` for its launch log
@@ -506,11 +508,21 @@ amplifiers do when their clock stops and returns? Nothing here has run on hardwa
 - **Package:** `.local/experiments/AUDIO-SPK-0.1.12.24`, sys f5d7b20f298c4a0bbaa773e0a47342343ca37145b857d3ba1690b0634bd6233a, commit 575a45c5,
   **with its own decoder** (older ones do not know the receipt). Test package only: do not keep it, do not use it for S-SILENT or
   S-LADDER.
+- **Released** by the architect on 2026-12-25 after an independent review: yes, with conditions A to D below.
 - **Difference to 0.1.12.22:** only code behind `AA_SPK_GUARD_TEST`. Without the registry value it behaves like 0.1.12.22.
 - **Why it cannot get loud:** ceiling compiled to -95.5 dB; the build stops if the switches are combined with a louder ceiling.
   Checkpoint 2 never makes the amplifiers ACTIVE. Checkpoint 3 runs only while both amplifiers read back 0xc8 (-100 dB) or quieter.
 - **Before:** m1n1 **86cda775** + MUAUDSPK002 (b016a77a cannot raise SDZ), `audio_m1n1_preflight.py --level release` PASS for the
   image and with `--log` for the boot. Checkpoint 1 and B3 passed. Headset out. `SpeakerB3Prepare` absent.
+- **Conditions of the review:**
+  - **A. Leave m1n1 alone during the test.** No proxy session, console work or m1n1 report from the device restart until 2 s after
+    it. Exactly one report before and one after.
+  - **B. Real amplifier faults are a stop.** The package records the fault bits of checkpoint 3 but does not act on them, and reading
+    clears them. **You** must check every sample (table below).
+  - **C. The switch can come back.** The delete is not flushed to disk. After a crash or a hard reset during the test the value can
+    still be there: delete it by hand **before** anything restarts the audio device, and check that it is gone.
+  - **D. The m1n1 transition line decides checkpoint 2, for pass and for fail.** If the driver's own look at the page is lost, the
+    receipt says NOT_EXPIRED although m1n1 muted.
 - **The switch:** `SpeakerGuardTest` (REG_DWORD) in the device key. The driver deletes it at the next device start, **before** it
   uses it; if the delete fails, nothing runs. Any value other than 2 or 3, or the wrong `SpeakerProtection`: result NOT_ALLOWED.
 
@@ -535,8 +547,12 @@ $k  = "HKLM:\SYSTEM\CurrentControlSet\Enum\$id\Device Parameters"
 The receipt alone is **not** the proof: the driver's own look at 400 ms would also end an expired lease. Only a transition before
 that look (9,600,000 ticks) was made by m1n1 alone.
 
-`result=NOT_EXPIRED`, a transition later than 260 ms, or another reason: **the automatic mute does not work. End of the speaker
-work**, S-LADDER stays closed. `result=REFUSED` is a safe answer of the page: record the reason, repeat once.
+| Transition line | Receipt | Verdict |
+|---|---|---|
+| `83` within 6,240,000 ticks | OK | **pass** |
+| `83` within 6,240,000 ticks | NOT_EXPIRED, `low=0` | m1n1 muted, the driver's look was lost: repeat once |
+| later than 260 ms, another reason, or none after a grant | any | **the automatic mute does not work. End of the speaker work**, S-LADDER stays closed |
+| no grant | REFUSED | safe answer of the page: record the reason, repeat once |
 
 ### Checkpoint 3: the clock stops and returns
 
@@ -547,6 +563,10 @@ work**, S-LADDER stays closed. `result=REFUSED` is a safe answer of the page: re
 
 This is a measurement. `VERDICT: PASS` means only that the sequence ran. Record all four lines (`before`, `stopped`, `restarted`,
 `settled`) and the two `ampN:` lines.
+
+**First, in all four samples and for both amplifiers:** INT_LTCH0 bits 0 and 1 (over-temperature, over-current) and INT_LTCH1 bits 1 to 3
+(brownout, supply too low, supply too high) must be 0. In numbers: `INT_LTCH0 & 0x03 = 0` and `INT_LTCH1 & 0x0e = 0`. **Anything
+else is a real fault: stop, whatever `VERDICT` says.** `not read` counts as not checked, not as good.
 
 | Seen | Meaning |
 |---|---|
@@ -559,7 +579,7 @@ This is a measurement. `VERDICT: PASS` means only that the sequence ran. Record 
 
 A driver fault after the test is possible (the periodic read-back sees the latched clock error) and harmless; note it.
 
-- **Stop (both):** "Стоп"; any sound; stage or ceiling other than above; volume below 0xc8; the pin high after the end; a bugcheck.
+- **Stop (both):** "Стоп"; any sound; a fault bit as above; stage or ceiling other than above; volume below 0xc8; the pin high after the end; a bugcheck.
 - **After:** `SpeakerProtection` = 0, `Remove-ItemProperty $k SpeakerGuardTest -ErrorAction SilentlyContinue`, restart the device, pin
   low in the m1n1 report, then the package of the next step.
 
@@ -578,16 +598,18 @@ limit: it collects the old ones and names who mutes. Nothing here has run with 0
 - The highest power at the ceiling is 8.1 mW for a sine and 16.25 mW for any signal, per speaker (SPEAKER_STAGE3 4.9). That is
   about 0.5 C and 1 C of coil heating. It rests on TI's meaning of the gain codes, which step 3 measures for the first time.
 
-### Entry gates (one missing: no attended part today)
+### Entry gates (one missing: no attended part)
 
 1. Checkpoint 1 on b016a77a and checkpoints 2 and 3 on 86cda775 passed (`SPEAKER_GUARD_DEEP_IDLE.md` section 6), with the
-   graphics package that is installed now. **2 and 3 cannot be run yet: they need a test package that does not exist
-   (corrected 2026-12-25). Until then this ladder is closed (architect, 2026-12-25).**
+   graphics package that is installed now. 2 and 3: sheet S-GTEST with 0.1.12.24, not run yet.
+   **This ladder is closed (architect, 2026-12-25), and 0.1.12.23 must not be used for it:** once a second it checks the amplifiers'
+   latched faults, then reads the same registers again for the receipt and ignores that second answer. Reading clears them, so a
+   short over-current or over-temperature fault between the two reads is lost. A corrected package is needed.
 2. S-SILENT: **WORDS CORRECT on both sides**, and the muted control fell by 4.5 +-1.5 dB. WORD ERROR, HALF LEVEL or
    INCONCLUSIVE: nobody listens; report.
 3. Pavel at the Mac, headset out, stop word "Стоп" / "Stop" agreed, each step announced with a clock time.
 4. Steam, games, browser and players closed: only `spk.exe` may play. The endpoint also carries game and system sounds.
-5. 0.1.12.23 (sys 8aafe109) installed, `SpeakerProtection` = 1, device restarted. The endpoint comes up at **-30 dB** by default,
+5. The corrected successor of 0.1.12.23 (**not** 0.1.12.23 itself, see gate 1) installed, `SpeakerProtection` = 1, device restarted. The endpoint comes up at **-30 dB** by default,
    so the ARMLOW step of EXP2770 must lower it at once. Then `SpkVolRcpt`: `stage=1`, `ceilingCdB=-3000`, `appliedCdB` <= -9000.
    Any other value: play nothing.
 
