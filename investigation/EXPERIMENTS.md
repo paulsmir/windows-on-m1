@@ -112669,3 +112669,14 @@ EXP3304 HARDWARE ACTUAL 2026-12-25T11:30:43Z: wake test U2b cycle 1 and lid A1 o
 - As expected with the value 0 the old picture stayed on the panel while off; the keyboard light went out (owner).
 - Lid A1: the owner closed and opened the lid twice; LidChanges 4, LidReported 0, LidClosed 0, ButtonReadErrors 0, LID_GATE PASS, no sleep event. Whether the panel goes dark by itself behind the lid is not answered yet.
 - Evidence: .local/experiments/EXP3304-u2b/evidence. Next: EXP3305, the same with the value deleted.
+
+EXP3305 HARDWARE BEFORE 2026-12-25T11:31:36Z:
+Wake test PWR12 U2b, cycle 2, the owner is at the machine (architect order P2, 2026-12-25; sheet and tools ce97d92f5). Standing pair m1n1 750619fa + Mu 170a91b4, GPU package 30.0.3123.0 (0bc88ffac) stays bound. STANDING stays 3119; 3113 only the emergency fallback.
+SINGLE VARIABLE: Wom1BlackOnHide deleted (driver default, on) against EXP3304; same pair, same package.
+HYPOTHESIS: the display goes off and comes back twice with a clean picture, no GPU reset, the same dwm process. The panel is black while off.
+WHY THIS HYPOTHESIS: EXP3273 failed on 3119 because the driver accepted a flip while the source was hidden and never reported it done; 3123 holds that flip and shows the source by itself 500 ms after it if Windows sends no visibility call.
+WINDOWS CONTRACT: a hidden source is not scanned; every accepted flip is reported done. AGX/ASAHI CONTRACT: a swap is done when the display controller latched it. TRANSLATION: the flip is held while the source is hidden and completed when the source is shown.
+WHAT IS STILL UNKNOWN: whether Windows sends the visibility call at a wake on this machine.
+STEPS: display-cycle.ps1 off, the owner presses a key after 60 s, uses the desktop, a second off and wake; the gate --step off --black on after each.
+STOP: ForcedShows grows while the display is off, GPU reset, a new dwm.exe, bugcheck, black panel for 5 s after the wake. RECOVERY: receipts, delete the value, ordered restart, same pair; then 3119.
+- Launcher launch-kbd3305.sh sha256 cae9436c4dfe42ac (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 9cf9bc598.
