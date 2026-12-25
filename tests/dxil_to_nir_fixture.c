@@ -94,9 +94,9 @@ main(int argc, char **argv)
       printf(ok ? " stride %u\n" : "\n", ok ? nir->xfb_info->buffers[0].stride : 0u);
    }
    for (uint32_t i = 0; i < r.bindings.count; ++i)
-      printf("BINDING kind %u id %u space %u reg %u slot %u flags %u\n", r.bindings.bindings[i].kind,
-             r.bindings.bindings[i].id, r.bindings.bindings[i].space, r.bindings.bindings[i].reg,
-             r.bindings.bindings[i].slot, r.bindings.bindings[i].flags);
+      printf("BINDING kind %u id %u space %u reg %u slot %u flags %u\n", dxbc_binding_at(&r.bindings, i)->kind,
+             dxbc_binding_at(&r.bindings, i)->id, dxbc_binding_at(&r.bindings, i)->space, dxbc_binding_at(&r.bindings, i)->reg,
+             dxbc_binding_at(&r.bindings, i)->slot, dxbc_binding_at(&r.bindings, i)->flags);
    uint8_t srv[DXBC_RESOURCE_SLOTS], uav[DXBC_UAV_DIMENSION_SLOTS];
    const bool srv_ok = dxbc_nir_srv_dimensions(nir, srv), uav_ok = dxbc_nir_uav_dimensions(nir, uav);
    printf("DIMENSIONS srv %d uav %d", srv_ok, uav_ok);

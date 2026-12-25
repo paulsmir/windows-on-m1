@@ -11531,7 +11531,7 @@ static const struct { const char *name; probe_step step; } named_steps[] = {
     {"QWAITX", qwaitx},
     {"GATHER", step_gather}, {"MSARRAY", step_msarray}, {"CENTROID", step_centroid},
     {"SOAK4X", soak_4x}, {"MSRES", ms_resolve},
-    {"BUFRANGE", bl_ranges}, {"CBVHEAP", bl_heapcbv}, {"CBVWIDE", bl_wide}, {"DIRECTHEAP", bl_direct},
+    {"BUFRANGE", bl_ranges}, {"CBVHEAP", bl_heapcbv}, {"CBVWIDE", bl_wide}, {"DIRECTHEAP", bl_direct}, {"MANYBUFFERS", bl_many}, {"MANYARRAYS", bl_arrays},
     {"OVPAIR", ov_pair},
     {"OVPAIRH", ov_pair_heavy},
     {"MEMBW", mem_bw},

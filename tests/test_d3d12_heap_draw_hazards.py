@@ -167,7 +167,7 @@ class HeapDrawHazards(unittest.TestCase):
         setter=body(scene,'AgxWin32AsahiSetDrawBindings') if 'AgxWin32AsahiSetDrawBindings(' in scene else ''
         header=HEADER.replace('struct pipe_context {','struct pipe_draw_info;struct pipe_draw_indirect_info;struct pipe_draw_start_count_bias;\nstruct pipe_context {void (*draw_vbo)(struct pipe_context *,const struct pipe_draw_info *,unsigned,const struct pipe_draw_indirect_info *,const struct pipe_draw_start_count_bias *,unsigned);')
         header=header.replace('bool any_faults;','bool any_faults,windows_sample_used;struct agx_batch *batch;int (*windows_draw_bindings)(void *);void *windows_draw_bindings_data;struct agx_win32_indirect_stream *windows_indirect_stream;unsigned windows_indirect_path,windows_indirect_reason,windows_indirect_encode_us,dirty;')
-        prelude=PROGRAM[:PROGRAM.index('int main(')].replace('@@OWNER@@',function(owner,'static HRESULT bind_heap_samplers(')+function(owner,'static HRESULT bind_heaps('))
+        prelude=PROGRAM[:PROGRAM.index('int main(')].replace('@@OWNER@@',function(owner,'static HRESULT bind_heap_samplers(')+function(owner,'static uint32_t *heap_table_more(')+function(owner,'static HRESULT bind_heaps('))
         native=function(scene,'static unsigned heap_sampler_headroom(')+body(scene,'AgxWin32AsahiBatchSamplerHandles')
         draw=DRAW.replace('@@COUNT_HELPER@@','').replace('@@WRAPPER@@',wrapper).replace('@@CALLBACK@@',callback).replace('@@SETTER@@',setter).replace('@@CALLSITE@@',owner[start:end]).replace('@@BODY_PREPARE@@',preparation)
         with tempfile.TemporaryDirectory(prefix='heap-draw-hazards-') as directory:

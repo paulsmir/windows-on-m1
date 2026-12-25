@@ -18,6 +18,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+
+from tests import d3d12_heap_ranges_source as heap_ranges
 from test_d3d12_view_mapping import block, plane_formats
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -439,7 +441,7 @@ class RefusedCalls(unittest.TestCase):
         self.run_program(base.replace('/* ACTUAL_RECORDING */', code) + COPY_MAIN)
 
     def test_sm50_root_signature(self):
-        base = (ROOT / 'tests/d3d12_register_spaces_fixture.cpp').read_text().split('static void root_descriptors(')[0]
+        base = heap_ranges.fill((ROOT / 'tests/d3d12_register_spaces_fixture.cpp').read_text(), DDI).split('static void root_descriptors(')[0]
         self.assertIn(BIND_STUB, base)
         extent = block(DDI, 'static UINT64 DescriptorHeapBytes(')
         resolve = 'static constexpr UINT kUnboundTable = 12u;\n'

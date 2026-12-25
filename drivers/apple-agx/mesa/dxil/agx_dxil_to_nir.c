@@ -35,13 +35,14 @@ struct declaration {
 #define HEAP_COUNTER_BINDING 0x2000u
 
 struct job {
-   struct declaration decl[DXBC_BINDING_MAP_MAX];
-   unsigned decls;
+   struct declaration *decl;
+   unsigned decls, decl_capacity;
+   struct dxbc_binding *binding; /* what becomes the result's map */
+   unsigned bindings, binding_capacity;
    unsigned ranges; /* heap ranges numbered so far */
    uint32_t limits[DXBC_BINDING_KIND_COUNT];
    bool texel_ranges; /* raw and structured SRV ranges are texel buffers (agx_dxil_to_nir) */
    enum agx_dxil_nir_status refusal;
-   struct dxbc_binding_map map;
    char *error;
 };
 
@@ -79,6 +80,40 @@ raw_buffer(dxil_spv_resource_kind kind)
    return kind == DXIL_SPV_RESOURCE_KIND_RAW_BUFFER || kind == DXIL_SPV_RESOURCE_KIND_STRUCTURED_BUFFER;
 }
 
+/* Arrays that grow by need: a shader may declare its registers one at a
+ * time, and from binding tier 2 on as many as its heap holds. */
+static bool
+reserve(struct job *job, void **array, unsigned count, unsigned *capacity, size_t size)
+{
+   if (count < *capacity)
+      return true;
+   const unsigned grown = *capacity ? 2 * *capacity : 64;
+   void *more = realloc(*array, grown * size);
+   if (!more) {
+      refuse(job, AGX_DXIL_NIR_OUT_OF_MEMORY, "no memory for the declarations", NULL);
+      return false;
+   }
+   *array = more;
+   *capacity = grown;
+   return true;
+}
+
+static struct declaration *
+new_declaration(struct job *job)
+{
+   return reserve(job, (void **)&job->decl, job->decls, &job->decl_capacity, sizeof(*job->decl)) ? &job->decl[job->decls++]
+                                                                                                : NULL;
+}
+
+static bool
+add_binding(struct job *job, struct dxbc_binding binding)
+{
+   if (!reserve(job, (void **)&job->binding, job->bindings, &job->binding_capacity, sizeof(*job->binding)))
+      return false;
+   job->binding[job->bindings++] = binding;
+   return true;
+}
+
 /* scan pass: every declaration once */
 static void
 collect(struct job *job, uint32_t kind, const dxil_spv_d3d_binding *b, unsigned counter)
@@ -100,12 +135,10 @@ collect(struct job *job, uint32_t kind, const dxil_spv_d3d_binding *b, unsigned 
       old->counter |= counter;
       return;
    }
-   if (job->decls == DXBC_BINDING_MAP_MAX) {
-      refuse(job, AGX_DXIL_NIR_LIMIT, "too many declarations", b);
-      return;
-   }
-   job->decl[job->decls++] = (struct declaration){kind, b->resource_index, b->register_space, b->register_index,
-                                                  b->range_size, (uint32_t)b->kind, 0, counter, 0, 0};
+   struct declaration *d = new_declaration(job);
+   if (d)
+      *d = (struct declaration){kind, b->resource_index, b->register_space, b->register_index,
+                                b->range_size, (uint32_t)b->kind, 0, counter, 0, 0};
 }
 
 static dxil_spv_bool
@@ -169,7 +202,6 @@ freeze(struct job *job)
       job->decl[j] = d;
    }
    uint32_t counts[DXBC_BINDING_KIND_COUNT] = {0};
-   memset(&job->map, 0, sizeof(job->map));
    for (unsigned i = 0; i < job->decls; ++i) {
       struct declaration *d = &job->decl[i];
       const uint32_t limit = job->limits[d->kind] & ~DXBC_BINDING_LIMIT_FLAGS;
@@ -187,7 +219,7 @@ freeze(struct job *job)
          refuse(job, AGX_DXIL_NIR_UNSUPPORTED, "unbounded register range outside the heap", &b);
          return;
       }
-      if (d->range > limit - counts[d->kind] || d->range > DXBC_BINDING_MAP_MAX - job->map.count ||
+      if (d->range > limit - counts[d->kind] ||
           (d->counter && (d->range != 1 || counts[d->kind] >= DXBC_NIR_MAX_UAVS))) {
          const dxil_spv_d3d_binding b = {DXIL_SPV_STAGE_UNKNOWN, d->resource_kind, d->id, d->space, d->reg, d->range, 0};
          refuse(job, AGX_DXIL_NIR_LIMIT, "binding slots exhausted", &b);
@@ -195,8 +227,8 @@ freeze(struct job *job)
       }
       d->slot = counts[d->kind];
       for (uint32_t k = 0; k < d->range; ++k)
-         job->map.bindings[job->map.count++] =
-            (struct dxbc_binding){d->kind, d->id, d->space, d->reg + k, counts[d->kind]++, 0u};
+         if (!add_binding(job, (struct dxbc_binding){d->kind, d->id, d->space, d->reg + k, counts[d->kind]++, 0u}))
+            return;
    }
    /* heap range indices in the DXBC frontend's declaration order (FXC
     * declares samplers before resources), (space, register) within a kind;
@@ -207,17 +239,16 @@ freeze(struct job *job)
          struct declaration *d = &job->decl[i];
          if (!d->heap || d->kind != heap_order[k])
             continue;
-         if (job->ranges == DXBC_HEAP_RANGE_MAX || job->map.count == DXBC_BINDING_MAP_MAX) {
+         if (job->ranges == DXBC_HEAP_RANGE_MAX) {
             const dxil_spv_d3d_binding b = {DXIL_SPV_STAGE_UNKNOWN, d->resource_kind, d->id, d->space, d->reg, d->range, 0};
             refuse(job, AGX_DXIL_NIR_LIMIT, "heap ranges exhausted", &b);
             return;
          }
          d->slot = job->ranges++;
-         job->map.bindings[job->map.count++] =
-            (struct dxbc_binding){d->kind, d->id, d->space, d->reg, d->slot, DXBC_BINDING_HEAP};
+         if (!add_binding(job, (struct dxbc_binding){d->kind, d->id, d->space, d->reg, d->slot, DXBC_BINDING_HEAP}))
+            return;
       }
    }
-   job->map.active = 1;
 }
 
 /* SM 6.6: ResourceDescriptorHeap[i] and SamplerDescriptorHeap[i] have no
@@ -238,15 +269,16 @@ direct(struct job *job, uint32_t kind, const dxil_spv_d3d_binding *b)
       refuse(job, AGX_DXIL_NIR_UNSUPPORTED, "direct heap access outside the heap", b);
       return NULL;
    }
-   if (job->decls == DXBC_BINDING_MAP_MAX || job->ranges == DXBC_HEAP_RANGE_MAX || job->map.count == DXBC_BINDING_MAP_MAX) {
+   if (job->ranges == DXBC_HEAP_RANGE_MAX) {
       refuse(job, AGX_DXIL_NIR_LIMIT, "heap ranges exhausted", b);
       return NULL;
    }
-   struct declaration *d = &job->decl[job->decls++];
+   struct declaration *d = new_declaration(job);
+   if (!d)
+      return NULL;
    *d = (struct declaration){kind, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, (uint32_t)b->kind, job->ranges++, 0, 1, 1};
-   job->map.bindings[job->map.count++] =
-      (struct dxbc_binding){kind, UINT32_MAX, UINT32_MAX, UINT32_MAX, d->slot, DXBC_BINDING_HEAP | DXBC_BINDING_DIRECT};
-   return d;
+   return add_binding(job, (struct dxbc_binding){kind, UINT32_MAX, UINT32_MAX, UINT32_MAX, d->slot,
+                                                 DXBC_BINDING_HEAP | DXBC_BINDING_DIRECT}) ? d : NULL;
 }
 
 static const struct declaration *
@@ -550,7 +582,7 @@ lower_image_slot(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 static nir_def *
 heap_range(nir_builder *b, unsigned range)
 {
-   return nir_load_ubo(b, 4, 32, nir_imm_int(b, DXBC_HEAP_TABLE_CB), nir_imm_int(b, (int)(range * 16u)),
+   return nir_load_ubo(b, 4, 32, nir_imm_int(b, DXBC_HEAP_TABLE_CB), nir_imm_int(b, (int)dxbc_heap_range_offset(range)),
                        .align_mul = 16, .align_offset = 0, .range_base = 0, .range = ~0u);
 }
 
@@ -1439,7 +1471,11 @@ translate(const void *data, size_t bytes, const uint32_t limits[DXBC_BINDING_KIN
       goto done;
    }
    nir->info.separate_shader = true;
-   result->bindings = job->map;
+   if (!dxbc_binding_map_fill(&result->bindings, job->binding, job->bindings)) {
+      status = AGX_DXIL_NIR_OUT_OF_MEMORY;
+      snprintf(result->error, sizeof(result->error), "no memory for the binding map");
+      goto done;
+   }
    agx_dxil_drop_index_masks(nir);
    agx_dxil_diag_null_fragment(nir, data, bytes);
    result->nir = nir;
@@ -1457,6 +1493,8 @@ done:
       result->nir = NULL;
       memset(&result->bindings, 0, sizeof(result->bindings));
    }
+   free(job->decl);
+   free(job->binding);
    free(job);
    return status;
 }

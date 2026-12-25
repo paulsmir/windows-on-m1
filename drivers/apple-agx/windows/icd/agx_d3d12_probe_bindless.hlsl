@@ -1,5 +1,5 @@
 /* Descriptor arrays indexed at run time (agx_d3d12_probe_bindless.h). Entry points: RANGES (binding tier 1), HEAPCBV and
- * WIDE (tier 3), DIRECT (SM 6.6). Four uint4 per thread go to u0. Sizes are asked for with one index
+ * WIDE (tier 3), DIRECT (SM 6.6), MANY (tier 2), ARRAYS. Four uint4 per thread go to u0. Sizes are asked for with one index
  * for all threads: WARP answers a non-uniform one with the size that thread 0 names. Build lines: agx_d3d12_probe_bindless.build.txt */
 struct Item { uint4 a, b; };
 struct Rows { uint4 r[32]; };
@@ -38,6 +38,29 @@ uint4 words(uint64_t2 v) { return uint4((uint)v.x, (uint)(v.x >> 32), (uint)v.y,
     store(id, words(many[n].q[id]), uint4(many[n].a, (uint)many[n].b, (uint)(many[n].b >> 32), many[n].w),
           uint4(many[n].m[id % 3], many[n].v.y), words(many[n].q[(id * 5) & 7]));
 }
+#elif defined(MANY) || defined(ARRAYS)
+#define TEN(h, t) M(h##t##0) M(h##t##1) M(h##t##2) M(h##t##3) M(h##t##4) M(h##t##5) M(h##t##6) M(h##t##7) M(h##t##8) M(h##t##9)
+#define FIFTY(h) TEN(h, 0) TEN(h, 1) TEN(h, 2) TEN(h, 3) TEN(h, 4)
+#define HUNDRED(h) FIFTY(h) TEN(h, 5) TEN(h, 6) TEN(h, 7) TEN(h, 8) TEN(h, 9)
+#if defined(MANY)
+/* 304 buffers, each declared by itself: t100-t403 */
+#define M(n) ByteAddressBuffer b##n : register(t##n, space3);
+HUNDRED(1) HUNDRED(2) HUNDRED(3) M(400) M(401) M(402) M(403)
+#undef M
+#define M(n) result.Store((n - 100) * 4, b##n.Load(first * 4));
+[numthreads(1, 1, 1)] void main() { HUNDRED(1) HUNDRED(2) HUNDRED(3) M(400) M(401) M(402) M(403) }
+#else
+/* 80 local arrays written and read at run-time indices: x0-x79 in DXBC */
+#define EIGHTY TEN(1, 0) TEN(1, 1) TEN(1, 2) TEN(1, 3) TEN(1, 4) TEN(1, 5) TEN(1, 6) TEN(1, 7)
+[numthreads(8, 1, 1)] void main(uint3 t : SV_DispatchThreadID) {
+    const uint id = t.x;
+#define M(n) uint a##n[4] = {n << 16 | id, n << 16 | 100 + id, n << 16 | 200 + id, n << 16 | 300 + id}; a##n[(id + n) & 3] += 0x1000;
+    EIGHTY
+#undef M
+#define M(n) result.Store((id * 80 + n - 100) * 4, a##n[(id + first) & 3]);
+    EIGHTY
+}
+#endif
 #elif defined(DIRECT)
 [numthreads(8, 1, 1)] void main(uint3 t : SV_DispatchThreadID) {
     const uint id = t.x;

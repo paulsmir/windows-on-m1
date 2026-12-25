@@ -196,6 +196,21 @@ class CompiledCost(unittest.TestCase):
         self.assertEqual(small, self.tool.cost(self.binary, '--synthetic-local-array=16', env=asahi_rule))
         self.assertEqual(small['scratch'], 0)
 
+    def test_many_small_temp_arrays_live_on_the_stack(self):
+        # WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? 80 arrays of 64 bytes each passed the size rule one by one:
+        # all of them in registers, with an if tree at every access.
+        asahi_rule = {'APPLE_AGX_D3D_SCRATCH_ARRAYS': '0'}
+        for arrays, elements in ((9, 16), (33, 4), (40, 16)):
+            with self.subTest(arrays=arrays, elements=elements):
+                source = f'--synthetic-local-array={elements}x{arrays}'
+                stack = self.tool.cost(self.binary, source)
+                registers = self.tool.cost(self.binary, source, env=asahi_rule)
+                self.assertGreaterEqual(stack['scratch'], 4 * elements * arrays)
+                self.assertLess(stack['instrs'], registers['instrs'])
+                self.assertLessEqual(stack['gprs'], registers['gprs'])
+        few = self.tool.cost(self.binary, '--synthetic-local-array=16x8')  # 512 bytes, the register file
+        self.assertEqual(few, self.tool.cost(self.binary, '--synthetic-local-array=16x8', env=asahi_rule))
+
     def test_root_descriptor_slots_compile_unchecked(self):
         for source in ('--synthetic-uav-reads=4', FIXTURE):
             with self.subTest(source=str(source)):

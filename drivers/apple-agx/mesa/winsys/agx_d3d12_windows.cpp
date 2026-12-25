@@ -132,6 +132,9 @@ struct AGX_D3D12_OWNER {
   struct { unsigned long long Batch, Serial; bool Writes; } HeldHeap[2];
   /* C61C: + the TIR/CR viewport of a wrapped GS that reads heap ranges */
   uint32_t HeapTables[AGX_D3D12_HEAP_STAGES][4 * AGX_D3D12_HEAP_RANGES + DXBC_HEAP_SAMPLER_MAP_MAX + 4];
+  /* the whole table of a stage with more than AGX_D3D12_HEAP_RANGES ranges */
+  uint32_t *HeapTableMore[AGX_D3D12_HEAP_STAGES];
+  unsigned HeapTableMoreBytes[AGX_D3D12_HEAP_STAGES];
   float TirViewport[4];
   bool TirViewportValid;
   UINT MoreViewports; /* viewports 1..n the context holds from the last draw */
@@ -492,13 +495,13 @@ static void t5b_receipt(const UINT *tokens, mesa_shader_stage stage, const struc
   const UINT switches = (t5b_crawl_bindful() ? 1u : 0u) | (t5b_srv_static_first() ? 2u : 0u);
   if (!switches) return;
   UINT reordered = 0;
-  if (map && map->count <= DXBC_BINDING_MAP_MAX) {
+  if (map && dxbc_binding_map_whole(map)) {
     for (uint32_t i = 0; i < map->count; ++i) {
-      const struct dxbc_binding &b = map->bindings[i];
+      const struct dxbc_binding &b = *dxbc_binding_at(map, i);
       if (b.kind != DXBC_BINDING_SRV || (b.flags & DXBC_BINDING_HEAP)) continue;
       UINT rank = 0;
       for (uint32_t j = 0; j < map->count; ++j) {
-        const struct dxbc_binding &o = map->bindings[j];
+        const struct dxbc_binding &o = *dxbc_binding_at(map, j);
         if (o.kind == DXBC_BINDING_SRV && !(o.flags & DXBC_BINDING_HEAP) &&
             (o.space < b.space || (o.space == b.space && o.reg < b.reg)))
           ++rank;
@@ -1955,6 +1958,8 @@ extern "C" HRESULT AgxD3d12OwnerDestroy(AGX_D3D12_OWNER *owner) {
   if (owner->LevelRing.Resource) AgxD3d12OwnerDestroyBuffer(owner, &owner->LevelRing);
   for (UINT i = 0; i < AGX_D3D12_DIAG_ARGS_SLOTS; ++i) /* K48G */
     if (owner->DiagArgs[i].Resource) AgxD3d12OwnerDestroyBuffer(owner, &owner->DiagArgs[i]);
+  for (unsigned i = 0; i < AGX_D3D12_HEAP_STAGES; ++i)
+    if (owner->HeapTableMore[i]) HeapFree(GetProcessHeap(), 0, owner->HeapTableMore[i]);
   if (owner->LevelScratch) HeapFree(GetProcessHeap(), 0, owner->LevelScratch);
   owner->LevelScratch = NULL;
   owner->LevelScratchBytes = 0;
@@ -2812,8 +2817,8 @@ static void mark_root_views(struct nir_shader *nir, mesa_shader_stage stage, con
   const unsigned bit = 1u << heap_stage;
   uint32_t root_cbv = 0, root_uav = 0, cbv = 0, uav = 0, root_srv = 0;
   if (bindings && bindings->active) {
-    for (uint32_t i = 0; i < bindings->count && i < DXBC_BINDING_MAP_MAX; ++i) {
-      const struct dxbc_binding &b = bindings->bindings[i];
+    for (uint32_t i = 0; i < bindings->count; ++i) {
+      const struct dxbc_binding &b = *dxbc_binding_at(bindings, i);
       if ((b.flags & DXBC_BINDING_HEAP) || b.slot >= 32u) continue;
       /* SRV-1: a root SRV read as a shader buffer is unchecked like a root UAV */
       if (b.kind == DXBC_BINDING_SRV) {
@@ -3138,7 +3143,7 @@ extern "C" HRESULT AgxD3d12OwnerCreateComputeFlags(AGX_D3D12_OWNER *owner, const
 
 #if defined(APPLE_AGX_D3D12_PREPARED_NIR_OWNER) && APPLE_AGX_D3D12_PREPARED_NIR_OWNER
 static bool compute_prepared_empty(const AGX_D3D12_COMPUTE *v) {
- if(v->State||v->Bindings.active||v->Bindings.count||v->UavNoStore||v->Unchecked.Cbvs||v->Unchecked.Buffers)return false;
+ if(v->State||v->Bindings.active||v->Bindings.count||v->Bindings.more||v->UavNoStore||v->Unchecked.Cbvs||v->Unchecked.Buffers)return false;
  for(unsigned i=0;i<3;i++)if(v->Block[i])return false;
  for(unsigned i=0;i<DXBC_BINDING_MAP_MAX;i++){
   const auto &b=v->Bindings.bindings[i];
@@ -5712,8 +5717,8 @@ static void *create_shader(struct pipe_context *pipe, const UINT *tokens, mesa_s
    * (constant buffer 15 is then its heap mirror; bind_heaps appends it) */
   if (stage == MESA_SHADER_GEOMETRY && tir_wrap_ps) {
     bool heap = false;
-    for (uint32_t i = 0; i < bindings->count && i < DXBC_BINDING_MAP_MAX; ++i)
-      heap = heap || (bindings->bindings[i].flags & DXBC_BINDING_HEAP) != 0;
+    for (uint32_t i = 0; i < bindings->count; ++i)
+      heap = heap || (dxbc_binding_at(bindings, i)->flags & DXBC_BINDING_HEAP) != 0;
     struct dxbc_tir_gs_key key;
     const bool keyed = dxbc_tir_gs_key_from(nir, tir_wrap_ps, &key);
     key.full_pixel = tir_samples == 1u; /* conservative rasterization */
@@ -6342,7 +6347,8 @@ extern "C" unsigned long long AgxD3d12OwnerLayoutKey(AGX_D3D12_OWNER *owner, con
 extern "C" HRESULT AgxD3d12OwnerSetHeap(AGX_D3D12_OWNER *owner, unsigned stage, const AGX_D3D12_HEAP_BINDING *binding) {
   OwnerLock lock(owner);
   if (!owner || stage >= AGX_D3D12_HEAP_STAGES) return E_INVALIDARG;
-  if (binding && ((binding->Heap && !binding->Heap->Resource) || binding->Ranges > AGX_D3D12_HEAP_RANGES ||
+  if (binding && ((binding->Heap && !binding->Heap->Resource) || binding->Ranges > DXBC_HEAP_RANGE_MAX ||
+                  (binding->Ranges > AGX_D3D12_HEAP_RANGES && !binding->MoreFirst) ||
                   (binding->TextureCount && !binding->Textures) || (binding->WriteCount && !binding->Writes) ||
                   (binding->SamplerCount && !binding->Samplers) || binding->SamplerCount > DXBC_HEAP_SAMPLER_MAP_MAX))
     return E_INVALIDARG;
@@ -6356,7 +6362,8 @@ static const mesa_shader_stage heap_stages[AGX_D3D12_HEAP_STAGES] = {
 static_assert(DXBC_TIR_GS_HEAP_TABLE_CB == DXBC_HEAP_TABLE_CB &&
                   DXBC_TIR_GS_HEAP_VIEWPORT_BYTES == 4u * (4u * AGX_D3D12_HEAP_RANGES + DXBC_HEAP_SAMPLER_MAP_MAX),
               "the wrapped GS's heap-table viewport (dxbc_tir_gs.h)");
-static_assert(AGX_D3D12_HEAP_RANGES == DXBC_HEAP_RANGE_MAX && AGX_D3D12_CBV_SLOTS <= DXBC_HEAP_TABLE_CB &&
+static_assert(AGX_D3D12_HEAP_RANGES == DXBC_HEAP_RANGE_NEAR &&
+                  DXBC_HEAP_MORE_OFFSET == DXBC_TIR_GS_HEAP_VIEWPORT_BYTES + sizeof(AGX_D3D12_OWNER::TirViewport) && AGX_D3D12_CBV_SLOTS <= DXBC_HEAP_TABLE_CB &&
                   sizeof(AGX_D3D12_HEAP_BINDING::First) == DXBC_HEAP_SAMPLER_MAP_OFFSET &&
                   AGX_D3D12_SAMPLER_SLOTS <= DXBC_HEAP_SAMPLER_INDEX,
               "heap ranges and their constant buffers (dxbc_bindings.h)");
@@ -6422,6 +6429,26 @@ static HRESULT bind_heap_samplers(AGX_D3D12_OWNER *owner, bool compute) {
   HeapFree(GetProcessHeap(), 0, samplers);
   return hr;
 }
+/* The table of a stage with more ranges than HeapTables holds: that table,
+ * then the other ranges (dxbc_heap_range_offset). It stays until the next one
+ * of the stage: the draw reads user constant buffers when it is encoded. */
+static uint32_t *heap_table_more(AGX_D3D12_OWNER *owner, unsigned stage, const AGX_D3D12_HEAP_BINDING &h, unsigned *bytes) {
+  const unsigned more = h.Ranges - AGX_D3D12_HEAP_RANGES;
+  *bytes = DXBC_HEAP_MORE_OFFSET + more * 16u;
+  if (*bytes > owner->HeapTableMoreBytes[stage]) {
+    auto *grown = static_cast<uint32_t *>(HeapAlloc(GetProcessHeap(), 0, *bytes));
+    if (!grown) return NULL;
+    if (owner->HeapTableMore[stage]) HeapFree(GetProcessHeap(), 0, owner->HeapTableMore[stage]);
+    owner->HeapTableMore[stage] = grown;
+    owner->HeapTableMoreBytes[stage] = *bytes;
+  }
+  uint32_t *words = owner->HeapTableMore[stage];
+  const unsigned used = DXBC_HEAP_SAMPLER_MAP_OFFSET + 4u * h.SamplerCount;
+  memcpy(words, owner->HeapTables[stage], used);
+  memset(words + used / 4u, 0, DXBC_HEAP_MORE_OFFSET - used);
+  memcpy(words + DXBC_HEAP_MORE_OFFSET / 4u, h.MoreFirst, more * 16u);
+  return words;
+}
 /* C47: the pending heaps of the graphics stages (or compute) become constant
  * buffers 14/15 and reads of the batch the draw (dispatch) uses: call after
  * the framebuffer and stage bindings, right before draw_vbo/launch_grid */
@@ -6439,10 +6466,12 @@ static HRESULT bind_heaps(AGX_D3D12_OWNER *owner, bool compute) {
     memcpy(words, h.First, sizeof(h.First));
     unsigned bytes = sizeof(h.First);
     bytes += 4u * h.SamplerCount;
+    if (h.Ranges > AGX_D3D12_HEAP_RANGES && !(words = heap_table_more(owner, s, h, &bytes))) return E_OUTOFMEMORY;
     if (heap_stages[s] == MESA_SHADER_GEOMETRY && owner->TirViewportValid) {
       /* C61C: a wrapped GS reading heap ranges reads the viewport here */
       memcpy(words + DXBC_TIR_GS_HEAP_VIEWPORT_BYTES / 4u, owner->TirViewport, sizeof(owner->TirViewport));
-      bytes = DXBC_TIR_GS_HEAP_VIEWPORT_BYTES + sizeof(owner->TirViewport);
+      const unsigned with_viewport = DXBC_TIR_GS_HEAP_VIEWPORT_BYTES + sizeof(owner->TirViewport);
+      if (bytes < with_viewport) bytes = with_viewport;
     }
     struct pipe_constant_buffer table = {};
     table.user_buffer = words;
