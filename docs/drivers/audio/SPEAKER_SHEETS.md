@@ -593,8 +593,8 @@ A driver fault after the test is possible (the periodic read-back sees the latch
 
 ## S-RING: what do the amplifiers repeat? (package 0.1.12.27; part A silent, part B with Pavel)
 
-**State (2026-12-25): built, never run. Each part needs the architect's order; part B also needs a new yes from Pavel.** The
-ladder below stays closed. The question comes from step 1s of EXP3308: at -80 dB there is no 1 kHz tone, but lines at 3, 6 and 9 kHz.
+**State (2026-12-25): reviewed, never run. Part A is released by the architect for the boot with GPU package 3129, after Portal 2.
+Part B needs the architect's line, the gap reading of gate 1 and a new yes from Pavel.** The ladder below stays closed. The question comes from step 1s of EXP3308: at -80 dB there is no 1 kHz tone, but lines at 3, 6 and 9 kHz.
 
 New in 0.1.12.27 on the 0.1.12.26 source, and nothing else (ceiling -30 dB and protection unchanged):
 
@@ -610,14 +610,30 @@ New in 0.1.12.27 on the 0.1.12.26 source, and nothing else (ceiling -30 dB and p
 1. Entry gates 1, 4 and 5 of S-LADDER, with these hashes instead: `AppleAudio.sys`
    `d0a4468cb034b45f53a1f3f98f46cb83d3e92fe5bc7bc9db66bf9cfebdd28ee3`, decoder
    `f0dd6b938378d3539621c9106b490621dd95858d009e0737bab919a0a719a96c`.
+   Gate 1 is **waived for part A only** (architect: muted, and 3127 to 3129 change only the user-mode driver against the measured 3126).
+   For part B it holds: read the gap during a FULL GravityMark with 3129 loaded, in the same boot.
+   Portal 2 and Steam are closed **before the audio package is installed**.
+   Player: copy the built `spk.exe`, sha256 `abb7e2a3906fb2ec83f713fa2bf496cab1b906680de571d655ba24396a69678b`, and check the hash on the
+   bench. Do not compile it there: each build has another hash. Source `spk.cs` sha256
+   `aae19f393f67c5199d98aa1286b9d9e5821c67089608df295b2659d0502dbccd`; `zero` is the new mode.
 2. Before **every** stream a CURRENT `SpkVolRcpt` with `stage=1`, `ceilingCdB=-3000` and the level of the step. Otherwise play nothing.
 3. Save the raw receipts after every stream, before the next one. **Read `SpkRingRcpt` after the stop:** during the tone it is empty.
    Its `capture` must equal `starts` of `SpkSenseRcpt`; otherwise another stream came between, and the step does not count.
-4. The stop table and "Who mutes" of S-LADDER hold, with the rows for step 1s.
+   Save the text of `reg query` (the value of `SpkRingRcpt` has 102528 characters) and run `tools/audio/ring_pattern.py <raw.txt>` on the Mac.
+4. **A 60 s run counts only if that tool says VALID:** `max_gap_us` below 75000, and `elapsed_us` = (chunks - 1) x 50000 within 5000
+   (it runs from the first to the last chunk; EXP3308: 1202 chunks, 60049842 us). A lost chunk moves the sum by 160 frames.
+5. The stop table and "Who mutes" of S-LADDER hold, with the rows for step 1s.
 
 ### Part A: silent, nobody needed
 
-Endpoint **muted** (`muted=1`, `appliedCdB=-10000`), then `spk.exe tone 60`. During the tone PLAY_CFG2 must be 0xc8 on both amplifiers.
+1. `spk.exe vol low Speakers` (-95.5 dB) **first**, then `spk.exe vol mute Speakers`: an unexpected unmute stays inaudible.
+   The volume receipt must then show `muted=1` and `appliedCdB=-10000`.
+2. `spk.exe tone 60`. During the tone PLAY_CFG2 must be 0xc8 on both amplifiers.
+3. Save the receipts (gate 3) and read the table.
+4. Still muted, and only after step 3: `spk.exe tone 5`, save the receipts again under another name, and compare `ERROR=` in the
+   `SpkDmaRcpt` line with step 3.
+   The driver reads it only at a stream start and never clears it. A **new bit** therefore comes from the first stream or the gap after
+   it: report it, no part B. No new bit is no proof if a fault was already recorded at step 3. This short run gives no ring sum.
 
 | `S-DMA VERDICT` | Meaning | Then |
 |---|---|---|
@@ -627,26 +643,35 @@ Endpoint **muted** (`muted=1`, `appliedCdB=-10000`), then `spk.exe tone 60`. Dur
 
 EQUAL does not clear everything: a stale translation inside the DART cannot be read, and both addresses are the guest's (the
 hypervisor maps this RAM one to one). `DART fault recorded: YES` counts for any stream since the last clear: report it, it does not stop.
-The ring sum of this stream is the **muted control** for part B: expected NOTHING REPEATS WITH THE RING on both sides.
+The ring sum of step 2 is the **muted control** for part B: expected NOTHING REPEATS WITH THE RING on both sides. It says nothing
+about the ADMAC SRAM: with the amplifiers muted no repeat can show. That is part B.
 
 ### Part B: -80 dB, Pavel at the machine
 
 Level and limits of step 1s (`appliedCdB=-8000`, PLAY_CFG2 0xa0, same stop values). Order fixed, 60 s each, mute between them:
 
 1. `spk.exe tone 60`: full-scale 1 kHz.
-2. `spk.exe zero 60`: all samples zero (new mode; source `spk.cs` sha256 `aae19f393f67c5199d98aa1286b9d9e5821c67089608df295b2659d0502dbccd`). `SpkPcmRcpt` must show `or` = 0 for both channels, otherwise the step does not count.
+2. `spk.exe zero 60`: all samples zero. `SpkPcmRcpt` must show `or` = 0 for both channels, otherwise the step does not count.
 
 Both are expected to be inaudible. A clear tone or any harsh sound: mute at once.
 
 | Ring sum with the tone | with zeros | Reading |
 |---|---|---|
-| REPEATS | REPEATS, about as strong | the data does not come from our buffer: a stale translation, other memory, or an old block kept in the SRAM or the MCA |
-| REPEATS | NOTHING REPEATS | the data comes from our buffer, but in the wrong order or place |
+| REPEATS | REPEATS, about as strong | the data does not come from our buffer. Compare the two patterns, see below |
+| REPEATS, period 16 | NOTHING REPEATS | first suspect **distortion** of the 1 kHz tone: it leaves exactly 3, 6 and 9 kHz, which repeat every 16 frames |
+| REPEATS, longer period | NOTHING REPEATS | a stuck **old copy** of our buffer |
 | NOTHING REPEATS, 3/6/9 kHz lines still there | any | not tied to the ring: the amplifier itself, or a length that does not divide 2560 |
 | NOTHING REPEATS, no lines, 1 kHz present | NOTHING REPEATS | the tone arrives now: compare with EXP3308 before anything else |
 
+Our buffer in the **wrong order** gives NOTHING REPEATS: the tone moves by a third of a period per lap and cancels.
+
+**Offline, for every run:** `tools/audio/ring_pattern.py <tone.txt> <zeros.txt>`. The decoder folds only down to 256 frames, so it
+calls a 16-frame repeat "256"; the tool folds down to 16. For row 1 it also compares the two patterns at every shift:
+SAME = one fixed block (foreign memory or an old block in a buffer), DIFFERENT = data that changes, UNCLEAR = no conclusion.
+
 The length points to the place: **2560** frames = the whole ring, **1280** = one descriptor again and again, **256 or 512** = a small
-buffer after the DMA (ADMAC SRAM, MCA). Expected strength for full-scale random data: 1.2 LSB rms; detection limit about 0.1.
+buffer after the DMA (ADMAC SRAM, MCA), **16** = distortion. Expected strength for full-scale random data: 1.2 LSB rms; detection limit
+about 0.1. Later package: the DART ERROR and its address registers at the stop too.
 Report left and right separately. No step after part B, whatever it shows.
 
 ## S-LADDER: the attended part after S-SILENT, on one page (package 0.1.12.26; Pavel at the machine)
