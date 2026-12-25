@@ -17,6 +17,8 @@ import subprocess
 import tempfile
 import unittest
 
+from test_g4_map_pressure import NO_RETRY
+
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / 'drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.c'
 
@@ -45,7 +47,7 @@ typedef struct { uint64_t *Held; unsigned HeldCount; uint64_t RenderFence;
   AGX_WIN32_GPUVA_SET Older[3]; unsigned OlderCount; } AGX_WIN32_GPUVA_SPACE;
 typedef struct { void *PrivateMap; uint64_t Bytes; } AGX_WIN32_ASAHI_CPU_STORAGE;
 typedef struct { int Failed; void *Owner; struct { int (*CpuStorage)(void *,const void *,uint64_t,AGX_WIN32_ASAHI_CPU_STORAGE *); } Ops; struct { void *Screen; } Buffers; AGX_WIN32_GPUVA_SPACE Gpuva; } AGX_WIN32_ASAHI_BACKEND;
-typedef struct { int unused; uint64_t ConstructionSerial; } AGX_WIN32_NATIVE_BO;
+typedef struct { void *CpuAddress; uint64_t ConstructionSerial; } AGX_WIN32_NATIVE_BO;
 struct agx_device { void *windows_private; };
 struct agx_bo { int refcnt; void *_map; unsigned flags,handle; size_t size; };
 struct windows_bo { struct agx_bo Base; AGX_WIN32_NATIVE_BO Backing; AGX_WIN32_ASAHI_BACKEND *Backend;
@@ -83,7 +85,7 @@ static int AgxWin32GpuvaRetire(AGX_WIN32_GPUVA_SPACE *space, uint64_t fence) {
 int main(void) {
   struct agx_device device = {&backend};
   uint64_t set[2] = {7, 8};
-  struct windows_bo a = {{1, NULL}, {0}, &backend, {7, 1}}, other = {{1, NULL}, {0}, &backend, {9, 1}};
+  struct windows_bo a = {{1, NULL}, {NULL, 0}, &backend, {7, 1}}, other = {{1, NULL}, {NULL, 0}, &backend, {9, 1}};
   backend.Gpuva.Held = set; backend.Gpuva.HeldCount = 2; backend.Gpuva.RenderFence = 40;
   /* Not in flight: mapped at once, the submission stays in flight. */
   native_map(&device, &other.Base, NULL);
@@ -92,7 +94,7 @@ int main(void) {
   native_map(&device, &a.Base, NULL);
   assert(a.Base._map == storage && retires == 1 && !backend.Gpuva.Held && !backend.Failed && maps == 2);
   /* A failed retirement fails the backend and maps nothing. */
-  struct windows_bo b = {{1, NULL}, {0}, &backend, {8, 1}};
+  struct windows_bo b = {{1, NULL}, {NULL, 0}, &backend, {8, 1}};
   backend.Gpuva.Held = set; backend.Gpuva.HeldCount = 2; backend.Gpuva.RenderFence = 41;
   refuse_retire = 1;
   native_map(&device, &b.Base, NULL);
@@ -106,9 +108,9 @@ int main(void) {
 class NativeMapRetiresInFlight(unittest.TestCase):
     def test_first_map_of_a_held_bo_retires_the_submission(self):
         text = SRC.read_text()
-        functions = '\n'.join(function(text, n) for n in ('cache_in_flight', 'native_map'))
-        self.assertIn('AgxWin32GpuvaRetire(', function(text, 'native_map'))
-        program = PROGRAM.replace('@@FUNCTIONS@@', functions).replace(
+        functions = '\n'.join(function(text, n) for n in ('cache_in_flight', 'map_native', 'native_map'))
+        self.assertIn('AgxWin32GpuvaRetire(', function(text, 'map_native'))
+        program = PROGRAM.replace('@@FUNCTIONS@@', NO_RETRY + functions).replace(
             '#include <stdlib.h>', '#include <stdlib.h>\n#include <stddef.h>')
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'map.c'
