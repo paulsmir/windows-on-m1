@@ -10496,6 +10496,13 @@ static void n24_open(N24 *t, const char *step, ID3D12Device *device, ID3D12Comma
     memset(t, 0, sizeof(*t));
     t->device = device; t->queue = queue; t->fence = fence; t->signal = base; t->step = step;
 }
+/* ResolveSubresourceRegion belongs to tier 1 of programmable sample positions (DirectX-Specs, ProgrammableSamplePositions):
+ * without the tier the runtime itself fails the list and never calls the driver. */
+static int n24_region_offered(ID3D12Device *device) {
+    D3D12_FEATURE_DATA_D3D12_OPTIONS2 options = {0};
+    return SUCCEEDED(ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_D3D12_OPTIONS2, &options, sizeof(options))) &&
+           options.ProgrammableSamplePositionsTier >= D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_1;
+}
 static int n24_close(N24 *t, unsigned bad) {
     const int pass = SUCCEEDED(t->hr) && !bad;
     if (!pass && SUCCEEDED(t->hr))
@@ -11138,6 +11145,7 @@ static int n24_resolve(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fe
     const FLOAT zero[4] = {0};
     unsigned bad = 0;
     N24 t;
+    if (!n24_region_offered(device)) return n24_not_offered("RRGN", "ProgrammableSamplePositionsTier 0");
     n24_open(&t, "RRGN", device, queue, fence, base);
     ID3D12RootSignature *root = n24_root(&t, N24_ROOT_GRAPHICS);
     const N24Texture source = n24_texture(&t, DXGI_FORMAT_R8G8B8A8_UNORM, 32, 32, 1, 1, 4, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
@@ -11232,6 +11240,7 @@ static int n24_resolve_depth(ID3D12Device *device, ID3D12CommandQueue *queue, ID
     N24Read read[2] = {0};
     unsigned bad = 0;
     N24 t;
+    if (!n24_region_offered(device)) return n24_not_offered("RRGNDEP", "ProgrammableSamplePositionsTier 0");
     n24_open(&t, "RRGNDEP", device, queue, fence, base);
     ID3D12RootSignature *root = n24_root(&t, N24_ROOT_GRAPHICS), *compute_root = n24_root(&t, N24_ROOT_TEXTURE);
     ID3D12DescriptorHeap *heap = n24_heap(&t, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2);
