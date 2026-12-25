@@ -123,6 +123,12 @@ normal volume.
 3. **At the volume floor, amps ACTIVE:** stop the speaker clocks, then restart them. Record INT_LTCH0 bit 2 and whether the
    amp returns to ACTIVE by itself.
 
+**Correction 2026-12-25: checkpoints 2 and 3 cannot be run with any package built so far** (0.1.12.15, .22 and .23 checked in
+source). No registry value or tool makes the driver stop renewing or stop the speaker clocks: the only bench switches are
+`SpeakerProtection` and `SpeakerB3Prepare`, and B3 ends each grant itself with a DROP (EXP2768: `renews=0`, `expiries=0`). A lease
+expiry has never been seen on hardware, November included. Both need a new test package with one-shot switches. Do not
+improvise them (hang, bugcheck, killed process, host session): those end in another reason or prove something else.
+
 **Stop line:** an uncovered gap above 40 ms, or a pin that reads high after a drop, ends the speaker work until explained.
 
 ## 7. SoC watchdog while the speakers are released

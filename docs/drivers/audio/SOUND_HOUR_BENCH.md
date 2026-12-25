@@ -115,7 +115,7 @@ correction. The next step separates the first from the other two, without a soun
 | # | Boot | What | Pass | Time |
 |---|---|---|---|---|
 | 1 | m1n1 b016a77a + MUAUDSPK002, no speaker driver | mute guard with deep idle; this image **cannot** switch the amplifiers on | `SPEAKER_GUARD_DEEP_IDLE.md` section 6, checkpoint 1; budget as in November (64/15), another number is a stop | 25 min |
-| 2 | m1n1 86cda775 + MUAUDSPK002, driver 0.1.12.15 (`A/handoff/night-20261117/drv-audio-pkg-8d360d0a`) | amplifiers on, volume at the floor, no data | S1/B3 of `SPEAKER_SHEETS.md`, then checkpoints 2 and 3 | 25 min |
+| 2 | m1n1 86cda775 + MUAUDSPK002, driver 0.1.12.15 (`A/handoff/night-20261117/drv-audio-pkg-8d360d0a`) | amplifiers on, volume at the floor, no data | S1/B3 of `SPEAKER_SHEETS.md`. **Not** checkpoints 2 and 3: no built package can trigger them (corrected 2026-12-25) | 25 min |
 | 3 | the same boot, driver **0.1.12.22 (stage silent)** | **S-SILENT:** do the amplifiers read the right words? | sheet S-SILENT: WORDS CORRECT on both sides | 15 min |
 
 - Line 3 plays a tone at -95.5 dB. The volume limit is compiled in, so it stays there even with Windows at 100 %. In November

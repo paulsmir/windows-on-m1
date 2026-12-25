@@ -508,7 +508,8 @@ limit: it collects the old ones and names who mutes. Nothing here has run with 0
 ### Entry gates (one missing: no attended part today)
 
 1. Checkpoint 1 on b016a77a and checkpoints 2 and 3 on 86cda775 passed (`SPEAKER_GUARD_DEEP_IDLE.md` section 6), with the
-   graphics package that is installed now.
+   graphics package that is installed now. **2 and 3 cannot be run yet: they need a test package that does not exist
+   (corrected 2026-12-25). Until then this ladder is closed.**
 2. S-SILENT: **WORDS CORRECT on both sides**, and the muted control fell by 4.5 +-1.5 dB. WORD ERROR, HALF LEVEL or
    INCONCLUSIVE: nobody listens; report.
 3. Pavel at the Mac, headset out, stop word "Стоп" / "Stop" agreed, each step announced with a clock time.
