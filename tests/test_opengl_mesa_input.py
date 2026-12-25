@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1] / "drivers/apple-agx"
-SCRIPTS = [ROOT / "mesa/scripts" / n for n in ("configure-gl64-nir.ps1", "configure-x86-nir.ps1")] + \
+SCRIPTS = [ROOT / "mesa/scripts" / n for n in ("configure-gl64-nir.ps1", "configure-x86-nir.ps1", "build-x86-nir.ps1")] + \
           [ROOT / "windows/icd" / n for n in ("build-icd-x86.ps1", "build-icd64-from-source.ps1")]
 TREE = r"$builderRoot\EXP1811-x64-mesa-projected-source\mesa"
 REPAIRED = "551fc36c52943b400bca9a1c7df094f0972609a1c7ba538ce9d3205bc80188ee"
@@ -39,6 +39,11 @@ class OpenGlMesaInput(unittest.TestCase):
             with self.subTest(script=script.name):
                 self.assertIn(REPAIRED, text)
                 self.assertRegex(text, r"if\s*\(.*shader_info\.h.*-ne.*\)\s*\{\s*throw")
+        # ninja builds what the directory was configured from, not what the script names
+        build = code(ROOT / "mesa/scripts/build-x86-nir.ps1")
+        self.assertRegex(build, r"meson-info\.json.*\n?.*directories\.source")
+        self.assertRegex(build, r"-notmatch 'EXP1811-x64-mesa-projected-source.*\{\s*throw")
+        self.assertLess(build.rindex("throw"), build.index("-m ninja"))
         recipe = code(ROOT / "windows/icd/build-icd64-from-source.ps1")
         self.assertIn("ValidateSet('x86','x64','arm64')", recipe)
 
