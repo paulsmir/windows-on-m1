@@ -593,8 +593,8 @@ A driver fault after the test is possible (the periodic read-back sees the latch
 
 ## S-RING: what do the amplifiers repeat? (package 0.1.12.27; part A silent, part B with Pavel)
 
-**State (2026-12-25): parts A and A2 ran in EXP3312: the amplifiers get one fixed block that is not our buffer. Parts A3 and A4 (both silent) are
-proposed; A4 replaces A3 once its test package exists. Each needs the architect's order. Part B needs the architect's line, the gap reading of gate 1 and a new yes from Pavel.** The ladder below stays closed. The question comes from step 1s of EXP3308: at -80 dB there is no 1 kHz tone, but lines at 3, 6 and 9 kHz.
+**State (2026-12-25): parts A and A2 ran in EXP3312: the amplifiers get one fixed block that is not our buffer. Part A4 (silent) is the next step
+(architect, 2026-12-25), after its review. If package 0.1.12.28 is not ready for the sound boot, part A3 runs instead. Each needs the architect's order. Part B needs the architect's line, the gap reading of gate 1 and a new yes from Pavel.** The ladder below stays closed. The question comes from step 1s of EXP3308: at -80 dB there is no 1 kHz tone, but lines at 3, 6 and 9 kHz.
 
 New in 0.1.12.27 on the 0.1.12.26 source, and nothing else (ceiling -30 dB and protection unchanged):
 
@@ -717,7 +717,7 @@ addresses**: 0x200000 (as before) and 0x240000 (not used by the shared engine so
 
 Right data gives 0.209 LSB at 1 kHz, one sigma is about 0.01. This also shows a repair **without sound**.
 
-### Part A4: one thing changed at a time, silent, nobody needed (proposed; package not built yet)
+### Part A4: one thing changed at a time, silent, nobody needed (package 0.1.12.28)
 
 **Read first (sources, 2026-12-25)**
 - *ADMAC SRAM:* channel 4 has its own 2 KiB block (CARVEOUT 0x08000800: size 0x800 at 0x800), the headphones have block 0; the same
@@ -730,7 +730,7 @@ Right data gives 0.209 LSB at 1 kHz, one sigma is about 0.01. This also shows a 
 - *The block's content:* it stayed the same for ten minutes, over a device restart. It is strong enough to confirm one
   given memory page, but a search needs a read of the guest memory. Not planned.
 
-**Package:** test build, `/p:AaSpeakerProtection=true /p:AaSpkStage=silent /p:AaSpkDartTest=true`. The ceiling is compiled in
+**Package:** 0.1.12.28, test build, `/p:AaSpeakerProtection=true /p:AaSpkStage=silent /p:AaSpkDartTest=true`. The ceiling is compiled in
 at -95.5 dB; with a louder stage the test code does not compile. Two DWORD values in the service's `Parameters` key,
 read at **every** speaker stream (no restart needed); not there = 0:
 - `SpeakerDartPlace`: 0 = 0x200000 as always, 1 = 0x300000 (never used by anybody in this driver), 2 = 0x100000 (the headphones' address).
@@ -745,6 +745,9 @@ read at **every** speaker stream (no restart needed); not there = 0:
 | 2 | 1 | 0 | does another device address bring the tone? |
 | 3 | 2 | 0 | only if run 2 brought no tone: does the headphones' proven address? Headset out |
 | 4 | 0 | 1 | always **last**: an invalidate cannot be undone, so no run after it is a baseline |
+
+Run 4 is done in every case, also after a TONE in run 2 or 3: only it tells whether a stale translation is the cause. Set `SpeakerDartPlace`
+back to 0 for it. Before run 1: `SpkVolRcpt` shows `stage=2 (silent)` and `ceilingCdB=-9550`; otherwise stop, play nothing.
 
 Per run: `DART TEST:` line with the place set, status 0x00000000 and a new mapping number; `S-DMA VERDICT: ADDRESSES EQUAL` with the device
 address of that place; `ring_pattern.py <run.txt> <raw-a60.txt>`. Rows `PTE.SLOT4*` of S-RCPT do not count in runs 2 and 3: the
