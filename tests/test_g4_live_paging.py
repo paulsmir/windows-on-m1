@@ -73,6 +73,7 @@ static ADMISSION_CONTEXT *current;
 static unsigned notices, noticed_node, noticed_fence, execute_count, early_dpc;
 static void notify(void *handle,DXGKARGCB_NOTIFY_INTERRUPT_DATA *n) {
  (void)handle;assert(n->InterruptType==DXGK_INTERRUPT_DMA_COMPLETED);
+ assert(!current->GdiCpuBytes); /* Windows may destroy the context now */
  ++notices;noticed_node=n->DmaCompleted.NodeOrdinal;noticed_fence=n->DmaCompleted.SubmissionFenceId;
 }
 static BOOLEAN queue_dpc(void *handle){(void)handle;return TRUE;}
