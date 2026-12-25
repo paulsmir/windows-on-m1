@@ -155,7 +155,6 @@ enum {
 #define APPLE_AGX_GDI_JOB_MAGIC 0x4a494447u /* "GDIJ" */
 typedef struct {
   unsigned int Magic, OpCount, RectCount, LaunchCount;
-  unsigned int Drawn; /* by the CPU: never draw it again (raster ops, alpha) */
   APPLE_AGX_GDI_JOB_OP Ops[APPLE_AGX_GDI_JOB_MAX_OPS];
   APPLE_AGX_GDI_JOB_RECT Rects[APPLE_AGX_GDI_JOB_MAX_RECTS];
 } APPLE_AGX_GDI_JOB;

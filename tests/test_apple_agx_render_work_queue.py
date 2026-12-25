@@ -19,6 +19,7 @@ class WorkQueueTests(unittest.TestCase):
         def function(source,name):
             return re.search(r'_Use_decl_annotations_ (?:NTSTATUS|BOOLEAN|VOID|void) '+name+r'\(.*?^}',source,re.S|re.M).group(0)
         packet=re.search(r'typedef struct _ADMISSION_CPU_PACKET.*?} ADMISSION_CPU_PACKET;',header,re.S).group(0)
+        discard=re.search(r'typedef struct _ADMISSION_PAGING_DISCARD_RECEIPT.*?} ADMISSION_PAGING_DISCARD_RECEIPT;',header,re.S).group(0)
         retire=re.search(r'static __inline VOID AdmissionContextRetireFence\(.*?^}',header,re.S|re.M).group(0)
         entry=re.search(r'static NTSTATUS AdmissionResetEngineEntry\(.*?^}',scheduler,re.S|re.M).group(0)
         shim=r'''
@@ -31,6 +32,7 @@ class WorkQueueTests(unittest.TestCase):
 #include "render_paging.h"
 #include "render_present.h"
 #include "render_gpu_fault.h"
+#include "render_gdi_job.h"
 #define _Use_decl_annotations_
 #define __declspec(x)
 #define __inline inline
@@ -39,6 +41,7 @@ class WorkQueueTests(unittest.TestCase):
 #define ADMISSION_CPU_PACKET_PAGING 1u
 #define ADMISSION_CPU_PACKET_PRESENT 2u
 #define ADMISSION_CPU_PACKET_NOP 3u
+#define ADMISSION_CPU_PACKET_GDI 4u
 #define ADMISSION_SCHEDULER_NODE 0u
 #define ADMISSION_SCHEDULER_ENGINE 0u
 #define TRUE 1
@@ -73,7 +76,7 @@ struct _ADMISSION_CONTEXT {
  volatile LONG SchedulerInitialized,SchedulerFaulted,SchedulerDpcPending,RenderDpcFence;
  volatile LONG PagingStopping,PagingPending,PagingDpcPending,PresentTransferState;
  volatile LONG PagingWorkersActive,PagingDpcsActive;
- volatile LONG PagingRecordsUnsubmitted;
+ volatile LONG PagingRecordsUnsubmitted;ULONGLONG PagingDiscardedSeq,PagingRecordSeq;ADMISSION_PAGING_DISCARD_RECEIPT PagingDiscard;
  void *PagingWorkItem;
  ULONG CpuQueueHead,CpuQueueCount,DispatchedFence,PresentCopyBytes,PagingRecordCount;
  ADMISSION_RENDER_CONTEXT *PresentCopyContext;
@@ -91,6 +94,7 @@ struct _ADMISSION_CONTEXT {
  ADMISSION_RENDER_PACKET RenderPacket;
  int BackendImage;
  ADMISSION_CPU_PACKET CpuQueue[64];
+ ULONG GdiCpuBytes;ADMISSION_GDI_SUBMISSION GdiCpuJob;volatile LONG GdiJobs[AdmissionGdiJobCounters];
  UCHAR PresentCopyCommand[4096];ADMISSION_PAGING_RECORD PagingRecords[64];
  struct {void *DeviceHandle;void (*DxgkCbNotifyDpc)(void *);} Interface;
 };
@@ -139,7 +143,7 @@ static NTSTATUS AdmissionResetQuiesceActive(ADMISSION_CONTEXT *c,ULONG *unsubmit
 void AdmissionPagingWorker(void){}
 #define IoQueueWorkItem(a,b,c,d) ((void)(a),(void)(b),(void)(c),AdmissionPagingQueueActive(d))
 void AdmissionDispatchQueuedWork(ADMISSION_CONTEXT *Context);
-'''.replace('/*PACKET*/',packet).replace('/*RETIRE*/',retire)
+'''.replace('/*PACKET*/',discard+packet).replace('/*RETIRE*/',retire)
         cases=r'''
 static void notify_dpc(void *opaque){
  ADMISSION_CONTEXT *c=opaque;DXGKARG_SUBMITCOMMAND a={13,0,NULL,{0}};unsigned char data[4]={0xd1};
@@ -267,7 +271,64 @@ int main(void){
                                 pagingRecord,sizeof(pagingRecord))==STATUS_SUCCESS);
  assert(c->CpuQueueCount==1 && c->Scheduler.QueuedFence==20 &&
         c->Scheduler.PreemptedFenceCount==0);
- free(c);return 0;
+ free(c);
+ /* A GDI submission is accepted whatever the scheduler does (a refusal is
+  * bugcheck 0x119/2), its job runs once and in order, and a job Windows will
+  * repeat is not kept here as well. */
+ {
+  static ADMISSION_GDI_SUBMISSION job;
+  c=calloc(1,sizeof(*c));assert(c);c->Started=c->SchedulerInitialized=1;
+  c->PagingWorkItem=c;c->Interface.DeviceHandle=c;c->Interface.DxgkCbNotifyDpc=notify_dpc;
+  AppleAgxSchedulerInitialize(&c->Scheduler);
+  memset(&job,0x5a,sizeof(job));job.Job.OpCount=7;cpu_launches=0;
+  a.hContext=NULL;a.Flags.Resubmission=0;
+  assert(AppleAgxSchedulerQueueFence(&c->Scheduler,0,0,40));
+  assert(AppleAgxSchedulerActivateFence(&c->Scheduler,0,0,40));c->DispatchedFence=40;
+  a.SubmissionFenceId=41;
+  assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_GDI,&job,sizeof(job))==0);
+  a.SubmissionFenceId=42;
+  assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_GDI,NULL,0)==0);
+  assert(cpu_launches==0 && c->CpuQueueCount==2);
+  assert(AdmissionSchedulerRecordCompletion(c,40));AdmissionDispatchQueuedWork(c);
+  assert(cpu_launches==1 && c->PagingFence==41 && c->GdiCpuBytes==sizeof(job) &&
+         !memcmp(&c->GdiCpuJob,&job,sizeof(job)) && !c->PresentCopyBytes && !c->PagingRecordCount);
+  assert(AdmissionSchedulerRecordCompletion(c,41));c->PagingDpcPending=1;RUN_PAGING_DPC(c);
+  AdmissionDispatchQueuedWork(c);
+  assert(cpu_launches==2 && c->PagingFence==42 && c->GdiCpuBytes==0); /* not drawn again */
+  /* 42 runs: a preemption waits for it. The next job joins the preemption. */
+  preempt.PreemptionFenceId=300;preemption_notified=0;
+  assert(AdmissionDdiPreemptCommand(c,&preempt)==0 && !preemption_notified);
+  a.SubmissionFenceId=43;a.Flags.Resubmission=1;
+  assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_GDI,&job,sizeof(job))==0);
+  assert(c->CpuQueueCount==0 && c->GdiJobs[AdmissionGdiJobDeferred]==1 &&
+         c->Scheduler.PreemptedFenceCount==1 && c->Scheduler.LastSubmittedFence==43);
+  assert(AdmissionSchedulerRecordCompletion(c,42));c->PagingDpcPending=1;RUN_PAGING_DPC(c);
+  c->SchedulerDpcPending=1;AdmissionSchedulerDpc(c);
+  assert(preemption_notified==300 && preemption_completed==42);
+  a.SubmissionFenceId=44; /* repeated under a new fence */
+  assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_GDI,&job,sizeof(job))==0);
+  assert(cpu_launches==3 && c->PagingFence==44 && c->GdiCpuBytes==sizeof(job));
+  assert(AdmissionSchedulerRecordCompletion(c,44));c->PagingDpcPending=1;RUN_PAGING_DPC(c);
+  /* Stopped after a fault: held, and the reset of the engine ends it. */
+  a.Flags.Resubmission=0;c->SchedulerFaulted=1;a.SubmissionFenceId=45;
+  assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_GDI,&job,sizeof(job))==0);
+  assert(cpu_launches==3 && c->CpuQueueCount==1 && c->Scheduler.QueuedFence==45);
+  a.SubmissionFenceId=46;
+  assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_NOP,NULL,0)==STATUS_DEVICE_BUSY);
+  c->SchedulerFaulted=0;AdmissionDispatchQueuedWork(c);assert(c->PagingFence==45);
+  assert(c->GdiJobs[AdmissionGdiJobLost]==0);
+  /* No room: success, and the fence ends with the last accepted one. */
+  for(a.SubmissionFenceId=46;c->CpuQueueCount<64;++a.SubmissionFenceId)
+   assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_GDI,NULL,0)==0);
+  assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_GDI,&job,sizeof(job))==0);
+  assert(c->CpuQueueCount==64 && c->GdiJobs[AdmissionGdiJobLost]==1 &&
+         c->GdiJobs[AdmissionGdiJobLostWhy]==ADMISSION_GDI_LOST_QUEUE &&
+         c->Scheduler.LastSubmittedFence==a.SubmissionFenceId);
+  /* Not a job: the caller's mistake is still seen. */
+  assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_GDI,&job,8)==STATUS_INVALID_PARAMETER);
+  assert(lock_depth==0);free(c);
+ }
+ return 0;
 }
 '''
         queue=(RENDER/'src/work_queue_windows.c').read_text().replace('#include "render_admission.h"','')

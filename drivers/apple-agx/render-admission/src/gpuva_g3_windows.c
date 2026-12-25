@@ -4493,28 +4493,33 @@ static BOOLEAN AdmissionG3GdiSurfaceAccessible(ADMISSION_G3_PROCESS *process,
           AppleAgxG4AccessProcess, 0u) ? TRUE : FALSE;
 }
 
-/* A GDI job has no failure Windows would accept, so an operation whose
- * surface is not mapped now is skipped and the job runs without it. */
+static BOOLEAN AdmissionG3GdiArenaProven(const ADMISSION_G3_PROCESS *process,
+    const ADMISSION_PRESENT_COMPUTE *present) {
+  return process->GdiArena.Generation &&
+      present->Arena.Va == process->PrivateVa + process->GdiArena.VaOffset &&
+      present->Arena.Bytes == APPLE_AGX_GDI_ARENA_BYTES ? TRUE : FALSE;
+}
+
+/* All or nothing: the operations build on each other's pixels, so one the
+ * GPU cannot reach sends the whole job to the CPU. */
 static BOOLEAN AdmissionG3GdiProve(ADMISSION_G3_PROCESS *process,
     const ADMISSION_PRESENT_COMPUTE *present) {
-  APPLE_AGX_GDI_JOB *job = present->Gdi;
+  const APPLE_AGX_GDI_JOB *job = present->Gdi;
   ULONG i;
-  if (!process->GdiArena.Generation ||
-      present->Arena.Va != process->PrivateVa + process->GdiArena.VaOffset ||
-      present->Arena.Bytes != APPLE_AGX_GDI_ARENA_BYTES)
-    return FALSE;
+  if (!AdmissionG3GdiArenaProven(process, present)) return FALSE;
   for (i = 0u; i < job->OpCount; ++i) {
-    APPLE_AGX_GDI_JOB_OP *op = &job->Ops[i];
-    op->Skip = AdmissionG3GdiSurfaceAccessible(process, &op->Destination, 1) &&
+    const APPLE_AGX_GDI_JOB_OP *op = &job->Ops[i];
+    if (op->Skip) continue; /* drawn by the CPU */
+    if (AdmissionG3GdiSurfaceAccessible(process, &op->Destination, 1) &&
         (op->Mapping == APPLE_AGX_GDI_MAP_NONE ||
          AdmissionG3GdiSurfaceAccessible(process, &op->Source, 0)) &&
         (op->Table == 0ULL ||
          AdmissionG4GraphAccessTyped(process, op->Table,
-             APPLE_AGX_GDI_GAMMA_ROW_BYTES, 0, AppleAgxG4AccessProcess, 0u))
-        ? 0u : 1u;
-    if (op->Skip)
-      InterlockedIncrement(
-          &process->State->Adapter->GdiJobs[AdmissionGdiJobSkipped]);
+             APPLE_AGX_GDI_GAMMA_ROW_BYTES, 0, AppleAgxG4AccessProcess, 0u)))
+      continue;
+    InterlockedIncrement(
+        &process->State->Adapter->GdiJobs[AdmissionGdiJobSkipped]);
+    return FALSE;
   }
   return TRUE;
 }
@@ -4758,9 +4763,20 @@ static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
     /* G2 HW2b: re-prove the bound present under the same lock as
      * JOB_BEGIN: the arena is this process's and its surfaces are still
      * readable and writable in its graph. */
-    if (adapter->BackendImage.BoundFence != fence ||
-        !AdmissionG3PresentAccessible(process, &adapter->BackendImage.Present))
+    const ADMISSION_PRESENT_COMPUTE *present = &adapter->BackendImage.Present;
+    if (adapter->BackendImage.BoundFence != fence) {
       g4_valid = FALSE;
+    } else if (!AdmissionG3PresentAccessible(process, present)) {
+      /* A surface left the GPU's reach since the submit. A GDI job cannot
+       * fail: alone, the CPU draws it here and the GPU job runs empty; behind
+       * a running job it is refused, and comes back when that has ended. */
+      if (present->Gdi != NULL && !successor && state->ActiveProcess == NULL &&
+          state->PrivateCompletionFence == 0u && !process->Poisoned &&
+          AdmissionG3GdiArenaProven(process, present))
+        AdmissionG3DrawGdiLocked(process, present->Gdi);
+      else
+        g4_valid = FALSE;
+    }
   } else if (adapter->BackendImage.G4Compute) {
     /* G2: the mappings may have changed since submit; re-prove the bound
      * envelope against the graph under the same lock as JOB_BEGIN. */
@@ -7043,7 +7059,7 @@ static BOOLEAN AdmissionG3PresentRect(const APPLE_AGX_GDI_RECT *in,
  * 2 context, format or rect count, 3 rect, 4 overlapping surfaces, 5 runtime
  * busy, 6 no present arena, 7 root, validation or graph access, 8 queue or
  * render slot full); 0 is a GPU job, 9 a GPU refusal after its fence was
- * claimed. */
+ * claimed (a GDI job gives the fence back: the CPU draws it). */
 #define ADMISSION_PRESENT_CPU(why) \
   do { *reason = (why); return STATUS_NOT_SUPPORTED; } while (0)
 /* The common end of both: prove, then queue. A refusal here returns before
@@ -7164,6 +7180,7 @@ Rollback:
   if (adapter->BackendImage.PresentCompute)
     (void)AdmissionBackendImageReleaseSubmission(&adapter->BackendImage,
         args->SubmissionFenceId);
+  if (present->Gdi != NULL) ADMISSION_PRESENT_CPU(9u);
   return AdmissionG4SubmitReject(adapter, context, args,
       AdmissionG4RejectQueue, STATUS_INVALID_PARAMETER, 0u, TRUE);
 }
@@ -7241,9 +7258,25 @@ static NTSTATUS AdmissionG3SubmitPresentComputeInner(ADMISSION_CONTEXT *adapter,
                                         reason);
 }
 
-/* One DMA buffer of DxgkDdiRenderGdi. Whatever the GPU cannot take now
- * completes its fence without drawing: a GDI submission is never refused for
- * its content, and never waits for something that cannot come. */
+/* A GDI submission the CPU ends, in fence order: draws the job, or only
+ * completes the fence (no job). Accepted always. */
+static NTSTATUS AdmissionG3SubmitGdiCpu(ADMISSION_CONTEXT *adapter,
+    const DXGKARG_SUBMITCOMMANDVIRTUAL *args,
+    const ADMISSION_GDI_SUBMISSION *submission) {
+  DXGKARG_SUBMITCOMMAND physical;
+  RtlZeroMemory(&physical, sizeof(physical));
+  physical.hContext = args->hContext;
+  physical.Flags = args->Flags;
+  physical.NodeOrdinal = args->NodeOrdinal;
+  physical.EngineOrdinal = args->EngineOrdinal;
+  physical.SubmissionFenceId = args->SubmissionFenceId;
+  return AdmissionCpuQueueSubmit(adapter, &physical, ADMISSION_CPU_PACKET_GDI,
+      submission, submission != NULL ? sizeof(*submission) : 0u);
+}
+
+/* One DMA buffer of DxgkDdiRenderGdi. What the GPU cannot take now the CPU
+ * draws: a GDI submission is never refused, and never waits for something
+ * that cannot come. */
 static NTSTATUS AdmissionG3SubmitGdi(ADMISSION_CONTEXT *adapter,
     ADMISSION_RENDER_CONTEXT *context, const DXGKARG_SUBMITCOMMANDVIRTUAL *args,
     ADMISSION_GDI_SUBMISSION *submission) {
@@ -7251,10 +7284,12 @@ static NTSTATUS AdmissionG3SubmitGdi(ADMISSION_CONTEXT *adapter,
   ADMISSION_G3_PROCESS *process =
       (ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
   ADMISSION_PRESENT_COMPUTE present;
-  DXGKARG_SUBMITCOMMAND empty;
   ULONG reason = 0u;
   NTSTATUS status = STATUS_NOT_SUPPORTED;
-  if (submission->Job.OpCount != 0u) {
+  if (submission->Job.OpCount == 0u) {
+    InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobEmpty]);
+    status = AdmissionG3SubmitGdiCpu(adapter, args, NULL);
+  } else {
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || adapter->GdiAccel == 0u) {
       reason = 1u;
     } else if (state == NULL || process == NULL || process->State != state ||
@@ -7270,27 +7305,14 @@ static NTSTATUS AdmissionG3SubmitGdi(ADMISSION_CONTEXT *adapter,
     }
     if (status == STATUS_SUCCESS) {
       InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobQueued]);
-    } else if (status != STATUS_NOT_SUPPORTED) {
-      InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobRejected]);
     } else {
-      InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobLost]);
-      InterlockedExchange(&adapter->GdiJobs[AdmissionGdiJobLostWhy],
+      InterlockedExchange(&adapter->GdiJobs[AdmissionGdiJobCpuWhy],
                           (LONG)reason);
+      status = AdmissionG3SubmitGdiCpu(adapter, args, submission);
     }
-  } else {
-    InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobEmpty]);
   }
   AdmissionRecordGdiJobs(adapter);
-  if (status != STATUS_NOT_SUPPORTED) return status;
-  RtlZeroMemory(&empty, sizeof(empty));
-  empty.hContext = args->hContext;
-  empty.Flags = args->Flags;
-  empty.NodeOrdinal = args->NodeOrdinal;
-  empty.EngineOrdinal = args->EngineOrdinal;
-  empty.SubmissionFenceId = args->SubmissionFenceId;
-  empty.DmaBufferSize = args->DmaBufferSize;
-  return AdmissionCpuQueueSubmit(adapter, &empty, ADMISSION_CPU_PACKET_NOP,
-                                 NULL, 0u);
+  return status;
 }
 
 #undef ADMISSION_PRESENT_CPU
@@ -7894,6 +7916,35 @@ static NTSTATUS AdmissionDdiSubmitCommandVirtualInner(
   return STATUS_SUCCESS;
 }
 
+/* Any other submission that failed on a GDI context (a present, unknown
+ * private data): Windows stops on it all the same, so it only ends. */
+static NTSTATUS AdmissionG3AcceptGdiContext(ADMISSION_CONTEXT *adapter,
+    const DXGKARG_SUBMITCOMMANDVIRTUAL *args, NTSTATUS status) {
+  const ADMISSION_RENDER_CONTEXT *context;
+  NTSTATUS accepted;
+  LONG deferred;
+  if (adapter == NULL || args == NULL || !adapter->Started ||
+      args->hContext == NULL || args->SubmissionFenceId == 0u ||
+      args->Flags.Paging || args->NodeOrdinal != 0u || args->EngineOrdinal != 0u)
+    return status;
+  context = (const ADMISSION_RENDER_CONTEXT *)args->hContext;
+  if (context->Object.Magic != ADMISSION_OBJECT_CONTEXT_MAGIC ||
+      context->Object.Device == NULL ||
+      context->Object.Device->Adapter != &adapter->ObjectAdapter ||
+      (context->Object.Flags & ADMISSION_CONTEXT_GDI) == 0u)
+    return status;
+  deferred = adapter->GdiJobs[AdmissionGdiJobDeferred];
+  accepted = AdmissionG3SubmitGdiCpu(adapter, args, NULL);
+  if (accepted != STATUS_SUCCESS) {
+    InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobRejected]);
+  } else if (adapter->GdiJobs[AdmissionGdiJobDeferred] == deferred) {
+    InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobLost]);
+    InterlockedExchange(&adapter->GdiJobs[AdmissionGdiJobLostWhy],
+                        ADMISSION_GDI_LOST_OTHER);
+  }
+  return accepted;
+}
+
 _Use_decl_annotations_ NTSTATUS AdmissionDdiSubmitCommandVirtual(
     HANDLE Adapter, const DXGKARG_SUBMITCOMMANDVIRTUAL *Args) {
   ADMISSION_CONTEXT *overlap = (ADMISSION_CONTEXT *)Adapter;
@@ -7909,6 +7960,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiSubmitCommandVirtual(
     }
   }
   status = AdmissionDdiSubmitCommandVirtualInner(Adapter, Args);
+  if (status != STATUS_SUCCESS)
+    status = AdmissionG3AcceptGdiContext(overlap, Args, status);
   /* WDDM permits exactly SUCCESS or INVALID_PARAMETER here. In particular,
    * CPU touch/paging queue backpressure must not leak DEVICE_BUSY (0x119/2).
    * Retain the original failure, and attach the rejected fence to its actual

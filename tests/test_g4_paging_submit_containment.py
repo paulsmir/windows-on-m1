@@ -52,12 +52,14 @@ SHIM = r'''
 #include "render_submission.h"
 #include "render_paging.h"
 #include "render_present.h"
+#include "render_gdi_job.h"
 #define _Use_decl_annotations_
 #define ADMISSION_MAX_PAGING_RECORDS 64u
 #define ADMISSION_PRESENT_BLT_DMA_MAX 4096u
 #define ADMISSION_CPU_PACKET_PAGING 1u
 #define ADMISSION_CPU_PACKET_PRESENT 2u
 #define ADMISSION_CPU_PACKET_NOP 3u
+#define ADMISSION_CPU_PACKET_GDI 4u
 #define TRUE 1
 #define FALSE 0
 #define STATUS_SUCCESS 0
@@ -99,11 +101,13 @@ typedef struct _ADMISSION_CONTEXT {
  ADMISSION_G4_PENDING G4Pending[2];
  ADMISSION_CPU_PACKET CpuQueue[APPLE_AGX_SCHEDULER_QUEUE_CAPACITY];
  UCHAR PresentCopyCommand[4096];
+ ULONG GdiCpuBytes;ADMISSION_GDI_SUBMISSION GdiCpuJob;volatile LONG GdiJobs[AdmissionGdiJobCounters];
  ADMISSION_PAGING_RECORD PagingRecords[64];
 } ADMISSION_CONTEXT;
 typedef struct {void *hContext; unsigned SubmissionFenceId; struct {unsigned Resubmission:1;} Flags; unsigned NodeOrdinal;} DXGKARG_SUBMITCOMMAND;
 static int lock_depth, cpu_launches;
 static LONG InterlockedCompareExchange(volatile LONG *p, LONG value, LONG expected){LONG old=*p;if(old==expected)*p=value;return old;}
+#define InterlockedIncrement(p) (++*(volatile LONG *)(p))
 static LONG InterlockedExchange(volatile LONG *p, LONG value){LONG old=*p;*p=value;return old;}
 static LONG InterlockedExchangeAdd(volatile LONG *p, LONG value){LONG old=*p;*p+=value;return old;}
 static void KeAcquireSpinLock(int *p, KIRQL *irql){(void)p;*irql=2;++lock_depth;}

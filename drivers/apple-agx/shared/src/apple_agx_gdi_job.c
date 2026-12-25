@@ -391,7 +391,7 @@ int AppleAgxGdiTranslate(const void *Commands, unsigned int CommandBytes,
   surfaces.Opaque = Opaque;
   zero_bytes(Result, sizeof(*Result));
   Job->Magic = APPLE_AGX_GDI_JOB_MAGIC;
-  Job->OpCount = Job->RectCount = Job->LaunchCount = Job->Drawn = 0u;
+  Job->OpCount = Job->RectCount = Job->LaunchCount = 0u;
   while (at < CommandBytes) {
     const APPLE_AGX_GDI_CMD *cmd = (const APPLE_AGX_GDI_CMD *)(bytes + at);
     const APPLE_AGX_GDI_JOB_RECT *rects = 0;
@@ -801,15 +801,9 @@ static int cpu_combine(CPU_MEMORY *m, const APPLE_AGX_GDI_JOB_OP *op,
 
 /* 1: drawn (or left alone by a colour key), 0: something is out of reach. */
 static int cpu_pixel(CPU_MEMORY *m, const APPLE_AGX_GDI_JOB_OP *op,
-                     const APPLE_AGX_GDI_JOB_RECT *r, const AXIS *axis,
-                     unsigned int x, unsigned int y) {
-  const unsigned int bytes = op->Destination.BytesPerPixel;
-  const unsigned long long va = op->Destination.Va +
-      (unsigned long long)((unsigned int)r->Top + y) * op->Destination.Pitch +
-      (unsigned long long)((unsigned int)r->Left + x) * bytes;
-  unsigned char *out = cpu_at(m, APPLE_AGX_GDI_CPU_DESTINATION, va);
-  unsigned int s = 0u, d, value;
-  if (!out) return 0;
+                     const AXIS *axis, unsigned int x, unsigned int y,
+                     unsigned char *out) {
+  unsigned int s = 0u, value;
   if (op->Mapping == APPLE_AGX_GDI_MAP_OFFSET) {
     if (!cpu_source(m, op, axis[0].B + x, axis[1].B + y, &s)) return 0;
   } else if (op->Mapping == APPLE_AGX_GDI_MAP_NEAREST) {
@@ -817,32 +811,33 @@ static int cpu_pixel(CPU_MEMORY *m, const APPLE_AGX_GDI_JOB_OP *op,
                     axis[1].B + axis[1].Sign * axis_index(&axis[1], y), &s))
       return 0;
   }
-  if (bytes == 1u) { /* AppleAgxGdiKernelIdCopy8 */
+  if (op->Destination.BytesPerPixel == 1u) { /* AppleAgxGdiKernelIdCopy8 */
     *out = (unsigned char)s;
     return 1;
   }
-  d = *(const unsigned int *)(const void *)out;
+#define CPU_TARGET (*(unsigned int *)(void *)out)
   switch (op->Kernel) {
   case AppleAgxGdiKernelIdFill: value = op->Parameters[1]; break;
   case AppleAgxGdiKernelIdFillRop:
   case AppleAgxGdiKernelIdRop:
-    value = cpu_rop(op->Parameters[0], op->Parameters[1], s, d);
+    value = cpu_rop(op->Parameters[0], op->Parameters[1], s, CPU_TARGET);
     break;
   case AppleAgxGdiKernelIdCombine:
     if (!cpu_combine(m, op, axis, x, y, &value)) return 0;
     break;
-  case AppleAgxGdiKernelIdAlpha: value = cpu_alpha(op->Parameters, s, d); break;
+  case AppleAgxGdiKernelIdAlpha: value = cpu_alpha(op->Parameters, s, CPU_TARGET); break;
   case AppleAgxGdiKernelIdTransparent:
     if ((s & op->Parameters[1]) == op->Parameters[0]) return 1;
     value = s;
     break;
   case AppleAgxGdiKernelIdClearType:
   case AppleAgxGdiKernelIdClearTypeGamma:
-    if (!cpu_text(m, op, s, d, &value)) return 0;
+    if (!cpu_text(m, op, s, CPU_TARGET, &value)) return 0;
     break;
   default: value = s; break; /* copy and stretch */
   }
-  *(unsigned int *)(void *)out = value;
+  CPU_TARGET = value;
+#undef CPU_TARGET
   return 1;
 }
 
@@ -867,8 +862,23 @@ unsigned long long AppleAgxGdiJobDrawCpu(const APPLE_AGX_GDI_JOB *Job,
       job_axis(op, r, 0u, &axis[0]);
       job_axis(op, r, 1u, &axis[1]);
       for (y = 0u; y < height; ++y)
-        for (x = 0u; x < width; ++x)
-          if (!cpu_pixel(&memory, op, r, axis, x, y)) ++lost;
+        for (x = 0u; x < width;) {
+          const unsigned int bytes = op->Destination.BytesPerPixel;
+          const unsigned long long va = op->Destination.Va +
+              (unsigned long long)((unsigned int)r->Top + y) *
+                  op->Destination.Pitch +
+              (unsigned long long)((unsigned int)r->Left + x) * bytes;
+          unsigned char *out = cpu_at(&memory, APPLE_AGX_GDI_CPU_DESTINATION, va);
+          unsigned int count = (APPLE_AGX_GDI_CPU_PAGE_BYTES -
+              (unsigned int)(va & (APPLE_AGX_GDI_CPU_PAGE_BYTES - 1u))) / bytes;
+          if (count > width - x) count = width - x;
+          if (!out) lost += count;
+          for (; count; --count, ++x)
+            if (out) {
+              if (!cpu_pixel(&memory, op, axis, x, y, out)) ++lost;
+              out += bytes;
+            }
+        }
     }
   }
   return lost;

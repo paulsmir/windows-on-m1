@@ -1757,6 +1757,86 @@ NTSTATUS AdmissionG3ExecuteVirtualPaging(
   return status;
 }
 
+typedef struct _ADMISSION_G3_GDI_CPU {
+  ADMISSION_G3_PROCESS *Process;
+  ADMISSION_SCANOUT_MEMORY_VIEW Local;
+  ULONGLONG Deadline;
+  PVOID Mapping[APPLE_AGX_GDI_CPU_ROLES];
+} ADMISSION_G3_GDI_CPU;
+
+/* APPLE_AGX_GDI_CPU_MAP. Windows maps 4 KiB pages; the GPU only whole
+ * 16 KiB groups of them, so the CPU reaches surfaces the GPU does not. */
+static unsigned char *AdmissionG3GdiCpuPage(void *opaque, unsigned long long va,
+                                            unsigned int role) {
+  ADMISSION_G3_GDI_CPU *cpu = (ADMISSION_G3_GDI_CPU *)opaque;
+  ADMISSION_CONTEXT *adapter = cpu->Process->State->Adapter;
+  PUCHAR address = NULL;
+  ULONGLONG ipa = 0ULL;
+  UINT segment = 0u;
+  if (cpu->Mapping[role] != NULL) {
+    MmUnmapIoSpace(cpu->Mapping[role], APPLE_AGX_GDI_CPU_PAGE_BYTES);
+    cpu->Mapping[role] = NULL;
+  }
+  if (KeQueryInterruptTime() >= cpu->Deadline ||
+      !NT_SUCCESS(AdmissionG3ResolveLogicalVa(cpu->Process,
+          cpu->Process->Graph.RootIpa, va,
+          role == APPLE_AGX_GDI_CPU_DESTINATION ? TRUE : FALSE, &ipa,
+          &segment)) ||
+      !NT_SUCCESS(AdmissionG3SnapshotAperture(adapter, &ipa, &segment)) ||
+      !NT_SUCCESS(AdmissionG3MapPagingIpa(adapter, &cpu->Local, ipa, segment,
+          APPLE_AGX_GDI_CPU_PAGE_BYTES - (UINT)(ipa & 0xfffu), &address,
+          &cpu->Mapping[role])))
+    return NULL;
+  return address;
+}
+
+_Use_decl_annotations_ void AdmissionG3DrawGdiLocked(
+    ADMISSION_G3_PROCESS *process, APPLE_AGX_GDI_JOB *job) {
+  ADMISSION_CONTEXT *adapter = process->State->Adapter;
+  ADMISSION_G3_GDI_CPU cpu;
+  ULONGLONG lost = ~0ULL;
+  UINT i;
+  RtlZeroMemory(&cpu, sizeof(cpu));
+  cpu.Process = process;
+  cpu.Deadline = KeQueryInterruptTime() + ADMISSION_GDI_CPU_LIMIT_100NS;
+  if (NT_SUCCESS(AdmissionMemoryRuntimeLocalView(adapter, &cpu.Local)))
+    lost = AppleAgxGdiJobDrawCpu(job, AdmissionG3GdiCpuPage, &cpu);
+  KeMemoryBarrier();
+  for (i = 0u; i < APPLE_AGX_GDI_CPU_ROLES; ++i)
+    if (cpu.Mapping[i] != NULL)
+      MmUnmapIoSpace(cpu.Mapping[i], APPLE_AGX_GDI_CPU_PAGE_BYTES);
+  for (i = 0u; i < job->OpCount && i < APPLE_AGX_GDI_JOB_MAX_OPS; ++i)
+    job->Ops[i].Skip = 1u;
+  InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobCpu]);
+  if (lost == 0ULL) return;
+  InterlockedExchangeAdd(&adapter->GdiJobs[AdmissionGdiJobCpuPixelsLost],
+                         lost > 0xffffffULL ? 0xffffff : (LONG)lost);
+  InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobLost]);
+  InterlockedExchange(&adapter->GdiJobs[AdmissionGdiJobLostWhy],
+                      ADMISSION_GDI_LOST_PIXELS);
+}
+
+/* The paging worker, for an ADMISSION_CPU_PACKET_GDI: its fence is active on
+ * node 0, so every earlier job of the node has ended and no later one runs. */
+_Use_decl_annotations_ void AdmissionGpuvaG3DrawGdi(
+    ADMISSION_CONTEXT *Adapter, ADMISSION_GDI_SUBMISSION *Submission) {
+  ADMISSION_RENDER_CONTEXT *context =
+      (ADMISSION_RENDER_CONTEXT *)(ULONG_PTR)Submission->ContextToken;
+  ADMISSION_G3_STATE *state = (ADMISSION_G3_STATE *)Adapter->GpuvaG3State;
+  ADMISSION_G3_PROCESS *process =
+      (ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
+  if (state == NULL || process == NULL || process->State != state) {
+    InterlockedIncrement(&Adapter->GdiJobs[AdmissionGdiJobLost]);
+    InterlockedExchange(&Adapter->GdiJobs[AdmissionGdiJobLostWhy],
+                        ADMISSION_GDI_LOST_CONTEXT);
+  } else {
+    ExAcquireFastMutex(&state->Lock);
+    AdmissionG3DrawGdiLocked(process, &Submission->Job);
+    ExReleaseFastMutex(&state->Lock);
+  }
+  AdmissionRecordGdiJobs(Adapter);
+}
+
 /* EXP987 receipt-only: account one R155/R165 wait (G3 lock held). */
 static VOID AdmissionG3NotePagingWait(ADMISSION_CONTEXT *adapter,
     ULONG operation, UINT iterations, ULONGLONG ticks, BOOLEAN timedOut,

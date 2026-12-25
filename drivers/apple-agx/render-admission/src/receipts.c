@@ -2728,7 +2728,7 @@ _Use_decl_annotations_ void AdmissionRecordGdiJobs(ADMISSION_CONTEXT *Context) {
   if ((last != 0 && now - last < 2 * frequency.QuadPart) ||
       InterlockedCompareExchange64(&Context->GdiJobsQpc, now, last) != last)
     return;
-  values[0] = 1u;
+  values[0] = 2u;
   for (i = 0u; i < AdmissionGdiJobCounters; ++i)
     values[1u + i] = (ULONG)InterlockedCompareExchange(&Context->GdiJobs[i], 0, 0);
   if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,

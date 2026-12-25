@@ -11,12 +11,14 @@ _Use_decl_annotations_ NTSTATUS AdmissionCpuQueueSubmit(
   ADMISSION_RENDER_CONTEXT *presentContext = NULL;
   ADMISSION_PRESENT_BLT_COMMAND presentCommand;
   KIRQL oldIrql;
-  BOOLEAN queued, preempted, paging;
+  BOOLEAN queued, preempted, paging, gdi;
   if (Context == NULL || Args == NULL ||
       (Kind == ADMISSION_CPU_PACKET_NOP ? (Data != NULL || Bytes != 0u)
-                                        : (Data == NULL || Bytes == 0u)) ||
+       : Kind == ADMISSION_CPU_PACKET_GDI
+           ? Bytes != (Data != NULL ? sizeof(ADMISSION_GDI_SUBMISSION) : 0u)
+           : (Data == NULL || Bytes == 0u)) ||
       (Kind != ADMISSION_CPU_PACKET_PAGING && Kind != ADMISSION_CPU_PACKET_PRESENT &&
-       Kind != ADMISSION_CPU_PACKET_NOP) ||
+       Kind != ADMISSION_CPU_PACKET_NOP && Kind != ADMISSION_CPU_PACKET_GDI) ||
       (Kind == ADMISSION_CPU_PACKET_PRESENT && Bytes > ADMISSION_PRESENT_BLT_DMA_MAX) ||
       (Kind == ADMISSION_CPU_PACKET_PAGING && Bytes % sizeof(ADMISSION_PAGING_RECORD) != 0u) ||
       Bytes > sizeof(Context->CpuQueue[0].Data) || Context->PagingWorkItem == NULL)
@@ -42,6 +44,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionCpuQueueSubmit(
   KeAcquireSpinLockAtDpcLevel(&Context->SchedulerLock);
   queued = preempted = FALSE;
   paging = Kind == ADMISSION_CPU_PACKET_PAGING ? TRUE : FALSE;
+  gdi = Kind == ADMISSION_CPU_PACKET_GDI ? TRUE : FALSE;
   /* RC59 (EXP1969/1976/1978/1980 dumps): dxgmms2 submits system paging
    * packets with allow-failure clear, so any refusal here becomes 0x119/2
    * (VidSchiSubmitPagingCommand -> VidSchiSendToExecutionQueue). A frozen
@@ -49,9 +52,10 @@ _Use_decl_annotations_ NTSTATUS AdmissionCpuQueueSubmit(
    * packet: it is held, never dispatched (AdmissionDispatchQueuedWork stops
    * while faulted), and the engine reset that dxgkrnl's TDR issues for the
    * unfinished fence retires the queue and keeps the fence resubmittable.
+   * A GDI submission has the same rule (render_gdi_job.h).
    * Present/NOP refusals stay fallible device errors. */
   if (InterlockedCompareExchange(&Context->PagingStopping, 0, 0) == 0 &&
-      (paging ||
+      (paging || gdi ||
        InterlockedCompareExchange(&Context->SchedulerFaulted, 0, 0) == 0) &&
       (presentContext == NULL || presentContext->Object.FenceOutstanding == 0u) &&
       *count < APPLE_AGX_SCHEDULER_QUEUE_CAPACITY) {
@@ -67,6 +71,23 @@ _Use_decl_annotations_ NTSTATUS AdmissionCpuQueueSubmit(
       preempted = AppleAgxSchedulerAdmitPagingFenceAsPreempted(
           scheduler, 0u, 0u, Args->SubmissionFenceId,
           Args->Flags.Resubmission ? TRUE : FALSE);
+    /* Windows repeats a render under a new fence: always a new entry. */
+    if (!queued && gdi)
+      preempted = AppleAgxSchedulerAdmitPagingFenceAsPreempted(
+          scheduler, 0u, 0u, Args->SubmissionFenceId, FALSE);
+  }
+  if (gdi && preempted)
+    InterlockedIncrement(&Context->GdiJobs[AdmissionGdiJobDeferred]);
+  if (gdi && !queued && !preempted) {
+    /* The last resort, not expected: the fence ends with the one before it. */
+    (void)AppleAgxSchedulerRejectFence(scheduler, 0u, 0u,
+                                       Args->SubmissionFenceId);
+    InterlockedIncrement(&Context->GdiJobs[AdmissionGdiJobLost]);
+    InterlockedExchange(&Context->GdiJobs[AdmissionGdiJobLostWhy],
+                        ADMISSION_GDI_LOST_QUEUE);
+    KeReleaseSpinLockFromDpcLevel(&Context->SchedulerLock);
+    KeReleaseSpinLock(&Context->PagingLock, oldIrql);
+    return STATUS_SUCCESS;
   }
   if (preempted) {
     /* No packet is stored: its records stay unsubmitted (R161 quiescence)
@@ -176,6 +197,7 @@ Retry:
       Context->PagingRecordCount = 0u;
       Context->PresentCopyBytes = 0u;
       Context->PresentCopyContext = NULL;
+      Context->GdiCpuBytes = 0u;
       if (packet->Kind == ADMISSION_CPU_PACKET_PRESENT) {
         RtlCopyMemory(Context->PresentCopyCommand, packet->Data.Present, packet->Bytes);
         Context->PresentCopyBytes = packet->Bytes;
@@ -183,6 +205,9 @@ Retry:
       } else if (packet->Kind == ADMISSION_CPU_PACKET_PAGING) {
         RtlCopyMemory(Context->PagingRecords, packet->Data.Paging, packet->Bytes);
         Context->PagingRecordCount = packet->Bytes / sizeof(ADMISSION_PAGING_RECORD);
+      } else if (packet->Kind == ADMISSION_CPU_PACKET_GDI && packet->Bytes != 0u) {
+        Context->GdiCpuJob = packet->Data.Gdi;
+        Context->GdiCpuBytes = packet->Bytes;
       }
       Context->PagingDispatchQpc = KeQueryPerformanceCounter(NULL).QuadPart;
       if (packet->Kind == ADMISSION_CPU_PACKET_PAGING)
