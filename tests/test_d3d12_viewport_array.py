@@ -113,7 +113,7 @@ class ViewportArray(unittest.TestCase):
         draw = block(ddi, 'static void RecordDraw(')
         self.assertLess(draw.index('CaptureViewportSet(list)'), draw.index('draw.viewport_set = list->viewport_set;'))
         indirect = ddi[ddi.index('/* C31: the list state and signature at this call */'):]
-        self.assertLess(indirect.index('CaptureViewportSet(list)'), indirect.index('memcpy(&state.list, list'))
+        self.assertLess(indirect.index('CaptureViewportSet(list)'), indirect.index('CopyListState(&state.list, list)'))
         self.assertIn('FreeViewportSets(list);', block(ddi, 'static VOID APIENTRY ResetCommandList('))
         self.assertIn('FreeViewportSets(list);', block(ddi, 'static VOID APIENTRY DestroyCommandList('))
 

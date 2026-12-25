@@ -1673,7 +1673,7 @@ struct AgxD3d12PipelineState {
     /* RC75: the root descriptors of the root signature the PSO is compiled
      * for (its variants use the same) */
     AGX_D3D12_ROOT_VIEWS root_views;
-    struct AgxD3d12MinmaxVariant *minmax; /* kMinmaxVariants entries */
+    struct AgxD3d12MinmaxVariant *minmax; /* a chain, oldest first */
     UINT minmax_count;
 #endif
     HRESULT compiled; /* S_FALSE until the first compile */
@@ -1686,6 +1686,10 @@ struct AgxD3d12PipelineState {
     D3D12DDI_DEPTH_STENCIL_DESC depth_stencil;
     UINT elements;
     D3D12DDIARG_INPUT_ELEMENT_DESC element[kPipelineElements];
+    /* PackVertexSlots: 0 = element[].InputSlot is the list's slot; else the
+     * number of slots read, InputSlot is k and vb_slot[k] the list's slot */
+    UINT vb_packed;
+    UINT vb_slot[kPipelineElements];
     UINT cs_dwords, vs_dwords, ps_dwords, gs_dwords;
     UINT hs_dwords, ds_dwords, hs_registers, hs_positions; /* C37 */
     AgxD3d12StreamOutput so; /* C39: declared = the pipeline captures stream output */
@@ -1698,6 +1702,24 @@ struct AgxD3d12PipelineState {
     UINT ps_tag;
     UINT cs[1]; /* the CS program, then the VS, the PS, the GS (C27), the HS and the DS (C37) */
 };
+/* The owner and Asahi carry 16 vertex buffers per draw, D3D12 has 32 slots.
+ * A layout that names a slot above 15 reads at most 16 different ones, so
+ * they are renumbered 0..n-1; its draws gather those (RecordDraw). Layouts
+ * within 0..15 keep their numbers. A slot above 31 stays and is refused. */
+static void PackVertexSlots(AgxD3d12PipelineState *pso) {
+    bool high = false;
+    if (pso->elements > kPipelineElements) return;
+    for (UINT i = 0; i < pso->elements; ++i) {
+        if (pso->element[i].InputSlot >= 32u) return;
+        high |= pso->element[i].InputSlot >= kPipelineElements;
+    }
+    for (UINT i = 0; high && i < pso->elements; ++i) {
+        UINT k = 0;
+        while (k < pso->vb_packed && pso->vb_slot[k] != pso->element[i].InputSlot) ++k;
+        if (k == pso->vb_packed) pso->vb_slot[pso->vb_packed++] = pso->element[i].InputSlot;
+        pso->element[i].InputSlot = k;
+    }
+}
 static void PublishPsoIdentity(AgxD3d12PipelineState *pso, AgxD3d12Device *device) {
     AcquireSRWLockExclusive(&identity_registry_lock);
     for (auto *current = live_identity_psos; current; current = current->identity_next)
@@ -1807,6 +1829,7 @@ static HRESULT APIENTRY CreatePipelineState(D3D12DDI_HDEVICE handle, const D3D12
         pso->elements = layout->elements < kPipelineElements ? layout->elements : kPipelineElements + 1u; /* > max: refused at draw */
         if (layout->elements <= kPipelineElements)
             memcpy(pso->element, layout->element, layout->elements * sizeof(D3D12DDIARG_INPUT_ELEMENT_DESC));
+        PackVertexSlots(pso);
     }
     const UINT receipt[] = {arg->hComputeShader.pDrvPrivate != nullptr, arg->hVertexShader.pDrvPrivate != nullptr,
                             arg->hPixelShader.pDrvPrivate != nullptr, arg->NumRenderTargets,
@@ -4382,7 +4405,11 @@ struct AgxD3d12TextureCopy {
 };
 /* C6b: a recorded draw: the pipeline and a snapshot of the list's output
  * merger, rasterizer and input-assembler state */
-static constexpr UINT kVertexBuffers = 16;
+static constexpr UINT kVertexBuffers = 32; /* D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT */
+/* The buffers a draw carries: a pipeline reads at most kPipelineElements of
+ * them; one that names a slot above 15 has its slots packed (PackVertexSlots). */
+static constexpr UINT kDrawVertexBuffers = 16;
+static_assert(kDrawVertexBuffers == kPipelineElements, "one buffer per element at most");
 struct AgxD3d12VertexBuffer {
     AgxD3d12Heap *heap;
     UINT64 offset;
@@ -4416,7 +4443,7 @@ struct AgxD3d12Draw {
     RECT scissor;
     const AgxD3d12ViewportSet *viewport_set; /* null: one viewport */
     UINT topology;
-    AgxD3d12VertexBuffer vb[kVertexBuffers];
+    AgxD3d12VertexBuffer vb[kDrawVertexBuffers];
     FLOAT blend_factor[4];
     UINT stencil_ref;
     UINT vertices, instances, start_vertex, start_instance;
@@ -4534,7 +4561,8 @@ struct AgxD3d12CommandList {
     AgxD3d12ViewportSet *viewport_set;   /* their recorded copy, null after a setter */
     AgxD3d12ViewportSet *viewport_sets;  /* every copy of this recording */
     UINT topology;
-    AgxD3d12VertexBuffer vb[kVertexBuffers];
+    AgxD3d12VertexBuffer vb[kDrawVertexBuffers]; /* slots 0..15 */
+    UINT vb_high_live; /* vb_high is valid; 0 until a slot above 15 is set */
     AgxD3d12SoTarget so[kSoTargets]; /* C39 */
     FLOAT blend_factor[4];
     UINT stencil_ref;
@@ -4567,7 +4595,26 @@ struct AgxD3d12CommandList {
      * when recorded, or the log could not grow): its executions never pair */
     UINT job_barriers_lost;
     UINT immediates, immediates_out; /* receipt: WriteBufferImmediate values, MARKER_OUT ones */
+    /* slots 16..31; the last member: CopyListState leaves it out while it is
+     * not live, so lists that use 16 slots or fewer copy what they did */
+    AgxD3d12VertexBuffer vb_high[kVertexBuffers - kDrawVertexBuffers];
 };
+static void CopyListState(AgxD3d12CommandList *to, const AgxD3d12CommandList *from) {
+    memcpy(to, from, from->vb_high_live ? sizeof(*to) : offsetof(AgxD3d12CommandList, vb_high));
+}
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+/* the list's buffer of a slot below kVertexBuffers, to be set */
+static AgxD3d12VertexBuffer &SetVertexSlot(AgxD3d12CommandList *list, UINT slot) {
+    if (slot < kDrawVertexBuffers) return list->vb[slot];
+    if (!list->vb_high_live) memset(list->vb_high, 0, sizeof(list->vb_high));
+    list->vb_high_live = 1;
+    return list->vb_high[slot - kDrawVertexBuffers];
+}
+static AgxD3d12VertexBuffer VertexSlot(const AgxD3d12CommandList *list, UINT slot) {
+    if (slot < kDrawVertexBuffers) return list->vb[slot];
+    return list->vb_high_live ? list->vb_high[slot - kDrawVertexBuffers] : AgxD3d12VertexBuffer{};
+}
+#endif
 /* EXP1363: creating/resetting a list makes the runtime set its default
  * state (topology, viewports, scissors, blend factor, stencil ref, PSO,
  * descriptor heaps, predication, SO targets, render targets, IA buffers,
@@ -4674,6 +4721,7 @@ static VOID APIENTRY ResetCommandList(D3D12DDI_HCOMMANDLIST handle, const D3D12D
     memset(&list->more_viewports, 0, sizeof(list->more_viewports));
     list->topology = 0;
     memset(list->vb, 0, sizeof(list->vb));
+    list->vb_high_live = 0;
     memset(list->so, 0, sizeof(list->so));
     memset(list->blend_factor, 0, sizeof(list->blend_factor));
     list->stencil_ref = 0;
@@ -5663,8 +5711,12 @@ static VOID APIENTRY IASetVertexBuffers(D3D12DDI_HCOMMANDLIST handle, UINT start
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
     if (!list) return;
     list->state |= AGX_LIST_BIT(pfnIASetVertexBuffers);
-    for (UINT i = 0; i < count && start + i < kVertexBuffers; ++i) {
-        AgxD3d12VertexBuffer &vb = list->vb[start + i];
+    if (start > kVertexBuffers || count > kVertexBuffers - start) {
+        ListError(list, E_INVALIDARG);
+        return;
+    }
+    for (UINT i = 0; i < count; ++i) {
+        AgxD3d12VertexBuffer &vb = SetVertexSlot(list, start + i);
         vb = {};
         if (!views || !views[i].BufferLocation) continue;
         vb.heap = HeapAt(list->device, views[i].BufferLocation, &vb.offset);
@@ -6019,12 +6071,12 @@ struct AgxD3d12MinmaxKey {
     UINT heap;
     unsigned char slot[AGX_D3D12_HEAP_STAGES][kSamplerSlots];
 };
-static constexpr UINT kMinmaxVariants = 4;
 struct AgxD3d12MinmaxVariant {
     AgxD3d12MinmaxKey key;
     UINT state; /* 1 ready, 2 refused */
     AGX_D3D12_COMPUTE compute;
     AGX_D3D12_GRAPHICS graphics;
+    AgxD3d12MinmaxVariant *next; /* each its own allocation: a draw uses the pointer outside the lock */
 };
 template <typename T> static bool SameSlots(const T &a, const T &b) { return !memcmp(&a, &b, sizeof(a)); }
 static bool SameGraphicsSlots(const AGX_D3D12_GRAPHICS &a, const AGX_D3D12_GRAPHICS &b) {
@@ -6040,14 +6092,14 @@ static bool SameGraphicsSlots(const AGX_D3D12_GRAPHICS &a, const AGX_D3D12_GRAPH
 static void *MinmaxVariant(AGX_D3D12_OWNER *owner, AgxD3d12PipelineState *pso, const AgxD3d12MinmaxKey &key, bool compute) {
     AcquireSRWLockExclusive(&pso->compile_lock);
     void *variant = nullptr;
-    if (pso->compiled == S_OK && !pso->minmax)
-        pso->minmax = static_cast<AgxD3d12MinmaxVariant *>(
-            HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, kMinmaxVariants * sizeof(AgxD3d12MinmaxVariant)));
-    AgxD3d12MinmaxVariant *v = nullptr;
-    for (UINT i = 0; pso->minmax && i < pso->minmax_count && !v; ++i)
-        if (SameSlots(pso->minmax[i].key, key)) v = &pso->minmax[i];
-    if (!v && pso->minmax && pso->minmax_count < kMinmaxVariants) {
-        v = &pso->minmax[pso->minmax_count++];
+    AgxD3d12MinmaxVariant **link = &pso->minmax;
+    while (*link && !SameSlots((*link)->key, key)) link = &(*link)->next;
+    AgxD3d12MinmaxVariant *v = *link;
+    AgxD3d12MinmaxVariant *const created = v || pso->compiled != S_OK ? nullptr : static_cast<AgxD3d12MinmaxVariant *>(
+        HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(AgxD3d12MinmaxVariant)));
+    if (created) {
+        v = *link = created;
+        ++pso->minmax_count;
         v->key = key;
         HRESULT hr;
         bool same;
@@ -6235,12 +6287,14 @@ static VOID APIENTRY DestroyPipelineState(D3D12DDI_HDEVICE handle, D3D12DDI_HPIP
         AgxD3d12OwnerDestroyGraphics(static_cast<AGX_D3D12_OWNER *>(device->owner), &pso->graphics);
     }
     if (pso && pso->minmax) {
-        for (UINT i = 0; device && device->owner && i < pso->minmax_count; ++i)
-            if (pso->minmax[i].state == 1u) {
-                AgxD3d12OwnerDestroyCompute(static_cast<AGX_D3D12_OWNER *>(device->owner), &pso->minmax[i].compute);
-                AgxD3d12OwnerDestroyGraphics(static_cast<AGX_D3D12_OWNER *>(device->owner), &pso->minmax[i].graphics);
+        for (AgxD3d12MinmaxVariant *v = pso->minmax, *next = nullptr; v; v = next) {
+            next = v->next;
+            if (device && device->owner && v->state == 1u) {
+                AgxD3d12OwnerDestroyCompute(static_cast<AGX_D3D12_OWNER *>(device->owner), &v->compute);
+                AgxD3d12OwnerDestroyGraphics(static_cast<AGX_D3D12_OWNER *>(device->owner), &v->graphics);
             }
-        HeapFree(GetProcessHeap(), 0, pso->minmax);
+            HeapFree(GetProcessHeap(), 0, v);
+        }
         pso->minmax = nullptr;
     }
 #else
@@ -6314,6 +6368,8 @@ static HRESULT APIENTRY SerializeObject(D3D12DDI_HDEVICE, D3D12DDI_HANDLETYPE ty
     blob->depth_stencil = pso->depth_stencil;
     blob->elements = pso->elements;
     memcpy(blob->element, pso->element, sizeof(blob->element));
+    for (UINT i = 0; pso->vb_packed && i < pso->elements; ++i) /* the application's slots */
+        blob->element[i].InputSlot = pso->vb_slot[pso->element[i].InputSlot];
     blob->so = pso->so;
     blob->cs_dwords = pso->cs_dwords;
     blob->vs_dwords = pso->vs_dwords;
@@ -6362,6 +6418,7 @@ static HRESULT APIENTRY CreateDeserializedObject(D3D12DDI_HDEVICE handle, D3D12D
     pso->depth_stencil = blob->depth_stencil;
     pso->elements = blob->elements;
     memcpy(pso->element, blob->element, sizeof(pso->element));
+    PackVertexSlots(pso);
     pso->so = blob->so;
     pso->cs_dwords = blob->cs_dwords;
     pso->vs_dwords = blob->vs_dwords;
@@ -6773,7 +6830,10 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
     draw.scissor = list->scissor;
     draw.viewport_set = list->viewport_set;
     draw.topology = list->topology;
-    memcpy(draw.vb, list->vb, sizeof(draw.vb));
+    if (!pso->vb_packed) memcpy(draw.vb, list->vb, sizeof(draw.vb));
+    else
+        for (UINT v = 0; v < kDrawVertexBuffers; ++v)
+            draw.vb[v] = v < pso->vb_packed ? VertexSlot(list, pso->vb_slot[v]) : AgxD3d12VertexBuffer{};
     if (pso->so.declared) memcpy(draw.so, list->so, sizeof(draw.so)); /* C39 */
     memcpy(draw.blend_factor, list->blend_factor, sizeof(draw.blend_factor));
     draw.stencil_ref = list->stencil_ref;
@@ -6941,7 +7001,7 @@ static VOID APIENTRY ExecuteIndirect(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOM
             list->indirect_state_capacity = capacity;
         }
         AgxD3d12IndirectState &state = list->indirect_states[list->indirect_state_count];
-        memcpy(&state.list, list, sizeof(*list));
+        CopyListState(&state.list, list);
         state.signature = *signature;
         AgxD3d12Command *slot = AppendCommand(list);
         if (!slot) return;
@@ -7719,7 +7779,7 @@ static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const
 /* rc76: at most this many clears go to the draw that follows them */
 static constexpr UINT kDeferredClears = 16;
 struct AgxD3d12DrawScratch {
-    AGX_D3D12_BUFFER rtv_textures[8], vb_buffers[kVertexBuffers], dsv_texture, index_buffer, indirect_args, indirect_count;
+    AGX_D3D12_BUFFER rtv_textures[8], vb_buffers[kDrawVertexBuffers], dsv_texture, index_buffer, indirect_args, indirect_count;
     AGX_D3D12_BUFFER clear_textures[kDeferredClears]; /* rc76 */
     AGX_D3D12_DRAW_CLEAR clears[kDeferredClears];
     AGX_D3D12_BUFFER so_buffers[kSoTargets], so_filled[kSoTargets]; /* C39 */
@@ -7838,7 +7898,7 @@ static void JobDrawRanges(const AgxD3d12Draw &d, const AgxD3d12OptionalBinds &op
     }
     unsigned skipped = 0u, skipped_slot = 0u;
     const AgxD3d12Heap *skipped_heap = nullptr;
-    for (UINT v = 0; v < kVertexBuffers; ++v) {
+    for (UINT v = 0; v < kDrawVertexBuffers; ++v) {
         if (vb_slots & (1u << v)) JobHeapRange(sink, d.vb[v].heap, d.vb[v].offset, d.vb[v].size, vertex | AGX_D3D12_JOB_SRC_VB);
         else if (d.vb[v].heap && !skipped++) {
             skipped_heap = d.vb[v].heap;
@@ -7904,7 +7964,7 @@ static __declspec(noinline) HRESULT ReplayDraw(AGX_D3D12_OWNER *owner, const Agx
         out.Texture = &scratch->clear_textures[k];
     }
     AGX_D3D12_BUFFER(&rtv_textures)[8] = scratch->rtv_textures;
-    AGX_D3D12_BUFFER(&vb_buffers)[kVertexBuffers] = scratch->vb_buffers;
+    AGX_D3D12_BUFFER(&vb_buffers)[kDrawVertexBuffers] = scratch->vb_buffers;
     AGX_D3D12_DRAW &draw = scratch->draw;
     memset(&draw, 0, sizeof(draw));
     draw.Pipeline = &d.pso->graphics;
@@ -7942,7 +8002,7 @@ static __declspec(noinline) HRESULT ReplayDraw(AGX_D3D12_OWNER *owner, const Agx
         draw.MoreScissors = d.viewport_set->scissor;
     }
     draw.Topology = d.topology;
-    for (UINT v = 0; v < kVertexBuffers; ++v) {
+    for (UINT v = 0; v < kDrawVertexBuffers; ++v) {
         if (!d.vb[v].heap) continue;
         vb_buffers[v] = HeapBuffer(d.vb[v].heap);
         draw.Vb[v].Buffer = &vb_buffers[v];
@@ -8075,7 +8135,7 @@ static HRESULT ReplayIndirectExpand(AGX_D3D12_OWNER *owner, const AgxD3d12Comman
             hr = AgxD3d12OwnerReadBuffer(owner, &buffer, in.args_offset, static_cast<UINT>(bytes), args);
         }
         if (SUCCEEDED(hr)) {
-            memcpy(scratch, &state.list, sizeof(*scratch));
+            CopyListState(scratch, &state.list);
             scratch->type = static_cast<UINT>(D3D12DDI_COMMAND_LIST_TYPE_DIRECT);
             scratch->command = nullptr;
             scratch->capacity = scratch->commands = 0;
@@ -9270,7 +9330,7 @@ static VOID APIENTRY BundledVertexBuffers(D3D12DDI_HCOMMANDLIST handle, UINT sta
         AGX_VB_SETTER(handle, start, count, views);
         return;
     }
-    if (count > kVertexBuffers) {
+    if (start > kVertexBuffers || count > kVertexBuffers - start) {
         ListError(list, E_INVALIDARG);
         return;
     }
