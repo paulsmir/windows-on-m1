@@ -340,6 +340,8 @@ typedef struct _ADMISSION_GPU_FW_RESTART_RECEIPT {
  * resume the firmware afterwards (no pending fence, RegionC pending stamps
  * not mapped). Never set with Wom1TdrHaltObserve alone. */
 #define ADMISSION_TDR_HALT_SKIP_RECOVER 5u
+#define ADMISSION_TDR_HALT_SKIP_HALTED 6u /* halted or resume was not 0 */
+#define ADMISSION_TDR_HALT_SKIP_COUNT 7u  /* halt_count was not N */
 #define ADMISSION_TDR_HALT_NOT_SENT 0xffffffffu
 #define ADMISSION_TDR_HALT_NO_CHANGE 0xffffffffu
 typedef struct _ADMISSION_GPU_TDR_HALT_OBSERVE {

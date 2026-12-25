@@ -139,7 +139,8 @@ RESET_V5 = RESET_V4 + RESET_V5_CLASS.size + FW_RESTART.size
 HALT_OBSERVE = struct.Struct('<20I')
 RESET_V6 = RESET_V5 + HALT_OBSERVE.size
 HALT_OBSERVE_STATES = ('off', 'ran', 'skipped')
-HALT_SKIP_REASONS = ('none', 'state', 'status', 'busy', 'worker', 'recover')
+HALT_SKIP_REASONS = ('none', 'state', 'status', 'busy', 'worker', 'recover',
+                     'already-halted', 'count-mismatch')
 # APPLE_AGX_ASC_RESULT (apple_agx_asc_transport.h)
 ASC_RESULTS = ('ok', 'invalid-argument', 'timeout', 'clock-regression', 'transport-failed')
 HALT_NOT_SENT = 0xffffffff

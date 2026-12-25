@@ -367,6 +367,9 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
    * firmware acknowledged (part of the host recovery count N). */
   BOOLEAN TdrHaltObserve;
   volatile LONG TdrHaltAcked;
+  /* RecoverChannel commands counted in FirmwareRecoveries: the firmware did
+   * not halt for them, so they are no part of N. */
+  volatile LONG ChannelRecoveries;
   /* TDR-3H-R1: Wom1TdrHaltRecover switch; TdrRecoverArmed from the resume
    * written at ResetFromTimeout entry until the end of the reset's wait
    * (owned by the Resetting holder), TdrRecoverResumeMs its time. */
@@ -4279,7 +4282,11 @@ static VOID AdmissionGpuFaultCapture(ADMISSION_PLATFORM_RUNTIME *Runtime,
     KeReleaseSpinLock(&Runtime->JobTimingLock, oldIrql);
   }
 #endif
-  if (Runtime->ReadFaultInfo && Runtime->SgxBase != NULL) {
+  /* A host halt has no firmware event behind it: the job may have been
+   * resumed long ago and the GPU be power-gated, where this load wedged the
+   * guest (rc92, EXP2027). Only the firmware's own Timeout/Fault is read. */
+  if (Runtime->ReadFaultInfo && Runtime->SgxBase != NULL &&
+      EventKind != ADMISSION_TDR_HOST_HALT_EVENT_KIND) {
     Event->FaultInfo = READ_REGISTER_ULONG64((volatile ULONG64 *)(
         Runtime->SgxBase + ADMISSION_PLATFORM_SGX_FAULT_INFO_OFFSET));
     Event->Flags |= ADMISSION_GPU_FAULT_INFO_READ;
@@ -4481,6 +4488,7 @@ static APPLE_AGX_BACKEND_BOOL AdmissionTransportRecoverChannel(
   if (result != AppleAgxDeviceControlResultOk)
     return APPLE_AGX_BACKEND_FALSE;
   InterlockedIncrement(&runtime->FirmwareRecoveries);
+  InterlockedIncrement(&runtime->ChannelRecoveries);
   /* A dependent channel error must not replace the captured Timeout/Fault
    * cause or its FAULT_INFO. Standalone channel failures have no guessed VA. */
   if (runtime->LastFirmwareRecoveryFence != Fence) {
@@ -11553,14 +11561,28 @@ _Use_decl_annotations_ VOID AdmissionPlatformRuntimeTdrHaltObserve(
       return;
     }
   }
-  count = (ULONGLONG)(ULONG)InterlockedCompareExchange(
-              &runtime->FirmwareRecoveries, 0, 0) +
+  count = (ULONGLONG)((ULONG)InterlockedCompareExchange(
+                          &runtime->FirmwareRecoveries, 0, 0) -
+                      (ULONG)InterlockedCompareExchange(
+                          &runtime->ChannelRecoveries, 0, 0)) +
           (ULONGLONG)(ULONG)InterlockedCompareExchange(
               &runtime->TdrHaltAcked, 0, 0);
   count &= (1ULL << 44) - 1ULL;
   Observe->Sent = (ULONG)count;
-  if (recover != NULL)
+  if (recover != NULL) {
     recover->HostCount = (ULONG)count;
+    /* Already halted, or a resume not yet consumed: that is the firmware's
+     * own Timeout/Fault, whose event the reset's wait handles. A count that
+     * differs from the firmware's could never be matched as acknowledged,
+     * and the firmware would stay halted. Neither gets a halt message. */
+    if (Observe->Before[2] != 0u || Observe->Before[3] != 0u ||
+        Observe->Before[0] != (ULONG)count) {
+      Observe->SkipReason = Observe->Before[2] != 0u || Observe->Before[3] != 0u
+          ? ADMISSION_TDR_HALT_SKIP_HALTED : ADMISSION_TDR_HALT_SKIP_COUNT;
+      InterlockedExchange(&runtime->Resetting, 0);
+      return;
+    }
+  }
   expected = (ULONG)(count + 1ULL);
   Observe->Observe = ADMISSION_TDR_HALT_OBSERVE_RAN;
   start = AdmissionPlatformNowMs();

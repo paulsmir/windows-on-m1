@@ -76,7 +76,7 @@ typedef struct {
 typedef struct _ADMISSION_PLATFORM_RUNTIME {
   BOOLEAN TdrHaltObserve, TdrHaltRecover, TdrRecoverArmed, BackendStarted;
   ULONGLONG TdrRecoverResumeMs;
-  volatile LONG TdrHaltAcked, FirmwareRecoveries, Stopping, Resetting;
+  volatile LONG TdrHaltAcked, FirmwareRecoveries, ChannelRecoveries, Stopping, Resetting;
   struct { int Running; } Rtkit;
   struct { APPLE_AGX_MEMORY_OBJECT DataObjects[2]; } Initdata;
   KEVENT WorkIdle;
@@ -249,7 +249,7 @@ int main(void) {
   assert(r->AfterResume[0] == 3u && r->AfterResume[2] == 0u && r->AfterResume[3] == 1u);
   assert(r->HaltedZeroMs == 0u && r->ResumeClearMs == ADMISSION_TDR_RECOVER_NEVER);
   assert(r->Samples == 1u && r->QuiesceEnd == 0u);
-  /* N = FirmwareRecoveries + TdrHaltAcked: one increment for one halt. */
+  /* N = FirmwareRecoveries - ChannelRecoveries + TdrHaltAcked: one increment for one halt. */
   assert(runtime.FirmwareRecoveries == 2 && runtime.TdrHaltAcked == 1);
   /* The reset's wait: a Timeout event, the firmware consumes resume, then the end. */
   runtime.Resetting = 1;
@@ -349,6 +349,23 @@ int main(void) {
   setup(0, 1); runtime.Provider.BindingReady = 0; run();
   assert(sends == 0 && o->SkipReason == ADMISSION_TDR_HALT_SKIP_RECOVER);
   assert(routine_calls == 0 && !runtime.Provider.QueueProvider.Runtime.RecoveryPending);
+
+  /* N excludes RecoverChannel commands (counted in FirmwareRecoveries, no
+   * firmware halt): one resumed Timeout and one RecoverChannel give N = 1. */
+  setup(0, 1); runtime.FirmwareRecoveries = 2; runtime.ChannelRecoveries = 1;
+  status_words[4] = 1u; run();
+  assert(sends == 1 && sent_payload == ((0x85ull << 48) | 1u) && o->Acked &&
+         routine_calls == 1 && r->HostCount == 1u);
+  /* The firmware's count is not N, it is already halted, or a resume is not
+   * yet consumed: no halt message and nothing written. */
+  setup(0, 1); runtime.FirmwareRecoveries = 1; run();
+  assert(sends == 0 && routine_calls == 0 && o->SkipReason == ADMISSION_TDR_HALT_SKIP_COUNT &&
+         o->Observe == ADMISSION_TDR_HALT_OBSERVE_SKIPPED);
+  setup(0, 1); status_words[8] = 1u; run();
+  assert(sends == 0 && routine_calls == 0 && o->SkipReason == ADMISSION_TDR_HALT_SKIP_HALTED &&
+         status_words[8] == 1u && status_words[12] == 0u);
+  setup(0, 1); status_words[12] = 1u; run();
+  assert(sends == 0 && routine_calls == 0 && o->SkipReason == ADMISSION_TDR_HALT_SKIP_HALTED);
 
   /* Acknowledged but the routine refused: counted once, still halted. */
   setup(0, 1); routine_result = 0; run();
