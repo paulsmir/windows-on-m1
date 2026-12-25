@@ -193,13 +193,13 @@ NTSTATUS AaDmaMap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer, _In
         Ctx->Dart.L2[AaDartL2Index(iova + off)] = pte;
     }
     KeMemoryBarrier();
-    if (AaDartPlanInvalidate(Ctx->Machine->dma.dart_stream, &plan))
-        return STATUS_INTERNAL_ERROR;
-    status = AaRunPlan(Ctx, &plan);
-    if (!NT_SUCCESS(status))
-        return status;
     Buffer->Iova = iova;
     Buffer->Mapped = TRUE;
+    status = AaDartPlanInvalidate(Ctx->Machine->dma.dart_stream, &plan) ? STATUS_INTERNAL_ERROR : AaRunPlan(Ctx, &plan);
+    if (!NT_SUCCESS(status)) {
+        AaDmaUnmap(Ctx, Buffer, TRUE); /* the caller frees the buffer: no entry may stay (review D1) */
+        return status;
+    }
 #ifdef AA_SPK_DART_TEST
     if (Dir == AA_RT_SPEAKER) {
         if (Ctx->SpkDartTest.flush_all) { /* after the stream's own invalidate: the only thing this switch adds */

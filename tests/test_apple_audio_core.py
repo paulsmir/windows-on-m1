@@ -304,6 +304,7 @@ typedef uint64_t ULONGLONG;
 typedef size_t SIZE_T;
 typedef struct { void *Raw, *Va; struct { long long QuadPart; } Pa; SIZE_T Bytes; ULONGLONG Iova; BOOLEAN Mapped; } AA_RT_BUFFER;
 typedef struct { const struct aa_machine *Machine; struct { volatile uint64_t *L2; } Dart; } CTX, *PAA_DEVICE_CONTEXT;
+void AaDmaUnmap(PAA_DEVICE_CONTEXT Ctx, AA_RT_BUFFER *Buffer, BOOLEAN Invalidate); /* apple_audio_device.h */
 static uint64_t g_l2[AA_DART_TABLE_ENTRIES], g_at_run;
 static int g_runs, g_fail;
 static int Entries(void) { int i, n = 0; for (i = 0; i < (int)AA_DART_TABLE_ENTRIES; i++) n += g_l2[i] != 0; return n; }
