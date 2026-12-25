@@ -132,7 +132,7 @@ typedef struct _ADMISSION_G3_STATE {
   struct {
     ULONG On;
     ULONGLONG Reused[2], Bytes, Misses, Waits[2], WaitTicks[2];
-    /* Wom1PrivateEvictGrown (AdmissionG3PrivateGrownEvict): as last read; the
+    /* Wom1PrivateEvictGrown (AdmissionG3PrivateGrownVictim): as last read; the
      * start of the running second (100 ns) and the scenes taken in it; totals. */
     ULONG EvictGrown, GrownInWindow;
     ULONGLONG GrownWindow, GrownEvicted, GrownRefused;

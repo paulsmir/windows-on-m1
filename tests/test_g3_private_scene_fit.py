@@ -25,7 +25,7 @@ G3 = ('AdmissionG3AllocateNode', 'AdmissionG3FreeNode', 'AdmissionGpuvaG3FindPro
       'AdmissionG3PrivateReleaseScene', 'AdmissionG3PrivateCacheScene',
       'AdmissionG3PrivateTrimCache', 'AdmissionG3PrivateCachedScene',
       'AdmissionG3PrivateReuseScene', 'AdmissionG3PrivateEvictCached',
-      'AdmissionG3PrivateIdleScene', 'AdmissionG3PrivateGrownEvict',
+      'AdmissionG3PrivateIdleScene', 'AdmissionG3PrivateSceneInRun', 'AdmissionG3PrivateGrownVictim',
       'AdmissionG3PrivateEvictPressure', 'AdmissionG3PrivateSlotClear',
       'AdmissionG3PrivateSlotPreempted', 'AdmissionG3PrivateSlotCancelled',
       'AdmissionG3PrivateReap', 'AdmissionGpuvaG3PrivateReset',
