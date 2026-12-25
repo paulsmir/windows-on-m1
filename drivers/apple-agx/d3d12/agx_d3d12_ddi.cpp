@@ -3883,8 +3883,11 @@ static HRESULT APIENTRY CreateCommandQueue(D3D12DDI_HDEVICE handle, const D3D12D
 #if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS)
     if (SUCCEEDED(hr)) {
         char option[2] = {};
-        const bool enabled = GetEnvironmentVariableA("APPLE_AGX_D3D12_GPU_WAIT", option, sizeof(option)) == 1 &&
-                             option[0] == '1';
+        /* On by default (EXP3289: 62.734 against 55.429 GravityMark frames per second without it): the queue's
+         * context waits for the submission on the GPU timeline, the calling thread goes on. Exactly "0" restores the
+         * CPU wait in ExecuteCommandLists. A runtime without the callback, or a refused wait, still waits here. */
+        const bool enabled = !(GetEnvironmentVariableA("APPLE_AGX_D3D12_GPU_WAIT", option, sizeof(option)) == 1 &&
+                               option[0] == '0');
         queue->gpu_wait = enabled && device->kernel && device->kernel->pfnWaitForSynchronizationObjectFromGpuCb;
         const UINT values[] = {enabled ? 1u : 0u, queue->gpu_wait ? 1u : 0u};
         AdmissionUmdDiagnostic("measure-d3d12-queue-sync", queue->gpu_wait ? S_OK : S_FALSE, values, 2);
