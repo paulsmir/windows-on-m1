@@ -8846,13 +8846,14 @@ static HRESULT PipelinesReady(AgxD3d12Device *device, UINT count, const D3D12DDI
         device->async_pso.Front(pso);
     });
     if (needed) {
+        /* before the own compiles: one may wait for a lock a worker holds */
+        each([&](AgxD3d12PipelineState *pso) { if (waiting(pso)) device->async_pso.Hurry(pso); });
         each([&](AgxD3d12PipelineState *pso) {
             if (!waiting(pso) || !device->async_pso.Take(pso)) return;
             ++own;
             AsyncPsoCompile(device, pso, start, false);
         });
     }
-    if (needed) each([&](AgxD3d12PipelineState *pso) { if (waiting(pso)) device->async_pso.Hurry(pso); });
     HRESULT hr = S_OK;
     each([&](AgxD3d12PipelineState *pso) {
         const HRESULT result = waiting(pso) ? FinishPipeline(device, pso, false) : pso->async_result;
