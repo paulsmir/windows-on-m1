@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MESA = ROOT / "drivers/apple-agx/mesa"
 SCRIPT = (MESA / "scripts/build-native-asahi-state.py").read_text()
 WDDM2 = (MESA / "d3d11/agx_wddm2_ddi.cpp").read_text()
+PLANAR = (MESA / "d3d11/agx_d3d11_planar.cpp").read_text()
 
 
 def cut(text, start, end):
@@ -164,6 +165,80 @@ int main() {
 }
 '''
 
+# Views of planar textures: the documented formats reach the plane they name,
+# every other one is refused with a code a creation may report.
+VIEWS = r'''
+#include <cassert>
+#include <cstring>
+typedef long long HRESULT; typedef unsigned UINT;
+#define APIENTRY
+#define E_NOTIMPL 0x80004001LL
+#define E_INVALIDARG 0x80070057LL
+#define E_FAIL 0x80004005LL
+#define E_OUTOFMEMORY 0x8007000ELL
+enum DXGI_FORMAT { DXGI_FORMAT_NV12 = 103, DXGI_FORMAT_P010 = 104, DXGI_FORMAT_R16G16_UNORM = 35, DXGI_FORMAT_R16G16_UINT = 36,
+  DXGI_FORMAT_R32_UINT = 42, DXGI_FORMAT_R8G8_UNORM = 49, DXGI_FORMAT_R8G8_UINT = 50, DXGI_FORMAT_R16_UNORM = 56, DXGI_FORMAT_R16_UINT = 57,
+  DXGI_FORMAT_R8_UNORM = 61, DXGI_FORMAT_R8_UINT = 62, DXGI_FORMAT_R8G8B8A8_UNORM = 28 };
+struct D3D10DDI_HDEVICE { void *pDrvPrivate; };
+typedef D3D10DDI_HDEVICE D3D10DDI_HRESOURCE, D3D10DDI_HSHADERRESOURCEVIEW, D3D10DDI_HRTSHADERRESOURCEVIEW,
+  D3D10DDI_HRENDERTARGETVIEW, D3D10DDI_HRTRENDERTARGETVIEW, D3D11DDI_HUNORDEREDACCESSVIEW, D3D11DDI_HRTUNORDEREDACCESSVIEW;
+enum { D3D10DDIRESOURCE_BUFFER, D3D10DDIRESOURCE_TEXTURE1D, D3D10DDIRESOURCE_TEXTURE2D, D3D10DDIRESOURCE_TEXTURE3D };
+struct D3D11DDIARG_CREATEUNORDEREDACCESSVIEW { D3D10DDI_HRESOURCE hDrvResource; DXGI_FORMAT Format; int ResourceDimension; int Buffer, Tex1D, Tex3D;
+  struct { UINT MipSlice, FirstArraySlice, ArraySize; } Tex2D; };
+struct D3D11DDIARG_CREATESHADERRESOURCEVIEW : D3D11DDIARG_CREATEUNORDEREDACCESSVIEW {};
+struct D3D10DDIARG_CREATERENDERTARGETVIEW : D3D11DDIARG_CREATEUNORDEREDACCESSVIEW {};
+struct D3DWDDM2_0DDIARG_CREATEUNORDEREDACCESSVIEW { D3D10DDI_HRESOURCE hDrvResource; DXGI_FORMAT Format; int ResourceDimension; int Buffer, Tex1D, Tex3D;
+  struct { UINT MipSlice, FirstArraySlice, ArraySize, PlaneSlice; } Tex2D; };
+struct Resource { DXGI_FORMAT Format; };
+struct AgxPlanar { Resource outer; struct { unsigned element[2]; } layout; Resource plane[2]; };
+static AgxPlanar *planar;
+static AgxPlanar *planar_from(D3D10DDI_HRESOURCE r) { return planar && r.pDrvPrivate == planar ? planar : nullptr; }
+static D3D10DDI_HRESOURCE plane_handle(AgxPlanar *p, UINT i) { return {&p->plane[i]}; }
+static bool AgxD3d10WindowsDiagnosticSwitch(const char *) { return false; }
+@RULE@
+static HRESULT reported; static int errors, views; static void *seen;
+static void refuse_from(const char *origin, D3D10DDI_HDEVICE, const char *, HRESULT hr, UINT, UINT = 0) {
+  ++errors; reported = AgxCreateRefusal(origin, hr); }
+template <typename A> static void view(D3D10DDI_HDEVICE, const A *a, D3D10DDI_HDEVICE, D3D10DDI_HDEVICE) { ++views; seen = a->hDrvResource.pDrvPrivate; }
+static struct { decltype(&view<D3D11DDIARG_CREATESHADERRESOURCEVIEW>) pfnCreateShaderResourceView;
+  decltype(&view<D3D10DDIARG_CREATERENDERTARGETVIEW>) pfnCreateRenderTargetView;
+  decltype(&view<D3D11DDIARG_CREATEUNORDEREDACCESSVIEW>) pfnCreateUnorderedAccessView; } inner = {view, view, view};
+@PLANES@
+@ENTRIES@
+@SLICE@
+@CREATE@
+@UAV11@
+int main() {
+  AgxPlanar wide = {{DXGI_FORMAT_P010}, {{2, 4}}}, narrow = {{DXGI_FORMAT_NV12}, {{1, 2}}};
+  const DXGI_FORMAT all[] = {DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16_UINT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8_UINT,
+    DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010};
+  /* per format: plane + 1 for NV12, for P010, and for P010's unordered access */
+  const int want[][3] = {{0, 2, 2}, {0, 2, 2}, {0, 0, 2}, {2, 0, 0}, {2, 0, 0}, {0, 1, 1}, {0, 1, 1}, {1, 0, 0}, {1, 0, 0}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
+  for (int f = 0; f < 12; ++f) for (int p = 0; p < 2; ++p) for (int kind = 0; kind < 3; ++kind) {
+    planar = p ? &wide : &narrow;
+    D3D11DDIARG_CREATESHADERRESOURCEVIEW s = {}; D3D10DDIARG_CREATERENDERTARGETVIEW r = {}; D3D11DDIARG_CREATEUNORDEREDACCESSVIEW u = {};
+    s.hDrvResource = r.hDrvResource = u.hDrvResource = {planar}; s.Format = r.Format = u.Format = all[f];
+    errors = views = 0; reported = 0;
+    if (kind == 0) CreateShaderResourceViewPlanar({}, &s, {}, {});
+    if (kind == 1) CreateRenderTargetViewPlanar({}, &r, {}, {});
+    if (kind == 2) CreateUnorderedAccessViewPlanar({}, &u, {}, {});
+    const int plane = want[f][p ? 1 + (kind == 2) : 0];
+    assert(plane ? views == 1 && !errors && seen == &planar->plane[plane - 1]
+                 : !views && errors == 1 && reported == E_OUTOFMEMORY);
+  }
+  /* the WDDM 2.0 plane slice: the wrong plane is refused by the creation, and by nothing while a size is asked for */
+  planar = &wide;
+  D3DWDDM2_0DDIARG_CREATEUNORDEREDACCESSVIEW in = {{planar}, DXGI_FORMAT_R16_UNORM, D3D10DDIRESOURCE_TEXTURE2D};
+  D3D11DDIARG_CREATEUNORDEREDACCESSVIEW out = {};
+  in.Tex2D.PlaneSlice = 1; errors = 0; reported = 0;
+  assert(!uav11(nullptr, {}, &in, &out) && !errors);
+  assert(!uav11("CreateUnorderedAccessViewWDDM2_0", {}, &in, &out) && errors == 1 && reported == E_OUTOFMEMORY);
+  in.Format = DXGI_FORMAT_R32_UINT;
+  assert(uav11("CreateUnorderedAccessViewWDDM2_0", {}, &in, &out) && errors == 1);
+  return 0;
+}
+'''
+
 
 class LegalCallsKeepDevice(unittest.TestCase):
     def test_refused_creation_reports_an_allowed_code(self):
@@ -174,6 +249,16 @@ class LegalCallsKeepDevice(unittest.TestCase):
         update = SCRIPT[SCRIPT.index("'ResourceUpdateSubResourceUP','''"):]
         run(UPDATE.replace("EXTENT", cut(SCRIPT, "static unsigned\nAgxD3d10CopyExtent(", "/* D3D10.1 format"))
             .replace("BODY", cut(update, "/* As in ResourceCopyRegion (C72)", "   } else {")))
+
+    def test_views_of_planar_textures(self):
+        run(VIEWS.replace("@RULE@", cut(SCRIPT, "static inline HRESULT\nAgxCreateRefusal(",
+                                      "static inline void\nAgxSetErrorWithOrigin("))
+            .replace("@PLANES@", cut(PLANAR, "bool\nplanar_view_plane(", "D3D11DDI_DEVICEFUNCS inner;"))
+            .replace("@ENTRIES@", cut(PLANAR, "template <typename Args>\nbool\nplanar_view(",
+                                    "void APIENTRY\nCheckFormatSupportPlanar("))
+            .replace("@SLICE@", cut(PLANAR, "bool\nAgxD3d11PlanarSlice(", "bool\nAgxD3d11PlanarCopy("))
+            .replace("@CREATE@", cut(WDDM2, "void\nrefuse_create(", "/* ----- 11.1 constant-buffer"))
+            .replace("@UAV11@", cut(WDDM2, "bool\nuav11(", "SIZE_T APIENTRY\nCalcPrivateUnorderedAccessViewSizeWDDM2_0(")))
 
     def test_copy_inside_one_buffer(self):
         run(COPY.replace("BODY", cut(WDDM2, "bool\nboxes_overlap(", "void APIENTRY\nResourceCopyRegion1(")))

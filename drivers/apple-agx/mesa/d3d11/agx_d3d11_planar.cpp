@@ -67,9 +67,11 @@ plane_handle(AgxPlanar *planar, UINT p)
    return handle;
 }
 
-/* The plane a view format names: one channel luma, two channels chroma. */
+/* The plane a view format names, by the list in the DXGI_FORMAT documentation:
+ * one channel luma, two channels chroma; R32_UINT, which shaders may also
+ * read, names the 16-bit chroma of an unordered access view. */
 bool
-planar_view_plane(const AgxPlanar *planar, DXGI_FORMAT format, UINT *plane)
+planar_view_plane(const AgxPlanar *planar, DXGI_FORMAT format, bool uav, UINT *plane)
 {
    const bool narrow = planar->layout.element[0] == 1u;
    switch (format) {
@@ -89,6 +91,9 @@ planar_view_plane(const AgxPlanar *planar, DXGI_FORMAT format, UINT *plane)
    case DXGI_FORMAT_R16G16_UINT:
       *plane = 1u;
       return !narrow;
+   case DXGI_FORMAT_R32_UINT:
+      *plane = 1u;
+      return !narrow && uav;
    default:
       return false;
    }
@@ -408,18 +413,20 @@ UpdateSubresourcePlanar(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst, UINT 
 }
 
 /* A view of a planar resource is a view of the plane its format names;
- * `args` is the runtime's or a copy naming that plane. */
+ * `args` is the runtime's or a copy naming that plane. `create` is the
+ * entry's name: only a refusal under a Create name leaves the device alive
+ * (AgxCreateRefusal). */
 template <typename Args>
 bool
-planar_view(D3D10DDI_HDEVICE hDevice, const Args *&args, Args *copy)
+planar_view(const char *create, D3D10DDI_HDEVICE hDevice, const Args *&args, bool uav, Args *copy)
 {
    AgxPlanar *planar = args ? planar_from(args->hDrvResource) : NULL;
    if (!planar)
       return true;
    UINT plane = 0;
-   if (!planar_view_plane(planar, args->Format, &plane)) {
-      refuse(hDevice, "reject-d3d11-planar-view", E_INVALIDARG, (UINT)planar->outer.Format,
-             (UINT)args->Format);
+   if (!planar_view_plane(planar, args->Format, uav, &plane)) {
+      refuse_from(create, hDevice, "reject-d3d11-planar-view", E_INVALIDARG,
+                  (UINT)planar->outer.Format, (UINT)args->Format);
       return false;
    }
    *copy = *args;
@@ -435,7 +442,7 @@ CreateShaderResourceViewPlanar(D3D10DDI_HDEVICE hDevice,
                                D3D10DDI_HRTSHADERRESOURCEVIEW hRTView)
 {
    D3D11DDIARG_CREATESHADERRESOURCEVIEW copy;
-   if (planar_view(hDevice, args, &copy))
+   if (planar_view(__func__, hDevice, args, false, &copy))
       inner.pfnCreateShaderResourceView(hDevice, args, hView, hRTView);
 }
 
@@ -444,7 +451,7 @@ CreateRenderTargetViewPlanar(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_CREATER
                              D3D10DDI_HRENDERTARGETVIEW hView, D3D10DDI_HRTRENDERTARGETVIEW hRTView)
 {
    D3D10DDIARG_CREATERENDERTARGETVIEW copy;
-   if (planar_view(hDevice, args, &copy))
+   if (planar_view(__func__, hDevice, args, false, &copy))
       inner.pfnCreateRenderTargetView(hDevice, args, hView, hRTView);
 }
 
@@ -455,7 +462,7 @@ CreateUnorderedAccessViewPlanar(D3D10DDI_HDEVICE hDevice,
                                 D3D11DDI_HRTUNORDEREDACCESSVIEW hRTView)
 {
    D3D11DDIARG_CREATEUNORDEREDACCESSVIEW copy;
-   if (planar_view(hDevice, args, &copy))
+   if (planar_view(__func__, hDevice, args, true, &copy))
       inner.pfnCreateUnorderedAccessView(hDevice, args, hView, hRTView);
 }
 
@@ -489,7 +496,8 @@ AgxD3d11PlanarSlice(D3D10DDI_HRESOURCE resource, DXGI_FORMAT view, UINT slice)
 {
    const AgxPlanar *planar = planar_from(resource);
    UINT plane = 0;
-   return planar && planar_view_plane(planar, view, &plane) && slice == plane;
+   /* the view entry itself refuses R32_UINT for anything but a UAV */
+   return planar && planar_view_plane(planar, view, true, &plane) && slice == plane;
 }
 
 bool
