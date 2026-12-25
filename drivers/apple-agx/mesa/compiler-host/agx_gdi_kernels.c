@@ -1,0 +1,231 @@
+/* SPDX-License-Identifier: MIT
+ * Project-owned generator of the KMD's GDI-acceleration kernels (the
+ * operations of DXGK_RENDERKM_COMMAND), built with nir_builder and compiled
+ * by the pinned Mesa AGX compiler exactly as agx_present_kernels.c.
+ *
+ * Arguments are 16-bit uniform registers from u0; offsets are in halfs and
+ * mirrored by APPLE_AGX_GDI_ARG_* in the generated header. One invocation
+ * (x, y) of the launch grid owns one destination pixel:
+ *   0  source address (u64)     4  destination address (u64)
+ *   8  source pitch bytes       10 destination pitch bytes
+ *   12 rect left   14 rect top  16 rect width   18 rect height
+ *   20 source column: B, Q, R0, R, DEN, SIGN (six words)
+ *   32 source row:    B, Q, R0, R, DEN, SIGN (six words)
+ *   44 P0  46 P1  48 P2  50 P3  52 P4  54 P5   kernel parameters
+ * Source position of a stretched column:
+ *   B + SIGN * (x * Q + (R0 + x * R) / DEN)
+ * The job builder splits the exact rational mapping that way, so no product
+ * leaves 32 bits (apple_agx_gdi_job.c). Unstretched kernels use B + x.
+ *
+ * tests/apple_agx_gdi_job_test.c includes this file and executes the NIR. */
+#include "asahi/compiler/agx_compile.h"
+#include "compiler/glsl_types.h"
+#include "nir_builder.h"
+#include "shader_enums.h"
+#include "util/macros.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+   ARG_SRC = 0, ARG_DST = 4, ARG_SRC_PITCH = 8, ARG_DST_PITCH = 10,
+   ARG_LEFT = 12, ARG_TOP = 14, ARG_WIDTH = 16, ARG_HEIGHT = 18,
+   ARG_COLUMN = 20, ARG_ROW = 32,
+   ARG_P0 = 44, ARG_P1 = 46, ARG_P2 = 48, ARG_P3 = 50, ARG_P4 = 52,
+   ARG_P5 = 54, ARG_HALFS = 56,
+};
+enum { MAP_B = 0, MAP_Q = 2, MAP_R0 = 4, MAP_R = 6, MAP_DEN = 8, MAP_SIGN = 10 };
+enum { LOCAL_X = 32, LOCAL_Y = 8 };
+
+static nir_def *
+arg32(nir_builder *b, unsigned half)
+{
+   return nir_load_preamble(b, 1, 32, .base = half);
+}
+
+static nir_def *
+arg64(nir_builder *b, unsigned half)
+{
+   return nir_load_preamble(b, 1, 64, .base = half);
+}
+
+static nir_def *
+address(nir_builder *b, unsigned base, unsigned pitch, nir_def *x, nir_def *y,
+        unsigned shift)
+{
+   nir_def *offset = nir_iadd(b, nir_imul(b, y, arg32(b, pitch)),
+                              nir_ishl_imm(b, x, shift));
+   return nir_iadd(b, arg64(b, base), nir_u2u64(b, offset));
+}
+
+static nir_def *
+source32(nir_builder *b, nir_def *x, nir_def *y)
+{
+   return nir_load_global(b, 1, 32, address(b, ARG_SRC, ARG_SRC_PITCH, x, y, 2),
+                          .align_mul = 4);
+}
+
+static nir_def *
+destination32(nir_builder *b, nir_def *x, nir_def *y)
+{
+   return nir_load_global(b, 1, 32, address(b, ARG_DST, ARG_DST_PITCH, x, y, 2),
+                          .align_mul = 4);
+}
+
+/* The ternary raster operation: bit (P << 2 | S << 1 | D) of the code. */
+static nir_def *
+rop3(nir_builder *b, nir_def *code, nir_def *p, nir_def *s, nir_def *d)
+{
+   nir_def *value[8];
+   for (unsigned i = 0; i < 8; ++i)
+      value[i] = nir_ineg(b, nir_iand_imm(b, nir_ushr_imm(b, code, i), 1));
+   nir_def *selector[3] = {d, s, p};
+   for (unsigned level = 0, n = 8; level < 3; ++level, n /= 2)
+      for (unsigned i = 0; i < n / 2; ++i)
+         value[i] = nir_ior(b, nir_iand(b, selector[level], value[2 * i + 1]),
+                            nir_iand(b, nir_inot(b, selector[level]),
+                                     value[2 * i]));
+   return value[0];
+}
+
+enum kernel {
+   KERNEL_COPY, KERNEL_COPY8, KERNEL_ROP,
+   KERNEL_FILL, KERNEL_FILL_ROP,
+   KERNEL_COUNT
+};
+static const char *const kernel_names[KERNEL_COUNT] = {
+   "copy", "copy8", "rop",
+   "fill", "fill_rop",
+};
+
+static nir_shader *
+build_nir(enum kernel kernel)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "apple_agx_gdi_%s",
+      kernel_names[kernel]);
+   b.shader->info.workgroup_size[0] = LOCAL_X;
+   b.shader->info.workgroup_size[1] = LOCAL_Y;
+   b.shader->info.workgroup_size[2] = 1;
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, gid, 0), *y = nir_channel(&b, gid, 1);
+   nir_push_if(&b, nir_iand(&b, nir_ult(&b, x, arg32(&b, ARG_WIDTH)),
+                            nir_ult(&b, y, arg32(&b, ARG_HEIGHT))));
+   nir_def *dx = nir_iadd(&b, arg32(&b, ARG_LEFT), x);
+   nir_def *dy = nir_iadd(&b, arg32(&b, ARG_TOP), y);
+   nir_def *sx = nir_iadd(&b, arg32(&b, ARG_COLUMN + MAP_B), x);
+   nir_def *sy = nir_iadd(&b, arg32(&b, ARG_ROW + MAP_B), y);
+   nir_def *value = NULL;
+   switch (kernel) {
+   case KERNEL_COPY:
+      value = source32(&b, sx, sy);
+      break;
+   case KERNEL_COPY8:
+      nir_store_global(&b,
+         nir_load_global(&b, 1, 8,
+                         address(&b, ARG_SRC, ARG_SRC_PITCH, sx, sy, 0),
+                         .align_mul = 1),
+         address(&b, ARG_DST, ARG_DST_PITCH, dx, dy, 0), .align_mul = 1);
+      break;
+   case KERNEL_ROP:
+      value = rop3(&b, arg32(&b, ARG_P0), arg32(&b, ARG_P1),
+                   source32(&b, sx, sy), destination32(&b, dx, dy));
+      break;
+   case KERNEL_FILL:
+      value = arg32(&b, ARG_P1);
+      break;
+   case KERNEL_FILL_ROP:
+      value = rop3(&b, arg32(&b, ARG_P0), arg32(&b, ARG_P1),
+                   nir_imm_int(&b, 0), destination32(&b, dx, dy));
+      break;
+   default:
+      return NULL;
+   }
+   if (value)
+      nir_store_global(&b, value,
+                       address(&b, ARG_DST, ARG_DST_PITCH, dx, dy, 2),
+                       .align_mul = 4);
+   nir_pop_if(&b, NULL);
+   nir_lower_vars_to_ssa(b.shader);
+   return b.shader;
+}
+
+#ifndef AGX_GDI_KERNELS_NO_MAIN
+static uint64_t
+fnv1a64(const unsigned char *data, size_t bytes)
+{
+   uint64_t hash = UINT64_C(0xcbf29ce484222325);
+   for (size_t i = 0; i < bytes; ++i) {
+      hash ^= data[i];
+      hash *= UINT64_C(0x100000001b3);
+   }
+   return hash;
+}
+
+static int
+emit(const char *directory, enum kernel kernel)
+{
+   char path[1024];
+   nir_shader *nir = build_nir(kernel);
+   agx_preprocess_nir(nir);
+   struct agx_shader_key key = {
+      .promote_constants = true,
+      .promote_textures = true,
+      .reserved_preamble = ARG_HALFS,
+   };
+   struct agx_shader_part part = {0};
+   agx_compile_shader_nir(nir, &key, &part);
+   if (!part.binary || !part.info.binary_size || part.info.scratch_size ||
+       part.info.preamble_scratch_size || part.info.uses_txf)
+      return 0;
+   if (snprintf(path, sizeof(path), "%s/%s.bin", directory,
+                kernel_names[kernel]) < 0)
+      return 0;
+   FILE *file = fopen(path, "wb");
+   if (!file ||
+       fwrite(part.binary, 1, part.info.binary_size, file) !=
+          part.info.binary_size ||
+       fclose(file) != 0)
+      return 0;
+   printf("%s\"%s\":{\"binary_bytes\":%u,\"main_offset\":%u,"
+          "\"preamble_offset\":%u,\"gprs\":%u,\"preamble_gprs\":%u,"
+          "\"push_count\":%u,\"rodata_offset\":%u,\"rodata_base_uniform\":%u,"
+          "\"rodata_halfs\":%u,\"workgroup\":[%u,%u,%u],\"local_size\":%u,"
+          "\"fnv1a64\":\"0x%016llx\"}",
+          kernel ? "," : "", kernel_names[kernel], part.info.binary_size,
+          part.info.main_offset, part.info.preamble_offset, part.info.nr_gprs,
+          part.info.nr_preamble_gprs, part.info.push_count,
+          part.info.rodata.offset, part.info.rodata.base_uniform,
+          part.info.rodata.size_16, part.info.workgroup_size[0],
+          part.info.workgroup_size[1], part.info.workgroup_size[2],
+          part.info.local_size,
+          (unsigned long long)fnv1a64(part.binary, part.info.binary_size));
+   free(part.binary);
+   ralloc_free(nir);
+   return 1;
+}
+
+int
+main(int argc, char **argv)
+{
+   if (argc != 2)
+      return 2;
+   glsl_type_singleton_init_or_ref();
+   printf("{\"schema\":1,\"arg_halfs\":%u,\"workgroup\":[%u,%u,1],"
+          "\"args\":{\"SRC\":%u,\"DST\":%u,\"SRC_PITCH\":%u,"
+          "\"DST_PITCH\":%u,\"LEFT\":%u,\"TOP\":%u,\"WIDTH\":%u,"
+          "\"HEIGHT\":%u,\"COLUMN\":%u,\"ROW\":%u,\"P0\":%u,\"P1\":%u,"
+          "\"P2\":%u,\"P3\":%u,\"P4\":%u,\"P5\":%u},\"kernels\":{",
+          ARG_HALFS, LOCAL_X, LOCAL_Y, ARG_SRC, ARG_DST, ARG_SRC_PITCH,
+          ARG_DST_PITCH, ARG_LEFT, ARG_TOP, ARG_WIDTH, ARG_HEIGHT, ARG_COLUMN,
+          ARG_ROW, ARG_P0, ARG_P1, ARG_P2, ARG_P3, ARG_P4, ARG_P5);
+   int ok = 1;
+   for (unsigned kernel = 0; ok && kernel < KERNEL_COUNT; ++kernel)
+      ok = emit(argv[1], (enum kernel)kernel);
+   printf("}}\n");
+   glsl_type_singleton_decref();
+   return ok ? 0 : 1;
+}
+#endif
