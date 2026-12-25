@@ -138,6 +138,9 @@ HRESULT AgxD3d10WindowsPresentationCreate(
  * which the two functions above refuse: its caller must know that the resource
  * is two textures. Create ignores the bind flags of the description. */
 BOOL AgxD3d10WindowsPlanarFormat(DXGI_FORMAT Format);
+/* Whether a shared planar texture of this size can be created and opened. */
+BOOL AgxD3d10WindowsPlanarShareable(AGX_D3D10_WINDOWS_DEVICE *,
+    DXGI_FORMAT Format,UINT Width,UINT Height);
 /* The DXGI_FORMAT when the creator shared a planar texture, else UNKNOWN. */
 DXGI_FORMAT AgxD3d10WindowsPlanarOpened(const D3D10DDIARG_OPENRESOURCE *);
 HRESULT AgxD3d10WindowsPlanarOpen(

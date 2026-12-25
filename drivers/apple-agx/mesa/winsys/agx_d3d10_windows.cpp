@@ -1260,6 +1260,16 @@ BOOL AgxD3d10WindowsPlanarFormat(DXGI_FORMAT Format) {
   return AdmissionUmdPlanarStorage((UINT)Format,&fourCc)!=0u;
 }
 
+BOOL AgxD3d10WindowsPlanarShareable(AGX_D3D10_WINDOWS_DEVICE *Device,
+    DXGI_FORMAT Format,UINT Width,UINT Height) {
+  /* the two size rules of AdmissionUmdCreateResource and AdmissionUmdOpenResource */
+  ADMISSION_ALLOCATION_DESCRIPTION description;
+  return Device && AdmissionUmdPlanarDescribe((UINT)Format,Width,Height,&description) &&
+      AdmissionPresentationSizeCheck(description.Width,description.Height,description.Size,
+          AdmissionUmdPresentationClassMaximumBytes(&Device->Runtime))==
+          ADMISSION_PRESENTATION_SIZE_OK;
+}
+
 DXGI_FORMAT AgxD3d10WindowsPlanarOpened(const D3D10DDIARG_OPENRESOURCE *OpenResource) {
   if(!OpenResource || !OpenResource->pPrivateDriverData ||
      OpenResource->PrivateDriverDataSize!=sizeof(ADMISSION_PRESENT_RESOURCE_DATA))

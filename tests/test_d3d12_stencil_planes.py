@@ -175,6 +175,9 @@ static void *map(pipe_context *, pipe_resource *r, unsigned level, unsigned usag
     Map *m = new Map{}; m->s = store(r); m->t.level = level; m->t.usage = (pipe_map_flags)usage; m->t.box = *box; *out = &m->t;
     if (!combined(r->format)) {
         m->t.stride = extent(r->width0, level) * m->s->bytes;
+        /* Mesa maps a tiled texture through a copy that starts from zero: an upload must write its whole box */
+        if (r->format != PIPE_FORMAT_NONE && (usage & PIPE_MAP_WRITE) && !(usage & PIPE_MAP_READ))
+            for (int y = 0; y < box->height; ++y) memset(texel(m->s, level, box->z, box->x, box->y + y), 0, size_t(box->width) * m->s->bytes);
         return texel(m->s, level, box->z, box->x, box->y);
     }
     ++pair_maps;
