@@ -168,6 +168,15 @@ static BOOL RovEnabled() {
     return !(GetEnvironmentVariableA("APPLE_AGX_D3D12_ROV", value, sizeof(value)) == 1 && value[0] == '0');
 }
 
+/* The vertex and domain shaders may select the render target slice and the
+ * viewport: AGX vertex outputs carry both (Asahi vs_layer_viewport,
+ * tes_layer_viewport), so no geometry shader is needed.
+ * APPLE_AGX_D3D12_VPRT=0 answers "not supported" for one process. */
+static BOOL LayerViewportFromAnyShader() {
+    char value[2] = {};
+    return !(GetEnvironmentVariableA("APPLE_AGX_D3D12_VPRT", value, sizeof(value)) == 1 && value[0] == '0');
+}
+
 /* C53 (D3D12-C53-tiled-textures.md): Tiled Resources Tier 2 (C53T feedback,
  * C65 min/max) and the TILED format bit by default, validated on J313 by
  * EXP1902 (every C53B step; C65A heap, slot, static and cube min/max);
@@ -468,7 +477,8 @@ static HRESULT APIENTRY GetCaps(D3D12DDI_HADAPTER, const D3D12DDIARG_GETCAPS *ar
                                    : TiledEnabled() ? D3D12DDI_TILED_RESOURCES_TIER_1 /* C53 */
                                                     : D3D12DDI_TILED_RESOURCES_TIER_NOT_SUPPORTED;
             d.CrossNodeSharingTier = D3D12DDI_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
-            d.VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation = FALSE;
+            d.VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation =
+                LayerViewportFromAnyShader();
             d.OutputMergerLogicOp = TRUE; /* C57 */
             d.ResourceHeapTier = D3D12DDI_RESOURCE_HEAP_TIER_1;
         });

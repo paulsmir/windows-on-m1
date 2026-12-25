@@ -24,6 +24,10 @@ struct D3D12DDI_D3D12_OPTIONS_DATA_0003 {int ResourceBindingTier,ConservativeRas
 struct D3D12DDI_MEMORY_ARCHITECTURE_CAPS {int UMA,IOCoherent,CacheCoherent;};
 struct D3D12DDI_SHADER_CAPS_0003 {int MinPrecision,Doubles,ShaderSpecifiedStencilRef,TypedUAVLoadAdditionalFormats,ROVs;};
 struct D3D12DDI_SHADER_CAPS_0012 {int MinPrecision,Doubles,ShaderSpecifiedStencilRef,TypedUAVLoadAdditionalFormats,ROVs,WaveOps;UINT WaveLaneCountMin,WaveLaneCountMax,TotalLaneCount;};
+struct D3D12DDI_SHADER_CAPS_0015 {int MinPrecision,DoubleOps,ShaderSpecifiedStencilRef,TypedUAVLoadAdditionalFormats,ROVs,WaveOps;UINT WaveLaneCountMin,WaveLaneCountMax,TotalLaneCount;int Int64Ops;};
+#ifndef SUCCEEDED
+#define SUCCEEDED(hr) ((hr)>=0)
+#endif
 struct AGX_WIN32_DEVICE_INFO {UINT CoresPerCluster,CoreMask;};
 static struct {AGX_WIN32_DEVICE_INFO info;int info_valid;} adapter_object;
 struct D3D12DDI_ARCHITECTURE_INFO_DATA {int TileBasedDeferredRenderer;};
@@ -31,11 +35,15 @@ struct D3D12DDI_GPUVA_CAPS_0004 {int MaxGPUVirtualAddressBitsPerResource;};
 struct D3D12DDICAPS_HARDWARE_SCHEDULING_CAPS_0050 {UINT ComputeQueuesPer3DQueue;};
 enum D3D12DDI_SHADER_MODEL {D3D12DDI_SHADER_MODEL_5_1_RELEASE_0011=0x50015,D3D12DDI_SHADER_MODEL_6_0_RELEASE_0011=0x60005,D3D12DDI_SHADER_MODEL_6_1_RELEASE_0033=0x60015,D3D12DDI_SHADER_MODEL_6_2_RELEASE_0042=0x60025,D3D12DDI_SHADER_MODEL_6_3_RELEASE_0054=0x60035,D3D12DDI_SHADER_MODEL_6_4_RELEASE_0062=0x60045,D3D12DDI_SHADER_MODEL_6_5_RELEASE_0071=0x60055};
 struct D3D12DDI_D3D12_SHADER_MODELS_DATA_0011 {UINT *pNumShaderModelsSupported;D3D12DDI_SHADER_MODEL *pShaderModelsSupported;};
-static bool ShaderModel6Enabled(){return false;}
+static bool sm6=false;
+static bool ShaderModel6Enabled(){return sm6;}
 static int RovEnabled(){return 0;}
 static int MinPrecisionCaps(){return D3D12DDI_SHADER_MIN_PRECISION_NONE;} /* M16 default */
 static int ConservativeRasterEnabled(){return 0;}
 static int ProfileLevel(){return kProfileLevel;}
+static int LayerViewportFromAnyShader(){return 1;}
+static int Int64OpsEnabled(){return 1;}
+static int StencilRefEnabled(){return 1;}
 static int TiledEnabled(){return 0;}
 static int TiledTier2(){return 0;}
 static bool Negotiated0033(){return false;}
