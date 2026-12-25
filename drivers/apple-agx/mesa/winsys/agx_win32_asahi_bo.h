@@ -57,6 +57,16 @@ extern void (*AgxWin32BoKindsHook)(const unsigned values[2*AgxWin32KindCount]);
 /* EXP979/RC71: released VAs deferred until their submissions retire */
 #define AGX_WIN32_PENDING_VA_LIMIT 64u
 
+#define AGX_WIN32_CODE_SPARES_MAX 16u
+#define AGX_WIN32_CODE_SPARE_PAUSE_NS 5000000000ll
+/* agx_bo_create for a spare: a refusal ends it, without a retry, a sleep or a
+ * receipt of a lost creation. */
+#define AGX_WIN32_BO_SPARE (1u << 28)
+enum {
+  AgxWin32CodeSpareTaken, AgxWin32CodeSpareMissed, /* no spare: made in the replay */
+  AgxWin32CodeSpareRefilled, AgxWin32CodeSpareDropped, /* given back at a refusal */
+  AgxWin32CodeSpareRefused, AgxWin32CodeSpareStats
+};
 struct agx_device;
 struct agx_bo;
 struct pipe_screen;
@@ -163,6 +173,14 @@ typedef struct {
                          * this screen one at a time: programs may share */
   unsigned ShaderPackUsed;
   uint64_t ShaderPackSubmissions;
+  /* Empty packs for the next one to open, bound and CPU mapped; all under the
+   * owner's lock. Only a pack no program was ever placed in is here: once
+   * taken it does not come back. CodeSpareWanted 0: none. After a refused
+   * allocation none is made until CodeSpareUntil. */
+  struct agx_bo *CodeSpares[AGX_WIN32_CODE_SPARES_MAX];
+  unsigned CodeSpareCount, CodeSpareWanted;
+  int64_t CodeSpareUntil;
+  unsigned CodeSpareStats[AgxWin32CodeSpareStats];
   /* C53 T2D: the next agx_bo_create makes a virtual BO (a reserved
    * texture's image; AgxWin32AsahiArmVirtual) */
   int NextVirtual;
@@ -325,6 +343,9 @@ void AgxWin32AsahiCensusRefs(AGX_WIN32_ASAHI_BACKEND *,
 extern unsigned (*AgxWin32BoCensusHook)(unsigned Event, uint32_t *Values,
                                         unsigned Count);
 struct agx_bo *AgxWin32AsahiLookupBo(struct agx_device *, uint32_t);
+/* Makes one spare; the caller holds the owner's lock and may leave it in the
+ * waits. 1: call again, 0: enough for now. One thread at a time. */
+int AgxWin32AsahiCodeSpareFill(AGX_WIN32_ASAHI_BACKEND *);
 /* of a struct agx_bo, for receipts */
 const char *AgxWin32AsahiBoLabel(const void *Bo);
 

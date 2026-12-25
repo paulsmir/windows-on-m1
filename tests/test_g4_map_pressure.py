@@ -50,13 +50,14 @@ typedef struct { void *CpuAddress; uint64_t ConstructionSerial;
 struct agx_device { void *windows_private; };
 struct agx_bo { int refcnt; void *_map; unsigned flags,handle; size_t size; };
 struct windows_bo { struct agx_bo Base; AGX_WIN32_NATIVE_BO Backing; AGX_WIN32_ASAHI_BACKEND *Backend;
-  AGX_WIN32_GPUVA_BO Gpuva; void *Shadow; int Virtual; struct windows_bo *NextUnpublished; };
+  AGX_WIN32_GPUVA_BO Gpuva; void *Shadow; int Virtual, Spare; struct windows_bo *NextUnpublished; };
 static int64_t now, slow; static unsigned tries, refuse, destroyed, cached;
 static int terminal;
 static char storage[64];
 static int64_t os_time_get_nano(void) { return now; }
 static void os_time_sleep(int64_t us) { now += us * 1000; }
 static unsigned cache_reclaim(AGX_WIN32_ASAHI_BACKEND *b) { (void)b; return cached ? cached-- : 0u; }
+static unsigned code_spares_drop(AGX_WIN32_ASAHI_BACKEND *b) { (void)b; return 0; }
 static void *shadow_alloc(size_t n) { return malloc(n); }
 static unsigned cache_in_flight(AGX_WIN32_ASAHI_BACKEND *b, struct windows_bo *bo) { (void)b; (void)bo; return 0; }
 static uint64_t AgxWin32GpuvaHoldingFence(const void *s, uint64_t a) { (void)s; (void)a; return 0; }
@@ -100,6 +101,9 @@ int main(void) {
   refuse = 0; assert(AgxWin32AsahiTryMap(&device, &bo->Base) == storage); free(bo);
   bo = fresh(~0u); slow = 3000000000ll; native_map(&device, &bo->Base, NULL);
   assert(b.Failed && tries == 1); free(bo);
+  /* a spare is not worth a wait: one try, no fault */
+  start = now; bo = fresh(~0u); bo->Spare = 1; assert(!gpuva_bind_pressure(&b, bo, 64, 0, 0) && tries == 1);
+  assert(!AgxWin32AsahiTryMap(&device, &bo->Base) && tries == 2 && now == start && !b.Failed); free(bo);
   bo = fresh(~0u); b.Failed = 1; assert(!gpuva_bind_pressure(&b, bo, 64, 0, 0) && tries == 1); free(bo);
   puts("PASS"); return 0;
 }

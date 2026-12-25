@@ -76,6 +76,8 @@ struct AGX_D3D12_OWNER {
   HANDLE KernelContext;
   bool QueueWaitCompleted;
   volatile LONG CreatesOutside; /* creations that left Lock for a wait */
+  HANDLE SpareThread, SpareWake; /* APPLE_AGX_D3D12_CODE_SPARES; NULL: none */
+  volatile LONG SpareStop;
   AGX_D3D12_ERROR_CALLBACK Error;
   void *ErrorContext;
   UINT PendingCopies;
@@ -240,7 +242,14 @@ static void owner_outside(AGX_D3D12_OWNER *owner, int leave) {
 static void owner_compile_outside(int leave) { owner_outside(t_compile_outside, leave); }
 extern "C" void (*AgxWin32CompileOutsideHook)(int leave);
 extern "C" void AgxD3d12OwnerLock(AGX_D3D12_OWNER *owner) { if (owner) EnterCriticalSection(&owner->Lock); }
-extern "C" void AgxD3d12OwnerUnlock(AGX_D3D12_OWNER *owner) { if (owner) LeaveCriticalSection(&owner->Lock); }
+extern "C" void AgxD3d12OwnerUnlock(AGX_D3D12_OWNER *owner) {
+  if (!owner) return;
+  /* the end of an execution that used spares */
+  const HANDLE wake = owner->Lock.RecursionCount == 1 && owner->Backend.CodeSpareCount < owner->Backend.CodeSpareWanted
+      ? owner->SpareWake : NULL;
+  LeaveCriticalSection(&owner->Lock);
+  if (wake) SetEvent(wake);
+}
 /* A resource creation between executions: its kernel call and its waits after a
  * refusal leave the lock too. Set only by OwnerCreateOutside. */
 static thread_local AGX_D3D12_OWNER *t_create_outside;
@@ -249,6 +258,13 @@ static void owner_create_outside(int leave) {
   if (owner && leave) InterlockedIncrement(&owner->CreatesOutside);
   owner_outside(owner, leave);
   if (owner && !leave) InterlockedDecrement(&owner->CreatesOutside);
+}
+/* The paging waits and the lock of a new buffer, for the thread of the spares
+ * only: its buffer is in no list yet. */
+static thread_local bool t_wait_outside;
+static int owner_wait_outside(int leave) {
+  if (t_wait_outside && leave >= 0) owner_create_outside(leave);
+  return t_wait_outside;
 }
 /* Around one resource_create, with the lock held. The thread entered the lock
  * only for this creation: then the context is between two DDI calls and nothing
@@ -262,6 +278,72 @@ struct OwnerCreateOutside {
   OwnerCreateOutside(const OwnerCreateOutside &) = delete;
   OwnerCreateOutside &operator=(const OwnerCreateOutside &) = delete;
 };
+/* SPARES: keeps the spare shader buffers (agx_win32_shader_code.h) full. It
+ * holds the lock only between two kernel calls, so an execution never waits
+ * for one of its waits. Receipt measure-code-spares-wait {taken, missed,
+ * refilled, dropped, refused, there now, wanted}, totals of this owner, when
+ * one changed: once a second and at the end. */
+static DWORD WINAPI owner_spare_thread(void *context) {
+  auto *owner = static_cast<AGX_D3D12_OWNER *>(context);
+  AGX_WIN32_ASAHI_BACKEND *const b = &owner->Backend;
+  UINT values[AgxWin32CodeSpareStats + 2u] = {}, told[AgxWin32CodeSpareStats + 2u] = {};
+  ULONGLONG next = 0;
+  for (bool stop = false; !stop;) {
+    stop = InterlockedCompareExchange(&owner->SpareStop, 0, 0) != 0;
+    bool more = false;
+    EnterCriticalSection(&owner->Lock);
+    if (!stop) {
+      OwnerCreateOutside outside(owner);
+      t_wait_outside = true;
+      more = AgxWin32AsahiCodeSpareFill(b) != 0;
+      t_wait_outside = false;
+    }
+    memcpy(values, b->CodeSpareStats, sizeof(b->CodeSpareStats));
+    values[AgxWin32CodeSpareStats] = b->CodeSpareCount;
+    values[AgxWin32CodeSpareStats + 1u] = b->CodeSpareWanted;
+    LeaveCriticalSection(&owner->Lock);
+    const bool changed = memcmp(values, told, sizeof(values)) != 0;
+    if (changed && (stop || GetTickCount64() >= next)) {
+      AdmissionUmdDiagnostic("measure-code-spares-wait", S_OK, values, ARRAYSIZE(values));
+      memcpy(told, values, sizeof(told));
+      next = GetTickCount64() + 1000u;
+    }
+    if (!stop && !more)
+      (void)WaitForSingleObject(owner->SpareWake, memcmp(values, told, sizeof(values)) ? 1000u : INFINITE);
+  }
+  return 0;
+}
+static void owner_spares_stop(AGX_D3D12_OWNER *owner) {
+  if (owner->SpareThread) {
+    InterlockedExchange(&owner->SpareStop, 1);
+    SetEvent(owner->SpareWake);
+    (void)WaitForSingleObject(owner->SpareThread, INFINITE);
+    CloseHandle(owner->SpareThread);
+    owner->SpareThread = NULL;
+  }
+  if (owner->SpareWake) CloseHandle(owner->SpareWake);
+  owner->SpareWake = NULL;
+}
+static void owner_spares_start(AGX_D3D12_OWNER *owner) {
+  char text[4] = {};
+  const DWORD n = GetEnvironmentVariableA("APPLE_AGX_D3D12_CODE_SPARES", text, sizeof(text));
+  unsigned wanted = 0;
+  if (!n || n >= sizeof(text)) return;
+  for (const char *c = text; *c; ++c) {
+    if (*c < '0' || *c > '9') return;
+    wanted = wanted * 10u + static_cast<unsigned>(*c - '0');
+  }
+  if (!wanted) return;
+  owner->SpareWake = CreateEventW(NULL, FALSE, FALSE, NULL);
+  if (!owner->SpareWake) return;
+  owner->Backend.CodeSpareWanted = wanted < AGX_WIN32_CODE_SPARES_MAX ? wanted : AGX_WIN32_CODE_SPARES_MAX;
+  owner->SpareThread = CreateThread(NULL, 0, owner_spare_thread, owner, 0, NULL);
+  if (!owner->SpareThread) {
+    owner->Backend.CodeSpareWanted = 0;
+    owner_spares_stop(owner);
+  }
+}
+/* SPARES end */
 static struct pipe_resource *owner_resource_create(AGX_D3D12_OWNER *owner, const struct pipe_resource *templ) {
   OwnerCreateOutside outside(owner);
   return owner->Screen->resource_create(owner->Screen, templ);
@@ -1954,6 +2036,7 @@ static void release_compute_samplers(AGX_D3D12_OWNER *owner) {
 static void owner_one_launch_receipt(AGX_D3D12_OWNER *owner, bool at_end);
 extern "C" HRESULT AgxD3d12OwnerDestroy(AGX_D3D12_OWNER *owner) {
   if (!owner) return S_OK;
+  owner_spares_stop(owner); /* the caller does not hold the lock */
   if (owner->CreatesOutside) return HRESULT_FROM_WIN32(ERROR_BUSY); /* a creation is still in the kernel */
   /* OV2 cross-execution: nothing is kept past its owner (the address of a
    * destroyed owner can be the next one's) */
@@ -2248,6 +2331,7 @@ extern "C" HRESULT AgxD3d12OwnerCreate(const AGX_D3D12_OWNER_ARGS *args, AGX_D3D
             ? 0u : ADMISSION_UMD_NATIVE_READBACK_RESERVE;
 #endif
     owner->Runtime.CreateOutside = owner_create_outside;
+    owner->Runtime.WaitOutside = owner_wait_outside;
     owner->Runtime.NativeBoLabel = AgxWin32AsahiBoLabel;
     owner->Owner.Device = &owner->Runtime;
     owner->Owner.Backend = &owner->Backend;
@@ -2304,6 +2388,7 @@ extern "C" HRESULT AgxD3d12OwnerCreate(const AGX_D3D12_OWNER_ARGS *args, AGX_D3D
   }
 #ifdef APPLE_AGX_GPUVA_WINSYS
   if (SUCCEEDED(hr)) create_upload_ring(owner);
+  if (SUCCEEDED(hr)) owner_spares_start(owner);
 #endif
   receipt("measure-d3d12-owner", hr, owner->KernelContext != NULL ? 1u : 0u, owner->Screen != NULL ? 1u : 0u,
           owner->Context != NULL ? 1u : 0u);

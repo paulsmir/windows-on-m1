@@ -367,6 +367,12 @@ class DeferMapWait(unittest.TestCase):
         self.assertEqual(GPUVA.count(restore), 1)
         self.assertNotEqual(self.replay(lambda text: text.replace(restore, 'if(!handle) return 1;')).returncode, 0)
 
+    def test_a_spare_is_never_deferred(self):
+        # else the next submission waits for the paging of a buffer it does not use
+        ask = 'AdmissionUmdWaitOutside(device, -1)'
+        self.assertEqual(GPUVA.count(ask), 1)
+        self.assertNotEqual(self.replay(lambda text: text.replace(ask, 'true')).returncode, 0)
+
     def test_no_kernel_call_that_needs_a_map_is_unordered(self):
         """Every function that hands a VA or an allocation to Windows settles
         first itself, or runs only after a function that did."""

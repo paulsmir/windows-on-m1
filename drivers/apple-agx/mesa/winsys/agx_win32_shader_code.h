@@ -19,6 +19,12 @@
  *   several threads share one screen; there one thread could submit the
  *   buffer while another still writes its program into it, and no lock inside
  *   the placement prevents that: each program keeps its own buffer.
+ * - A new pack costs its creation, a lock and a paging wait, about 5 ms, in
+ *   the middle of a replay. APPLE_AGX_D3D12_CODE_SPARES=N (0 to 16, 0 when
+ *   absent) keeps N empty ones ready, made by a thread of the D3D12 owner that
+ *   leaves the owner's lock in every wait. A spare is taken once and never
+ *   comes back; a refused allocation takes them first. Nobody but D3D12 has
+ *   packs, so nobody else has spares.
  * APPLE_AGX_SHADER_PACK=0 gives every program its own buffer. */
 #ifndef AGX_WIN32_SHADER_CODE_H
 #define AGX_WIN32_SHADER_CODE_H

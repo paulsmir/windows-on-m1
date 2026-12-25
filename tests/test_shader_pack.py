@@ -40,6 +40,8 @@ struct agx_device { void *windows_private; };
 struct agx_bo { int refcnt; size_t size; };
 typedef struct { struct agx_device *Native; AGX_WIN32_GPUVA_SPACE Gpuva;
   struct agx_bo *ShaderPack; unsigned ShaderPackUsed; int ShaderPackSerial; uint64_t ShaderPackSubmissions; } AGX_WIN32_ASAHI_BACKEND;
+/* tests/test_code_spares.py */
+static struct agx_bo *code_spare_take(AGX_WIN32_ASAHI_BACKEND *b, const char *l) { (void)b; (void)l; return NULL; }
 static int live, fail; static unsigned created;
 static struct agx_bo *agx_bo_create(struct agx_device *d, size_t size, unsigned align, unsigned flags, const char *l) {
   assert(d && !align && flags == (AGX_BO_EXEC | AGX_BO_LOW_VA) && l);

@@ -44,6 +44,10 @@ enum AgxSlowWaitKind { AgxSlowWaitLock = 1, AgxSlowWaitPaging };
 long long AdmissionUmdSlowWaitBegin(void);
 void AdmissionUmdSlowWaitEnd(void *device, unsigned kind, unsigned site,
                              unsigned long long token, long long start);
+/* 1 before and 0 after a wait in the kernel for a buffer nobody else knows
+ * yet: leaves the owner's lock if the calling thread fills spares. Returns
+ * whether it is that thread; -1 only asks. */
+int AdmissionUmdWaitOutside(void *device, int leave);
 #ifdef __cplusplus
 }
 #endif

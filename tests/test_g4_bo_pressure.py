@@ -55,7 +55,7 @@ class BoPressure(unittest.TestCase):
         prefix = BODY[:BODY.index('@@FUNCS@@')]
         prefix = prefix.replace('int Failed, Closing;',
                                 'int Failed, Closing, Buffers; int64_t CreateShortUntil; unsigned LiveBos, RefusalKinds; void *UnpublishedBo;'
-                                ' void **HandleMap; APPLE_AGX_U32 HandleMapCap;')
+                                ' void **HandleMap; APPLE_AGX_U32 HandleMapCap; void *CodeSpares[16]; unsigned CodeSpareCount, CodeSpareWanted, CodeSpareStats[5]; int64_t CodeSpareUntil;')
         prefix = prefix.replace('unsigned OlderCount; } AGX_WIN32_GPUVA_SPACE;',
                                 'unsigned OlderCount; uint64_t RenderFence; int Terminal; } AGX_WIN32_GPUVA_SPACE;')
         prefix = prefix.replace('unsigned ClassId; } Buffer; APPLE_AGX_U64 ConstructionSerial; } Backing;',
@@ -66,16 +66,17 @@ class BoPressure(unittest.TestCase):
                                 'if(fail_dispose) bo->Backend->Failed=1; if(refuse) return 0;')
         prefix = prefix.replace('unsigned flags; int refcnt; };',
                                 'unsigned flags; int refcnt; const char *label; };\n#define AGX_BO_EXEC 4u')
-        prefix = prefix.replace('int Imported, Cached,', 'struct windows_bo *NextUnpublished; int Imported, Cached,')
+        prefix = prefix.replace('int Imported, Cached,', 'struct windows_bo *NextUnpublished; int Spare, Imported, Cached,')
         limits = '\n'.join(l for l in HDR.read_text().splitlines()
                            if l.startswith(('#define AGX_WIN32_BO_CACHE_', '#define AGX_WIN32_PRESSURE_', '#define AGX_WIN32_CREATE_')))
         prefix = prefix.replace('@@LIMITS@@', limits)
         funcs = '\n'.join(function(text, n) for n in (
             'cache_storage_bytes', 'cache_in_flight', 'cache_evict_oldest', 'cache_put', 'cache_take',
             'cache_flush', 'cache_reclaim'))
-        funcs += '\n' + '\n'.join(function(text, n) for n in ('keep_unpublished', 'create_sleep', 'bo_kind', 'refusal_kinds', 'create_reclaim', 'create_retry'))
+        funcs += '\n' + '\n'.join(function(text, n) for n in ('keep_unpublished', 'create_sleep', 'bo_kind', 'refusal_kinds', 'code_spares_drop', 'create_reclaim', 'create_retry'))
         header = HDR.read_text()
         kinds = header[header.index('#define AGX_WIN32_REFUSAL_KINDS'):header.index('/* values: {KiB, KiB of those')]
+        kinds += header[header.index('#define AGX_WIN32_CODE_SPARES_MAX'):header.index('struct agx_device;')]
         program = prefix + STUBS.replace('@@KINDS@@', kinds) + funcs + r'''
 #define APPLE_AGX_GPUVA_WINSYS 1
 #define AGX_WIN32_ASAHI_FAIL(b, site) ((b)->Failed = (int)(site))
@@ -83,7 +84,7 @@ static void (*AgxWin32BatchRefusalHook)(unsigned,unsigned,unsigned,unsigned);
 typedef enum { AgxWin32NativeDeviceSuccess, AgxWin32NativeDeviceArgument,
   AgxWin32NativeDeviceState, AgxWin32NativeDeviceRange, AgxWin32NativeDeviceStale,
   AgxWin32NativeDeviceCallback } AGX_WIN32_NATIVE_DEVICE_RESULT;
-static int calls, retained, fail_again, late;
+static int calls, retained, fail_again, late, spare;
 static AGX_WIN32_NATIVE_DEVICE_RESULT first;
 static AGX_WIN32_NATIVE_DEVICE_RESULT AgxWin32NativeDeviceCreateBo(
     int *device, unsigned cls, size_t bytes, unsigned align, unsigned access,
@@ -101,7 +102,7 @@ static struct windows_bo *attempt(AGX_WIN32_ASAHI_BACKEND *b) {
   const size_t bytes=0x730000;
   const int64_t timed_start=now; (void)timed_start;
   struct windows_bo *bo=calloc(1,sizeof(*bo));
-  assert(bo); bo->Backend=b; bo->Backing.Live=retained;
+  assert(bo); bo->Backend=b; bo->Backing.Live=retained; bo->Spare=spare;
 @@TRANSACTION@@
   return bo;
 }
@@ -165,6 +166,15 @@ int main(void) {
     assert(!memcmp(kinds,want,sizeof(want)));
     for(unsigned i=0;i<6;++i) { calls=0; b.HandleMapCap=0; assert((newbo=attempt(&b))); free(newbo); }
     assert(kinds_seen==4); }
+  /* Spare shader packs go first and are enough; none is made for a while. */
+  setup(&b,1); b.Gpuva.Held=&current; b.Gpuva.HeldCount=1; b.Gpuva.RenderFence=7; stuck=1;
+  { struct windows_bo packs[2]; memset(packs,0,sizeof(packs)); b.CodeSpareWanted=8;
+    for(unsigned i=0;i<2;++i) { packs[i].Backend=&b; packs[i].Base.refcnt=1; b.CodeSpares[b.CodeSpareCount++]=&packs[i].Base; }
+    newbo=attempt(&b); assert(newbo && calls==2 && disposed==2 && !b.CodeSpareCount && b.CacheCount==1 && !slept); free(newbo);
+    assert(!packs[0].Base.refcnt && b.CodeSpareUntil>=now+4900000000ll && b.CodeSpareStats[AgxWin32CodeSpareDropped]==2); }
+  /* A refused spare is not worth anything: no retry, no wait, no receipt, the cache and the next creation as before. */
+  setup(&b,2); spare=1; { const unsigned seen=kinds_seen; assert(!attempt(&b) && calls==1 && !disposed && b.CacheCount==2);
+    assert(!slept && !reported && kinds_seen==seen && !b.CreateShortUntil && !b.Failed); } spare=0;
   /* A submission that does not end: bounded, the entry stays, a clean refusal. */
   setup(&b,1); b.Gpuva.Held=&current; b.Gpuva.HeldCount=1; b.Gpuva.RenderFence=7; stuck=fail_again=1;
   assert(!attempt(&b) && !disposed && b.CacheCount==1 && !b.Failed && !retires && calls>1);

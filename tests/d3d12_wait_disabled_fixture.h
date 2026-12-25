@@ -13,6 +13,7 @@ __attribute__((weak)) void AdmissionUmdWaitEnd(unsigned token) { (void)token; }
 __attribute__((weak)) void AdmissionUmdWaitSetPhase(unsigned phase) { (void)phase; }
 __attribute__((weak)) long long AdmissionUmdSlowWaitBegin(void) { return 0; }
 __attribute__((weak)) void AdmissionUmdSlowWaitEnd(void *d, unsigned k, unsigned s, unsigned long long t, long long q) { (void)d; (void)k; (void)s; (void)t; (void)q; }
+__attribute__((weak)) int AdmissionUmdWaitOutside(void *d, int leave) { (void)d; (void)leave; return 0; }
 #ifdef __cplusplus
 }
 #endif

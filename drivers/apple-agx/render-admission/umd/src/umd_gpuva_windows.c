@@ -964,6 +964,14 @@ void AdmissionUmdSlowWaitEnd(void *opaque, unsigned kind, unsigned site,
   AdmissionUmdDiagnostic("measure-slow-buffer-wait", S_OK, values, ARRAYSIZE(values));
 }
 
+#ifdef __cplusplus
+extern "C"
+#endif
+int AdmissionUmdWaitOutside(void *opaque, int leave) {
+  auto *device = static_cast<ADMISSION_UMD_DEVICE *>(opaque);
+  return device && device->WaitOutside ? device->WaitOutside(leave) : 0;
+}
+
 /* DEFER-MAP: the paging queue reached fence. Closes every deferred map at or
  * below it. Receipt measure-paging-defer: site (1-7 as wait_paging_at: a
  * later paging wait covered the maps; 16 + ADMISSION_UMD_SETTLE_*: a use
@@ -997,8 +1005,12 @@ static int wait_paging_at(ADMISSION_UMD_DEVICE *device, uint64_t fence,
   (void)QueryPerformanceCounter(&phase_start);
 #endif
   const long long slow_start = AdmissionUmdSlowWaitBegin();
+  /* Only for a named buffer: its creation or CPU map. A trim, a release or a
+   * destruction (token 0) keeps the lock, it is in the middle of a change. */
+  if (token) (void)AdmissionUmdWaitOutside(device, 1);
   int ok=wait_object(device, device ? device->PagingSyncObject : 0, fence);
   AdmissionUmdSlowWaitEnd(device, AgxSlowWaitPaging, site, token, slow_start);
+  if (token) (void)AdmissionUmdWaitOutside(device, 0);
   if (deferred && ok) {
     (void)QueryPerformanceCounter(&defer_end);
     paging_defer_reached(device, fence, site, true,
@@ -1071,10 +1083,12 @@ int AdmissionUmdGpuvaSettlePaging(ADMISSION_UMD_DEVICE *device, UINT reason) {
 
 /* DEFER-MAP: whether a paging fence of this buffer may stay pending. Only a
  * private buffer: a borrowed, direct or shareable one can be used by another
- * device or by a present, neither of which passes the settle points. */
+ * device or by a present, neither of which passes the settle points. Nor a
+ * spare: its own thread waits outside the lock, while a pending fence would
+ * make the next submission wait for it. */
 static bool defer_allowed(ADMISSION_UMD_DEVICE *device, uint64_t token, uint64_t fence) {
   if (!device->PagingDefer || !token || !fence || fence >= (uint64_t)INT64_MAX ||
-      device->DrawTerminal) return false;
+      device->DrawTerminal || AdmissionUmdWaitOutside(device, -1)) return false;
   AcquireSRWLockShared(&device->ScreenBufferLock);
   const auto *slot = find_slot(device, token);
   const bool own = slot && slot->Resident && !slot->Borrowed && !slot->Direct &&

@@ -5,6 +5,7 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
   what the 5 ms per new buffer belong to);
 - a label read from a buffer that is gone, or written past its four words;
 - a clock read or a line without a trace, or a line for a short wait;
+- a release or a trim that leaves the lock half way, on the thread of the spares;
 - a tool that reads the words in another order than the driver writes them.
 The driver's own functions run; the tool reads the values they wrote.
 """
@@ -49,6 +50,7 @@ static LONG64 InterlockedCompareExchange64(volatile LONG64 *v, LONG64, LONG64) {
 static void AdmissionUmdDiagnostic(const char *stage, HRESULT hr, const UINT *v, UINT n) {
   assert(!held && hr == S_OK && n == 10); ++lines; printf("%s status=0 pid=1 tid=2 qpc=3", stage);
   for (UINT i = 0; i < n; ++i) printf(" %08x", v[i]); puts(""); }
+static int outside, left; int AdmissionUmdWaitOutside(void *, int leave) { assert(outside == !leave); left += leave; outside = leave; return 1; }
 static int wait_object(ADMISSION_UMD_DEVICE *, HANDLE, uint64_t) { now += step; return 1; }
 static void paging_defer_reached(ADMISSION_UMD_DEVICE *d, uint64_t f, UINT, bool, LONGLONG) { d->PagingDeferDone = (LONG64)f; }
 static void va_record(...) {}
@@ -65,7 +67,9 @@ int main() {
   const unsigned before = clocks; map(); assert(!lines && clocks == before + 4); /* no trace: only the older receipt's clocks */
   measure = true; map(); assert(lines == 2);           /* the pending map of the queue, then its residency */
   step = 23999; map(); assert(lines == 2);             /* below 1 ms */
+  assert(left == 6 && !outside);                       /* each wait for a buffer leaves the lock of a spare's thread */
   step = 24000; d.PagingDeferPending += 2; assert(AdmissionUmdGpuvaSettlePaging(&d, ADMISSION_UMD_SETTLE_SUBMIT) && lines == 3);
+  assert(left == 6);                                   /* a wait for no buffer is in the middle of a change: never */
   s.NativeBo = NULL; assert(wait_paging_at(&d, 1, 1, 11) && lines == 4);     /* still in its creation */
   s.NativeBo = &shader; d.NativeBoLabel = NULL; assert(wait_paging_at(&d, 1, 1, 11) && lines == 5);
   s.Active = 0; assert(wait_paging_at(&d, 1, 1, 11) && lines == 6);          /* gone */

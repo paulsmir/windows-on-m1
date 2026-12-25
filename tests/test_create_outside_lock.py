@@ -124,7 +124,9 @@ static HRESULT kernel_free(void*,D3DDDICB_DEALLOCATE *r) {
  std::lock_guard<std::mutex> l(kernel_lock); CHECK(kernel_live.erase(*r->HandleList)==1); return S_OK; }
 static size_t live_allocations() { std::lock_guard<std::mutex> l(kernel_lock); return kernel_live.size(); }
 /* The owner's lock and what leaves it. */
-struct AGX_D3D12_OWNER { CRITICAL_SECTION Lock; volatile LONG CreatesOutside = 0; };
+struct AGX_D3D12_OWNER { CRITICAL_SECTION Lock; volatile LONG CreatesOutside = 0; HANDLE SpareWake = nullptr;
+ struct { unsigned CodeSpareCount, CodeSpareWanted; } Backend = {}; }; /* tests/test_code_spares.py */
+static void SetEvent(HANDLE) {}
 @@OWNER@@
 /* The creation transaction of agx_bo_create. */
 #define APPLE_AGX_GPUVA_WINSYS 1
@@ -134,10 +136,11 @@ struct windows_bo;
 struct AGX_WIN32_ASAHI_BACKEND { AGX_WIN32_NATIVE_DEVICE Buffers; int Failed, Closing; unsigned LiveBos; void *UnpublishedBo;
  int64_t CreateShortUntil; AGX_WIN32_GPUVA_SPACE Gpuva; void *Cache[8]; APPLE_AGX_U32 CacheCount; APPLE_AGX_U64 CacheBytes; };
 struct windows_bo { agx_bo Base; AGX_WIN32_NATIVE_BO Backing; AGX_WIN32_ASAHI_BACKEND *Backend; windows_bo *NextUnpublished;
- AGX_WIN32_GPUVA_BO Gpuva; int Cached; APPLE_AGX_U64 CacheStorageBytes; };
+ AGX_WIN32_GPUVA_BO Gpuva; int Cached, Spare; APPLE_AGX_U64 CacheStorageBytes; };
 #define AGX_WIN32_ASAHI_FAIL(b, site) ((b)->Failed = (int)(site))
 static void AgxWin32PerfNote(const char *) {}
 static void refusal_kinds(AGX_WIN32_ASAHI_BACKEND *) {}
+static unsigned code_spares_drop(AGX_WIN32_ASAHI_BACKEND *) { return 0; }
 static void (*AgxWin32BoPressureHook)(unsigned,unsigned,unsigned,unsigned,unsigned);
 static void (*AgxWin32BatchRefusalHook)(unsigned,unsigned,unsigned,unsigned);
 static void (*AgxWin32CreateOutsideHook)(int) = owner_create_outside;
@@ -268,7 +271,7 @@ class CreateOutsideLock(unittest.TestCase):
         text = {p: p.read_text() for p in UNITS}
         owner = (WINSYS / 'agx_d3d12_windows.cpp').read_text()
         owner = owner[owner.index('static thread_local AGX_D3D12_OWNER *t_compile_outside;'):
-                      owner.index('static struct pipe_resource *owner_resource_create(')]
+                      owner.index('/* SPARES: ')]
         screen = umd_function((DRIVER / 'render-admission/umd/src/umd_win32_screen.c').read_text(),
                               'AdmissionUmdScreenCreateClassBufferImpl')
         bo = SRC.read_text()
