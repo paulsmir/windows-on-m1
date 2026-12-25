@@ -484,6 +484,111 @@ def digest(text):
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
 
+# What the KMD needs to know of a render and the Asahi UAPI does not say: which
+# images it writes (include/agx_win32_kernel.h). Honeykrisp fills the list where
+# it already looks at the attachments, and sends it right before the render.
+# Besides that, only what our KMD cannot do is taken away.
+RENDER_CHANGES = {
+    'src/asahi/vulkan/hk_cmd_buffer.h': [
+        ('#include "asahi/lib/agx_nir_lower_vbo.h"\n',
+         '#include "asahi/lib/agx_nir_lower_vbo.h"\n#include "drm-uapi/asahi_drm.h"\n'),
+        ("      struct hk_bg_eot partial;\n   } eot;\n};\n",
+         "      struct hk_bg_eot partial;\n   } eot;\n\n"
+         "   /* DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS, see agx_win32_kernel.h */\n"
+         "   struct drm_asahi_attachment attachments[HK_MAX_RTS + 2];\n"
+         "   uint32_t attachment_count;\n};\n")],
+    'src/asahi/vulkan/hk_cmd_draw.c': [
+        ("VKAPI_ATTR void VKAPI_CALL\nhk_CmdBeginRendering(",
+         "static void\n"
+         "hk_add_attachment(struct hk_render_registers *cr, const struct hk_image *image,\n"
+         "                  unsigned plane, uint32_t pixel_size_B)\n"
+         "{\n"
+         "   const struct ail_layout *layout = &image->planes[plane].layout;\n\n"
+         "   assert(cr->attachment_count < ARRAY_SIZE(cr->attachments));\n"
+         "   cr->attachments[cr->attachment_count++] = (struct drm_asahi_attachment){\n"
+         "      .pointer = hk_image_base_address(image, plane) + layout->level_offsets_B[0],\n"
+         "      .size = layout->size_B - layout->level_offsets_B[0],\n"
+         "      .flags = pixel_size_B,\n"
+         "   };\n"
+         "}\n\n"
+         "/* The images that a render writes, for the KMD (agx_win32_kernel.h) */\n"
+         "static void\n"
+         "hk_list_attachments(struct hk_rendering_state *render)\n"
+         "{\n"
+         "   struct hk_render_registers *cr = &render->cr;\n\n"
+         "   for (uint32_t i = 0; i < render->color_att_count; i++) {\n"
+         "      const struct hk_image_view *view = render->color_att[i].iview;\n"
+         "      if (view) {\n"
+         "         const struct hk_image *image =\n"
+         "            container_of(view->vk.image, struct hk_image, vk);\n"
+         "         const unsigned plane = view->planes[0].image_plane;\n"
+         "         hk_add_attachment(\n"
+         "            cr, image, plane,\n"
+         "            util_format_get_blocksize(image->planes[plane].layout.format));\n"
+         "      }\n"
+         "   }\n\n"
+         "   if (render->depth_att.iview) {\n"
+         "      hk_add_attachment(cr,\n"
+         "                        container_of(render->depth_att.iview->vk.image,\n"
+         "                                     struct hk_image, vk), 0, 0);\n"
+         "   }\n\n"
+         "   if (render->stencil_att.iview) {\n"
+         "      const struct hk_image *image = container_of(\n"
+         "         render->stencil_att.iview->vk.image, struct hk_image, vk);\n"
+         "      hk_add_attachment(cr, image, image->plane_count - 1, 0);\n"
+         "   }\n\n"
+         "   if (!cr->attachment_count) {\n"
+         "      cr->attachments[cr->attachment_count++] = (struct drm_asahi_attachment){\n"
+         "         .pointer = AGX_SCRATCH_PAGE_ADDRESS,\n"
+         "         .size = AIL_PAGESIZE,\n"
+         "      };\n"
+         "   }\n"
+         "}\n\n"
+         "VKAPI_ATTR void VKAPI_CALL\nhk_CmdBeginRendering("),
+        ("   render->cr.layers = layer_count;\n",
+         "   render->cr.layers = layer_count;\n   hk_list_attachments(render);\n")],
+    'src/asahi/vulkan/hk_queue.c': [
+        ("static VkResult\nqueue_submit_looped(",
+         "/* The attachments of a render belong to it and do not count as a command. */\n"
+         "static uint32_t\n"
+         "hk_skip_attachments(const uint8_t *cmdbuf, uint32_t offs)\n"
+         "{\n"
+         "   const struct drm_asahi_cmd_header *cmd = (const void *)(cmdbuf + offs);\n\n"
+         "   return cmd->cmd_type == DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS\n"
+         "             ? offs + sizeof(*cmd) + cmd->size : offs;\n"
+         "}\n\n"
+         "static VkResult\nqueue_submit_looped("),
+        ("         struct drm_asahi_cmd_header *cmd = (void *)(cmdbuf + offs);\n",
+         "         offs = hk_skip_attachments(cmdbuf, offs);\n"
+         "         struct drm_asahi_cmd_header *cmd = (void *)(cmdbuf + offs);\n"),
+        ("         struct drm_asahi_cmd_header *cmd = (void *)(cmdbuf + base_offs);\n",
+         "         struct drm_asahi_cmd_header *cmd =\n"
+         "            (void *)(cmdbuf + hk_skip_attachments(cmdbuf, base_offs));\n"),
+        ("         util_dynarray_append(&payload, header);\n",
+         "         if (cs->type == HK_CS_VDM) {\n"
+         "            const struct drm_asahi_cmd_header attachments = {\n"
+         "               .cmd_type = DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS,\n"
+         "               .size = cs->cr.attachment_count * sizeof(cs->cr.attachments[0]),\n"
+         "               .vdm_barrier = DRM_ASAHI_BARRIER_NONE,\n"
+         "               .cdm_barrier = DRM_ASAHI_BARRIER_NONE,\n"
+         "            };\n"
+         "            util_dynarray_append(&payload, attachments);\n"
+         "            util_dynarray_append_array(&payload, struct drm_asahi_attachment,\n"
+         "                                       cs->cr.attachments,\n"
+         "                                       cs->cr.attachment_count);\n"
+         "         }\n\n"
+         "         util_dynarray_append(&payload, header);\n")],
+    # One layer: AdmissionGpuvaG3PrivateEscape (Layers != 1) and G4_REFUSE(5) of
+    # apple_agx_g4_builder.c. Vulkan asks for more; the device says what is true.
+    'src/asahi/vulkan/hk_physical_device.c': [
+        (".maxFramebufferLayers = 2048,", ".maxFramebufferLayers = 1,"),
+        ("      .KHR_multiview = true,\n", "      .KHR_multiview = false,\n"),
+        ("      .multiview = true,\n", "      .multiview = false,\n")],
+}
+for name, changes in RENDER_CHANGES.items():
+    CHANGES.setdefault(name, {}).setdefault('replace', []).extend(changes)
+
+
 def once(text, anchor, where):
     if text.count(anchor) != 1:
         raise SystemExit(f'{where}: anchor found {text.count(anchor)} times: {anchor[:70]!r}')

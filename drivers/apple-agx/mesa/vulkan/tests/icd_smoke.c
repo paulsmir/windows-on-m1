@@ -1,7 +1,7 @@
 /* Loads the driver DLL the way the Vulkan loader does and walks the first
  * calls, with no loader, SDK import library or GPU.
  *
- *   icd_smoke.exe DRIVER.dll [stub|wddm [check|compute JOBS]]
+ *   icd_smoke.exe DRIVER.dll [stub|wddm [check|compute JOBS|render ROUNDS]]
  *
  * The second argument is the value of AGX_VK_DEVICE. Without it the driver must
  * return an empty list. With it the one device is created, memory is mapped, a
@@ -12,7 +12,8 @@
  * -4 has many causes. With compute the GPU runs one dispatch that writes one word; with
  * JOBS above 1 fills, copies and timestamps follow, JOBS rounds of them. Every
  * byte of every buffer is compared. The stub runs nothing, so there only the
- * calls are checked. Exit code 0 = all passed. */
+ * calls are checked. With render every draw of icd_smoke_draw.h runs ROUNDS
+ * times instead. Exit code 0 = all passed. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -284,9 +285,11 @@ compute_test(PFN_vkGetDeviceProcAddr vkGetDeviceProcAddr, VkDevice device, VkQue
    return 0;
 }
 
+#include "icd_smoke_draw.h"
+
 static int
 device_test(PFN_vk_icdGetInstanceProcAddr gipa, VkInstance instance,
-            VkPhysicalDevice physical, unsigned jobs, int executed)
+            VkPhysicalDevice physical, unsigned jobs, int draws, int executed)
 {
    INSTANCE(vkGetPhysicalDeviceProperties2);
    INSTANCE(vkGetPhysicalDeviceQueueFamilyProperties);
@@ -306,6 +309,8 @@ device_test(PFN_vk_icdGetInstanceProcAddr gipa, VkInstance instance,
           driver.driverName, driver.conformanceVersion.major,
           driver.conformanceVersion.minor);
    CHECK(driver.conformanceVersion.major == 0);
+   /* what the kernel driver can do, although Vulkan asks for more */
+   CHECK(properties.properties.limits.maxFramebufferLayers == 1);
 
    uint32_t count = 0;
    CHECK(!vkEnumerateDeviceExtensionProperties(physical, NULL, &count, NULL));
@@ -327,8 +332,11 @@ device_test(PFN_vk_icdGetInstanceProcAddr gipa, VkInstance instance,
    float priority = 1.0f;
    VkDeviceQueueCreateInfo queue_info = {
       VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, 0, 1, &priority};
+   VkPhysicalDeviceVulkan13Features features13 = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+   features13.dynamicRendering = VK_TRUE;
    VkPhysicalDeviceVulkan12Features features = {
-      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &features13};
    features.timelineSemaphore = VK_TRUE;
    features.hostQueryReset = VK_TRUE;
    VkDeviceCreateInfo device_info = {
@@ -453,6 +461,10 @@ device_test(PFN_vk_icdGetInstanceProcAddr gipa, VkInstance instance,
       VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
    VkCommandPool pool;
    CHECK(!vkCreateCommandPool(device, &pool_info, NULL, &pool));
+   if (draws) {
+      CHECK(!draw_test(vkGetDeviceProcAddr, device, queue, pool, layout, jobs, executed));
+      goto done;
+   }
    if (jobs) {
       CHECK(!compute_test(vkGetDeviceProcAddr, device, queue, pool, set_layout, layout,
                           pipeline, jobs, executed));
@@ -492,8 +504,9 @@ main(int argc, char **argv)
 {
    const int with_device = argc > 2;
    const unsigned jobs = argc > 4 ? (unsigned)atoi(argv[4]) : 0;
+   const int draws = jobs && !strcmp(argv[3], "render");
    setvbuf(stdout, NULL, _IONBF, 0);
-   CHECK(argc > 1 && (argc <= 3 || !strcmp(argv[3], jobs ? "compute" : "check")));
+   CHECK(argc > 1 && (argc <= 3 || draws || !strcmp(argv[3], jobs ? "compute" : "check")));
    /* Before the DLL loads: the driver reads the process environment. */
    SetEnvironmentVariableA("AGX_VK_DEVICE", with_device ? argv[2] : NULL);
    SetEnvironmentVariableA("AGX_VK_SUBMIT", argc > 3 ? argv[3] : NULL);
@@ -543,7 +556,7 @@ main(int argc, char **argv)
    if (with_device) {
       VkPhysicalDevice physical;
       CHECK(!vkEnumeratePhysicalDevices(instance, &count, &physical));
-      if (device_test(gipa, instance, physical, jobs, !strcmp(argv[2], "wddm")))
+      if (device_test(gipa, instance, physical, jobs, draws, !strcmp(argv[2], "wddm")))
          return 1;
    }
    vkDestroyInstance(instance, NULL);
