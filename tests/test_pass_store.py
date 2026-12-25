@@ -170,7 +170,7 @@ class PassStore(unittest.TestCase):
         part = self.state[a:self.state.index('\nagx_shader_initialize(')]
         self.assertEqual(part.count('call_once(&agx_win32_pass_store_once, agx_win32_pass_store_read);'), 2)
         self.assertEqual(part.count('getenv('), 2)
-        self.assertNotRegex(part, r'\n\s+static (int|bool|unsigned)\b')
+        self.assertNotRegex(part, r'\n[ \t]+static (int|bool|unsigned)\b')
 
     def test_every_library_reports(self):
         """The store is in the shared agx_state.c: each owner installs the
