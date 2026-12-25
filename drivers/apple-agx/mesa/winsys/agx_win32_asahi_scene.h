@@ -115,6 +115,10 @@ int AgxWin32AsahiClearRenderTargetRect(
     struct pipe_context *, struct pipe_surface *,
     const union pipe_color_union *, unsigned x, unsigned y,
     unsigned width, unsigned height);
+int AgxWin32AsahiClearDepthStencilRect(
+    struct pipe_context *, struct pipe_surface *, unsigned buffers,
+    double depth, unsigned stencil, unsigned x, unsigned y,
+    unsigned width, unsigned height);
 int AgxWin32AsahiResourceIdentity(
     struct pipe_resource *, AGX_WIN32_RELOC_ALLOCATION *);
 /* N4c-v4 receipt: the Mesa BO handle of a resource's storage (the handle

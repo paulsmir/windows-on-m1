@@ -1703,6 +1703,12 @@ int AgxD3d10WindowsClearRenderTargetRect(
   return AgxWin32AsahiClearRenderTargetRect(Pipe,Surface,Color,X,Y,Width,Height);
 }
 
+int AgxD3d10WindowsClearDepthRect(
+    struct pipe_context *Pipe, struct pipe_surface *Surface, double Depth,
+    UINT X, UINT Y, UINT Width, UINT Height) {
+  return AgxWin32AsahiClearDepthStencilRect(Pipe,Surface,PIPE_CLEAR_DEPTH,Depth,0,X,Y,Width,Height);
+}
+
 UINT AgxD3d10WindowsPresentationFormat(
     const AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *Resource) {
   return Resource ? Resource->Resource.DxgiFormat : 0u;

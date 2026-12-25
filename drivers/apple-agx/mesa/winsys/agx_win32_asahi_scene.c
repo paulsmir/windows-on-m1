@@ -231,10 +231,21 @@ fail:
   free(made[0]);free(made[1]);
   return 0;
 }
+/* A clear is no draw of the application: set_active_query_state(false), which
+ * u_blitter calls, stops every counter but PSInvocations, whose shader prolog
+ * looks only at the bound statistic (agx_update_fs). Unbinds it, or binds
+ * Counter again; the framebuffer the blitter restores in between dirties the
+ * shaders, so the next draw has its prolog. */
+static struct agx_query *swap_ps_invocations(struct agx_context *ctx,struct agx_query *counter) {
+  struct agx_query *was=ctx->pipeline_statistics[PIPE_STAT_QUERY_PS_INVOCATIONS];
+  ctx->pipeline_statistics[PIPE_STAT_QUERY_PS_INVOCATIONS]=counter;
+  return was;
+}
 /* EXP1330: Asahi has no pipe->clear_render_target (and no scissored
  * clears), so a rectangle of a render-target view is cleared by the
  * driver's blitter with the context's state saved around it, unaffected by
- * any render condition (D3D11.1 ClearView). */
+ * any render condition (D3D11.1 ClearView). The colour is clamped to the
+ * view's format as agx_clear clamps a whole clear's. */
 int AgxWin32AsahiClearRenderTargetRect(
     struct pipe_context *pctx,struct pipe_surface *surface,
     const union pipe_color_union *color,unsigned x,unsigned y,
@@ -244,7 +255,31 @@ int AgxWin32AsahiClearRenderTargetRect(
   struct agx_context *ctx=agx_context(pctx);
   if(!ctx->blitter) return 0;
   agx_blitter_save(ctx,ctx->blitter,ASAHI_CLEAR|ASAHI_SAVE_FRAMEBUFFER);
-  util_blitter_clear_render_target(ctx->blitter,surface,color,x,y,width,height);
+  const union pipe_color_union clamped=util_clamp_color(surface->format,color);
+  struct agx_query *counter=swap_ps_invocations(ctx,NULL);
+  util_blitter_clear_render_target(ctx->blitter,surface,&clamped,x,y,width,height);
+  swap_ps_invocations(ctx,counter);
+  return 1;
+}
+/* The same for a rectangle of the planes Buffers (PIPE_CLEAR_DEPTH and
+ * PIPE_CLEAR_STENCIL) names of a one-layer depth-stencil view; the other
+ * plane is neither tested nor written. */
+int AgxWin32AsahiClearDepthStencilRect(
+    struct pipe_context *pctx,struct pipe_surface *surface,unsigned buffers,
+    double depth,unsigned stencil,unsigned x,unsigned y,
+    unsigned width,unsigned height) {
+  if(!pctx || !surface || !surface->texture || !width || !height ||
+     !(buffers & PIPE_CLEAR_DEPTHSTENCIL) ||
+     (buffers & ~(unsigned)PIPE_CLEAR_DEPTHSTENCIL))
+    return 0;
+  struct agx_context *ctx=agx_context(pctx);
+  if(!ctx->blitter) return 0;
+  /* no constant buffer: the depth clear binds none and never releases a saved one */
+  agx_blitter_save(ctx,ctx->blitter,ASAHI_SAVE_FRAGMENT_STATE|ASAHI_SAVE_FRAMEBUFFER);
+  struct agx_query *counter=swap_ps_invocations(ctx,NULL);
+  util_blitter_clear_depth_stencil(ctx->blitter,surface,buffers,depth,stencil,
+                                   x,y,width,height);
+  swap_ps_invocations(ctx,counter);
   return 1;
 }
 void AgxWin32AsahiResourceRelease(struct pipe_resource **resource) {
@@ -533,7 +568,9 @@ int AgxWin32AsahiBlitWithShader(struct pipe_context *pctx,const struct pipe_blit
   if(ctx->any_faults) return 0;
   agx_flush_writer(ctx,agx_resource(info->dst.resource),"Blit");
   agx_blitter_save(ctx,ctx->blitter,ASAHI_BLIT|ASAHI_DISABLE_RENDER_COND);
+  struct agx_query *counter=swap_ps_invocations(ctx,NULL);
   util_blitter_blit(ctx->blitter,info,shader);
+  swap_ps_invocations(ctx,counter);
   return 1;
 }
 int AgxWin32AsahiResourceBusy(struct pipe_context *ctx,struct pipe_resource *resource) {
