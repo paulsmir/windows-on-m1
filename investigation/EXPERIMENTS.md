@@ -112788,3 +112788,5 @@ EXP3308 HARDWARE ACTUAL 2026-12-25T13:37:13Z: speaker steps on the release image
 - Script errors of mine: first load script overwrote a path variable and used a wrong run name; its reports G0 to G2 overwrote g0 to g2 on the case-insensitive disk (restored from full.log into reports-restored).
 - PACED, STORM, UNHANDLED, BUGCHECK, DART 0. Display, SSH, storage alive, no display reset event.
 Next: ladder step 1, step 1s at -80 dB and its muted control with 0.1.12.26, only with the owner's yes and the current limit from the audio session.
+
+EXP3308 NOTE 2026-12-25T13:38:27Z: guard tick under GPU load: PASS (architect's ruling), one FULL GravityMark, score 10089, gap_max_clr 1543 us, covered_long 1 to 1, expiries 1 before and 1 after. The rule of the script is corrected to no new expiry (KIT-SPK5/gapjudge.py) and gives PASS on the same two reports. The mute answer NOT_OK with active=0 after the window means that no active speaker endpoint was there to mute, with SpeakerProtection 0.
