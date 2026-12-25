@@ -3951,6 +3951,34 @@ dxbc_nir_mark_root_views(nir_shader *nir, uint32_t cbv_slots, uint32_t uav_slots
    return nir_shader_intrinsics_pass(nir, dxbc_nir_mark_root_view, nir_metadata_all, (void *)masks);
 }
 
+bool
+dxbc_nir_move_constant_buffer(nir_shader *nir, unsigned from, unsigned to)
+{
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   for (unsigned pass = 0; pass < 2; ++pass)
+      nir_foreach_function_impl(impl, nir) {
+         nir_builder b = nir_builder_create(impl);
+         nir_foreach_block(block, impl)
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+               if (load->intrinsic != nir_intrinsic_load_ubo)
+                  continue;
+               if (!nir_src_is_const(load->src[0]))
+                  return false;
+               if (!pass || nir_src_as_uint(load->src[0]) != from)
+                  continue;
+               b.cursor = nir_before_instr(instr);
+               nir_src_rewrite(&load->src[0], nir_imm_int(&b, (int)to));
+            }
+         if (pass)
+            nir_progress(true, impl, nir_metadata_control_flow);
+      }
+   nir->info.num_ubos = MAX2(nir->info.num_ubos, (uint8_t)(to + 1u));
+   return true;
+}
+
 void
 dxbc_nir_compute_info(const nir_shader *nir, unsigned block[3], unsigned *shared_bytes)
 {

@@ -75,7 +75,8 @@ DXIL_SPIRV_LIBRARIES = ('dxil-spirv-c-static.lib', 'dxil-converter.lib', 'spirv-
                         'bc/llvm-bc.lib', 'third_party/bc-decoder.lib', 'third_party/dxbc-spirv.lib',
                         'third_party/glslang-spirv-builder.lib', 'dxil-utils.lib', 'dxil-debug.lib')
 # D3D-H2a: the D3D11 DDI table over the D3D10 frontend (drivers/apple-agx/mesa/d3d11).
-D3D11_CPP = ('agx_d3d11_ddi.cpp', 'agx_wddm2_ddi.cpp')
+D3D11_CPP = ('agx_d3d11_ddi.cpp', 'agx_wddm2_ddi.cpp',
+             'agx_d3d11_planar.cpp', 'agx_d3d11_video.cpp')
 # Actual Gallium helpers required by native context/resource/state construction.
 # Further additions must follow real compile/link diagnostics, not dummy symbols.
 AUX_UNITS = ('util/u_framebuffer.c', 'util/u_helpers.c', 'util/u_prim.c',
