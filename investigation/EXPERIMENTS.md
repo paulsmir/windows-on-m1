@@ -112660,3 +112660,12 @@ WHAT IS STILL UNKNOWN: whether Windows sends the visibility call at a wake on th
 STEPS: display-cycle.ps1 off, the owner presses a key after 60 s, uses the desktop, a second off and wake; the gate --step off --black off after each. If both pass: lid A1, observe only (ButtonsEnabled 4), closed for 5 s twice.
 STOP: ForcedShows grows while the display is off, GPU reset, a new dwm.exe, bugcheck, black panel for 5 s after the wake. RECOVERY: receipts, delete the value, ordered restart, same pair; then 3119.
 - Launcher launch-kbd3304.sh sha256 052bda0a1ea8317d (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 1da23cc16.
+
+EXP3304 HARDWARE ACTUAL 2026-12-25T11:30:43Z: wake test U2b cycle 1 and lid A1 on 30.0.3123.0, standing pair, Wom1BlackOnHide 0: PASS. Verdict: hypothesis confirmed.
+- Boot: ready 11:14:10Z, contract equal to EXP3297 (maps 61, routes 13), no storm, no fault. The boot check said NOT_PASSED for one harmless point: a phantom entry of APPL0006 (problem 45, not present) was left after the removal; no audio package is installed.
+- First off 11:15:23Z, wake by the owner 11:23:53Z (8.5 min off): DISPLAY_POWER_GATE PASS, shown by Windows' visibility call, 0 ms after the flip. Owner: picture smooth.
+- Second off 11:25:45Z, wake 11:28:01Z: DISPLAY_POWER_GATE PASS, visibility call, 6 ms after the flip.
+- HiddenFlips 5, HeldShown 3, HeldFailures 0, HeldDropped 0, ShowCalls 2, ForcedShows 0, LateShowCalls 0, BlackTimeouts 0, BlackFailures 0. No GPU reset, dwm 1368 unchanged. 3119 failed this step in EXP3273.
+- As expected with the value 0 the old picture stayed on the panel while off; the keyboard light went out (owner).
+- Lid A1: the owner closed and opened the lid twice; LidChanges 4, LidReported 0, LidClosed 0, ButtonReadErrors 0, LID_GATE PASS, no sleep event. Whether the panel goes dark by itself behind the lid is not answered yet.
+- Evidence: .local/experiments/EXP3304-u2b/evidence. Next: EXP3305, the same with the value deleted.
