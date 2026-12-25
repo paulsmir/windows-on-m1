@@ -112483,3 +112483,10 @@ EXP3296 HARDWARE NOTE 2026-12-25T08:23:50Z: step L0 (tracking only) is done; the
 - Suite arm64 126 / 0 with the device value set. Run VALID, 62.644 frames per second, started after one trim (3614 MB before it). No reset, no 4101.
 - Bench fault before it: the first start of the run ended NOT_STARTED (3631 MB) and a function was missing in the script; nothing had run.
 L1 PLAN: APPLE_AGX_D3D12_OV2_CROSS_EXECUTION=1 in the process only. Suite arm64 with the word 1; one picture run with and one without the word; then short runs absent / 1 / 1 / absent in this boot with the same memory gate. Valid only when apply and sent are above 0. STOP at a reset, fault, exact conflict or a picture difference above 0.9 %. No FULL run and no new default before the architect has the result. Undo: delete Wom1Ov2CrossLead and restart.
+
+EXP3296 HARDWARE NOTE 2026-12-25T08:38:37Z: step L1 stopped at 08:37:32Z by the picture limit, 1.4 % against 0.9 %. The paired short runs have not run; no speed result.
+- Suite arm64 with the word 1: 126 / 0. The first picture run did not start at 08:27Z (TiWorker, a servicing scan); repeated from 08:30Z.
+- Run with the word 1: VALID, 62.742; apply 1, sent 5331 of 5392, 61 refused, exact conflicts 0. Run with the word absent: VALID, 62.645; apply 0, sent 0. No reset, no 4101, GPU faults unchanged, dwm the same process.
+- Picture pair, kit judge: sky 1.4 % and belt 1.1 % at capture 5800, nebula 0.4 %.
+- Offline check after the stop (pairdetail.py): 5800 is the first judged frame, the judge has no time tolerance to its earlier side, and the scene darkens fast there. With that side taken from the slope of the next frame: sky 0.86, nebula 0.18, belt 0.47. A pair without any lead from two boots (word absent now against EXP3288 s1) reaches 1.54 % with the unchanged judge.
+- This is an explanation found after the stop and not a new verdict. The architect decides whether the runs go on.
