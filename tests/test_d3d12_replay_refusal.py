@@ -56,6 +56,7 @@ enum { kCommandCopy, kCommandClear, kCommandClearDepth, kCommandDraw, kCommandDi
        kDeferredClears = 16, AGX_D3D12_BARRIER_COUNTERS = 2, AGX_D3D12_COPY_RUN_VALUES = 9 };
 struct AGX_D3D12_OWNER {}; struct AGX_D3D12_BUFFER {}; struct AGX_D3D12_UAV {}; struct AGX_D3D12_QUERY_HEAP {};
 struct AGX_D3D12_RESOLVE_REGION { UINT a, b, c, d, e, f; };
+enum { D3D12DDI_RESOLVE_MODE_MIN = 1, D3D12DDI_RESOLVE_MODE_MAX, AgxD3d12ResolveAverage = 0, AgxD3d12ResolveMin, AgxD3d12ResolveMax };
 struct AGX_D3D12_TEXTURE_COPY { AGX_D3D12_BUFFER *Texture, *Buffer; UINT64 Level, Layer, X, Y, Width, Height, Depth, Offset, Pitch, SlicePitch, ToBuffer, Plane; };
 struct AGX_D3D12_PLANE_POINT { AGX_D3D12_BUFFER *Texture; UINT a, b, c, d, e; };
 struct Heap { void *owner; };
@@ -73,7 +74,7 @@ struct AgxD3d12TextureRegionCopy { Heap *dst, *src; UINT whole_levels, width, he
 struct AgxD3d12ClearUav { int view; UINT marker_out, is_float, rects, values[4]; int rect[1]; };
 struct AgxD3d12QueryCommand { UINT op, type, index, count; Heap *heap, *dst; UINT64 dst_offset; };
 struct AgxD3d12IndirectExpand { int unused; };
-struct AgxD3d12Resolve { Heap *dst, *src; UINT dst_x, dst_y, src_x, src_y, width, height, dst_level, dst_layer, src_layer, format; };
+struct AgxD3d12Resolve { Heap *dst, *src; UINT dst_x, dst_y, src_x, src_y, width, height, dst_level, dst_layer, src_layer, dst_plane, src_plane, mode, format; };
 struct AgxD3d12Device { void *owner; };
 struct AgxD3d12CommandQueue { AgxD3d12Device *device; int gpu_wait; void *context; };
 struct AgxD3d12JobBarrierRecord { UINT position, type, flags, before, after, id, heap, lo, hi; };

@@ -4855,7 +4855,8 @@ extern "C" HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *owner, const AGX_D3D12_
   } else {
     void *fs = resolve_shader(owner, view, s, kind == AgxD3d12ResolveMax);
     if (!fs) return E_OUTOFMEMORY;
-    if (!AgxWin32AsahiBlitWithShader(owner->Context, &blit, fs)) return E_NOTIMPL;
+    if (!AgxWin32AsahiBlitWithShader(owner->Context, &blit, fs))
+      return AgxWin32AsahiContextFaulted(owner->Context) ? owner_failure(owner, DXGI_ERROR_DEVICE_HUNG) : E_NOTIMPL;
   }
   ++owner->PendingCopies;
   receipt("measure-d3d12-resolve", S_OK, s->nr_samples, s->width0 | (s->height0 << 16), static_cast<UINT>(view));

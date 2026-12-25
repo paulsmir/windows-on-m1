@@ -13,6 +13,8 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
   must read every sample of its texel and layer in the type of the format
   (stencil values and signed integers order differently), be the right one of
   the kept shaders, and be made once.
+- On a faulted context the blitter refuses too. That is a lost device, not the
+  E_NOTIMPL of a refused command, which the replay leaves out and goes on.
 """
 import os
 import subprocess
@@ -82,6 +84,10 @@ static void *AgxWin32AsahiMinmaxResolveShader(pipe_context *, pipe_format f, uns
 static int AgxWin32AsahiBlitWithShader(pipe_context *, const pipe_blit_info *b, void *fs) {
     if (no_blit) return 0;
     used = static_cast<Shader *>(fs); blits.push_back(*b); return 1; }
+#define DXGI_ERROR_DEVICE_HUNG (-4)
+static bool faulted;
+static int AgxWin32AsahiContextFaulted(pipe_context *) { return faulted; }
+static HRESULT owner_failure(AGX_D3D12_OWNER *, HRESULT fallback) { return fallback; }
 /* PRODUCTION */
 int main() {
     pipe_screen screen = {}; screen.is_format_supported = supported;
@@ -140,6 +146,8 @@ int main() {
     CHECK(AgxD3d12OwnerResolve(&owner, &ob, 0, 0, 0, &cb, 0, 0, 28, nullptr, AgxD3d12ResolveMin) == E_OUTOFMEMORY);
     no_shader = false; no_blit = true;
     CHECK(AgxD3d12OwnerResolve(&owner, &ob, 0, 0, 0, &cb, 0, 0, 28, nullptr, AgxD3d12ResolveMin) == E_NOTIMPL && blits.empty());
+    faulted = true;
+    CHECK(AgxD3d12OwnerResolve(&owner, &ob, 0, 0, 0, &cb, 0, 0, 28, nullptr, AgxD3d12ResolveMin) == DXGI_ERROR_DEVICE_HUNG && blits.empty());
     puts("PASS");
 }
 '''
