@@ -725,6 +725,9 @@ static DWORD WINAPI wgl_sampler_main(LPVOID parameter) {
       wgl_sample_add((ULONG_PTR)context.Eip);
       wgl_sample_callers((ULONG_PTR)context.Eip, stack, got / sizeof(DWORD));
     }
+#elif defined(_M_X64)
+    ResumeThread(game);
+    if (ok) wgl_sample_add((ULONG_PTR)context.Rip);
 #else
     ResumeThread(game);
     if (ok) wgl_sample_add((ULONG_PTR)context.Pc);

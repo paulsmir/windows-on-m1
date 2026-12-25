@@ -11,6 +11,10 @@ param(
     [Parameter(Mandatory = $true)][string]$Inf,
     [Parameter(Mandatory = $true)][string]$Out,
     [string]$WowOpenGLIcd,
+    # The x64 OpenGL ICD (build-icd-x64.ps1) for 64-bit programs, copied as the
+    # AppleAgxOpenGL64.dll the INF's OpenGLDriverName already names. Without it
+    # the file stays absent and 64-bit programs keep Microsoft's GDI Generic.
+    [string]$OpenGL64Icd,
     # EXP1222: the WOW64 D3D UMD (build-umd-x86.ps1), UserModeDriverNameWow.
     [string]$WowUmd,
     # EXP1820: x64 processes on ARM64 Windows load the same System32 UMD name
@@ -44,6 +48,23 @@ if ($X64Umd -or $Arm64xForwarder) {
 }
 Copy-Item $Inf (Join-Path $Out 'AppleAgxRenderAdmission.inf')
 if ($WowOpenGLIcd) { Copy-Item $WowOpenGLIcd (Join-Path $Out 'AppleAgxOpenGL32.dll') }
+if ($OpenGL64Icd) {
+    # IMAGE_FILE_MACHINE_AMD64 at the PE header.
+    $icd = [IO.File]::ReadAllBytes($OpenGL64Icd)
+    if ([BitConverter]::ToUInt16($icd, [BitConverter]::ToInt32($icd, 0x3c) + 4) -ne 0x8664) {
+        throw "OpenGL64Icd is not an x64 PE image: $OpenGL64Icd"
+    }
+    Copy-Item $OpenGL64Icd (Join-Path $Out 'AppleAgxOpenGL64.dll')
+    # The copy list and the source disk entry follow the WOW64 ICD's.
+    $staged = Join-Path $Out 'AppleAgxRenderAdmission.inf'
+    $text = [IO.File]::ReadAllText($staged)
+    foreach ($suffix in @('', '=1')) {
+        $line = [regex]"(?m)^AppleAgxOpenGL32\.dll$suffix(?=\r?$)"
+        if ($line.Matches($text).Count -ne 1) { throw "INF anchor: AppleAgxOpenGL32.dll$suffix" }
+        $text = $line.Replace($text, "AppleAgxOpenGL32.dll$suffix`r`nAppleAgxOpenGL64.dll$suffix")
+    }
+    [IO.File]::WriteAllText($staged, $text, [Text.Encoding]::ASCII)
+}
 if ($WowUmd) { Copy-Item $WowUmd (Join-Path $Out 'AppleAgxRenderAdmissionUmd32.dll') }
 # Native tools report through stderr and exit codes; judge the exit codes.
 $ErrorActionPreference = 'Continue'
