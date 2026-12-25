@@ -1,4 +1,4 @@
-/* A backend without a GPU: host memory for BOs, no address space. It exists to
+/* A backend without a GPU: host memory for BOs, no page tables. It exists to
  * run the parts of the driver that need no GPU, and is offered only when
  * AGX_VK_DEVICE=stub. Also holds the choice between the backends. */
 #include "agx_win32_backend.h"
@@ -64,10 +64,21 @@ stub_cpu_map(struct agx_win32_device *device, struct agx_win32_alloc *alloc,
    return 0;
 }
 
+/* One owner in the process, as with the real address space. */
+static volatile LONG owned;
+
 static int
 stub_reserve(struct agx_win32_device *device)
 {
    (void)device;
+   return InterlockedCompareExchange(&owned, 1, 0) ? EBUSY : 0;
+}
+
+static int
+stub_release(struct agx_win32_device *device)
+{
+   (void)device;
+   InterlockedExchange(&owned, 0);
    return 0;
 }
 
@@ -94,7 +105,7 @@ const struct agx_win32_backend agx_win32_backend_stub = {
    .free = stub_free,
    .cpu_map = stub_cpu_map,
    .reserve = stub_reserve,
-   .release = stub_reserve,
+   .release = stub_release,
    .map = stub_map,
    .unmap = stub_unmap,
 };

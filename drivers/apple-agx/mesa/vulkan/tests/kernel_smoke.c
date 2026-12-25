@@ -162,7 +162,6 @@ main(int argc, char **argv)
       printf("usage: kernel_smoke stub|wddm [cycles]\n");
       return 2;
    }
-   const bool wddm = !strcmp(argv[1], "wddm");
    const unsigned cycles = argc > 2 ? strtoul(argv[2], NULL, 0) : 1000;
 
    SetEnvironmentVariableA("AGX_VK_DEVICE", NULL);
@@ -191,10 +190,8 @@ main(int argc, char **argv)
    }
    CHECK(!queue(logical));
    printf("address space: reserved and mapped\n");
-   if (wddm) {
-      CHECK(queue(physical) == -1 && errno == EBUSY);
-      printf("second owner of the address space: refused\n");
-   }
+   CHECK(queue(physical) == -1 && errno == EBUSY);
+   printf("second owner of the address space: refused\n");
 
    CHECK(bind(logical, low[1], 0x10000, 0, PAGE, READ) == -1 && errno == EINVAL);
    CHECK(bind(logical, low[1], AGX_WIN32_USC_BASE + (4ull << 30) - PAGE, 0, PAGE,
@@ -227,10 +224,8 @@ main(int argc, char **argv)
    CHECK(late <= early);
 
    agx_win32_close(logical);
-   if (wddm) {
-      CHECK(!queue(physical));
-      printf("address space: free again after close\n");
-   }
+   CHECK(!queue(physical));
+   printf("address space: free again after close\n");
    agx_win32_close(physical);
    agx_win32_close(physical); /* a stale token */
    const uint64_t after = usage_settled(before);

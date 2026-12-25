@@ -54,7 +54,7 @@ static const uint32_t shader[] = {
 
 static int
 device_test(PFN_vk_icdGetInstanceProcAddr gipa, VkInstance instance,
-            VkPhysicalDevice physical, int exclusive)
+            VkPhysicalDevice physical)
 {
    INSTANCE(vkGetPhysicalDeviceProperties2);
    INSTANCE(vkGetPhysicalDeviceQueueFamilyProperties);
@@ -107,12 +107,10 @@ device_test(PFN_vk_icdGetInstanceProcAddr gipa, VkInstance instance,
 
    /* One GPU address space per process: a second device is refused. */
    VkDevice second = VK_NULL_HANDLE;
-   if (exclusive) {
-      result = vkCreateDevice(physical, &device_info, NULL, &second);
-      printf("second vkCreateDevice: %d (must be %d)\n", result,
-             VK_ERROR_INITIALIZATION_FAILED);
-      CHECK(result == VK_ERROR_INITIALIZATION_FAILED);
-   }
+   result = vkCreateDevice(physical, &device_info, NULL, &second);
+   printf("second vkCreateDevice: %d (must be %d)\n", result,
+          VK_ERROR_INITIALIZATION_FAILED);
+   CHECK(result == VK_ERROR_INITIALIZATION_FAILED);
 
    DEVICE(vkAllocateMemory);
    DEVICE(vkMapMemory);
@@ -304,7 +302,7 @@ main(int argc, char **argv)
    if (with_device) {
       VkPhysicalDevice physical;
       CHECK(!vkEnumeratePhysicalDevices(instance, &count, &physical));
-      if (device_test(gipa, instance, physical, !strcmp(argv[2], "wddm")))
+      if (device_test(gipa, instance, physical))
          return 1;
    }
    vkDestroyInstance(instance, NULL);
