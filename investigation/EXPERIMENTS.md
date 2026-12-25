@@ -111843,3 +111843,22 @@ EXP3278 HARDWARE BEFORE 2026-12-25T00:56:06Z: package 3120 after the EXP3277 kit
 - STOP: a Steam sign-in, agreement, update or purchase window, a GPU reset, or a hung guest.
 - The owner allowed the bench to start Counter-Strike and Portal 2 through his Steam for this night (2026-12-24, about 23:30Z). No setting, update or message. The driver trace is set only for the started program.
 - Evidence: .local/experiments/EXP3278-games/evidence. Screen pictures stay local.
+
+EXP3278 HARDWARE ACTUAL 2026-12-25T01:01:05Z: VERDICT confirmed on 3120, same boot as EXP3277.
+- Live devices: MADE 200, DESTROYED 200, failed 0, no refusal. 3119 refuses near 64.
+- OpenGL line reject-wgl-dxgi-device: absent. No reject or device-removed line among 103366 driver lines of the game.
+- Counter-Strike (hl pid 6600, 00:57:08Z to 01:00:42Z): 2560x1600, swap chain present, last receipt 120 shown, 0 failed, 0 empty, mean interval 16.7 ms. Three pictures of the composed desktop show the menu with a counter of 60 FPS. Only the menu was seen, no match was played.
+- The game ended by a window message with code 0; Steam ended by its own shutdown command. No Steam window asked for anything.
+- The first picture script took none: PowerShell treats two of its variables as one name. Corrected and repeated in the same game run.
+- No GPU reset.
+
+EXP3279 HARDWARE BEFORE 2026-12-25T01:01:05Z: package 3120, same boot: DirectX visibility suite (dxv smoke, then full), then one Portal 2 full-screen start.
+- State as in EXP3278. Suite: arch/dx-visible 50f84bed2, sheet .local/handoff/dx-visible/SHEET.md, bin/SHA256SUMS 9a07dab1ce2a02293e700250dc02143dae2dca46b2c106187de89ae6563f4472. First run on a real desktop, so it tests the suite too. No --dup.
+- PREDICTION from the sheet (written for 3119; 3120 has no present-path fix, so the same is expected): D3D9 and D3D10/11 blt windows INVISIBLE, D3D11/12 flip PASS or NOT_PROVABLE, OpenGL window PASS, exclusive NOT_PROVABLE or REFUSED, D3D9Ex flipex unknown. Smoke ends with exit 1.
+- WHY THIS HYPOTHESIS: Portal 2 in EXP3276 presented without errors while its window showed the desktop behind it; its path is a D3D9 blt.
+- VOID: a failed GDI control. Then the run says nothing about the driver.
+- ORDER: one qualification case, smoke, full only if smoke ended by itself and the desktop is healthy, then Portal 2 with -fullscreen -w 2560 -h 1600.
+- PORTAL 2 QUESTION: which kernel call refuses the 0x40000 byte allocation, with which status, and what the reject-private-escape 0x8876017c lines are. Recorder armed first, stopped 1 s after the first reject.
+- WHAT IS STILL UNKNOWN: every case marked unknown in the sheet, and the refusing call.
+- STOP: a Steam window that asks for anything, a GPU reset, a hung guest. The game is closed by a window message.
+- Evidence: .local/handoff/dx-visible/runs and .local/experiments/EXP3278-games/evidence.
