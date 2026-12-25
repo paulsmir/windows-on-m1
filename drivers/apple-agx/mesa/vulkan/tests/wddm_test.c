@@ -188,21 +188,30 @@ static NTSTATUS APIENTRY
 CreateAllocation2(D3DKMT_CREATEALLOCATION *args)
 {
    INJECT("CreateAllocation2", false);
-   const ADMISSION_WIN32_ALLOCATION_CREATE *create =
-      args->pAllocationInfo2->pPrivateDriverData;
-   CHECK(args->NumAllocations == 1 && !args->Flags.CreateResource &&
-         args->pAllocationInfo2->PrivateDriverDataSize == sizeof(*create) &&
-         create->Magic == ADMISSION_WIN32_ALLOCATION_MAGIC && create->Version == 1 &&
-         create->Bytes == sizeof(*create) &&
-         create->ClassId == AgxWin32BufferClassGeneral && create->Flags == 0xf &&
-         create->Allocation.Size && !(create->Allocation.Size % PAGE) &&
-         create->Allocation.CpuVisible && create->Allocation.Type == 2);
+   CHECK(args->hDevice == 0x200 && args->NumAllocations == 1 && !*(const UINT *)&args->Flags &&
+         !args->hResource && !args->pPrivateDriverData && !args->PrivateDriverDataSize &&
+         !args->pAllocationInfo2->pSystemMem && !args->pAllocationInfo2->Flags.Value);
+   /* AdmissionCreateAllocationImpl of the kernel driver, with its own checks. */
+   ADMISSION_ALLOCATION_DESCRIPTION description;
+   ADMISSION_ALLOCATION_OBJECT object;
+   APPLE_AGX_U32 class_id = 0, flags = 0;
+   unsigned long long aligned;
+   if (AdmissionWin32AllocationCreateValidateEx(
+          args->pAllocationInfo2->pPrivateDriverData,
+          args->pAllocationInfo2->PrivateDriverDataSize, &description, &class_id, &flags,
+          model.info.Classes[0].MaximumBytes) != AdmissionWin32TransportSuccess ||
+       (class_id != 0u &&
+        (description.Size & (ADMISSION_ALLOCATION_ALIGNMENT - 1u)) != 0ULL) ||
+       !AdmissionAllocationAlign64K(description.Size, &aligned) ||
+       !AdmissionAllocationCreate(&description, &object))
+      return REFUSED;
+   CHECK(class_id == AgxWin32BufferClassGeneral && flags == 0xf && description.CpuVisible);
    unsigned i = 1;
    while (model.allocs[i].used)
       ++i;
    model.allocs[i].used = true;
-   model.allocs[i].size = create->Allocation.Size;
-   model.allocs[i].data = calloc(1, create->Allocation.Size);
+   model.allocs[i].size = aligned;
+   model.allocs[i].data = calloc(1, aligned);
    args->pAllocationInfo2->hAllocation = 0x400 + i;
    return 0;
 }
@@ -469,7 +478,7 @@ begin(unsigned new_seed, unsigned new_fail_at, NTSTATUS status)
       .Bytes = sizeof(model.info), .BootGeneration = 1, .GpuGeneration = 13,
       .GpuVariant = AgxWin32GpuG13G, .PageBytes = PAGE, .ClassCount = 3,
       .Classes[0] = {AgxWin32BufferClassGeneral, PAGE, 1u << 30, 0xf},
-      .CoresPerCluster = 8, .CoreMask = 0x7f, .Features = 1};
+      .CoresPerCluster = 8, .CoreMask = 0xfe, .Features = 1};
 }
 
 /* Everything is closed. */
@@ -507,7 +516,8 @@ run(unsigned new_seed, unsigned new_fail_at, NTSTATUS status)
    struct drm_asahi_params_global params;
    struct drm_asahi_get_params get = {.pointer = (uintptr_t)&params, .size = sizeof(params)};
    CHECK(!agx_win32_ioctl(fd, DRM_IOCTL_ASAHI_GET_PARAMS, &get));
-   CHECK(params.core_masks[0] == 0x7f && params.features == DRM_ASAHI_FEATURE_SOFT_FAULTS);
+   CHECK(params.core_masks[0] == 0xfe && params.num_cores_per_cluster == 8 &&
+         params.features == DRM_ASAHI_FEATURE_SOFT_FAULTS);
    struct drm_asahi_vm_create vm = {0};
    CHECK(!agx_win32_ioctl(fd, DRM_IOCTL_ASAHI_VM_CREATE, &vm));
 

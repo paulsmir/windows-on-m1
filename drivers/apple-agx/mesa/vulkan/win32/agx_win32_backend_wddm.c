@@ -350,13 +350,13 @@ wddm_open(struct agx_win32_device **out, struct agx_win32_info *out_info)
       return fail("no paging fence address", 0, ENODEV);
    }
 
-   uint64_t limit = info.Classes[0].MaximumBytes & ~(uint64_t)(AGX_WIN32_PAGE - 1);
+   uint64_t limit = info.Classes[0].MaximumBytes & ~(ADMISSION_ALLOCATION_ALIGNMENT - 1);
    *out_info = (struct agx_win32_info){
       .cores_per_cluster = info.CoresPerCluster,
       .core_mask = info.CoreMask,
       .soft_faults = info.Features & AGX_WIN32_DEVICE_FEATURE_SOFT_FAULTS,
       /* the description holds the size as a 32-bit width */
-      .max_bo_size = limit < 0xffffc000u ? limit : 0xffffc000u,
+      .max_bo_size = limit < 0xffff0000u ? limit : 0xffff0000u,
    };
    *out = device;
    return 0;
@@ -397,10 +397,38 @@ make_resident(struct agx_win32_device *device, D3DKMT_HANDLE handle)
    return refused("MakeResident", status);
 }
 
+/* Everything the kernel driver sees of a call it refused. */
+static void
+print_create(const D3DKMT_CREATEALLOCATION *create)
+{
+   const D3DDDI_ALLOCATIONINFO2 *info = create->pAllocationInfo2;
+   const ADMISSION_WIN32_ALLOCATION_CREATE *data = info->pPrivateDriverData;
+   const ADMISSION_ALLOCATION_DESCRIPTION *a = &data->Allocation;
+
+   fprintf(stderr,
+           "agx_wddm: refused allocation: device 0x%x flags 0x%x resource 0x%x+%u "
+           "count %u info-flags 0x%x sysmem %p private %u magic 0x%x version %u "
+           "bytes %u class %u access 0x%x size 0x%llx width 0x%x height %u pitch 0x%x "
+           "format %u type %u cpu %u\n",
+           create->hDevice, *(const UINT *)&create->Flags, create->hResource,
+           create->PrivateDriverDataSize, create->NumAllocations, info->Flags.Value,
+           (void *)info->pSystemMem, info->PrivateDriverDataSize, data->Magic,
+           data->Version, data->Bytes, data->ClassId, data->Flags,
+           (unsigned long long)a->Size, a->Width, a->Height, a->Pitch,
+           (unsigned)a->Format, (unsigned)a->Type, a->CpuVisible);
+}
+
 static int
 wddm_alloc(struct agx_win32_device *device, uint64_t size,
            struct agx_win32_alloc **out)
 {
+   /* The kernel driver takes whole 64 KiB units only (EXP3298), although the
+    * device info says 16 KiB. The rest of the unit is never mapped. */
+   unsigned long long unit_size;
+   if (!AdmissionAllocationAlign64K(size, &unit_size) || unit_size > UINT32_MAX)
+      return EINVAL;
+   size = unit_size;
+
    ADMISSION_WIN32_ALLOCATION_CREATE description = {
       .Magic = ADMISSION_WIN32_ALLOCATION_MAGIC,
       .Version = ADMISSION_WIN32_ALLOCATION_VERSION,
@@ -430,12 +458,14 @@ wddm_alloc(struct agx_win32_device *device, uint64_t size,
    };
    NTSTATUS status = kmt.CreateAllocation2(&create);
    int error = 0;
-   if (status < 0)
+   if (status < 0) {
       error = refused("CreateAllocation2", status);
-   else if (!info.hAllocation)
+      print_create(&create);
+   } else if (!info.hAllocation) {
       error = fail("CreateAllocation2 without a handle", status, ENODEV);
-   else
+   } else {
       error = make_resident(device, info.hAllocation);
+   }
 
    if (error) {
       /* A failed call may still have returned a handle. */

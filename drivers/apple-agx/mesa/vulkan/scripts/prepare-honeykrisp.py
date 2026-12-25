@@ -49,12 +49,19 @@ NO_SPARSE = ['sparseBinding', 'sparseResidencyAliased', 'sparseResidencyImage2D'
 WIN32_SOURCES = ('agx_win32_kernel', 'agx_win32_vm', 'agx_win32_sync',
                  'agx_win32_backend_stub', 'agx_win32_backend_wddm',
                  'agx_win32_module', 'abi/render_allocation')
+# The kernel driver's own checks, for the model in tests/wddm_test.c.
+TEST_SOURCES = {'wddm_test': ['abi/render_win32_transport.c']}
 ABI = ('shared/include/j313_agx_g2.generated.h', 'shared/include/apple_agx_state.h',
        'shared/include/apple_agx_win32_abi.h',
        'shared/include/apple_agx_win32_device_info.h',
        'render-admission/include/render_allocation.h',
        'render-admission/include/render_win32_transport.h',
-       'render-admission/src/render_allocation.c')
+       'render-admission/src/render_allocation.c',
+       'render-admission/src/render_win32_transport.c')
+# Written out again in the model because it is WDK code: a change stops here.
+DDI_RULE = ('render-admission/src/allocation_windows.c',
+            '      (classId != 0u &&\n'
+            '       (description->Size & (ADMISSION_ALLOCATION_ALIGNMENT - 1u)) != 0ULL) ||\n')
 
 NO_WINDOWS_EXTENSIONS = [
     # file descriptors and dma-buf
@@ -106,8 +113,10 @@ CHANGES = {
             ("[inc_asahi, inc_virtio_gpu, inc_virtio_vdrm]",
              "[inc_asahi, inc_virtio_gpu, include_directories('../../virtio/vdrm', '../win32/abi')]"),
             ("if with_tests\n  test(\n    'libasahi_tests',",
-             "foreach name : ['kernel_smoke', 'wddm_test']\n"
-             "  executable(\n    name, '../win32/tests/' + name + '.c',\n"
+             f"foreach name, extra : {{'kernel_smoke' : [], 'wddm_test' : {TEST_SOURCES['wddm_test']}}}\n"
+             "  sources = ['../win32/tests/' + name + '.c']\n"
+             "  foreach file : extra\n    sources += '../win32/' + file\n  endforeach\n"
+             "  executable(\n    name, sources,\n"
              "    include_directories : [inc_asahi, include_directories('../win32', '../win32/abi')],\n"
              "    dependencies : [idep_mesautil], link_with : libasahi_lib,\n"
              "    build_by_default : false)\nendforeach\n\n"
@@ -152,7 +161,11 @@ CHANGES = {
         'replace': [("   pthread_mutex_t bo_map_lock;", "   simple_mtx_t bo_map_lock;")],
     },
     'src/asahi/lib/agx_bo.c': {
-        'replace': [('#include "agx_bo.h"\n', '#include "agx_bo.h"\n#include "util/os_time.h"\n')],
+        'replace': [
+            ('#include "agx_bo.h"\n', '#include "agx_bo.h"\n#include "util/os_time.h"\n'),
+            # An allocation is a multiple of 64 KiB: let the driver see and map all of it.
+            ("   size = ALIGN_POT(size, AIL_PAGESIZE);\n   align = MAX2(align, AIL_PAGESIZE);\n",
+             "   size = ALIGN_POT(size, 0x10000);\n   align = MAX2(align, 0x10000);\n")],
         'regex': [*MUTEX, (re.compile(r'clock_gettime\(CLOCK_MONOTONIC, &time\)'),
                            'timespec_from_nsec(&time, os_time_get_nano())')],
     },
@@ -422,6 +435,7 @@ def main():
     for name in EMPTY:
         (args.output / name).mkdir(parents=True)
         (args.output / name / 'empty').write_text('')
+    once(read(VULKAN.parent.parent / DDI_RULE[0]), DDI_RULE[1], DDI_RULE[0])
     layer = args.output / 'src/asahi/win32'
     shutil.copytree(VULKAN / 'win32', layer)
     shutil.copytree(VULKAN / 'tests', layer / 'tests')
