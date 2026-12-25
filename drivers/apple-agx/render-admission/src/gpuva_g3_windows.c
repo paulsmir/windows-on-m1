@@ -4773,7 +4773,9 @@ static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
       if (present->Gdi == NULL || successor || state->ActiveProcess != NULL ||
           state->PrivateCompletionFence != 0u ||
           !AdmissionG3GdiArenaProven(process, present) ||
-          !AdmissionG3DrawGdiLocked(state, context, present->Gdi))
+          !AdmissionG3DrawGdiLocked(state, context, present->Gdi) ||
+          /* It gave the lock up now and then; the rest is read below. */
+          !AdmissionG3PresentAccessible(process, present))
         g4_valid = FALSE;
     }
   } else if (adapter->BackendImage.G4Compute) {

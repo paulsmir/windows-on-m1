@@ -1760,7 +1760,7 @@ NTSTATUS AdmissionG3ExecuteVirtualPaging(
 typedef struct _ADMISSION_G3_GDI_CPU {
   ADMISSION_G3_PROCESS *Process;
   ADMISSION_SCANOUT_MEMORY_VIEW Local;
-  ULONGLONG Deadline;
+  LONGLONG SliceEnd; /* performance counter */
   PVOID Mapping[APPLE_AGX_GDI_CPU_ROLES];
 } ADMISSION_G3_GDI_CPU;
 
@@ -1813,45 +1813,66 @@ static BOOLEAN AdmissionG3GdiTableCurrent(const ADMISSION_G3_STATE *state,
 
 /* APPLE_AGX_GDI_CPU_STOP */
 static int AdmissionG3GdiCpuStop(void *opaque) {
-  return KeQueryInterruptTime() >= ((ADMISSION_G3_GDI_CPU *)opaque)->Deadline;
+  const ADMISSION_G3_GDI_CPU *cpu = (const ADMISSION_G3_GDI_CPU *)opaque;
+  return KeQueryPerformanceCounter(NULL).QuadPart >= cpu->SliceEnd;
 }
 
+/* The lock is held at entry and at return, but not all the time between: no
+ * longer than one slice at a time, so that page table updates and other
+ * processes go on. A slice trusts nothing from the one before: it checks the
+ * tables again, and finds and maps every page anew. */
 _Use_decl_annotations_ BOOLEAN AdmissionG3DrawGdiLocked(
     ADMISSION_G3_STATE *state, ADMISSION_RENDER_CONTEXT *context,
     APPLE_AGX_GDI_JOB *job) {
   ADMISSION_CONTEXT *adapter = state->Adapter;
   ADMISSION_G3_GDI_CPU cpu;
   APPLE_AGX_GDI_CPU_CURSOR at;
-  ULONGLONG lost = ~0ULL;
+  LARGE_INTEGER frequency;
+  LONGLONG now = KeQueryPerformanceCounter(&frequency).QuadPart, slice, end;
+  ULONGLONG lost;
   UINT i;
+  BOOLEAN current = TRUE, finished = FALSE;
   if (!AdmissionG3GdiTableCurrent(state, context)) return FALSE;
-  RtlZeroMemory(&cpu, sizeof(cpu));
+  slice = frequency.QuadPart * ADMISSION_GDI_CPU_SLICE_US / 1000000;
+  end = now + frequency.QuadPart * ADMISSION_GDI_CPU_LIMIT_MS / 1000;
   RtlZeroMemory(&at, sizeof(at));
-  cpu.Process = (ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
-  cpu.Deadline = KeQueryInterruptTime() + ADMISSION_GDI_CPU_LIMIT_100NS;
-  if (NT_SUCCESS(AdmissionMemoryRuntimeLocalView(adapter, &cpu.Local))) {
-    (void)AppleAgxGdiJobDrawCpu(job, AdmissionG3GdiCpuPage,
-                                AdmissionG3GdiCpuStop, &cpu, &at);
-    lost = at.Lost + AppleAgxGdiJobCpuRest(job, &at);
+  while (current && now < end) {
+    RtlZeroMemory(&cpu, sizeof(cpu));
+    cpu.Process = (ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
+    cpu.SliceEnd = now + slice < end ? now + slice : end;
+    if (!NT_SUCCESS(AdmissionMemoryRuntimeLocalView(adapter, &cpu.Local)))
+      break;
+    finished = AppleAgxGdiJobDrawCpu(job, AdmissionG3GdiCpuPage,
+                   AdmissionG3GdiCpuStop, &cpu, &at) ? TRUE : FALSE;
+    KeMemoryBarrier();
+    for (i = 0u; i < APPLE_AGX_GDI_CPU_ROLES; ++i)
+      if (cpu.Mapping[i] != NULL)
+        MmUnmapIoSpace(cpu.Mapping[i], APPLE_AGX_GDI_CPU_PAGE_BYTES);
+    if (finished) break;
+    ExReleaseFastMutex(&state->Lock);
+    /* A fast mutex goes to whoever asks first: give a waiter time to wake. */
+    KeStallExecutionProcessor(ADMISSION_GDI_CPU_GAP_US);
+    ExAcquireFastMutex(&state->Lock);
+    current = AdmissionG3GdiTableCurrent(state, context);
+    now = KeQueryPerformanceCounter(NULL).QuadPart;
   }
-  KeMemoryBarrier();
-  for (i = 0u; i < APPLE_AGX_GDI_CPU_ROLES; ++i)
-    if (cpu.Mapping[i] != NULL)
-      MmUnmapIoSpace(cpu.Mapping[i], APPLE_AGX_GDI_CPU_PAGE_BYTES);
   for (i = 0u; i < job->OpCount && i < APPLE_AGX_GDI_JOB_MAX_OPS; ++i)
     job->Ops[i].Skip = 1u;
   InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobCpu]);
+  lost = at.Lost + AppleAgxGdiJobCpuRest(job, &at);
   if (lost == 0ULL) return TRUE;
   InterlockedExchangeAdd(&adapter->GdiJobs[AdmissionGdiJobCpuPixelsLost],
                          lost > 0xffffffULL ? 0xffffff : (LONG)lost);
   InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobLost]);
   InterlockedExchange(&adapter->GdiJobs[AdmissionGdiJobLostWhy],
-                      ADMISSION_GDI_LOST_PIXELS);
+                      current ? ADMISSION_GDI_LOST_PIXELS
+                              : ADMISSION_GDI_LOST_CONTEXT);
   return TRUE;
 }
 
 /* The paging worker, for an ADMISSION_CPU_PACKET_GDI: its fence is active on
- * node 0, so every earlier job of the node has ended and no later one runs. */
+ * node 0, so every earlier job of the node has ended and no later one runs,
+ * also between two slices. The context lives as long as its fence. */
 _Use_decl_annotations_ void AdmissionGpuvaG3DrawGdi(
     ADMISSION_CONTEXT *Adapter, ADMISSION_GDI_SUBMISSION *Submission) {
   ADMISSION_RENDER_CONTEXT *context =

@@ -249,11 +249,22 @@ static void gdi_cases(ADMISSION_CONTEXT *adapter, ADMISSION_G3_STATE *state,
          state->ActiveProcess == NULL && !adapter->GdiBoundJob.Ops[0].Skip &&
          gdi_drawn_here == 0u);
   gdi_draw_refused = 0;
+  /* What the job was checked for may have changed while the CPU drew. */
+  {
+    static APPLE_AGX_GDI_JOB keep;
+    keep = adapter->GdiBoundJob;
+    gdi_draw_poisons = 1;
+    assert(AdmissionGpuvaG3BeginJob(adapter, context, 54u) != STATUS_SUCCESS &&
+           state->ActiveProcess == NULL && gdi_drawn_here == 1u);
+    gdi_draw_poisons = 0; process->Poisoned = FALSE; gdi_drawn_here = 0u;
+    adapter->GdiBoundJob = keep;
+    before = (unsigned)adapter->GdiJobs[AdmissionGdiJobSkipped];
+  }
   /* Alone, the CPU draws all of it, once, and the GPU job runs empty. */
   assert(AdmissionGpuvaG3BeginJob(adapter, context, 54u) == STATUS_SUCCESS);
   assert(gdi_drawn_here == 1u && adapter->GdiBoundJob.Ops[0].Skip == 1u &&
          adapter->GdiBoundJob.Ops[1].Skip == 1u &&
-         (unsigned)adapter->GdiJobs[AdmissionGdiJobSkipped] == before + 3u);
+         (unsigned)adapter->GdiJobs[AdmissionGdiJobSkipped] == before + 1u);
   state->ActiveProcess = NULL; state->ActiveFence = 0u; state->ActiveContext = NULL;
   assert(AdmissionGpuvaG3BeginJob(adapter, context, 54u) == STATUS_SUCCESS &&
          gdi_drawn_here == 1u); /* a second start does not draw again */

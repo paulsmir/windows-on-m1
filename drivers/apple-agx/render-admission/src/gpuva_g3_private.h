@@ -442,7 +442,8 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *Adapter,
                                            DXGKARG_BUILDPAGINGBUFFER *Args);
 /* Draw a GDI job with the CPU, through Windows' own page mappings, and mark
  * its operations as done (Skip). Only when no GPU job runs. The caller holds
- * the graph lock. FALSE: nothing drawn, the mappings are not Windows' any
+ * the graph lock, which is given up between slices: what it read under the
+ * lock before has to be read again. FALSE: nothing drawn, the mappings are not Windows' any
  * more (ADMISSION_GDI_LOST_CONTEXT). */
 BOOLEAN AdmissionG3DrawGdiLocked(ADMISSION_G3_STATE *State,
                                  ADMISSION_RENDER_CONTEXT *Context,

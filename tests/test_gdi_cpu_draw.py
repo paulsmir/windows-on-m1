@@ -9,6 +9,9 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 - a write into pages Windows may have given away: a process whose page table
   update was refused (Windows was told SUCCESS), a graph left half changed, a
   context whose new root was refused, or one that is being closed;
+- the graph lock held for the whole job (page table updates of every process
+  wait for it), or a mapping of one slice used in the next: Windows may have
+  moved the page, or taken the tables away, in between;
 - a job without an end: past the time limit it stops, and says what is missing;
 - a job drawn twice, by the CPU and then by the GPU (Skip).
 Runs the production bodies with the real drawer.
@@ -72,7 +75,9 @@ static unsigned char sys[0x20000] __attribute__((aligned(4096)));
 static unsigned char window[8][4096] __attribute__((aligned(4096))); /* live mappings */
 static int busy[8], maps, receipts;
 static ULONGLONG at[8], now, tick;
-static ULONGLONG KeQueryInterruptTime(void){now+=tick;return now;}
+typedef union {LONGLONG QuadPart;} LARGE_INTEGER;
+/* In microseconds; each look at the clock takes `tick`. */
+static LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *f){LARGE_INTEGER t;if(f)f->QuadPart=1000000;now+=tick;t.QuadPart=(LONGLONG)now;return t;}
 /* A mapping is a copy that is written back at unmap: a leak loses pixels. */
 static void *MmMapIoSpace(PHYSICAL_ADDRESS pa,SIZE_T n,int cache){
  ULONGLONG o=(ULONGLONG)pa.QuadPart-SYSTEM;
@@ -84,8 +89,12 @@ static void MmUnmapIoSpace(void *p,SIZE_T n){
  for(int i=0;i<8;++i) if(p==window[i]){assert(busy[i] && n==4096);memcpy(sys+at[i],p,4096);memset(p,0xdd,4096);busy[i]=0;return;}
  assert(!"unmap");
 }
-static void ExAcquireFastMutex(int *p){assert(!*p);*p=1;}
-static void ExReleaseFastMutex(int *p){assert(*p);*p=0;}
+static ULONGLONG taken, held; /* the longest time under the lock */
+static unsigned gaps;static int *lock;
+static void (*meanwhile)(void); /* what others do in a gap */
+static void ExAcquireFastMutex(int *p){assert(!*p);*p=1;lock=p;taken=now;}
+static void ExReleaseFastMutex(int *p){assert(*p);*p=0;for(int i=0;i<8;++i)assert(!busy[i]);if(now-taken>held)held=now-taken;}
+static void KeStallExecutionProcessor(UINT us){assert(us && us<=50 && !*lock);++gaps;if(meanwhile)meanwhile();}
 static NTSTATUS AdmissionMemoryRuntimeLocalView(ADMISSION_CONTEXT *a,ADMISSION_SCANOUT_MEMORY_VIEW *v){(void)a;v->CpuAddress=local;v->GuestIpaAddress=LOCAL;v->Bytes=sizeof(local);return 0;}
 static int AdmissionMemoryPoolView(ADMISSION_CONTEXT *a,ADMISSION_SCANOUT_MEMORY_VIEW *v){(void)a;v->CpuAddress=pool;v->GuestIpaAddress=0xa00000000ULL;v->Bytes=sizeof(pool);return 1;}
 enum {AppleAgxSoftwareApertureOk};
@@ -105,10 +114,20 @@ static void map(ULONGLONG va,ULONGLONG ipa,UINT segment,UINT flags){
  APPLE_AGX_GPUVA_G3_LOGICAL_PTE *p=&ptes[(va>>12)&8191];
  p->GuestIpa=ipa;p->SegmentId=segment;p->Flags=flags;
 }
+static ADMISSION_G3_PROCESS process;
+static unsigned char spare[4096] __attribute__((aligned(4096)));
+/* Page 7 moves from system memory to local memory; its old frame has a new owner. */
+static void moves(void){
+ if(gaps!=1) return;
+ memcpy(local+0x7000,sys+((7*3u)%8u)*4096,4096);memset(sys+((7*3u)%8u)*4096,0x77,4096);
+ map(DST+7*4096ULL,LOCAL+0x7000,2,APPLE_AGX_GPUVA_G3_VALID|APPLE_AGX_GPUVA_G3_WRITE);
+}
+static unsigned char before[sizeof(sys)];
+static void refused(void){if(gaps==1){process.Poisoned=1;memcpy(before,sys,sizeof(sys));memcpy(spare,local+0x5000,4096);}}
 int main(void){
  ADMISSION_CONTEXT adapter={0};ADMISSION_G3_STATE state={&adapter,0};
  APPLE_AGX_GPUVA_G3_NODE middle={0},root={0};ADMISSION_G3_TABLE_SHADOW shadow={NULL,3,ptes};
- ADMISSION_G3_PROCESS process={0};ADMISSION_RENDER_CONTEXT context={&process,1,0,0};
+ ADMISSION_RENDER_CONTEXT context={&process,1,0,0};
  static ADMISSION_GDI_SUBMISSION s,fresh;APPLE_AGX_GDI_TRANSLATION t;
  APPLE_AGX_GDI_JOB_RECT full={0,0,(int)W,(int)H};APPLE_AGX_GDI_CMD cmd;
  unsigned i,cursor=0,done;
@@ -149,9 +168,23 @@ int main(void){
  /* Time is over after some pages: it returns, and the rest is counted. */
  map(DST+2*4096ULL,LOCAL+0x5000,2,RW);map(DST+5*4096ULL,APERTURE+7*4096ULL,1,RW);
  memset(sys,0,sizeof(sys));memset(local+0x5000,0,4096);memset(pool,0,sizeof(pool));
- tick=ADMISSION_GDI_CPU_LIMIT_100NS/2u;DRAW();NOLEAK();tick=0;
+ tick=ADMISSION_GDI_CPU_LIMIT_MS*1000u/3u;DRAW();NOLEAK();tick=0;
  for(done=i=0;i<8;++i) for(unsigned k=0;k<1024;++k) done+=PAGE(i)[k]!=0;
  assert(done>0 && done<8*1024 && adapter.GdiJobs[AdmissionGdiJobCpuPixelsLost]==(LONG)(2048+8*1024-done));
+ /* Slices: every look at the clock ends one. Nothing is lost, nothing is
+  * drawn twice at an old place, and nobody waits longer than a slice. */
+ adapter.GdiJobs[AdmissionGdiJobLost]=adapter.GdiJobs[AdmissionGdiJobCpuPixelsLost]=0;
+ memset(sys,0,sizeof(sys));memset(local+0x5000,0,4096);memset(pool,0,sizeof(pool));
+ gaps=0;held=0;meanwhile=moves;tick=ADMISSION_GDI_CPU_SLICE_US;DRAW();NOLEAK();tick=0;meanwhile=NULL;
+ assert(gaps>=3 && held<=2u*ADMISSION_GDI_CPU_SLICE_US && !adapter.GdiJobs[AdmissionGdiJobLost]);
+ for(i=0;i<7;++i) CHECK(i);
+ for(unsigned k=0;k<1024;++k) assert(((unsigned*)(local+0x7000))[k]==7*1024u+k+1u && PAGE(7)[k]==0x77777777u);
+ map(DST+7*4096ULL,APERTURE+((7*3u)%8u)*4096ULL,1,RW);
+ /* An update is refused in a gap: not one byte more, and the rest is lost. */
+ gaps=0;meanwhile=refused;tick=ADMISSION_GDI_CPU_SLICE_US;DRAW();NOLEAK();tick=0;meanwhile=NULL;
+ assert(gaps==1 && !memcmp(before,sys,sizeof(sys)) && !memcmp(spare,local+0x5000,4096) &&
+        adapter.GdiJobs[AdmissionGdiJobLost]==1 && adapter.GdiJobs[AdmissionGdiJobCpuPixelsLost]>0 &&
+        adapter.GdiJobs[AdmissionGdiJobLostWhy]==ADMISSION_GDI_LOST_CONTEXT && s.Job.Ops[0].Skip==1u);
  /* The tables are not Windows' any more: not one page is touched. */
  memset(sys,0,sizeof(sys));memset(local+0x5000,0,4096);memset(pool,0,sizeof(pool));
  adapter.GdiJobs[AdmissionGdiJobLost]=0;
