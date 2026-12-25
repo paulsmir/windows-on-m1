@@ -5948,9 +5948,36 @@ AgxD3d10ResourceWithinRequiredLimits(
    unsigned width = u_minify(dst->width0, dstLevel);
    unsigned height = u_minify(dst->height0, dstLevel);
    enum pipe_format format = FormatTranslate(ResolveFormat, FALSE);
+   /* A depth texture resolves as colour, its depth averaged; a stencil has no
+    * average and the blitter takes sample 0. Colour writes cannot reach a
+    * destination view in a depth format. */
+   const bool srcDepth = util_format_is_depth_or_stencil(src->format);
+   const bool dstDepth = util_format_is_depth_or_stencil(dst->format);
+   struct pipe_resource *dstStencil = NULL, *srcStencil = NULL;
+   if (srcDepth || dstDepth) {
+      format = (srcDepth ? src : dst)->format == PIPE_FORMAT_Z16_UNORM ?
+         PIPE_FORMAT_R16_UNORM : PIPE_FORMAT_R32_FLOAT;
+      if (srcDepth && dstDepth ? src->format != dst->format :
+          util_format_get_blocksize((srcDepth ? dst : src)->format) !=
+             util_format_get_blocksize(format)) {
+         SetError(hDevice, E_INVALIDARG); return;
+      }
+      if (srcDepth && dstDepth) {
+         dstStencil = AgxWin32AsahiStencilPlane(dst);
+         srcStencil = AgxWin32AsahiStencilPlane(src);
+      }
+   }
    if (width != src->width0 || height != src->height0 ||
        format == PIPE_FORMAT_NONE) {
       SetError(hDevice, E_INVALIDARG); return;
+   }
+   /* the blit traps on a format that the blitter cannot draw or sample */
+   struct pipe_screen *screen = device->pipe->screen;
+   if (!screen->is_format_supported(screen, format, dst->target, dst->nr_samples,
+                                    dst->nr_storage_samples, PIPE_BIND_RENDER_TARGET) ||
+       !screen->is_format_supported(screen, format, src->target, src->nr_samples,
+                                    src->nr_storage_samples, PIPE_BIND_SAMPLER_VIEW)) {
+      SetError(hDevice, E_NOTIMPL); return;
    }
    struct pipe_blit_info info;
    memset(&info, 0, sizeof(info));
@@ -5962,7 +5989,12 @@ AgxD3d10ResourceWithinRequiredLimits(
    info.dst.box.height = (int)height; info.dst.box.depth = 1;
    info.mask = PIPE_MASK_RGBA;
    info.filter = PIPE_TEX_FILTER_NEAREST;
-   device->pipe->blit(device->pipe, &info);''')
+   device->pipe->blit(device->pipe, &info);
+   if (srcStencil && dstStencil) {
+      info.src.resource = srcStencil; info.dst.resource = dstStencil;
+      info.src.format = info.dst.format = PIPE_FORMAT_R8_UINT;
+      device->pipe->blit(device->pipe, &info);
+   }''')
     replace_function_body('src/gallium/frontends/d3d10umd/Resource.cpp','ResourceCopy','''   Device *device = CastDevice(hDevice);
    if (device && !CheckPredicate(device)) return;
    Resource *destination = CastResource(hDstResource);

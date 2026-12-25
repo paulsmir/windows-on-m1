@@ -4648,6 +4648,7 @@ enum : UINT { kCommandCopy = 1, kCommandDispatch = 2, kCommandClear = 3, kComman
 struct AgxD3d12Resolve {
     AgxD3d12Heap *dst, *src;
     UINT dst_level, dst_layer, src_layer;
+    UINT dst_plane, src_plane;
     DXGI_FORMAT format;
     UINT dst_x, dst_y, src_x, src_y, width, height; /* width 0: the whole level */
 };
@@ -5009,9 +5010,11 @@ static VOID APIENTRY ResolveSubresource(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_H
     if (!list) return;
     auto *d = static_cast<AgxD3d12Resource *>(dst_handle.pDrvPrivate);
     auto *s = static_cast<AgxD3d12Resource *>(src_handle.pDrvPrivate);
+    UINT dst_level = 0, dst_layer = 0, dst_plane = 0, src_level = 0, src_layer = 0, src_plane = 0;
     const UINT refusal = !d || !s || !d->heap || !s->heap || !d->heap->native || !s->heap->native ? 1u
                        : d->type != D3D12DDI_RT_TEXTURE2D || s->type != D3D12DDI_RT_TEXTURE2D ? 4u
-                       : dst_sub >= d->levels * d->layers || src_sub >= s->levels * s->layers ? 5u
+                       : !TextureSubresource(d, dst_sub, &dst_level, &dst_layer, &dst_plane) ||
+                         !TextureSubresource(s, src_sub, &src_level, &src_layer, &src_plane) ? 5u
                        : list->commands >= kListCommands ? 3u : 0u;
     const UINT receipt[] = {refusal, dst_sub, src_sub, static_cast<UINT>(format)};
     AdmissionUmdDiagnostic("measure-d3d12-resolve-record", refusal ? E_INVALIDARG : S_OK, receipt, 4);
@@ -5025,9 +5028,11 @@ static VOID APIENTRY ResolveSubresource(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_H
     AgxD3d12Resolve &r = slot->resolve;
     r.dst = d->heap;
     r.src = s->heap;
-    r.dst_level = dst_sub % d->levels;
-    r.dst_layer = dst_sub / d->levels;
-    r.src_layer = src_sub / s->levels;
+    r.dst_level = dst_level;
+    r.dst_layer = dst_layer;
+    r.src_layer = src_layer;
+    r.dst_plane = dst_plane;
+    r.src_plane = src_plane;
     r.format = format;
 }
 /* ResolveSubresourceRegion. AVERAGE is ResolveSubresource of a rectangle.
@@ -5104,9 +5109,11 @@ static VOID APIENTRY ResolveSubresourceRegion(D3D12DDI_HCOMMANDLIST handle, D3D1
     AgxD3d12Resolve &r = slot->resolve;
     r.dst = d->heap;
     r.src = s->heap;
-    r.dst_level = dst_sub % d->levels;
-    r.dst_layer = dst_sub / d->levels;
-    r.src_layer = src_sub / s->levels;
+    r.dst_level = dst_level;
+    r.dst_layer = dst_layer;
+    r.src_layer = src_layer;
+    r.dst_plane = dst_plane;
+    r.src_plane = src_plane;
     r.format = format;
     r.dst_x = dst_x;
     r.dst_y = dst_y;
@@ -8682,8 +8689,8 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                 const AgxD3d12Resolve &r = command.resolve;
                 AGX_D3D12_BUFFER dst = HeapBuffer(r.dst), src = HeapBuffer(r.src);
                 const AGX_D3D12_RESOLVE_REGION region = {r.dst_x, r.dst_y, r.src_x, r.src_y, r.width, r.height};
-                hr = AgxD3d12OwnerResolve(owner, &dst, r.dst_level, r.dst_layer, &src, r.src_layer, r.format,
-                                          r.width ? &region : nullptr);
+                hr = AgxD3d12OwnerResolve(owner, &dst, r.dst_level, r.dst_layer, r.dst_plane, &src, r.src_layer,
+                                          r.src_plane, r.format, r.width ? &region : nullptr);
             } else if (TakeOptionalBind(command, &pending)) { /* C27/C37: consumed by the next draw */
             } else if (command.kind == kCommandDraw) {
                 if (!draw_scratch) draw_scratch = NewDrawScratch();

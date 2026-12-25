@@ -398,8 +398,9 @@ int AgxD3d12FormatMultisample(DXGI_FORMAT Format, unsigned Samples);
 typedef struct {
   unsigned DstX, DstY, SrcX, SrcY, Width, Height;
 } AGX_D3D12_RESOLVE_REGION;
+/* DstPlane, SrcPlane: 1 = the stencil of a combined depth/stencil texture. */
 HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Dst, unsigned DstLevel, unsigned DstLayer,
-                             const AGX_D3D12_BUFFER *Src, unsigned SrcLayer, DXGI_FORMAT Format,
+                             unsigned DstPlane, const AGX_D3D12_BUFFER *Src, unsigned SrcLayer, unsigned SrcPlane, DXGI_FORMAT Format,
                              const AGX_D3D12_RESOLVE_REGION *Region);
 /* C21 LIMITED: POT square1..32,depth1..2048,levels1/2,R32_UINT/RGBA8.
  * Pure allocation query; no owner/Screen/device creation.

@@ -4693,16 +4693,32 @@ static bool resolve_region_valid(unsigned dst_width, unsigned dst_height, unsign
 }
 /* C32: a resolve blit; Gallium averages colour samples */
 extern "C" HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *owner, const AGX_D3D12_BUFFER *dst, unsigned dst_level,
-                                        unsigned dst_layer, const AGX_D3D12_BUFFER *src, unsigned src_layer,
-                                        DXGI_FORMAT format, const AGX_D3D12_RESOLVE_REGION *region) {
+                                        unsigned dst_layer, unsigned dst_plane, const AGX_D3D12_BUFFER *src,
+                                        unsigned src_layer, unsigned src_plane, DXGI_FORMAT format,
+                                        const AGX_D3D12_RESOLVE_REGION *region) {
   OwnerLock lock(owner);
   if (!owner || !owner->Context || !dst || !dst->Resource || !src || !src->Resource) return E_INVALIDARG;
   struct pipe_resource *d = static_cast<struct pipe_resource *>(dst->Resource);
   struct pipe_resource *s = static_cast<struct pipe_resource *>(src->Resource);
-  const enum pipe_format view = FormatTranslate(format, FALSE);
+  if (dst_level > d->last_level) return E_INVALIDARG;
+  enum pipe_format view = FormatTranslate(format, FALSE);
+  /* A depth pass takes one sample. The planes of a depth texture resolve as
+   * colours instead: the depth is averaged, and the blitter takes sample 0
+   * of a stencil, which has no average. */
+  if (depth_texture(s->format) || depth_texture(d->format)) {
+    COPY_PLANE to = {}, from = {};
+    if (!copy_plane(d, dst_plane, &to) || !copy_plane(s, src_plane, &from) || to.Format != from.Format ||
+        to.Unorm24 != from.Unorm24)
+      return E_INVALIDARG;
+    d = to.Resource;
+    s = from.Resource;
+    view = from.Format;
+  } else if (dst_plane || src_plane) {
+    return E_INVALIDARG;
+  }
   const struct util_format_description *desc = view != PIPE_FORMAT_NONE ? util_format_description(view) : NULL;
   if (!desc || desc->colorspace == UTIL_FORMAT_COLORSPACE_ZS || s->nr_samples <= 1 || d->nr_samples > 1 ||
-      d->target == PIPE_BUFFER || dst_level > d->last_level || dst_layer >= d->array_size || src_layer >= s->array_size ||
+      d->target == PIPE_BUFFER || dst_layer >= d->array_size || src_layer >= s->array_size ||
       !resolve_region_valid(level_extent(d->width0, dst_level), level_extent(d->height0, dst_level), s->width0,
                             s->height0, region))
     return E_INVALIDARG;
