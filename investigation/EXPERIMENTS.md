@@ -112688,3 +112688,26 @@ EXP3305 HARDWARE ACTUAL 2026-12-25T11:36:27Z: wake test U2b cycle 2 on 30.0.3123
 - BlackSwaps 3, BlackLatches 3, BlackFailures 0, BlackTimeouts 0, HiddenFlips 5, HeldShown 3, HeldDropped 1, HeldFailures 0, ShowCalls 2, ForcedShows 0, LateShowCalls 0. Both times shown by Windows' visibility call, 5 ms after the flip. No GPU reset, dwm 1388 unchanged.
 - With EXP3304 the wake test PWR12 U2b is passed on 3123. Not tested: hours of display off, a closed lid with sleep, the panel light (U2c to U2e).
 - Evidence: .local/experiments/EXP3304-u2b/evidence. Next: EXP3302, first run of 30.0.3126.0.
+
+EXP3302 HARDWARE BEFORE 2026-12-25T11:40:05Z:
+First run of 30.0.3126.0 (AGX-S126-3ea07ba95-signed, source 3ea07ba9596adfe6ca62b6de61a347954a140a61, SHA256SUMS sha256 a12c11ea76410106eb44301eb6f0837c1a6a5b444397329f5320dbecf3936262), own boot (architect build order 2026-12-25, sheet handoff/next-3125/SHEET.md). Base of the driver line is STANDING 30.0.3119.0; the package bound before is 30.0.3123.0, accepted in EXP3293; 3124 was rejected in EXP3297.
+Pair: m1n1 750619fa + Mu 170a91b4, the standing pair again after the speaker guard boot EXP3301. Before the restart the audio package 0.1.12.12 and the device APPL0006 are removed and read back. Installed by KIT-VIS3126-3ea07ba95, the sealed 3124 first-run kit with the new candidate. The 32-bit OpenGL library is the one of 3123. Recovery: 3123 (BASE-3123-bench), no variable needed; then STANDING 3119, emergency only 3113.
+ATOMIC CONTRACT: none. Separate changes over 3123, each with its own probe, picture case or receipt:
+1. The parts of 3124: 64-bit integers, stencil reference, viewports 1 to 15, robustness. New against 3124: a staging texture with a depth format is tiled (probes VP16E, VP16D).
+2. Layer and viewport output is off by default (probes VPRTVS, VPRTDS must say NOT_OFFERED).
+3. Rotation moves the release identity of a back buffer (picture cases altenter, alttab).
+4. 16-bit window formats R5G6B5, X1R5G5B5 and A1R5G5B5 (picture cases of the set games and extra).
+5. A compute or render envelope refused by the kernel preflight gets one touch, is proven again and submitted once more (new in 3126 against the unrun 3125; receipt measure-envelope-publish).
+6. GDI acceleration, brightness, colour, shader model 6.6, tier 3 and enhanced barriers are in the package and OFF: all their values are absent and checked before the boot.
+HYPOTHESIS 1: INT64, SREF, VP16E, VP16D PASS on three architectures; VPRTVS, VPRTDS NOT_OFFERED; RRGN, RRGNDEP FAIL as before; SREFCOPY removes the device as before.
+HYPOTHESIS 2: no picture case is worse than on 3123 (EXP3292, EXP3299-cases8); d3d11-altenter-win and d3d11-alttab-win no longer lose the device. D3D12 suites 126 and 0 on three architectures.
+HYPOTHESIS 4: Portal 2 loads its level with the trace on: a refused fresh command buffer is seen as measure-envelope-publish with fourth value 1, and no reject-native-envelope follows. Fourth value 0 means that the touch was not the answer.
+HYPOTHESIS 3: GravityMark uses the same shaders as on 3123 and is not slower.
+WHY THIS HYPOTHESIS: EXP3303 has the refusal in the log: c000000d, unmapped, access kind CPU envelope, right after a paging defer, then the device is lost. EXP3297 named each defect this package fixes: the depth readback was wrong at 3635 of 3800 places and is reproduced offline exactly; our kernel driver refused the layer output; the device loss of Alt+Enter comes from the cases of EXP3292.
+WINDOWS CONTRACT, AGX/ASAHI CONTRACT, TRANSLATION: as in the sheets of next-3124, next-3125 and gdi-accel.
+WHAT IS STILL UNKNOWN: whether the rotation fix holds on the real desktop, and whether the switched-off GDI part costs time on the shared present path.
+STEPS: 1 desktop 2 minutes; then, if the owner is at the machine, Portal 2 started and played by the owner through Steam-journal, one level, recorded by owner.sh. 2 probes. 3 pictures: smoke, full, extra, games of cases8; then cases10: share-d3d11 on x64 (expected to fail, fixed in 3126), overlay-d3d9 and render-d3d9 offline on x86. 4 D3D12 suites. 5 shader hashes against 3123, then in the same boot, only if 1 to 4 are as expected, three short GravityMark runs and two FULL runs.
+PASS for the speed: every short run at least 62.034, mean of the two FULL runs at least 10128.0, shader set equal.
+STOP: a bugcheck, a GPU reset, dwm restarted, a removed device outside a case that names it, a wrong desktop picture: evidence, back to 3123. No GPU reset is provoked, the display stays on.
+Launch: CAND_DIR=AGX-S126-3ea07ba95-signed/package promo-boot.sh 3302 3305 EXP3305-vis bef3302body.txt, started by chain3302.sh.
+- Launcher launch-kbd3302.sh sha256 9b0ac2b78064c81b (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD c99926ff2.
