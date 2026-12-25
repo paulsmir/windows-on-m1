@@ -256,11 +256,12 @@ class DxilToNir(unittest.TestCase):
         self.assertEqual(final.count("@begin_invocation_interlock"), 1)
         self.assertNotIn("end_invocation_interlock", final)
 
-    def test_vertex_shader_selects_the_layer_and_viewport(self):
+    def test_layer_viewport_and_stencil_system_values(self):
         # as test_dxbc_to_nir: the DXIL path must write both, and the pixel
         # shader must read them flat (the layer is a hardware value there)
         wants = {"layer_viewport_vs": (r"store_output.*VARYING_SLOT_LAYER", r"store_output.*VARYING_SLOT_VIEWPORT"),
-                 "layer_viewport_ps": (r"@load_layer_id", r"@load_input .*VARYING_SLOT_VIEWPORT")}
+                 "layer_viewport_ps": (r"@load_layer_id", r"@load_input .*VARYING_SLOT_VIEWPORT"),
+                 "stencil_ref_ps": (r"store_output.*FRAG_RESULT_STENCIL",)}
         for name, patterns in wants.items():
             r = subprocess.run([str(self.dxil), str(FIXTURES / f"{name}.dxil"), "--print-final"], capture_output=True,
                                text=True, timeout=60)

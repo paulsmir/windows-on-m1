@@ -177,6 +177,12 @@ static BOOL LayerViewportFromAnyShader() {
     return !(GetEnvironmentVariableA("APPLE_AGX_D3D12_VPRT", value, sizeof(value)) == 1 && value[0] == '0');
 }
 
+/* SV_StencilRef: the pixel shader's stencil value takes the place of the
+ * reference (AGX zs_emit); APPLE_AGX_D3D12_STENCIL_REF=0 answers "no". */
+static BOOL StencilRefEnabled() {
+    char value[2] = {};
+    return !(GetEnvironmentVariableA("APPLE_AGX_D3D12_STENCIL_REF", value, sizeof(value)) == 1 && value[0] == '0');
+}
 /* APPLE_AGX_D3D12_INT64=0 answers "no 64-bit integers" for one process. */
 static BOOL Int64OpsEnabled() {
     char value[2] = {};
@@ -550,6 +556,7 @@ static HRESULT APIENTRY GetCaps(D3D12DDI_HADAPTER, const D3D12DDIARG_GETCAPS *ar
         if (ShaderModel6Enabled() && arg->DataSize >= sizeof(D3D12DDI_SHADER_CAPS_0012)) {
             hr = Answer<D3D12DDI_SHADER_CAPS_0012>(arg, [](auto &d) {
                 d.MinPrecision = MinPrecisionCaps();
+                d.ShaderSpecifiedStencilRef = StencilRefEnabled();
                 d.TypedUAVLoadAdditionalFormats = kTypedUavLoads;
                 d.ROVs = RovEnabled(); /* EXP1889: SM 6 processes take this answer */
                 d.WaveOps = TRUE;
@@ -567,7 +574,7 @@ static HRESULT APIENTRY GetCaps(D3D12DDI_HADAPTER, const D3D12DDIARG_GETCAPS *ar
         }
         hr = Answer<D3D12DDI_SHADER_CAPS_0003>(arg, [](auto &d) {
             d.MinPrecision = MinPrecisionCaps();
-            d.Doubles = FALSE; d.ShaderSpecifiedStencilRef = FALSE;
+            d.Doubles = FALSE; d.ShaderSpecifiedStencilRef = StencilRefEnabled();
             d.TypedUAVLoadAdditionalFormats = kTypedUavLoads; d.ROVs = RovEnabled();
         });
         break;

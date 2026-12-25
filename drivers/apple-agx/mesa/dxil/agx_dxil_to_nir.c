@@ -661,7 +661,7 @@ static const struct spirv_capabilities caps = {
    .GroupNonUniformShuffleRelative = true, .GroupNonUniformClustered = true,
    .GroupNonUniformQuad = true, .StorageBuffer16BitAccess = true,
    .UniformAndStorageBuffer16BitAccess = true, .ShaderViewportIndex = true, .ShaderLayer = true,
-   .MultiViewport = true,
+   .MultiViewport = true, .StencilExportEXT = true,
    /* register ranges: slots or (C47) the descriptor heap; vertex IDs */
    .DrawParameters = true, .RuntimeDescriptorArray = true, .ShaderNonUniform = true,
    .UniformBufferArrayDynamicIndexing = true, .SampledImageArrayDynamicIndexing = true,

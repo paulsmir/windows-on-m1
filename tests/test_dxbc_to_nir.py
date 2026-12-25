@@ -73,7 +73,9 @@ TRANSLATED = {"vs40": "MESA_SHADER_VERTEX", "ps40": "MESA_SHADER_FRAGMENT",
               "hs50pos": "MESA_SHADER_TESS_CTRL", "ds50pos": "MESA_SHADER_TESS_EVAL",
               # SV_RenderTargetArrayIndex and SV_ViewportArrayIndex written by
               # a vertex shader and read by the pixel shader
-              "vs50layer": "MESA_SHADER_VERTEX", "ps50layer": "MESA_SHADER_FRAGMENT"}
+              "vs50layer": "MESA_SHADER_VERTEX", "ps50layer": "MESA_SHADER_FRAGMENT",
+              # SV_StencilRef (oStencilRef), SM 5.0
+              "ps50stencil": "MESA_SHADER_FRAGMENT"}
 # tessellation stages, class linkage / doubles / evaluation, SM 5.1 ranges
 REFUSED = ["ps50", "ps51"]
 # the shaders the D3D smoke tools compile at run time (tools/dxbc/extract-smoke-shaders.py)
@@ -617,6 +619,14 @@ class DxbcToNir(unittest.TestCase):
                 result = self.run_fixture(name)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr[-3000:])
                 self.assertIn(f"TRANSLATED stage {stage}", result.stdout)
+
+    def test_pixel_shader_writes_the_stencil_reference(self):
+        # ShaderSpecifiedStencilRef: oStencilRef must reach the output Asahi's
+        # zs_emit takes the stencil value from; SM 5.1 as D3D12 sees it.
+        out = subprocess.run([str(self.binary), str(FIXTURES / "ps51stencil.dxbc"), "--d3d12", "--print-final"],
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stdout[-300:] + out.stderr[-500:])
+        self.assertRegex(out.stdout, r"store_output.*FRAG_RESULT_STENCIL")
 
     def test_vertex_shader_selects_the_layer_and_viewport(self):
         # VPAndRTArrayIndexFromAnyShader...: agx_compile sets nonzero_viewport

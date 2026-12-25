@@ -109,6 +109,7 @@ int main(){
  assert(query(D3D12DDICAPS_TYPE_SHADER,nullptr,0x2c)==S_OK);
  {D3D12DDI_SHADER_CAPS_0015 c;memcpy(&c,out.data,sizeof(c));unsigned native16;memcpy(&native16,out.data+sizeof(c),4);
   assert(sizeof(c)==0x28&&c.Int64Ops==1&&c.WaveOps==1&&c.WaveLaneCountMax==32&&!c.DoubleOps&&!native16);}
+ assert(reinterpret_cast<D3D12DDI_SHADER_CAPS_0012 *>(out.data)->ShaderSpecifiedStencilRef==1);
  sm6=false;
  for(unsigned size: {12u,16u}){
   assert(query(D3D12DDICAPS_TYPE_TEXTURE_LAYOUT,nullptr,size)==S_OK);
