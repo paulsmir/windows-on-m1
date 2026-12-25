@@ -593,6 +593,45 @@ static void compare(const char *what) {
     }
 }
 
+/* The CPU path draws the same job into copies of the surfaces. ASan sees any
+ * byte beyond a surface; the page cache of the drawer sees one page at most. */
+static unsigned char *drawn[SURFACES_MAX];
+static U64 missing_page; /* out of reach of the CPU as well */
+static unsigned char *cpu_map(void *o, U64 va, U32 role) {
+  int i;
+  assert(o == drawn && role < APPLE_AGX_GDI_CPU_ROLES);
+  if (missing_page && (va & ~0xfffULL) == missing_page) return NULL;
+  for (i = 0; i < SURFACES_MAX; ++i)
+    if (surf[i].now && va >= surf[i].v.Va && va < surf[i].v.Va + surf[i].v.Bytes) {
+      assert(role != APPLE_AGX_GDI_CPU_DESTINATION || !surf[i].read_only);
+      return drawn[i] + (va - surf[i].v.Va);
+    }
+  assert(!"CPU access outside every surface");
+  return NULL;
+}
+static void drawn_begin(void) {
+  int i;
+  for (i = 0; i < SURFACES_MAX; ++i) {
+    free(drawn[i]);
+    drawn[i] = NULL;
+    if (!surf[i].now) continue;
+    drawn[i] = malloc(surf[i].v.Bytes);
+    memcpy(drawn[i], surf[i].now, surf[i].v.Bytes);
+  }
+}
+static void drawn_compare(const char *what) {
+  int i;
+  for (i = 0; i < SURFACES_MAX; ++i)
+    if (surf[i].now && memcmp(drawn[i], surf[i].want, surf[i].v.Bytes)) {
+      U32 k = 0;
+      while (drawn[i][k] == surf[i].want[k]) ++k;
+      fprintf(stderr, "%s on the CPU: surface %d differs at x %u y %u: %02x, expected %02x\n",
+              what, i, k % surf[i].pitch / surf[i].v.BytesPerPixel,
+              k / surf[i].pitch, drawn[i][k], surf[i].want[k]);
+      exit(1);
+    }
+}
+
 /* Translate and run the buffer as DxgkDdiRenderGdi and the worker would. */
 static APPLE_AGX_GDI_TRANSLATION run(const char *what) {
   static APPLE_AGX_GDI_JOB job;
@@ -607,6 +646,7 @@ static APPLE_AGX_GDI_TRANSLATION run(const char *what) {
   }
   memset(&sum, 0, sizeof(sum));
   passes = total_launches = 0;
+  drawn_begin();
   do {
     before = cursor;
     memset(&job, 0xcc, sizeof(job));
@@ -620,6 +660,8 @@ static APPLE_AGX_GDI_TRANSLATION run(const char *what) {
       assert(execute(&built) == job.LaunchCount &&
              built.Launches == job.LaunchCount);
       total_launches += built.Launches;
+      job.Ops[0].Skip = 1u; /* it is the GPU's word, the CPU draws anyway */
+      assert(AppleAgxGdiJobDrawCpu(&job, cpu_map, drawn) == 0u);
     }
     sum.Refused += t.Refused;
     if (t.Refused) sum.RefusedReason = t.RefusedReason;
@@ -627,6 +669,7 @@ static APPLE_AGX_GDI_TRANSLATION run(const char *what) {
     sum.OpcodeMask |= t.OpcodeMask;
   } while (!done);
   compare(what);
+  drawn_compare(what);
   return sum;
 }
 
@@ -925,6 +968,26 @@ int main(void) {
       assert(execute(&built) == 1u);
       surf[0].v.Va = va; }
     compare("skipped");
+    /* The CPU leaves out exactly the pixels of a page it cannot reach. */
+    { const SURF *s = &surf[0]; U64 lost = 0; U32 n, x, y, before;
+      k = 0;
+      assert(AppleAgxGdiTranslate(stream, stream_bytes, lookup, NULL, &k, &job, &t));
+      drawn_begin();
+      missing_page = (s->v.Va + 0x2000ULL) & ~0xfffULL;
+      lost = AppleAgxGdiJobDrawCpu(&job, cpu_map, drawn);
+      for (n = y = 0; y < s->v.Height; ++y)
+        for (x = 0; x < s->v.Width; ++x) {
+          const U32 at = y * s->pitch + 4u * x;
+          before = get32(s->now + at);
+          if (((s->v.Va + at) & ~0xfffULL) == missing_page) {
+            ++n; assert(get32(drawn[0] + at) == before);
+          } else assert(get32(drawn[0] + at) == c->u.ColorFill.Color);
+        }
+      assert(n && lost == n);
+      missing_page = 0;
+      job.LaunchCount = 7u; /* and trusts no more than the builder */
+      assert(AppleAgxGdiJobDrawCpu(&job, cpu_map, drawn) == ~0ULL);
+      assert(AppleAgxGdiJobDrawCpu(&job, NULL, drawn) == ~0ULL); }
     c->u.ColorFill.SubRects = &away;
     k = 0;
     assert(AppleAgxGdiTranslate(stream, stream_bytes, lookup, NULL, &k, &job, &t));

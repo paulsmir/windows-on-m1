@@ -337,11 +337,25 @@ static NTSTATUS AdmissionPresentSubmitVirtual(
 static int AppleAgxDmaShadowOpen(APPLE_AGX_DMA_SHADOW *s,
     const void *p, unsigned n) { (void)s;(void)p;(void)n;return 0; }
 #define ADMISSION_CPU_PACKET_NOP 3u
+#define ADMISSION_CPU_PACKET_GDI 4u
 static unsigned replay_touch_queued;
 static DXGKARG_SUBMITCOMMAND replay_nop;
+/* GDI jobs and bare fences handed to the CPU queue; the queue itself runs in
+ * test_apple_agx_render_work_queue.py. */
+static unsigned gdi_cpu_jobs, gdi_cpu_fences;
+static int gdi_cpu_deferred; /* the queue joins them to a preemption */
+static ADMISSION_GDI_SUBMISSION gdi_cpu_job;
 static NTSTATUS AdmissionCpuQueueSubmit(ADMISSION_CONTEXT *a,
     const DXGKARG_SUBMITCOMMAND *args, ULONG kind, const void *data, UINT bytes) {
-  (void)a; replay_nop = *args; assert(kind == ADMISSION_CPU_PACKET_NOP && !data && !bytes);
+  replay_nop = *args;
+  if (kind == ADMISSION_CPU_PACKET_GDI) {
+    assert(bytes == (data ? sizeof(gdi_cpu_job) : 0u));
+    if (data) { memcpy(&gdi_cpu_job, data, bytes); ++gdi_cpu_jobs; }
+    else ++gdi_cpu_fences;
+    if (gdi_cpu_deferred) ++a->GdiJobs[AdmissionGdiJobDeferred];
+    return STATUS_SUCCESS;
+  }
+  assert(kind == ADMISSION_CPU_PACKET_NOP && !data && !bytes);
   ++replay_touch_queued; return STATUS_SUCCESS;
 }
 static NTSTATUS AdmissionDdiSubmitRender(ADMISSION_CONTEXT *a,
@@ -648,6 +662,18 @@ static NTSTATUS AdmissionG3GdiArenaEnsureLocked(ADMISSION_G3_PROCESS *process) {
   if (!gdi_arena_ok) return STATUS_INVALID_DEVICE_STATE;
   process->GdiArena.Generation = 1u;
   return STATUS_SUCCESS;
+}
+/* gpuva_g3_paging_windows.c; the real one runs in test_gdi_cpu_draw.py. */
+static unsigned gdi_drawn_here;
+static void AdmissionG3DrawGdiLocked(ADMISSION_G3_PROCESS *process,
+                                     APPLE_AGX_GDI_JOB *job) {
+  unsigned i;
+  assert(process->State->Lock && process->State->ActiveProcess == NULL);
+  for (i = 0u; i < job->OpCount; ++i) {
+    assert(!job->Ops[i].Skip);
+    job->Ops[i].Skip = 1u;
+  }
+  ++gdi_drawn_here;
 }
 static int gdi_receipts;
 static void AdmissionRecordGdiJobs(ADMISSION_CONTEXT *adapter) {

@@ -440,6 +440,11 @@ NTSTATUS AdmissionGpuvaG3MirrorTable(
     PVOID OriginalCpuAddress);
 NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *Adapter,
                                            DXGKARG_BUILDPAGINGBUFFER *Args);
+/* Draw a GDI job with the CPU, through Windows' own page mappings, and mark
+ * its operations as done (Skip). Only when no GPU job runs. The caller holds
+ * the graph lock. */
+void AdmissionG3DrawGdiLocked(ADMISSION_G3_PROCESS *Process,
+                              APPLE_AGX_GDI_JOB *Job);
 NTSTATUS AdmissionG3ExecuteVirtualPaging(
     ADMISSION_CONTEXT *Adapter, const ADMISSION_PAGING_RECORD *Record);
 NTSTATUS AdmissionGpuvaG3SubmitVirtualPaging(

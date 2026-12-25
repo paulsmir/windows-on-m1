@@ -777,6 +777,8 @@ typedef struct _ADMISSION_QUEUE_FAULT_SNAPSHOT {
 #define ADMISSION_CPU_PACKET_PRESENT 2u
 /* EXP1003: completes in order with no work (residency touch). */
 #define ADMISSION_CPU_PACKET_NOP 3u
+/* A GDI job for the CPU, or only its fence (no data). Never refused. */
+#define ADMISSION_CPU_PACKET_GDI 4u
 typedef struct _ADMISSION_CPU_PACKET {
   ULONG Fence, Kind, Bytes;
   LONGLONG SubmitQpc; /* EXP1052 receipt: SubmitCommand time. */
@@ -784,6 +786,7 @@ typedef struct _ADMISSION_CPU_PACKET {
   union {
     ADMISSION_PAGING_RECORD Paging[ADMISSION_MAX_PAGING_RECORDS];
     UCHAR Present[ADMISSION_PRESENT_BLT_DMA_MAX];
+    ADMISSION_GDI_SUBMISSION Gdi;
   } Data;
 } ADMISSION_CPU_PACKET;
 
@@ -1283,6 +1286,9 @@ typedef struct _ADMISSION_CONTEXT {
   ULONG CpuQueueHead, CpuQueueCount, DispatchedFence;
   ADMISSION_CPU_PACKET CpuQueue[APPLE_AGX_SCHEDULER_QUEUE_CAPACITY];
   UCHAR PresentCopyCommand[ADMISSION_PRESENT_BLT_DMA_MAX];
+  /* The dispatched ADMISSION_CPU_PACKET_GDI; GdiCpuBytes 0: none. */
+  ULONG GdiCpuBytes;
+  ADMISSION_GDI_SUBMISSION GdiCpuJob;
   ULONGLONG PresentCopyFaultVa;
   ULONG PresentCopyFaultWrite;
   volatile LONG PresentTransferState;
@@ -2710,6 +2716,8 @@ NTSTATUS AdmissionMemoryRuntimeExecutePresent(_In_ ADMISSION_CONTEXT *Context,
     _In_reads_bytes_(Bytes) const VOID *Command, UINT Bytes,
     _Out_ ULONGLONG *BytesCopied);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+void AdmissionGpuvaG3DrawGdi(_In_ ADMISSION_CONTEXT *Adapter,
+                             _Inout_ ADMISSION_GDI_SUBMISSION *Submission);
 NTSTATUS AdmissionGpuvaG3ExecutePresentVirtual(_In_ ADMISSION_CONTEXT *Adapter,
     _In_ ADMISSION_RENDER_CONTEXT *Context,
     _In_reads_bytes_(Bytes) const VOID *Command, UINT Bytes,
