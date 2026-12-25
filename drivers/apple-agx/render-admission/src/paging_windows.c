@@ -584,6 +584,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionPagingStart(
   Context->PagingNodeHead = Context->PagingNodeCount = Context->PagingNodeDispatchedFence = 0u;
   Context->PagingActiveNode = 0u;
   Context->GdiLostFence = 0u;
+  InterlockedExchange(&Context->GdiLostReporting, 0);
   Context->PagingFence = 0u;
   Context->PagingLastSubmittedFence = 0u;
   Context->PagingLastCompletedFence = 0u;

@@ -188,6 +188,7 @@ Retry:
           : ADMISSION_PREEMPT_DISPATCH_HEAD;
 #endif
   if (fence != 0u && *dispatched == 0u &&
+      (node != 0u || Context->GdiLostReporting == 0) &&
       (InterlockedCompareExchange(&Context->PagingPending, 0, 0) == 0 ||
        Context->PagingActiveNode != node) &&
       AppleAgxSchedulerActiveFence(scheduler, 0u, 0u) == 0u &&
