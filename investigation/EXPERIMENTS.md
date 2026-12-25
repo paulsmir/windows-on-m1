@@ -113219,3 +113219,6 @@ EXP3325 HARDWARE ACTUAL 2026-12-25 (control of 30.0.3131.0 = a2b540d0d5047f28b94
 - 0 resets counted, 0 bugchecks, dwm the same process. The reset receipt of the EXP3322 crash stayed unchanged.
 - Differences from EXP3315 that were not controlled: the boot follows a bugcheck, it was started from the proxy without a kit, the loader test EXP3324 and an in-place compression of old traces ran on it before.
 Verdict: inconclusive for the hypothesis, because the single variable (a quiet Mac) was not achieved. FULL is lower than in EXP3315 (10113, 10133) with a more loaded Mac, the short runs are equal; one pair proves nothing. The FULL control for 3132 is repeated right before that package; the short control stays, worst 62.636.
+
+EXP3325 CORRECTION 2026-12-25 (load of the host Mac; the ACTUAL above took its numbers from a sample of every sixth line)
+- From all lines of evidence/macload.txt, 1-minute load, mean and highest per run: first short run 25.8 and 42.5 (from 23:10Z), second 14.1 and 18.5, third 11.2 and 15.2, first FULL 25.3 and 56.1, second FULL 11.2 and 23.0. The verdict does not change.
