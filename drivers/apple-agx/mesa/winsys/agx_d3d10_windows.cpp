@@ -966,6 +966,22 @@ HRESULT AgxD3d10WindowsFlushRetire(AGX_D3D10_WINDOWS_DEVICE *Device) {
 HRESULT AgxD3d10WindowsTryFlushRetire(AGX_D3D10_WINDOWS_DEVICE *Device) {
   return flush_retire(Device,0);
 }
+HRESULT AgxD3d10WindowsTryMapReady(AGX_D3D10_WINDOWS_DEVICE *Device,
+    struct pipe_resource *Resource) {
+  if(!Device || Device->Stage!=AgxD3d10DeviceReady || !Resource) return E_INVALIDARG;
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  const unsigned token=AgxWin32AsahiResourceBoHandle(Resource);
+  Device->Runtime.CopyBusy=FALSE;
+  if(!token || AdmissionUmdGpuvaPrepareCpuMap(&Device->Runtime,token) ||
+     !Device->Runtime.CopyBusy || Device->Runtime.DrawTerminal) return S_OK;
+  /* The slot keeps its pending result; the application asks again. */
+  Device->Runtime.CopyBusy=FALSE;
+  Device->Runtime.GpuvaFailure=S_OK;
+  return DXGI_DDI_ERR_WASSTILLDRAWING;
+#else
+  return S_OK;
+#endif
+}
 
 HRESULT AgxD3d10WindowsQuerySignal(AGX_D3D10_WINDOWS_DEVICE *Device,
     ULONGLONG OwnerCookie, ULONG DeviceGeneration, ULONG Issue, ULONG *Fence) {

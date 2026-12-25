@@ -6026,6 +6026,8 @@ AgxD3d10ResourceWithinRequiredLimits(
       (Flags & D3D10_DDI_MAP_FLAG_DONOTWAIT) ?
        AgxD3d10WindowsTryFlushRetire(device->windows) :
        AgxD3d10WindowsFlushRetire(device->windows);
+   if (SUCCEEDED(status) && (Flags & D3D10_DDI_MAP_FLAG_DONOTWAIT))
+      status = AgxD3d10WindowsTryMapReady(device->windows, resource->resource);
    if (FAILED(status)) { SetError(hDevice, status); return; }
    struct pipe_box box;
    unsigned level = 0;

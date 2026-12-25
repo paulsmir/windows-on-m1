@@ -60,12 +60,12 @@ static void *VirtualAlloc(void *, SIZE_T bytes, unsigned, unsigned) {
   if (fail_alloc) return nullptr; ++allocs; return calloc(1, bytes); }
 static int VirtualFree(void *p, SIZE_T, unsigned) { ++frees; free(p); return 1; }
 struct SYNC { BOOL Valid; };
-struct SLOT { uint64_t Token; uint64_t Bytes; BOOL SystemDirect,Active,Transition,CopyHeld,Direct,GpuWritten,Mapped,Borrowed,Queried;
+struct SLOT { uint64_t Token; uint64_t Bytes; BOOL SystemDirect,Active,Transition,CopyHeld,Direct,GpuWritten,Mapped,Borrowed,Queried,DownloadMissed,UploadMissed;
   UINT Flags,SubmissionHolds,SourceHolds; D3DKMT_HANDLE KernelAllocation,StagingAllocation; SYNC Sync; uint64_t CanonicalGpuVa;
   BYTE *PrivateStaging; const void *NativeBo; int (*NativeMapRelease)(const void*,const void*,int); BOOL UploadRingPending; };
 typedef SLOT ADMISSION_UMD_SCREEN_BUFFER;
 struct CB { void *pfnLockCb, *pfnUnlockCb; };
-struct ADMISSION_UMD_DEVICE { SLOT ScreenBuffers[8]; SRWLOCK ScreenBufferLock; CB *KernelCallbacks; };
+struct ADMISSION_UMD_DEVICE { ULONGLONG CopyBusySpent; SLOT ScreenBuffers[8]; SRWLOCK ScreenBufferLock; CB *KernelCallbacks; };
 static unsigned downloads[8], uploads[8];
 static int touch_device(ADMISSION_UMD_DEVICE*, uint64_t){ return 1; }
 static int release(const void*,const void*,int){ return 1; }

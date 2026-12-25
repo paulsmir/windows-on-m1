@@ -131,12 +131,13 @@ typedef struct _ADMISSION_UMD_SCREEN_BUFFER {
   /* EXP985: written by the in-flight submission; consumed by its download.
    * Only GPU-written slots may overwrite their (possibly shared) staging. */
   BOOL GpuWritten;
-  /* The kernel stayed busy past the retry bound when this slot's GPU result
-   * was due: the CPU copy is older than the canonical one. It is read again
-   * before an upload, which would otherwise overwrite the GPU's result, unless
-   * the CPU copy changed since (MissedHash): then the CPU wrote last. */
+  /* A download of this slot's GPU result failed: the CPU copy is older than
+   * the canonical one and is not uploaded or shown to a CPU until a later
+   * download succeeds. */
   BOOL DownloadMissed;
-  ULONGLONG MissedHash;
+  /* The kernel stayed busy when a presentation shadow was due: the shadow is
+   * newer than the canonical copy and must not be downloaded over. */
+  BOOL UploadMissed;
   /* EXP1093: render fence of the latest submission that holds this slot; an
    * upload into it waits for that fence while another submission holds it. */
   UINT64 LastUseFence;
@@ -317,11 +318,13 @@ typedef struct _ADMISSION_UMD_DEVICE {
    * index 12 counts escapes outside transfer_slot. CopyEscapeClass is
    * 1 + class while transfer_slot runs, else 0. Measurement only. */
   UINT CopyEscapeClass;
-  /* Set by copy_escape when the retry bound ended a busy answer; the
-   * transfer that failed on it reads and clears it. The two counters go out
-   * with measure-copy-busy. */
+  /* Set by copy_escape when the time budget ended a busy answer. Spent: ms of
+   * busy answers in the current transfer call. Totals of the device: retries,
+   * downloads missed, presentation uploads delayed, and of these the ones
+   * whose surface was destroyed first. */
   BOOL CopyBusy;
-  UINT CopyBusyRetries, CopyBusySkipped;
+  ULONGLONG CopyBusySpent;
+  UINT CopyBusyRetries, CopyBusyMissed, CopyBusyDelayed, CopyBusyLost;
   UINT CopyEscapeCount[13];
   ULONGLONG CopyEscapeMicros[13];
   /* RC68: per-Execute job gate of the copy escapes, per operation (query,
@@ -476,6 +479,8 @@ int AdmissionUmdGpuvaFinishDirectMap(ADMISSION_UMD_DEVICE *device,
                                      uint64_t token);
 int AdmissionUmdGpuvaPublishDirectMap(ADMISSION_UMD_DEVICE *device,
                                       uint64_t token);
+/* measure-copy-busy-total, if a copy was ever answered busy. */
+void AdmissionUmdGpuvaCopyBusyTotals(ADMISSION_UMD_DEVICE *device);
 HRESULT AdmissionUmdScreenNewCanonical(ADMISSION_UMD_DEVICE *Device,
     APPLE_AGX_U32 ClassId, APPLE_AGX_U32 Flags, APPLE_AGX_U64 Bytes,
     D3DKMT_HANDLE *Allocation);
