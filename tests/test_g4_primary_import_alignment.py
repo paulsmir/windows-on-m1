@@ -29,6 +29,7 @@ SHIM = r"""
 #include <cstring>
 using HRESULT = long;
 using UINT = unsigned;
+using BOOL = int;
 using APPLE_AGX_U32 = uint32_t;
 using APPLE_AGX_U64 = uint64_t;
 constexpr HRESULT S_OK = 0;
@@ -61,7 +62,7 @@ struct AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE {
   pipe_resource *RenderResource;
 };
 static uint64_t capturedAlignment;
-static int capturedDirect = -1, capturedWritten = -1;
+static int capturedDirect = -1, capturedWritten = -1, capturedContents = -1;
 inline bool presentation_linear_format(D3DDDIFORMAT format,
                                        AGX_WIN32_ASAHI_LINEAR_FORMAT *out) {
   if (format != D3DDDIFMT_A8R8G8B8) return false;
@@ -85,7 +86,7 @@ inline HRESULT AdmissionUmdScreenAdoptAllocation(
 static pipe_resource target{1};
 inline pipe_resource *AgxWin32AsahiImportLinearColor32(
     pipe_resource *, AGX_WIN32_SCREEN_BUFFER *, UINT, UINT, UINT, uint64_t,
-    AGX_WIN32_ASAHI_LINEAR_FORMAT) { return &target; }
+    AGX_WIN32_ASAHI_LINEAR_FORMAT, int contents) { capturedContents = contents; return &target; }
 inline int AgxWin32ScreenDestroyBuffer(void *, AGX_WIN32_SCREEN_BUFFER *) {
   return 0;
 }
@@ -105,13 +106,16 @@ int main() {
   desc.Size = 16384000;
   desc.Format = D3DDDIFMT_A8R8G8B8;
   record.Resource.KernelAllocation = 7;
-  assert(attach_presentation_render_resource(&device, &record) == S_OK);
+  assert(attach_presentation_render_resource(&device, &record, 1) == S_OK);
   assert(record.RenderResource == &target);
   assert(capturedAlignment == 0x10000);
   assert(capturedWritten == 0);
   record.Resource.WrittenPrimary = 1;
-  assert(attach_presentation_render_resource(&device, &record) == S_OK);
+  assert(attach_presentation_render_resource(&device, &record, 1) == S_OK);
   assert(capturedWritten == 1);
+  assert(capturedContents == 1);
+  assert(attach_presentation_render_resource(&device, &record, 0) == S_OK);
+  assert(capturedContents == 0);
   assert(capturedDirect == 1); /* R158: CpuVisible=0 presentation renders directly */
   return 0;
 }

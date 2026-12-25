@@ -957,7 +957,7 @@ static BOOL wgl_kmt_create(AGX_WGL_KMT_SOURCE *s, HWND window, unsigned width,
   }
   s->Image = AgxWin32AsahiImportLinearColor32(AgxWgl->Screen, &s->Buffer,
       description.Width, description.Height, description.Pitch, description.Size,
-      AgxWin32AsahiLinearFormatBgra8Unorm);
+      AgxWin32AsahiLinearFormatBgra8Unorm, 0); /* every present writes it whole */
   if (!s->Image) {
     wgl_note("reject-wgl-kmt-import", E_FAIL);
     (void)AgxWin32ScreenDestroyBuffer(&AgxWgl->Device.Screen, &s->Buffer);
@@ -1062,7 +1062,7 @@ static UINT wgl_redirect_open(AGX_WGL_KMT_SOURCE *s, HANDLE shared, LONG *status
   format = d.Format == (UINT)D3DDDIFMT_A8R8G8B8 ? AgxWin32AsahiLinearFormatBgra8Unorm
                                                : AgxWin32AsahiLinearFormatRgba8Unorm;
   s->DestinationImage = AgxWin32AsahiImportLinearColor32(AgxWgl->Screen, &s->DestinationBuffer,
-      d.Width, d.Height, d.Pitch, d.Size, format);
+      d.Width, d.Height, d.Pitch, d.Size, format, 1); /* the window surface: its frame is not ours */
   if (!s->DestinationImage) {
     *status = (LONG)E_FAIL;
     (void)AgxWin32ScreenDestroyBuffer(&AgxWgl->Device.Screen, &s->DestinationBuffer);

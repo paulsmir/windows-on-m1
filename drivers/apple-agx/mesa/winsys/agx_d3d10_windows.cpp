@@ -562,7 +562,7 @@ static BOOL collect_presentations(AGX_D3D10_WINDOWS_DEVICE *device) {
 
 static HRESULT attach_presentation_render_resource(
     AGX_D3D10_WINDOWS_DEVICE *device,
-    AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *record) {
+    AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *record,BOOL contents) {
   const ADMISSION_ALLOCATION_DESCRIPTION *desc=&record->Resource.DirectFlip.Allocation;
   AGX_WIN32_ASAHI_LINEAR_FORMAT format;
   if(!presentation_linear_format((D3DDDIFORMAT)desc->Format,&format))
@@ -584,7 +584,7 @@ static HRESULT attach_presentation_render_resource(
       &record->RenderBuffer);
   if(FAILED(result)) return result;
   record->RenderResource=AgxWin32AsahiImportLinearColor32(device->Screen,
-      &record->RenderBuffer,desc->Width,desc->Height,desc->Pitch,desc->Size,format);
+      &record->RenderBuffer,desc->Width,desc->Height,desc->Pitch,desc->Size,format,contents);
   if(!record->RenderResource) {
     (void)AgxWin32ScreenDestroyBuffer(&device->Runtime.Screen,&record->RenderBuffer);
     ZeroMemory(&record->RenderBuffer,sizeof(record->RenderBuffer));
@@ -1241,7 +1241,7 @@ HRESULT AgxD3d10WindowsPresentationOpen(
     return FAILED(Device->Runtime.LastScreenError)?
         Device->Runtime.LastScreenError:E_INVALIDARG;
   }
-  HRESULT result=attach_presentation_render_resource(Device,record);
+  HRESULT result=attach_presentation_render_resource(Device,record,TRUE);
   AdmissionUmdDiagnostic("presentation-import",result,NULL,0u);
   if(FAILED(result)) {
     AdmissionUmdDestroyResource(deviceHandle,resourceHandle);
@@ -1320,7 +1320,10 @@ HRESULT AgxD3d10WindowsPresentationCreate(
     AdmissionUmdDiagnostic("g4-create-resource-exit",E_INVALIDARG,NULL,0u);
     return E_INVALIDARG;
   }
-  HRESULT result=attach_presentation_render_resource(Device,record);
+  /* A shared texture may be drawn by another device before this one draws it.
+   * A back buffer is drawn by its own device only: nothing to load. */
+  HRESULT result=attach_presentation_render_resource(Device,record,
+      !(create.BindFlags & D3D10_DDI_BIND_PRESENT) && !create.pPrimaryDesc);
   AdmissionUmdDiagnostic("presentation-import",result,NULL,0u);
   if(FAILED(result)) {
     AdmissionUmdDiagnostic("g4-create-resource-exit",result,NULL,0u);

@@ -91,10 +91,14 @@ int AgxWin32AsahiFoldCounters(struct pipe_context *, unsigned out[AGX_WIN32_FOLD
 /* ONE-LAUNCH: {tables opened, draws appended, stream draws, switch state} since the previous call; 0 = no context */
 #define AGX_WIN32_ONE_LAUNCH_WORDS 4u
 int AgxWin32AsahiOneLaunchCounters(struct pipe_context *, unsigned out[AGX_WIN32_ONE_LAUNCH_WORDS]);
+/* Contents: someone else may have written the storage before this context does
+ * (another device, GDI, DWM). The first render pass, which on Windows is also
+ * every blit and copy, then loads it; otherwise all it does not draw is lost.
+ * 0: a new buffer which only this device writes; loading it would be waste. */
 struct pipe_resource *AgxWin32AsahiImportLinearColor32(
     struct pipe_screen *, const AGX_WIN32_SCREEN_BUFFER *,
     APPLE_AGX_U32 Width, APPLE_AGX_U32 Height, APPLE_AGX_U32 Pitch,
-    APPLE_AGX_U64 Bytes, AGX_WIN32_ASAHI_LINEAR_FORMAT);
+    APPLE_AGX_U64 Bytes, AGX_WIN32_ASAHI_LINEAR_FORMAT, int Contents);
 void AgxWin32AsahiResourceRelease(struct pipe_resource **);
 struct pipe_surface;
 union pipe_color_union;
