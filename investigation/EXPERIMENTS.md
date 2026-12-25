@@ -112713,3 +112713,14 @@ Launch: CAND_DIR=AGX-S126-3ea07ba95-signed/package promo-boot.sh 3302 3305 EXP33
 - Launcher launch-kbd3302.sh sha256 9b0ac2b78064c81b (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD c99926ff2.
 
 EXP3305 OBSERVATION 2026-12-25T11:44:18Z: the owner on the second off and wake (passed on by the architect): black again, everything clean. So the wake test U2b is passed on 30.0.3123.0 by gate and by eye in EXP3304 and EXP3305. STANDING stays 3119 until the package decision after EXP3302 (architect).
+
+EXP3302 OBSERVATION 2026-12-25T12:18:40Z: first run of 30.0.3126.0, sheet steps 1 to 4 and the addition are done; Portal 2 and KEEP are still open.
+- Boot healthy: 3126 bound, contract same (maps 61, routes 13), resets 0, bugcheck lines 0, dwm 1316 unchanged through all steps.
+- Probe N3124 on arm64, x64, x86: INT64, SREF, VP16E, VP16D PASS, VPRTVS and VPRTDS NOT_OFFERED, RRGN and RRGNDEP FAIL, all as the sheet expects. Suites 126/0 on all three.
+- dx-visible cases8, 339 case results against the newest earlier result of each: 13 better (altenter, alttab, on12 flip, r5g6b5 windows, six next-d3d12 cases), 1 worse, 12 new results without baseline that do not pass.
+- Worse: x64 d3d11-flip-exclusive-1920x1080 got 0x887a0007 at the first draw, 0 presents, in the games set. Four repeats alone (one with trace) gave the old result. So 1 of 5, cause not known, no trace of the failing run.
+- Without baseline: d3d11-discard-4x-toggle-win 0x887a0005 on all three architectures, repeated with trace: BltDXGI refuses with 0x80004001 at 2560x1600, then the device is removed. FP16 blt windows (d3d10, d3d11, d3d11 4x) are transparent on all three.
+- Still refused as before: 1555 windows, r5g6b5 exclusive. The sheet named 1555 windows as new cases.
+- rotate-identities in the traced exclusive run: status 0, mixed 1 twice; no umd-deallocate-failure.
+- Addition: share-d3d11 x64 0x887a0005 as expected; overlay-d3d9 and render-d3d9 offline x86 end with 0x8876086c at stage 9, nothing compared.
+- Portal 2: recording was ready 11:44:04Z for 600 s, neither Steam nor the game was started.
