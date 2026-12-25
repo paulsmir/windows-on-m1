@@ -142,6 +142,16 @@ class CompiledCost(unittest.TestCase):
         self.assertTrue(robust and unchecked, source)
         return robust, unchecked
 
+    def test_64_bit_integer_shaders_compile_to_agx(self):
+        # WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? The driver reports
+        # Int64Ops: arithmetic, division, conversion, buffer and groupshared
+        # access and wave operations on 64-bit integers must pass the real
+        # backend (an instruction it cannot select aborts the process) and
+        # stay in registers.
+        for name in ('arith', 'local', 'wave'):
+            for cost in self.costs(ROOT / f'tests/fixtures/dxil/c44/int64_{name}.dxil'):
+                self.assertEqual((cost['spills'], cost['scratch']), (0, 0), name)
+
     def test_uav_reads_overlap_and_the_store_is_one_branch(self):
         # WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? RC74: the loads of
         # a shader must not each sit in their own branch (the backend waits

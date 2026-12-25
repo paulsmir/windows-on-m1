@@ -102,6 +102,14 @@ int main(){
    assert(address==byte+bs*space&&address<seen.size()&&!seen[address]);seen[address]=true;
   }
  };
+ /* the SM 6 shader caps: a 0012-sized answer ends before Int64Ops, a 0042-sized
+  * one (0x2c bytes) carries it and leaves Native16BitOps zero */
+ sm6=true;
+ assert(query(D3D12DDICAPS_TYPE_SHADER,nullptr,sizeof(D3D12DDI_SHADER_CAPS_0012))==S_OK);
+ assert(query(D3D12DDICAPS_TYPE_SHADER,nullptr,0x2c)==S_OK);
+ {D3D12DDI_SHADER_CAPS_0015 c;memcpy(&c,out.data,sizeof(c));unsigned native16;memcpy(&native16,out.data+sizeof(c),4);
+  assert(sizeof(c)==0x28&&c.Int64Ops==1&&c.WaveOps==1&&c.WaveLaneCountMax==32&&!c.DoubleOps&&!native16);}
+ sm6=false;
  for(unsigned size: {12u,16u}){
   assert(query(D3D12DDICAPS_TYPE_TEXTURE_LAYOUT,nullptr,size)==S_OK);
   auto *c=reinterpret_cast<D3D12DDI_TEXTURE_LAYOUT_CAPS_0001 *>(out.data);

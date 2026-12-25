@@ -177,6 +177,12 @@ static BOOL LayerViewportFromAnyShader() {
     return !(GetEnvironmentVariableA("APPLE_AGX_D3D12_VPRT", value, sizeof(value)) == 1 && value[0] == '0');
 }
 
+/* APPLE_AGX_D3D12_INT64=0 answers "no 64-bit integers" for one process. */
+static BOOL Int64OpsEnabled() {
+    char value[2] = {};
+    return !(GetEnvironmentVariableA("APPLE_AGX_D3D12_INT64", value, sizeof(value)) == 1 && value[0] == '0');
+}
+
 /* C53 (D3D12-C53-tiled-textures.md): Tiled Resources Tier 2 (C53T feedback,
  * C65 min/max) and the TILED format bit by default, validated on J313 by
  * EXP1902 (every C53B step; C65A heap, slot, static and cube min/max);
@@ -553,6 +559,10 @@ static HRESULT APIENTRY GetCaps(D3D12DDI_HADAPTER, const D3D12DDIARG_GETCAPS *ar
                 for (UINT mask = info.CoreMask; mask; mask &= mask - 1u) ++cores;
                 d.TotalLaneCount = adapter_object.info_valid ? 128u * cores : 0u;
             });
+            /* 64-bit integers (SM 6.0, dxil Int64): the AGX compiler lowers them
+             * to 32-bit operations. 0042 only appends fields to 0012. */
+            if (SUCCEEDED(hr) && arg->DataSize >= sizeof(D3D12DDI_SHADER_CAPS_0015))
+                static_cast<D3D12DDI_SHADER_CAPS_0015 *>(arg->pData)->Int64Ops = Int64OpsEnabled();
             break;
         }
         hr = Answer<D3D12DDI_SHADER_CAPS_0003>(arg, [](auto &d) {

@@ -100,6 +100,7 @@ class D3d12AbiGate(unittest.TestCase):
         shader = shader[:shader.index('Answer<D3D12DDI_SHADER_CAPS_0003>')]
         self.assertIn('if (ShaderModel6Enabled() && arg->DataSize >= sizeof(D3D12DDI_SHADER_CAPS_0012))', shader)
         self.assertEqual(caps.count('WaveOps = TRUE'), 1)
+        self.assertIn('if (SUCCEEDED(hr) && arg->DataSize >= sizeof(D3D12DDI_SHADER_CAPS_0015))', shader)
         # C49: TypedUAVLoadAdditionalFormats obliges UAV_READS on the whole
         # required set (D3D12 typed UAV loads); CheckFormatSupport must cover it
         self.assertIn('static constexpr BOOL kTypedUavLoads = TRUE; /* C49 */', source)
