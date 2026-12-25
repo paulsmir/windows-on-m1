@@ -29,9 +29,8 @@ bool agx_win32_syncs_stopped(struct agx_win32_syncs *syncs);
  * attach: the point is reached when the GPU fence has the value. */
 int agx_win32_syncs_submitted(struct agx_win32_syncs *syncs, uint32_t handle,
                               uint64_t point);
-/* EINVAL unless the next attach of the point can succeed. */
-int agx_win32_syncs_attachable(struct agx_win32_syncs *syncs, uint32_t handle,
-                               uint64_t point);
+/* EINVAL when there is no such object, so that attach can only lack memory. */
+int agx_win32_syncs_attachable(struct agx_win32_syncs *syncs, uint32_t handle);
 int agx_win32_syncs_attach(struct agx_win32_syncs *syncs, uint32_t handle,
                            uint64_t point, uint64_t value);
 

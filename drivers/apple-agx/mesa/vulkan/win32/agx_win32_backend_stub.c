@@ -188,8 +188,10 @@ stub_submit(struct agx_win32_device *device, const struct agx_win32_job *job,
               failure.Write);
       return EINVAL;
    }
-   if (device->mode != AGX_WIN32_SUBMIT_COMPUTE)
+   if (device->mode != AGX_WIN32_SUBMIT_COMPUTE) {
+      fprintf(stderr, "agx_stub: " AGX_WIN32_CHECKED "\n");
       return ENODEV;
+   }
    *value = (uint64_t)InterlockedIncrement64(&device->fence);
    return 0;
 }

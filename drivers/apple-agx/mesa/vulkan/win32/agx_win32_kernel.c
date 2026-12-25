@@ -501,7 +501,7 @@ submit(struct kernel_file *file, const struct drm_asahi_submit *submit)
       if (!error)
          error = i < submit->in_sync_count
                     ? agx_win32_syncs_submitted(file->syncs, syncs[i].handle, point)
-                    : agx_win32_syncs_attachable(file->syncs, syncs[i].handle, point);
+                    : agx_win32_syncs_attachable(file->syncs, syncs[i].handle);
    }
    if (error)
       return note(file, "the sync objects of a submission", error);

@@ -8,7 +8,8 @@
  * compute pipeline is compiled and host fences and timelines are checked.
  *
  * The third is the value of AGX_VK_SUBMIT. Without it, and with check, a submit
- * must fail. With compute the GPU runs one dispatch that writes one word; with
+ * must fail; whoever runs check looks for the last message of the layer, because
+ * -4 has many causes. With compute the GPU runs one dispatch that writes one word; with
  * JOBS above 1 fills, copies and timestamps follow, JOBS rounds of them. Every
  * byte of every buffer is compared. The stub runs nothing, so there only the
  * calls are checked. Exit code 0 = all passed. */

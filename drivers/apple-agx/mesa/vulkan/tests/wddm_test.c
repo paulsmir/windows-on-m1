@@ -922,8 +922,16 @@ reference_state(const struct reference *ref, uint64_t point, uint64_t *gpu)
 static void
 reference_add(struct reference *ref, uint64_t point, uint64_t gpu)
 {
-   if (!ref->timeline)
+   if (!ref->timeline) {
       ref->count = 0; /* a new fence replaces the old one */
+   } else if (ref->count && point <= ref->nodes[ref->count - 1].point) {
+      /* DRM begins a new chain at the last point. Whoever waits for any point
+       * up to there now waits for the old chain and the new fence. */
+      point = ref->nodes[ref->count - 1].point;
+      for (unsigned i = 0; i < ref->count; ++i)
+         gpu = ref->nodes[i].gpu > gpu ? ref->nodes[i].gpu : gpu;
+      ref->count = 0;
+   }
    CHECK(ref->count < 512);
    ref->nodes[ref->count++] = (struct node){ref->timeline ? point : 1, gpu};
 }
@@ -968,7 +976,12 @@ sync_run(unsigned new_seed, unsigned new_fail_at)
    for (unsigned step = 0; step < 400; ++step) {
       struct reference *ref = &refs[random_below(SYNCS)];
       const unsigned kind = random_below(12);
-      const uint64_t next = ref->timeline ? reference_last(ref) + 1 + random_below(3) : 0;
+      /* one in eight is not above the last point */
+      const bool again = random_below(8) == 0 && reference_last(ref);
+      const uint64_t next =
+         !ref->timeline ? 0
+         : again        ? 1 + random_below((uint32_t)reference_last(ref))
+                        : reference_last(ref) + 1 + random_below(3);
       uint64_t gpu, point = next;
       int result = 0;
 
@@ -1245,6 +1258,9 @@ submit_run(unsigned new_seed, unsigned new_fail_at, NTSTATUS status)
    struct util_sync_provider *provider = agx_win32_sync_provider(fd);
    CHECK(provider && !agx_win32_syncobj_create(fd, 0, &timeline) &&
          !agx_win32_syncobj_create(fd, 0, &binary));
+   /* As hk_queue_init: point 1 is signalled, and the first job signals it again. */
+   uint64_t one = 1;
+   CHECK(!agx_win32_syncobj_timeline_signal(fd, &timeline, &one, 1));
 
    for (unsigned step = 0; step < 120 && !agx_win32_lost(fd); ++step) {
       struct buffer *b = &buffers[random_below(BUFFERS)];
@@ -1382,11 +1398,20 @@ submit_refusals(void)
    submit.queue_id = 1;
    submit.cmdbuf_size = 8;
    CHECK(agx_win32_ioctl(fd, DRM_IOCTL_ASAHI_SUBMIT, &submit) == -1 && errno == EINVAL);
-   /* waits for a point nobody signals; signals a point already passed */
+   /* waits for a point nobody signals; signals an object that does not exist */
    CHECK(send_command(fd, &good, &sync, 1, 0) == -1 && errno == EINVAL);
+   struct drm_asahi_sync nobody = sync;
+   nobody.handle = 99;
+   CHECK(send_command(fd, &good, &nobody, 0, 1) == -1 && errno == EINVAL && !model.job_total);
+   /* signals a point already passed: it is open again until the job is done */
    CHECK(!agx_win32_syncobj_timeline_signal(fd, &sync.handle, &five, 1));
-   CHECK(send_command(fd, &good, &sync, 0, 1) == -1 && errno == EINVAL && !model.job_total);
-   CHECK(!send_command(fd, &good, &sync, 1, 0) && model.job_total == 1);
+   CHECK(!send_command(fd, &good, &sync, 0, 1) && model.job_total == 1);
+   model.finish_waits = false;
+   CHECK(agx_win32_syncobj_timeline_wait(fd, &sync.handle, &five, 1, 0, 0, NULL) == -1 &&
+         errno == ETIME);
+   model.finish_waits = true;
+   CHECK(!agx_win32_syncobj_timeline_wait(fd, &sync.handle, &five, 1, INT64_MAX, 0, NULL));
+   CHECK(!send_command(fd, &good, &sync, 1, 0) && model.job_total == 2);
 
    /* more jobs than slots, none finished before somebody waits for it */
    for (unsigned i = 0; i < 100; ++i)

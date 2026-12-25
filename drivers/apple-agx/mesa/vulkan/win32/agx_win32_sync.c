@@ -130,6 +130,12 @@ look(struct sync *sync, uint64_t point, uint64_t done, uint64_t *gpu)
    return UNSUBMITTED;
 }
 
+static uint64_t
+last_point(const struct sync *sync)
+{
+   return sync->count ? sync->pending[sync->count - 1].point : sync->value;
+}
+
 static int
 set(struct sync *sync, uint64_t point, uint64_t gpu, uint64_t done)
 {
@@ -148,11 +154,17 @@ set(struct sync *sync, uint64_t point, uint64_t gpu, uint64_t done)
       sync->value = 0;
       point = 1;
    } else {
-      const struct point *last = sync->count ? &sync->pending[sync->count - 1] : NULL;
-      if (point <= (last ? last->point : sync->value))
-         return EINVAL;
-      if (last && gpu < last->gpu)
-         gpu = last->gpu;
+      const uint64_t last = last_point(sync);
+      if (sync->count && gpu < sync->pending[sync->count - 1].gpu)
+         gpu = sync->pending[sync->count - 1].gpu;
+      if (point <= last) {
+         /* DRM takes this too (drm_syncobj_add_point, dma_fence_chain_init), and
+          * Honeykrisp's first submission does it: a new chain begins at the last
+          * point, and no point up to there is reached before the new fence. */
+         point = last;
+         sync->count = 0;
+         sync->value = 0;
+      }
    }
    if (!sync->count && gpu <= done)
       sync->value = point;
@@ -189,19 +201,11 @@ agx_win32_syncs_submitted(struct agx_win32_syncs *syncs, uint32_t handle,
    return error;
 }
 
-static uint64_t
-last_point(const struct sync *sync)
-{
-   return sync->count ? sync->pending[sync->count - 1].point : sync->value;
-}
-
 int
-agx_win32_syncs_attachable(struct agx_win32_syncs *syncs, uint32_t handle,
-                           uint64_t point)
+agx_win32_syncs_attachable(struct agx_win32_syncs *syncs, uint32_t handle)
 {
    mtx_lock(&syncs->lock);
-   const struct sync *sync = sync_get(syncs, handle);
-   const bool valid = sync && (!point || point > last_point(sync));
+   const bool valid = sync_get(syncs, handle) != NULL;
    mtx_unlock(&syncs->lock);
    return valid ? 0 : EINVAL;
 }

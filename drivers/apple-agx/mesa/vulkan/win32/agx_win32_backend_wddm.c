@@ -555,8 +555,7 @@ wddm_submit(struct agx_win32_device *device, const struct agx_win32_job *job,
    if (!error)
       error = preflight(device, job);
    if (!error && device->mode != AGX_WIN32_SUBMIT_COMPUTE)
-      error = fail("the KMD would run this job, AGX_VK_SUBMIT=check does not send it", 0,
-                   ENODEV);
+      error = fail(AGX_WIN32_CHECKED, 0, ENODEV);
    if (!error)
       error = submit_and_signal(device, job->command_va, job->command_size,
                                 job->private_data, job->private_size);
