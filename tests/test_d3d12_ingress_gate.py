@@ -137,26 +137,36 @@ CASES = {
   assert(agx_c2_step(&g, 0, &h, &closed) == AGX_C2_STEP_DROP);
   assert(!agx_c2_passed(AGX_C2_COMPLETED_REMOVED, 1) && agx_c2_passed(1, 1) && !agx_c2_passed(0, 1));
 ''',
-    # Queue destroy with entries pending, head event never fires (TDR / never-signalled Wait): EXIT, drain, never replay.
-    'shutdown_never_replays': r'''
+    # Queue destroy with entries pending: the never-signalled Wait's work is dropped, passed work still runs.
+    'shutdown': r'''
   AgxC2Entry e, h; unsigned closed, dropped = 0;
   reset();
   e = mk(1, 1, AGX_C2_ENTRY_ARMED); assert(agx_c2_push(&g, &e));
   e = mk(2, 2, AGX_C2_ENTRY_PASSED); assert(agx_c2_push(&g, &e));
   assert(agx_c2_step(&g, 0, &h, &closed) == AGX_C2_STEP_WAIT);       /* the event never fires */
   assert(agx_c2_stop(&g) == 2 && g.state == AGX_C2_STOPPED);
-  assert(agx_c2_step(&g, 2, &h, &closed) == AGX_C2_STEP_EXIT);       /* even if the ingress passes late */
+  assert(agx_c2_step(&g, 0, &h, &closed) == AGX_C2_STEP_EXIT);
   while (agx_c2_take(&g, &e)) ++dropped;
   assert(dropped == 2 && g.replayed == 0);
   assert(agx_c2_admit(&g, 9, 9) == AGX_C2_ADMIT_STOPPED);
   e = mk(3, 3, 0); assert(!agx_c2_push(&g, &e));
   assert(agx_c2_remove(&g) == 0 && g.state == AGX_C2_STOPPED);      /* STOPPED stays terminal */
-  /* stop while DRAINING: the in-flight replay's agx_c2_replayed is refused, nothing left to replay */
+  /* the first has passed, the second not */
   reset();
   e = mk(1, 1, AGX_C2_ENTRY_ARMED); assert(agx_c2_push(&g, &e));
-  assert(agx_c2_step(&g, 1, &h, &closed) == AGX_C2_STEP_REPLAY);
+  e = mk(2, 2, AGX_C2_ENTRY_ARMED); assert(agx_c2_push(&g, &e));
   agx_c2_stop(&g);
-  assert(!agx_c2_replayed(&g, 0, &closed) && agx_c2_take(&g, &e));
+  assert(agx_c2_step(&g, 1, &h, &closed) == AGX_C2_STEP_REPLAY && h.sequence == 1);
+  assert(agx_c2_replayed(&g, 0, &closed) && g.state == AGX_C2_STOPPED);
+  assert(agx_c2_step(&g, 1, &h, &closed) == AGX_C2_STEP_EXIT && g.count == 1);
+  /* a refused ingress signal proves nothing; after a removal nothing runs, stopped or not */
+  reset();
+  e = mk(1, 1, AGX_C2_ENTRY_NO_INGRESS); assert(agx_c2_push(&g, &e)); agx_c2_stop(&g);
+  assert(agx_c2_step(&g, 1, &h, &closed) == AGX_C2_STEP_EXIT);
+  reset();
+  e = mk(1, 1, 0); assert(agx_c2_push(&g, &e)); e = mk(2, 1, 0); assert(agx_c2_push(&g, &e)); agx_c2_stop(&g);
+  assert(agx_c2_step(&g, 1, &h, &closed) == AGX_C2_STEP_REPLAY && agx_c2_replayed(&g, 1, &closed));
+  agx_c2_stop(&g); assert(g.state == AGX_C2_REMOVED && agx_c2_step(&g, 1, &h, &closed) == AGX_C2_STEP_DROP);
 ''',
     # Capacity and monotonic ingress: refused, never overwritten.
     'full_and_monotonic': r'''

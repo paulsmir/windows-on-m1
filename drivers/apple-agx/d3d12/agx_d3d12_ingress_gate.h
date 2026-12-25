@@ -8,7 +8,7 @@
  * States (queue): IDLE (FIFO empty) -> DEFERRING (FIFO non-empty, the worker waits for the head's ingress) ->
  * DRAINING (the worker replays the head and every following entry whose ingress has passed) -> IDLE, plus the
  * terminal REMOVED (device removal: pending entries are dropped, later work is refused) and STOPPED (queue destroy:
- * pending entries are dropped, never replayed after destroy).
+ * entries whose ingress has passed still run, the rest is dropped).
  *
  * Ordering: an entry leaves the FIFO only after its replay (agx_c2_replayed), so an Execute that finds the FIFO
  * non-empty -- the head being replayed included -- queues behind it; immediate replay happens only on an empty FIFO
@@ -28,9 +28,9 @@ enum { AGX_C2_STEP_SLEEP = 0,  /* FIFO empty: wait for a push (or stop) */
        AGX_C2_STEP_WAIT = 1,   /* the head's ingress has not passed: wait on its event (or stop) */
        AGX_C2_STEP_REPLAY = 2, /* replay the head (ingress passed, or its wait could not be armed) */
        AGX_C2_STEP_DROP = 3,   /* REMOVED with entries pending: take and drop the head */
-       AGX_C2_STEP_EXIT = 4 }; /* STOPPED: leave the loop; the caller drains with agx_c2_take */
+       AGX_C2_STEP_EXIT = 4 }; /* STOPPED, no entry that may run: leave the loop; the caller drains with agx_c2_take */
 /* entry kinds */
-enum { AGX_C2_KIND_EXECUTE = 1, AGX_C2_KIND_PRESENT = 2 };
+enum { AGX_C2_KIND_EXECUTE = 1, AGX_C2_KIND_PRESENT = 2, AGX_C2_KIND_TILES = 3 };
 /* entry flags */
 #define AGX_C2_ENTRY_PASSED 0x1u     /* ingress had passed at issue (queued only because the FIFO was non-empty) */
 #define AGX_C2_ENTRY_ARMED 0x2u      /* hAsyncEvent armed: the worker waits on event */
@@ -106,7 +106,13 @@ static inline int agx_c2_step(AgxC2Gate *g, unsigned long long completed, AgxC2E
     int action;
     if (closed) *closed = 0;
     if (!g) return AGX_C2_STEP_EXIT;
-    if (g->state == AGX_C2_STOPPED) return AGX_C2_STEP_EXIT;
+    if (g->state == AGX_C2_STOPPED) {
+        if (!g->count || (g->entry[g->head].flags & AGX_C2_ENTRY_NO_INGRESS) ||
+            !agx_c2_passed(completed, g->entry[g->head].ingress))
+            return AGX_C2_STEP_EXIT;
+        if (head) *head = g->entry[g->head];
+        return AGX_C2_STEP_REPLAY;
+    }
     if (g->state == AGX_C2_REMOVED) {
         if (!g->count) return AGX_C2_STEP_SLEEP;
         if (head) *head = g->entry[g->head];
@@ -146,7 +152,7 @@ static inline int agx_c2_step(AgxC2Gate *g, unsigned long long completed, AgxC2E
  * batch this ends on removal (0 otherwise) through *closed. */
 static inline int agx_c2_replayed(AgxC2Gate *g, int removed, unsigned int *closed) {
     if (closed) *closed = 0;
-    if (!g || !g->count || g->state != AGX_C2_DRAINING) return 0;
+    if (!g || !g->count || (g->state != AGX_C2_DRAINING && g->state != AGX_C2_STOPPED)) return 0;
     g->head = (g->head + 1u) % AGX_C2_FIFO_ENTRIES;
     --g->count;
     ++g->replayed;
@@ -177,10 +183,10 @@ static inline unsigned int agx_c2_remove(AgxC2Gate *g) {
     if (g->state != AGX_C2_STOPPED) g->state = AGX_C2_REMOVED;
     return g->count;
 }
-/* Queue destroy. Terminal; returns the entries pending (dropped by the caller, never replayed). */
+/* Queue destroy. Terminal; returns the entries pending. After a removal nothing runs any more: REMOVED stays. */
 static inline unsigned int agx_c2_stop(AgxC2Gate *g) {
     if (!g) return 0;
-    g->state = AGX_C2_STOPPED;
+    if (g->state != AGX_C2_REMOVED) g->state = AGX_C2_STOPPED;
     return g->count;
 }
 #endif
