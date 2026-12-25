@@ -138,6 +138,7 @@ struct AGX_D3D12_OWNER {
   /* EXP1829 (Multithreading's shadow pass): a PSO without a pixel shader
    * draws with this empty one -- Asahi always reads the bound FS */
   void *EmptyFs;
+  unsigned SampleCount, SampleWord; /* SetSamplePositions: what the context holds */
   void *ResolveFs[2][3][2][2]; /* max; float, uint, sint; 2 or 4 samples; array */
   /* EXP1891B: a PSO without an input layout draws with this empty vertex
    * elements state -- Asahi's agx_update_vs always reads the bound one */
@@ -6942,6 +6943,11 @@ extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRA
   AGX_D3D12_GRAPHICS *graphics = draw->Pipeline;
   /* RC74: the variants Asahi compiles in draw_vbo report their statistics */
   const ShaderStatsDraw stats_draw(graphics);
+  if (draw->SampleCount != owner->SampleCount || draw->SampleWord != owner->SampleWord) {
+    AgxWin32AsahiSetSamplePositions(pipe, draw->SampleCount, draw->SampleWord);
+    owner->SampleCount = draw->SampleCount;
+    owner->SampleWord = draw->SampleWord;
+  }
   /* framebuffer from the RTVs: the size is the smallest bound level */
   struct pipe_framebuffer_state fb = {};
   fb.nr_cbufs = static_cast<uint8_t>(draw->NumRtvs);

@@ -650,6 +650,9 @@ typedef struct {
   } Vb[AGX_D3D12_VB_SLOTS];
   float BlendFactor[4];
   unsigned StencilRef;
+  /* SetSamplePositions: PPP_MULTISAMPLECTL for targets of SampleCount
+   * samples; SampleCount 0 = the standard positions */
+  unsigned SampleCount, SampleWord;
   unsigned VertexCount, InstanceCount, StartVertex, StartInstance;
   /* C6d: an indexed draw (IndexSize 2 or 4): VertexCount/StartVertex count
    * indices; RestartIndex 0 = no strip cut. IndexBuffer NULL (a direct draw,

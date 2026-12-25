@@ -282,6 +282,12 @@ int AgxWin32AsahiClearDepthStencilRect(
   swap_ps_invocations(ctx,counter);
   return 1;
 }
+void AgxWin32AsahiSetSamplePositions(struct pipe_context *pctx,unsigned samples,unsigned word) {
+  struct agx_context *ctx=agx_context(pctx);
+  ctx->windows_sample_count=(uint8_t)samples;
+  ctx->windows_sample_word=word;
+  ctx->windows_sample_used=true;
+}
 void AgxWin32AsahiResourceRelease(struct pipe_resource **resource) {
   if(resource) pipe_resource_reference(resource,NULL);
 }

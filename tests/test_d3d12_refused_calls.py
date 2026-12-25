@@ -66,7 +66,7 @@ struct AgxD3d12PipelineState { UINT vs_dwords, hs_dwords, ds_dwords, gs_dwords, 
   UINT cs_dwords, cs_tag; struct { AGX_D3D12_UNCHECKED Unchecked; } compute; struct { AGX_D3D12_UNCHECKED Unchecked[5]; void *Vs; UINT VsMemoryAccess; } graphics; };
 struct AgxD3d12Draw { AgxD3d12PipelineState *pso; AgxD3d12Dispatch vs_bind, ps_bind; UINT rtvs; AgxD3d12Descriptor rtv[8], dsv;
   D3D12DDI_VIEWPORT viewport; RECT scissor; void *viewport_set; UINT topology; AgxD3d12VertexBuffer vb[16]; FLOAT blend_factor[4];
-  UINT stencil_ref, vertices, instances, start_vertex, start_instance; AgxD3d12Heap *index_heap; UINT64 index_offset;
+  UINT stencil_ref, sample_count, sample_word, vertices, instances, start_vertex, start_instance; AgxD3d12Heap *index_heap; UINT64 index_offset;
   UINT index_size, index_bytes; INT base_vertex; AgxD3d12Indirect indirect; AgxD3d12SoTarget so[4]; };
 TYPES
 struct AgxD3d12Command { UINT kind, unpredicated; struct { AgxD3d12Heap *dst; UINT64 dst_offset; AgxD3d12Heap *src; UINT64 src_offset, bytes; } copy;
@@ -84,7 +84,7 @@ struct AgxD3d12Device { AgxD3d12Heap *heap; };
 struct AgxD3d12CommandList { AgxD3d12Device *device; UINT64 state; UINT commands; AgxD3d12PipelineState *pso;
   AgxD3d12RootSignature *compute_root; UINT64 compute_root_va[2]; UINT compute_root_dwords[2]; void *graphics_root; UINT64 graphics_root_va[2]; UINT graphics_root_dwords[2]; UINT rtvs; AgxD3d12Descriptor rtv[8], dsv;
   D3D12DDI_VIEWPORT viewport; RECT scissor; void *viewport_set; UINT topology; AgxD3d12VertexBuffer vb[16]; UINT vb_high_live;
-  AgxD3d12SoTarget so[4]; FLOAT blend_factor[4]; UINT stencil_ref; AgxD3d12Heap *index_heap; UINT64 index_offset;
+  AgxD3d12SoTarget so[4]; FLOAT blend_factor[4]; UINT stencil_ref, sample_count, sample_word; AgxD3d12Heap *index_heap; UINT64 index_offset;
   UINT index_size, index_bytes; AgxD3d12VertexBuffer vb_high[16]; AgxD3d12Command command[64]; AgxD3d12IndirectState *indirect_states; UINT indirect_state_count, indirect_state_capacity; };
 static void CopyListState(int *, const AgxD3d12CommandList *) {}
 static AgxD3d12CommandList *ListOf(D3D12DDI_HCOMMANDLIST handle) { return static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate); }
