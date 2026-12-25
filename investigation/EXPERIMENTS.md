@@ -112924,3 +112924,20 @@ STEPS: 1 desktop 2 minutes, health. 2 picture set smoke. 3 Portal 2 started and 
 STOP: a bugcheck, a GPU reset, dwm restarted, wrong pictures in the smoke set: evidence, back to 3129. KEEP limits: worst short 62.034, FULL mean 10128.0. No GPU reset is provoked, the display stays on.
 Launch: CAND_DIR=AGX-S130-5b3c8fd17-signed/package promo-boot.sh 3313 3312 EXP3312-vis bef3313body.txt, started by chain3313.sh.
 - Launcher launch-kbd3313.sh sha256 87a67638ae5c748f (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 7fd240696.
+
+### EXP3313 ACTUAL (2026-12-25, 30.0.3130.0 = 5b3c8fd17ad1932f0bd8e5e1b87ada4669572bc2, pair 750619fa + 170a91b4)
+
+- Boot: launch 15:41:17Z, desktop up 15:45:03Z, chain ended rc 0 at 15:47:22Z. Health OK to 17:22:02Z, same dwm, 0 resets, 0 bugchecks, display and SSH alive.
+- Smoke set 18 of 18 as on 3129. SOAK4X arm64 5 minutes 31542 scenes and x64 1 minute 6284 scenes, 0 wrong.
+- MSRES: 2x colour AVERAGE right, then the list is refused at Close with 0x80070057 at 2x depth AVERAGE, 1 of 12 judged. Known gap, the resolve of depth formats is in 3131.
+- Games set with trace: 72 cases, 0 different from the expectation. d3d12-exclusive-1920x1080 and d3d11-exclusive-1366x768, each refused once on 3129, reached full screen here (one run, NOT_PROVABLE by design).
+- Full picture set 224 cases against 3129: 3 differ, d3d11-discard-4x-toggle-win on arm64, x64, x86, REFUSED 0x887a0005 before, PASS now. Extra set 0 different from the expectation (newer case program than in EXP3311).
+- Probes n25 on three architectures as expected (RRGN and RRGNDEP FAIL, known). Suites 126 of 126 on arm64, x64, x86. render-d3d9 PASS, share-d3d11 REFUSED 0x887a0005 (known).
+- Speed, short runs: 62.788, 62.776, 62.603, limit 62.034: PASS. Shader set equal, 243 of 243. The first short run is tagged gm3293az, because the shared script header sets its own number; the kit then stopped on a wrong path of its own, the comparison was made by hand and the other runs came from a corrected script with the same limits.
+- Speed, FULL: 10116 and 10120, mean 10118.0, limit 10128.0: BELOW. A/B in the same boot, APPLE_AGX_SHADER_PACK 0, 1, 0: 10125, 10122, 10115. Switch off 10120.0 (two runs), switch on 10119.3 (three runs): the placement of small programs is not the cause.
+- Frames per part of the scene against the two FULL runs of 3123 (mean 10149): the first run lost about 20 of its 33 frames in the first 17 s, the others lost theirs spread over the scene. The load time before the benchmark does not enter the score, the window was 167.1 s in every run.
+- Load over the scene: sum of the four P cores 29 to 32 percent of one core on both packages, GPU in the top state 97 percent of the time on both.
+- Memory before the FULL runs 4149 to 4270 MB available (3123: 4368 and 4378 MB). The runs came after the soak and the case sets, more than an hour after the boot, so package and boot condition are not separated.
+- Not run: the owner's Portal 2 session, the recorded walk, Counter-Strike 1.6. Moved to the next boots.
+
+Verdict: function PASS; speed INCONCLUSIVE, no acceptance and no regression called. Next: the speed check on 3131 in a fresh boot before soak and case sets, with a control pair on 3123 the same evening if it is below 10128.0.
