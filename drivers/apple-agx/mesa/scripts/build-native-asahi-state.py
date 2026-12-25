@@ -4045,11 +4045,18 @@ AGX_D3D11_STAGE_SETTERS(Ds, MESA_SHADER_TESS_EVAL)
       (windowsResource->Format==DXGI_FORMAT_B8G8R8A8_UNORM ||
        windowsResource->Format==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) &&
       AgxD3d10WindowsX8ViewEnabled();
+   /* An sRGB view of an opened window surface (UNORM storage). */
+   const bool windowsEncodedStorage=windowsResource && windowsResource->presentation &&
+      pCreateSRView->ResourceDimension==D3D10DDIRESOURCE_TEXTURE2D &&
+      ((pCreateSRView->Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB &&
+        windowsResource->Format==DXGI_FORMAT_R8G8B8A8_UNORM) ||
+       (pCreateSRView->Format==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB &&
+        windowsResource->Format==DXGI_FORMAT_B8G8R8A8_UNORM));
    if(!windowsDevice||!windowsResource||windowsResource->owner_device!=windowsDevice||
       (!windowsResource->presentation&&
        !(windowsResource->bind_flags&D3D10_DDI_BIND_SHADER_RESOURCE))||
       (pCreateSRView->ResourceDimension!=D3D10DDIRESOURCE_BUFFER && !windowsPresentedStorage &&
-       !windowsX8Storage && !windowsLinearStorage &&
+       !windowsX8Storage && !windowsLinearStorage && !windowsEncodedStorage &&
        !AgxD3d10FormatViewCompatible(windowsResource->Format,
            pCreateSRView->Format,FALSE,
            windowsResource->presentation &&
@@ -4653,6 +4660,10 @@ AgxD3d10PresentedStorageFormat(DXGI_FORMAT storage, DXGI_FORMAT view)
    switch (view) {
    case DXGI_FORMAT_R16G16B16A16_FLOAT:
       return bgra ? PIPE_FORMAT_B8G8R8A8_SRGB : PIPE_FORMAT_R8G8B8A8_SRGB;
+   case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+      return bgra ? PIPE_FORMAT_B8G8R8A8_SRGB : PIPE_FORMAT_NONE;
+   case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+      return bgra ? PIPE_FORMAT_NONE : PIPE_FORMAT_R8G8B8A8_SRGB;
    case DXGI_FORMAT_R10G10B10A2_UNORM:
       return bgra ? PIPE_FORMAT_B8G8R8A8_UNORM : PIPE_FORMAT_R8G8B8A8_UNORM;
    case DXGI_FORMAT_B8G8R8X8_UNORM:
@@ -5491,7 +5502,11 @@ AgxD3d10ResourceWithinRequiredLimits(
          SetError(hDevice, E_FAIL);
          return;
       }
-      pResource->Format = pCreateResource->Format;
+      /* A shared surface without PRESENT is viewed like an opened one, by its
+       * storage format (presentation_window_surface_format). */
+      pResource->Format = (pCreateResource->BindFlags & D3D10_DDI_BIND_PRESENT) ?
+         pCreateResource->Format : (DXGI_FORMAT)AgxD3d10WindowsPresentationFormat(
+            pResource->presentation);
       pResource->MipLevels = 1;
       pResource->NumSubResources = 1;
       return;
