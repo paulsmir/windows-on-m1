@@ -705,6 +705,8 @@ addresses**: 0x200000 (as before) and 0x240000 (not used by the shared engine so
 2. `spk.exe evtone 60`. During it PLAY_CFG2 must be 0xc8 on both amplifiers; the player must report `frames=480`.
 3. Save the receipts. `SpkDmaRcpt` must show `packets=2`, descriptor 0 at 0x00200000 and descriptor 1 at 0x00240000.
 4. `ring_pattern.py <evtone.txt> <raw-a60.txt>`: the second file is the known block.
+5. If the run is VALID, repeat steps 2 to 4 once in the same boot. Both runs must give the same line; if not, the result is UNCLEAR.
+   If it is not VALID, report and do not judge it.
 
 | `RING HALVES` | Reading | Then |
 |---|---|---|
