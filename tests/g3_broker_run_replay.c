@@ -192,9 +192,12 @@ static void *ExAllocatePool2(UINT flags, size_t bytes, UINT tag) {
   if (fail_allocation && !--fail_allocation) return NULL;
   return calloc(1, bytes);
 }
-typedef struct { long long QuadPart; } QPC;
-static QPC KeQueryPerformanceCounter(void *p) {
-  static long long now; (void)p; return (QPC){++now};
+static LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *frequency) {
+  static long long now;
+  LARGE_INTEGER v;
+  if (frequency) frequency->QuadPart = 1000000;
+  v.QuadPart = ++now;
+  return v;
 }
 static void ExFreePoolWithTag(void *p, UINT tag) { (void)tag; free(p); }
 
@@ -307,13 +310,6 @@ static BOOLEAN AdmissionMemoryPoolTvbGive(ADMISSION_CONTEXT *a,
   lease->Slab = NULL;
   --W->held;
   return TRUE;
-}
-static LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *frequency) {
-  static long long now;
-  LARGE_INTEGER v;
-  if (frequency) frequency->QuadPart = 1000000;
-  v.QuadPart = ++now;
-  return v;
 }
 static ULONGLONG clock_ms = 1000u;
 static ULONGLONG AdmissionG3TvbNowMs(VOID) { return clock_ms; }
