@@ -112680,3 +112680,11 @@ WHAT IS STILL UNKNOWN: whether Windows sends the visibility call at a wake on th
 STEPS: display-cycle.ps1 off, the owner presses a key after 60 s, uses the desktop, a second off and wake; the gate --step off --black on after each.
 STOP: ForcedShows grows while the display is off, GPU reset, a new dwm.exe, bugcheck, black panel for 5 s after the wake. RECOVERY: receipts, delete the value, ordered restart, same pair; then 3119.
 - Launcher launch-kbd3305.sh sha256 cae9436c4dfe42ac (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 9cf9bc598.
+
+EXP3305 HARDWARE ACTUAL 2026-12-25T11:36:27Z: wake test U2b cycle 2 on 30.0.3123.0, standing pair, Wom1BlackOnHide deleted (driver default on): PASS. Verdict: hypothesis confirmed.
+- Boot: ready 11:32:16Z, contract equal, receipt Enabled 1 and Ready 1.
+- First off 11:33:19Z, wake 11:34:22Z: DISPLAY_POWER_GATE PASS. Owner: the screen was completely black, the picture after the key was clean.
+- Second off 11:34:49Z, wake 11:35:28Z: DISPLAY_POWER_GATE PASS.
+- BlackSwaps 3, BlackLatches 3, BlackFailures 0, BlackTimeouts 0, HiddenFlips 5, HeldShown 3, HeldDropped 1, HeldFailures 0, ShowCalls 2, ForcedShows 0, LateShowCalls 0. Both times shown by Windows' visibility call, 5 ms after the flip. No GPU reset, dwm 1388 unchanged.
+- With EXP3304 the wake test PWR12 U2b is passed on 3123. Not tested: hours of display off, a closed lid with sleep, the panel light (U2c to U2e).
+- Evidence: .local/experiments/EXP3304-u2b/evidence. Next: EXP3302, first run of 30.0.3126.0.
