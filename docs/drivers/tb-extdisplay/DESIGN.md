@@ -6,6 +6,11 @@ has run on hardware. No experiment has been launched; the preregistration
 drafts are in [HARDWARE_PLAN.md](HARDWARE_PLAN.md) and the build/install recipe
 in [BUILD.md](BUILD.md).
 
+> **Superseded in part, 2026-12-25:** ownership (section 3.1, 3.4, 3.5 and
+> decisions D2, D3, D6) is replaced by [E1_OWNERSHIP.md](E1_OWNERSHIP.md):
+> Windows owns the external pipe and the port. The hardware facts, the
+> licence decisions D7 and D8 and the limits below stay valid.
+
 ## 0. Verdict
 
 * **DisplayPort alternate mode is feasible** on the MacBook Air M1 (J313):
