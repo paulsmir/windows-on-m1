@@ -111822,3 +111822,24 @@ BENCH ADDENDUM (EXP3277):
 - After the kit, in the same boot, each with its own record: device limit check, the OpenGL device line, Counter-Strike 60 s and one Portal 2 full-screen start. The owner allowed both game starts for this night directly to the bench.
 - No GPU reset is provoked, the display stays on, no promotion before the owner's wake test.
 - Launcher launch-kbd3277.sh sha256 5d704fa8b86a41c3 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 0fc9b9fbe.
+
+EXP3277 HARDWARE ACTUAL 2026-12-25T00:56:06Z: KEEP kit of 30.0.3120.0 (4d8a6280f, package SHA256SUMS c7475fde508e87394e0aef3c83e35eef8adafb24d2757385ef284e64ec327a53, kit SHA256SUMS 84e6b6cbc18921ec3b5220a5cf23f6dc127fc7c42df95e1865d6b1ccf645cd07). VERDICT: confirmed for the score; the kit ended PICTURES_HELD, 3120 stays bound.
+- Phases: kit launch 00:00:18Z, 3120 bound 00:04:50Z, settle passed 00:22:26Z, chain end 00:55:16Z, rc=0.
+- FULL 10144 / 10139, mean 10141.5, limit 10128.0, -0.17 % against EXP3272. Short pair 62.975 / 62.743, limit 62.034 for the mark, base 62.661.
+- Suites arm64, x64, x86 and zero: 126 / 0 each. Resets 0, new crash dumps 0, GPU faults 0, reject lines 0 in 16 logs. KEEPCHECK PASS.
+- PAIR_GATE said OUT, worst 45.7 percent at frame 6000. The architect accepted the pictures as equal: the gate pairs frames by the Visible number, which is not monotone after the cut in this boot, so frame 6000 was judged against a fade frame. At the same capture time both runs agree within about 1.3 percent from 5975 to 6200, and both 6000 pictures show the same scene. The gate line stays as written; the pairing is to be corrected in the next kit.
+- The last-known package record of the previous boot was refreshed by hand from a live read before the start, and its start.out was a marked copy of the launcher line. The architect asked for a fresh boot instead; that message came after the arm and the chain was not stopped.
+- Difference to EXP3272 beside the package: Wi-Fi driver 0.1.73.0 instead of 0.1.72.0.
+- Not covered: wake from a dark display, a GPU reset, Portal 2. No promotion; STANDING stays 3119.
+- Next: EXP3278 and EXP3279 in this boot.
+
+EXP3278 HARDWARE BEFORE 2026-12-25T00:56:06Z: package 3120 after the EXP3277 kit, same boot: live device limit, OpenGL device line, Counter-Strike 60 s.
+- State: 30.0.3120.0 (4d8a6280f, SHA256SUMS c7475fde...) bound by EXP3277, m1n1 750619fa + Mu 170a91b4, Wi-Fi 0.1.73.0. Rollback: STANDING 3119, emergency only 3113. Nothing is installed or changed by this run.
+- HYPOTHESIS: 3120 creates 200 live devices (3119 refuses near 64); no reject-wgl-dxgi-device line; Counter-Strike makes one swap chain, 0 failed presents, and its picture is on the composed desktop.
+- WHY THIS HYPOTHESIS: d8e723602 removes the fixed device limit; EXP3276 showed Counter-Strike good on 3119 after a restart.
+- SINGLE VARIABLE: the package, against EXP3276. Steps are independent, each with its own output.
+- WHAT IS STILL UNKNOWN: whether real programs meet another limit once the device limit is gone.
+- PASS: MADE 200, DESTROYED 200 failed 0; the three Counter-Strike facts above; no GPU reset. FAIL: any of them missing.
+- STOP: a Steam sign-in, agreement, update or purchase window, a GPU reset, or a hung guest.
+- The owner allowed the bench to start Counter-Strike and Portal 2 through his Steam for this night (2026-12-24, about 23:30Z). No setting, update or message. The driver trace is set only for the started program.
+- Evidence: .local/experiments/EXP3278-games/evidence. Screen pictures stay local.
