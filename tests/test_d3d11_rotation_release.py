@@ -60,8 +60,9 @@ static void* GetProcessHeap(){return nullptr;}
 static void* HeapAlloc(void*,unsigned,size_t n){return calloc(1,n);}
 static void HeapFree(void*,unsigned,void*p){free(p);}
 static unsigned rotation_rows,mixed_rows;static UINT last_row[32];
-void AdmissionUmdDiagnostic(const char*n,HRESULT,const UINT*v,UINT c){
- if(!strcmp(n,"measure-rotate-identities")){++rotation_rows;mixed_rows+=v[1];memcpy(last_row,v,c*4);}}
+static UINT last_notes;static HRESULT last_status;
+void AdmissionUmdDiagnostic(const char*n,HRESULT s,const UINT*v,UINT c){
+ if(!strcmp(n,"measure-rotate-identities")){++rotation_rows;mixed_rows+=v[1]&1u;last_notes=v[1];last_status=s;memcpy(last_row,v,c*4);}}
 @@HEADER@@
 @@LIFETIME@@
 @@RETENTION@@
@@ -87,7 +88,8 @@ struct AGX_WIN32_SCREEN_BUFFER{struct{unsigned long long Token;}Transport;};
 enum{AgxD3d10DeviceReady=4};
 struct AGX_D3D10_WINDOWS_DEVICE{int Stage;ADMISSION_UMD_DEVICE Runtime;};
 struct AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE{AGX_D3D10_WINDOWS_DEVICE*Device;ADMISSION_UMD_RESOURCE Resource;AGX_WIN32_SCREEN_BUFFER RenderBuffer;pipe_resource*RenderResource,*Private;};
-static HRESULT AgxD3d10WindowsFlushRetire(AGX_D3D10_WINDOWS_DEVICE*){return S_OK;}
+static HRESULT flush_result=S_OK;
+static HRESULT AgxD3d10WindowsFlushRetire(AGX_D3D10_WINDOWS_DEVICE*){return flush_result;}
 static BOOL presentation_pipe_format(const pipe_resource*r,pipe_format*f){*f=PIPE_FORMAT_BGRA;return r!=nullptr;}
 @@DEALLOCATE@@
 @@NEEDS@@
@@ -96,6 +98,9 @@ static BOOL presentation_pipe_format(const pipe_resource*r,pipe_format*f){*f=PIP
 @@RECEIPT@@
 @@ROTATE@@
 
+/* What goes wrong in every rotation.  The runtime then removes the device but
+ * keeps its own exchange, and the application destroys the same resources. */
+enum Trouble {None,FlushFails,SlotHeld,SlotLost,Troubles};
 /* The kernel and the runtime. */
 enum Class {Window,FullShared,FullDevice,Opened,Classes};
 struct RtResource {bool Alive;int Km;};              /* what hRTResource names */
@@ -123,7 +128,7 @@ static HRESULT deallocate(HANDLE,const D3DDDICB_DEALLOCATE*d){
  if(al[a].ShownBy>=0 && al[a].ShownBy!=destroying) fail("freed while another resource shows it");
  free_allocation(a);return S_OK;
 }
-static void run(const std::vector<int>&kinds,unsigned rotations,const std::vector<int>&order,int mode,bool flushEach){
+static void run(const std::vector<int>&kinds,unsigned rotations,const std::vector<int>&order,int mode,bool flushEach,Trouble trouble=None){
  n=(unsigned)kinds.size();fault=nullptr;set_errors=0;
  CALLBACKS cb={deallocate};AGX_D3D10_WINDOWS_DEVICE d={};d.Stage=AgxD3d10DeviceReady;d.Runtime.KernelCallbacks=&cb;
  AdmissionUmdRetirementInitialize(&d.Runtime.Retirement,&d.Runtime,AdmissionUmdDeallocateResource,report);
@@ -146,7 +151,12 @@ static void run(const std::vector<int>&kinds,unsigned rotations,const std::vecto
  for(unsigned q=0;q<rotations;++q){
   /* d3d11.dll: neighbours exchange the KM resource, then the driver. */
   for(unsigned i=0;i+1<n;++i) std::swap(rt[i].Km,rt[i+1].Km);
-  if(FAILED(AgxD3d10WindowsPresentationRotate(&d,list,n))) fail("rotation refused");
+  flush_result=trouble==FlushFails?E_FAIL:S_OK;
+  d.Runtime.ScreenBuffers[0].SubmissionHolds=d.Runtime.ScreenBuffers[0].SourceHolds=d.Runtime.ScreenBuffers[0].Transition=trouble==SlotHeld;
+  d.Runtime.ScreenBuffers[0].Active=trouble!=SlotLost;
+  BOOL moved=FALSE;const HRESULT hr=AgxD3d10WindowsPresentationRotate(&d,list,n,&moved);
+  if(!moved) fail("the runtime's exchange was not followed");
+  if(hr!=(trouble==FlushFails?E_FAIL:trouble==SlotLost?E_INVALIDARG:S_OK)) fail("wrong answer to the runtime");
  }
  for(unsigned i=0;i<n;++i){
   const unsigned a=(i+rotations)%n;const ADMISSION_UMD_RESOURCE&u=r[i].Resource;al[a].ShownBy=(int)i;
@@ -176,6 +186,11 @@ static void run(const std::vector<int>&kinds,unsigned rotations,const std::vecto
 }
 int main(){
  unsigned cases=0,bad=0;
+ { /* a resource without a release record: nothing can follow, and the reason is written */
+  AGX_D3D10_WINDOWS_DEVICE d={};d.Stage=AgxD3d10DeviceReady;AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE a={},*list[2]={&a,nullptr};BOOL moved=TRUE;
+  if(AgxD3d10WindowsPresentationRotate(&d,list,2,&moved)!=E_INVALIDARG||moved){printf("unknown resource accepted\n");return 1;}
+  if(last_notes!=0x200u||last_status!=E_INVALIDARG){printf("no reason in the receipt\n");return 1;}
+ }
  for(unsigned count=2;count<=3;++count){
   unsigned total=1;for(unsigned i=0;i<count;++i) total*=Classes;
   for(unsigned code=0;code<total;++code){
@@ -188,7 +203,13 @@ int main(){
    }}}
  if(bad){printf("%u of %u cases fail\n",bad,cases);for(auto&f:faults) printf("%6u %s\n",f.second,f.first.c_str());return 1;}
  /* the receipt: bounded, and it names what each resource shows afterwards */
- if(rotation_rows!=72||mixed_rows!=64){printf("receipt rows %u mixed %u\n",rotation_rows,mixed_rows);return 1;}
+ if(rotation_rows!=72||mixed_rows!=63){printf("receipt rows %u mixed %u\n",rotation_rows,mixed_rows);return 1;}
+ for(int t=1;t<Troubles;++t) for(unsigned code=0;code<Classes*Classes*Classes;++code) for(unsigned rotations=1;rotations<=3;++rotations){
+  std::vector<int> order={0,1,2};
+  do{ run({(int)(code%Classes),(int)(code/Classes%Classes),(int)(code/Classes/Classes)},rotations,order,-1,true,(Trouble)t);++cases;
+   if(fault){printf("trouble %d: %s\n",t,fault);return 1;}
+  }while(std::next_permutation(order.begin(),order.end()));
+ }
  printf("rotation release: PASS %u cases\n",cases);
 }
 '''
@@ -206,7 +227,7 @@ class RotationRelease(unittest.TestCase):
         winsys = WINSYS.read_text()
         resource = re.search(r'typedef struct _ADMISSION_UMD_RESOURCE \{.*?\} ADMISSION_UMD_RESOURCE;',
                              internal, re.S).group(0)
-        receipt = re.search(r'static void rotation_receipt\(.*?\n\}\n', winsys, re.S)
+        receipt = re.search(r'enum \{\n  ROTATE_FLUSH.*?\nstatic void rotation_receipt\(.*?\n\}\n', winsys, re.S)
         parts = {
             'HEADER': (UMD / 'include/umd_resource_lifetime.h').read_text().replace('#include <windows.h>', ''),
             'LIFETIME': '\n'.join(x for x in (UMD / 'src/umd_resource_lifetime.c').read_text().splitlines()

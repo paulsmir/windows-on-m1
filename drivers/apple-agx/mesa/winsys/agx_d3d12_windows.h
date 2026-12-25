@@ -15,6 +15,9 @@
 extern "C" {
 #endif
 
+/* The largest side of a presentation allocation (ADMISSION_PRESENTATION_MAX_EXTENT). */
+#define AGX_D3D12_PRESENTATION_MAX_EXTENT 8192u
+
 typedef struct AGX_D3D12_OWNER AGX_D3D12_OWNER;
 #if defined(APPLE_AGX_D3D12_PREPARED_NIR_OWNER) && APPLE_AGX_D3D12_PREPARED_NIR_OWNER
 struct AgxOwnedNir;

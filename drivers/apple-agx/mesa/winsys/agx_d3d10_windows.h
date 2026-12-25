@@ -174,10 +174,11 @@ BOOL AgxD3d10WindowsPresentationMultisampled(
  * learns it from the creator's resource data). */
 UINT AgxD3d10WindowsPresentationFormat(
     const AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *Resource);
+/* *Moved: the identities were exchanged, which a failure does not exclude. */
 HRESULT AgxD3d10WindowsPresentationRotate(
     AGX_D3D10_WINDOWS_DEVICE *Device,
     AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE **Resources,
-    UINT Count);
+    UINT Count, BOOL *Moved);
 HRESULT AgxD3d10WindowsSetResourcePriority(
     AGX_D3D10_WINDOWS_DEVICE *,
     AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *, struct pipe_resource *, UINT);

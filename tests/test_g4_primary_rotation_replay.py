@@ -77,8 +77,6 @@ constexpr UINT ADMISSION_UMD_RESOURCE_MAGIC = 0x1234;
 constexpr int AgxD3d10DeviceReady = 4;
 constexpr HRESULT S_OK = 0;
 constexpr HRESULT E_INVALIDARG = -1;
-constexpr int ERROR_BUSY = 170;
-inline HRESULT HRESULT_FROM_WIN32(int) { return -2; }
 inline BOOL FAILED(HRESULT value) { return value < 0; }
 struct Runtime {
   int ScreenBufferLock;
@@ -93,8 +91,9 @@ struct AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE {
   pipe_resource *RenderResource;
   pipe_resource *Private;
 };
+static HRESULT flush_result;
 inline HRESULT AgxD3d10WindowsFlushRetire(AGX_D3D10_WINDOWS_DEVICE *) {
-  return S_OK;
+  return flush_result;
 }
 constexpr BOOL FALSE = 0, TRUE = 1;
 /* The real helpers and the receipt: test_d3d11_rotation_release.py. */
@@ -106,7 +105,9 @@ inline void AdmissionUmdResourceExchangeIdentity(NativeResource *a,
 }
 inline void rotation_receipt(const AGX_D3D10_WINDOWS_DEVICE *,
                              AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *const *,
-                             UINT, BOOL) {}
+                             UINT, UINT, HRESULT) {}
+constexpr UINT ROTATE_FLUSH = 0x100, ROTATE_RECORD = 0x200, ROTATE_FORMAT = 0x400,
+               ROTATE_SLOT = 0x800, ROTATE_HELD = 0x1000;
 inline void AcquireSRWLockExclusive(int *) {}
 inline void ReleaseSRWLockExclusive(int *) {}
 inline BOOL presentation_pipe_format(const pipe_resource *resource,
@@ -169,9 +170,11 @@ inline void pipe_resource_reference(pipe_resource **destination,
                                     pipe_resource *source) {
   *destination = source;
 }
+static bool view_fails;
 static unsigned created_views, released_views, sampler_rebinds, framebuffer_rebinds;
 inline pipe_sampler_view *create_view(pipe_context *, pipe_resource *resource,
                                      const pipe_sampler_view *original) {
+  if (view_fails) return nullptr;
   auto *created = static_cast<pipe_sampler_view *>(calloc(1, sizeof(pipe_sampler_view)));
   if (created) {
     created->texture = resource;
@@ -225,15 +228,18 @@ int main() {
     records[i].RenderBuffer.Transport.Token = i + 1;
     records[i].RenderResource = &targets[i];
   }
-  // Real busy ownership still blocks rotation without partially mutating it.
+  BOOL moved = 0;
+  // The runtime has exchanged its side already: held slots are no refusal, and
+  // they keep their allocation.  Two rotations of two are the identity.
   for (auto flag : {&device.Runtime.ScreenBuffers[0].Transition,
                     &device.Runtime.ScreenBuffers[0].SubmissionHolds,
                     &device.Runtime.ScreenBuffers[0].SourceHolds}) {
     *flag = 1;
-    assert(AgxD3d10WindowsPresentationRotate(&device, order, 2) ==
-           HRESULT_FROM_WIN32(ERROR_BUSY));
+    assert(AgxD3d10WindowsPresentationRotate(&device, order, 2, &moved) == S_OK && moved);
+    assert(records[0].Resource.KernelAllocation == 102);
+    assert(records[0].RenderResource == &targets[1]);
+    assert(AgxD3d10WindowsPresentationRotate(&device, order, 2, &moved) == S_OK && moved);
     assert(records[0].Resource.KernelAllocation == 101);
-    assert(records[1].Resource.KernelAllocation == 102);
     *flag = 0;
   }
 #if defined(APPLE_AGX_GPUVA_WINSYS) && !defined(TEST_DIRECT_PRIMARY)
@@ -245,11 +251,12 @@ int main() {
   records[0].Private = &samples[0];
   records[1].Private = &samples[1];
   identity = 999;
-  assert(AgxD3d10WindowsPresentationRotate(&device, order, 2) ==
-         HRESULT_FROM_WIN32(ERROR_BUSY));
+  assert(AgxD3d10WindowsPresentationRotate(&device, order, 2, &moved) == E_INVALIDARG && moved);
+  assert(records[0].Resource.KernelAllocation == 102);
+  assert(AgxD3d10WindowsPresentationRotate(&device, order, 2, &moved) == E_INVALIDARG && moved);
   assert(records[0].Resource.KernelAllocation == 101);
   identity = 101;
-  assert(AgxD3d10WindowsPresentationRotate(&device, order, 2) == S_OK);
+  assert(AgxD3d10WindowsPresentationRotate(&device, order, 2, &moved) == S_OK && moved);
   assert(records[0].Resource.KernelAllocation == 102);
   assert(records[0].Resource.Retirement->KernelAllocation == 102);
   assert(records[0].RenderBuffer.Transport.Token == 2);
@@ -312,6 +319,23 @@ int main() {
   assert(sampler_rebinds == 1 && framebuffer_rebinds == 1);
   assert(records[0].RenderResource == &targets[0]);
   assert(records[1].RenderResource == &targets[1]);
+  /* A lost device, then no memory for a view: the runtime gets the error and
+   * the resources still show what their release records name. */
+  for (int trouble = 0; trouble < 2; ++trouble) {
+    flush_result = trouble ? S_OK : -7;
+    view_fails = trouble == 1;
+    pipe_resource *before[2]{records[0].RenderResource, records[1].RenderResource};
+    const D3DKMT_HANDLE allocation = records[1].Resource.Retirement->KernelAllocation;
+    assert(_RotateResourceIdentities(&args) == (trouble ? E_OUTOFMEMORY : -7));
+    assert(records[0].Resource.Retirement->KernelAllocation == allocation);
+    assert(frontend[0].resource == before[1] && frontend[1].resource == before[0]);
+    assert(rtv.surface.texture == before[1]);
+    assert(frontendDevice.fb.cbufs[0].texture == before[1]);
+    assert(created_views == 2 && released_views == 2);
+  }
+  /* the same resource twice: not a rotation */
+  handles[1] = handles[0];
+  assert(_RotateResourceIdentities(&args) == E_INVALIDARG);
   return 0;
 }
 """

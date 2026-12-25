@@ -2916,14 +2916,19 @@ static HRESULT APIENTRY CreateHeapAndResource(D3D12DDI_HDEVICE handle, const D3D
          * C32A: never the single-sampled allocation itself). */
         const bool presentable = !placed && (bind & AGX_D3D12_BIND_RENDER_TARGET) && runtime_resource.handle &&
                                  resource_arg->MipLevels == 1 && resource_arg->DepthOrArraySize == 1 &&
+                                 /* a larger target is an ordinary texture: the presentation contract ends here */
+                                 resource_arg->Width <= AGX_D3D12_PRESENTATION_MAX_EXTENT &&
+                                 resource_arg->Height <= AGX_D3D12_PRESENTATION_MAX_EXTENT &&
                                  (resource_arg->Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
                                   resource_arg->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
                                   /* C66b: D3D9On12's X8R8G8B8 back buffers, converted at present */
                                   resource_arg->Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
                                   resource_arg->Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ||
                                   resource_arg->Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
-                                  /* EXP3292: D3D9On12's R5G6B5 back buffers, the same */
+                                  /* EXP3292: D3D9On12's 16-bit back buffers, the same: R5G6B5,
+                                   * and X1R5G5B5 or A1R5G5B5 */
                                   resource_arg->Format == DXGI_FORMAT_B5G6R5_UNORM ||
+                                  resource_arg->Format == DXGI_FORMAT_B5G5R5A1_UNORM ||
                                   /* C40: an RGBA8 presentation allocation converted at present */
                                   resource_arg->Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
                                   /* the same for half-float, only for a swapchain's buffer (BP-1):
