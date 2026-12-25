@@ -357,6 +357,14 @@ static void r145_copy_cases(void) {
   assert(local_cpu[0x200000+q->Offset]==3 && !r145_references);
   q->Operation=APPLE_AGX_G3_COPY_DOWNLOAD; replay_delay_calls=0;
   assert(AdmissionDdiEscape(&a,&escape)==STATUS_DEVICE_BUSY && q->Data[0]==0xcd);
+  /* Asked for the busy answer: the same refusal, as data, nothing copied. */
+  q->Reserved=APPLE_AGX_G3_COPY_FLAG_BUSY_ANSWER; replay_delay_calls=0;
+  assert(AdmissionDdiEscape(&a,&escape)==STATUS_SUCCESS && replay_delay_calls==3000u);
+  assert(q->Reserved==APPLE_AGX_G3_COPY_RESULT_BUSY && q->Data[0]==0xcd && !r145_references);
+  /* A permanent refusal stays a failure. */
+  q->Reserved=APPLE_AGX_G3_COPY_FLAG_BUSY_ANSWER; ++q->ProcessGeneration; replay_paging_pending=0;
+  assert(AdmissionDdiEscape(&a,&escape)==STATUS_INVALID_PARAMETER);
+  --q->ProcessGeneration; q->Reserved=0; replay_paging_pending=1;
   q->Operation=APPLE_AGX_G3_COPY_QUERY;q->Offset=0;q->TransferBytes=0;
   q->MappingGeneration=q->ProcessGeneration=0; replay_delay_calls=0;
   expect_ok("R161 query does not wait for paging",AdmissionDdiEscape(&a,&escape));

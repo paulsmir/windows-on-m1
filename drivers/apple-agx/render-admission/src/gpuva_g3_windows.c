@@ -2681,6 +2681,14 @@ Free:
   if(isQuery && predicate && !captureAttempted)
     captured=AdmissionG3CaptureCopyQueryFailure(adapter,NULL,NULL,q,predicate,status,
         FALSE,0,0,NULL,NULL);
+  /* The receipts above keep the refusal; the caller learns it may ask again.
+   * q->Reserved still holds the input flags: only a success rewrites it. */
+  if(q && status==STATUS_DEVICE_BUSY && AppleAgxG3CopyAnswersBusy(predicate,q->Reserved)) {
+    const APPLE_AGX_U32 answer=APPLE_AGX_G3_COPY_RESULT_BUSY;
+    RtlCopyMemory((PUCHAR)args->pPrivateDriverData+
+        FIELD_OFFSET(APPLE_AGX_G3_COPY_REQUEST,Reserved),&answer,sizeof(answer));
+    status=STATUS_SUCCESS;
+  }
   if(q) ExFreePoolWithTag(q,ADMISSION_POOL_TAG);
   if(captured) AdmissionRecordG3CopyQueryFailure(adapter);
   if(leafHistoryCaptured) AdmissionRecordG3LeafHistory(adapter);

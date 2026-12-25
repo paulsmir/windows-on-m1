@@ -42,6 +42,9 @@ static int transfer_slot(ADMISSION_UMD_DEVICE *, ADMISSION_UMD_SCREEN_BUFFER *, 
  if (down) ++transfers_down; else ++transfers_up;
  return 1;
 }
+/* The busy answer has its own replay (test_umd_copy_busy.py). */
+static int download_slot(ADMISSION_UMD_DEVICE *d, ADMISSION_UMD_SCREEN_BUFFER *s, UINT *a, unsigned long long *b) { return transfer_slot(d,s,true,a,b); }
+static int upload_slot(ADMISSION_UMD_DEVICE *d, ADMISSION_UMD_SCREEN_BUFFER *s, UINT *a, unsigned long long *b) { return transfer_slot(d,s,false,a,b); }
 @@TRANSFER@@
 int main() {
  CB cb = {allocate, deallocate, lock_unused, unlock_unused};

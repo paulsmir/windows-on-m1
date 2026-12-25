@@ -61,7 +61,7 @@ struct SLOT { uint64_t Token; uint64_t Bytes; BOOL SystemDirect,Active,Transitio
   UINT Flags; D3DKMT_HANDLE KernelAllocation; SYNC Sync; uint64_t CanonicalGpuVa;  unsigned char *PrivateStaging; D3DKMT_HANDLE StagingAllocation; const void *NativeBo; int (*NativeMapRelease)(const void*,const void*,int); BOOL UploadRingPending; };
 typedef SLOT ADMISSION_UMD_SCREEN_BUFFER;
 struct CB { void *pfnLockCb, *pfnUnlockCb; };
-struct ADMISSION_UMD_DEVICE { HRESULT GpuvaFailure; BOOL DrawTerminal; SLOT ScreenBuffers[16]; SRWLOCK ScreenBufferLock; CB *KernelCallbacks; };
+struct ADMISSION_UMD_DEVICE { BOOL CopyBusy; HRESULT GpuvaFailure; BOOL DrawTerminal; SLOT ScreenBuffers[16]; SRWLOCK ScreenBufferLock; CB *KernelCallbacks; };
 struct APPLE_AGX_G3_COPY_REQUEST { D3DKMT_HANDLE Allocation; UINT Operation; ULONGLONG Offset; UINT TransferBytes; ULONGLONG ProcessGeneration, MappingGeneration; };
 static int touches, queries, query_ok_after, remaps;
 static bool touch_ok=true;
@@ -72,6 +72,9 @@ static int copy_escape(ADMISSION_UMD_DEVICE *d, APPLE_AGX_G3_COPY_REQUEST *q){
   d->GpuvaFailure=query_error;
   ++queries; if(queries>query_ok_after){q->ProcessGeneration=q->MappingGeneration=1;return 1;} return 0; }
 static int transfer_slot(ADMISSION_UMD_DEVICE*, SLOT*, bool, UINT*, ULONGLONG*) { return 1; }
+/* The busy answer has its own replay (test_umd_copy_busy.py). */
+static int download_slot(ADMISSION_UMD_DEVICE *d, ADMISSION_UMD_SCREEN_BUFFER *s, UINT *a, ULONGLONG *b) { return transfer_slot(d,s,true,a,b); }
+static int upload_slot(ADMISSION_UMD_DEVICE *d, ADMISSION_UMD_SCREEN_BUFFER *s, UINT *a, ULONGLONG *b) { return transfer_slot(d,s,false,a,b); }
 static void AdmissionUmdDiagnostic(const char *, HRESULT, const UINT *, UINT) {}
 @@FUNCS@@
 int main(){

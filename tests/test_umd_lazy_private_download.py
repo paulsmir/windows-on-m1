@@ -66,6 +66,9 @@ static int touch_device(ADMISSION_UMD_DEVICE*, uint64_t){ ++touches; return 1; }
 static int transfer_slot(ADMISSION_UMD_DEVICE *d, SLOT *s, bool download, UINT *, ULONGLONG *) {
   unsigned i=(unsigned)(s-d->ScreenBuffers); if(download) ++downloads[i]; else ++uploads[i];
   s->Sync.Valid=TRUE; return 1; }
+/* The busy answer has its own replay (test_umd_copy_busy.py). */
+static int download_slot(ADMISSION_UMD_DEVICE *d, ADMISSION_UMD_SCREEN_BUFFER *s, UINT *a, ULONGLONG *b) { return transfer_slot(d,s,true,a,b); }
+static int upload_slot(ADMISSION_UMD_DEVICE *d, ADMISSION_UMD_SCREEN_BUFFER *s, UINT *a, ULONGLONG *b) { return transfer_slot(d,s,false,a,b); }
 static SLOT *find_slot(ADMISSION_UMD_DEVICE *d,uint64_t t){
   for(unsigned i=0;i<16;++i) if(d->ScreenBuffers[i].Active && d->ScreenBuffers[i].Token==t) return &d->ScreenBuffers[i];
   return nullptr; }

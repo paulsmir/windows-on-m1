@@ -131,6 +131,12 @@ typedef struct _ADMISSION_UMD_SCREEN_BUFFER {
   /* EXP985: written by the in-flight submission; consumed by its download.
    * Only GPU-written slots may overwrite their (possibly shared) staging. */
   BOOL GpuWritten;
+  /* The kernel stayed busy past the retry bound when this slot's GPU result
+   * was due: the CPU copy is older than the canonical one. It is read again
+   * before an upload, which would otherwise overwrite the GPU's result, unless
+   * the CPU copy changed since (MissedHash): then the CPU wrote last. */
+  BOOL DownloadMissed;
+  ULONGLONG MissedHash;
   /* EXP1093: render fence of the latest submission that holds this slot; an
    * upload into it waits for that fence while another submission holds it. */
   UINT64 LastUseFence;
@@ -311,6 +317,11 @@ typedef struct _ADMISSION_UMD_DEVICE {
    * index 12 counts escapes outside transfer_slot. CopyEscapeClass is
    * 1 + class while transfer_slot runs, else 0. Measurement only. */
   UINT CopyEscapeClass;
+  /* Set by copy_escape when the retry bound ended a busy answer; the
+   * transfer that failed on it reads and clears it. The two counters go out
+   * with measure-copy-busy. */
+  BOOL CopyBusy;
+  UINT CopyBusyRetries, CopyBusySkipped;
   UINT CopyEscapeCount[13];
   ULONGLONG CopyEscapeMicros[13];
   /* RC68: per-Execute job gate of the copy escapes, per operation (query,
