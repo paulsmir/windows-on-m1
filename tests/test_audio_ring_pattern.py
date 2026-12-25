@@ -96,6 +96,22 @@ class RingPatternTests(unittest.TestCase):
             self.assertEqual((r["verdict"], r["shift"]), ("SAME", 37 * seed + 5))
             self.assertEqual(rp.compare(x, rp.read(raw(block(5000 + seed, 0.112), 200 + seed, noise=6.7)))["verdict"], "DIFFERENT")
 
+    def test_a_frozen_ring_is_told_from_foreign_data(self):
+        # an old state of our own ring played in a loop: 1 kHz is 53.33 periods of 2560 frames, so its power sits beside
+        # 1000 Hz, wherever the snapshot wraps and also when it mixes the tone of a few laps
+        def tone(cuts):
+            return [[0.209 * math.sin(math.tau * i / 48 + 2.1 * sum(i >= c for c in cuts)) for i in range(F)]] * 2
+        for seed, cuts in enumerate(((), (700,), (300, 1500), (200, 900, 1700, 2300))):
+            for side in rp.folds(rp.read(raw(turn(tone(cuts), 311 * seed), seed, noise=6.7, band=range(463, 472)))):
+                self.assertTrue(side["repeats"])
+                self.assertGreater(side["near_tone"], 0.7)
+                self.assertEqual(side["kind"], "FROZEN TONE")
+        for seed in range(4):
+            for side in rp.folds(rp.read(raw(block(70 + seed, 0.112), seed, noise=6.7))):
+                if side["repeats"]:
+                    self.assertLess(side["near_tone"], 0.1)
+                    self.assertEqual(side["kind"], "NOT THE TONE")
+
     def test_white_noise_alone_never_repeats(self):
         for seed in range(40):
             for side in rp.folds(rp.read(raw(ZERO, 100 + seed))):
