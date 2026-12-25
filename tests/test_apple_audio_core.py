@@ -104,6 +104,10 @@ class AppleAudioCoreTests(unittest.TestCase):
             m = re.search(r"spk model mode ceiling-only ceiling-states (\d+)", out.stdout)
             self.assertIsNotNone(m, out.stdout)
             self.assertGreater(int(m.group(1)), 0)
+            # the silent stage (unattended checks): the same mode, the ceiling at the lowest volume step
+            exe = _build(d, "apple_audio_spk_model_test.c", "spk_silent", ["-DAA_SPK_STAGE_SILENT"])
+            out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
+            self.assertRegex(out.stdout, r"spk model mode ceiling-only ceiling-states [1-9]")
 
     def test_speaker_closed_loop(self):
         # Speaker stage 3: model + executor + integer protection model + a TAS2770/SDZ/m1n1-lease
@@ -112,7 +116,7 @@ class AppleAudioCoreTests(unittest.TestCase):
         # The model's graded limiting is exercised without the stage ceiling (host-only switch); the
         # default build (ceiling = the floor) and the S build check every volume write against the ceiling.
         with tempfile.TemporaryDirectory() as d:
-            for defines, ceiling in ((["-DAA_SPK_STAGE_S"], "0x3c"), ([], "0xc8")):
+            for defines, ceiling in ((["-DAA_SPK_STAGE_S"], "0x3c"), (["-DAA_SPK_STAGE_SILENT"], "0xbf"), ([], "0xc8")):
                 exe = _build(d, "apple_audio_spk_loop_test.c", "loop_" + ceiling, defines)
                 out = subprocess.run([str(exe)], text=True, capture_output=True)
                 self.assertEqual(out.returncode, 0, out.stderr[-2000:])
@@ -224,7 +228,7 @@ class AppleAudioCoreTests(unittest.TestCase):
         # supervisor's reaction to each class, against a fake layout-3 page.
         # Built at the floor and at S (the ceiling-only model holds CEIL after ACTIVE there).
         with tempfile.TemporaryDirectory() as d:
-            for defines in ([], ["-DAA_SPK_STAGE_S"]):
+            for defines in ([], ["-DAA_SPK_STAGE_SILENT"], ["-DAA_SPK_STAGE_S"]):
                 exe = _build(d, "speaker_sdz_page_test.c", "sdzp" + "".join(defines), defines)
                 out = subprocess.run([str(exe)], text=True, capture_output=True)
                 self.assertEqual(out.returncode, 0, out.stderr[-2000:])
@@ -255,7 +259,7 @@ class AppleAudioCoreTests(unittest.TestCase):
         # SPEAKER_STAGE3 4.8: the write list equals the TAS2770 plans' ops, everything else refused
         # (whole plan), volume/gain clamped to the protection limit, ACTIVE only after a volume write.
         with tempfile.TemporaryDirectory() as d:
-            for defines, ceiling in (([], "0xc8"), (["-DAA_SPK_STAGE_S"], "0x3c")):
+            for defines, ceiling in (([], "0xc8"), (["-DAA_SPK_STAGE_SILENT"], "0xbf"), (["-DAA_SPK_STAGE_S"], "0x3c")):
                 exe = _build(d, "speaker_amp_gate_test.c", "gate_" + ceiling, defines)
                 out = subprocess.run([str(exe)], text=True, capture_output=True)
                 self.assertEqual(out.returncode, 0, out.stderr[-2000:])

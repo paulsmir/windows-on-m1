@@ -182,6 +182,8 @@ static void TestStageCeiling(void)
         CHECK(Tas2770DvcRegForCentiDb(c) <= TAS2770_DVC_LOCK_FLOOR);
 #ifdef AA_SPK_STAGE_S
     CHECK(STAGE_CEIL_DVC == 60u && AA_SPK_STAGE_ID == 1u); /* -30 dB */
+#elif defined(AA_SPK_STAGE_SILENT)
+    CHECK(STAGE_CEIL_DVC == 191u && AA_SPK_STAGE_ID == 2u); /* -95.5 dB, one step above the endpoint's lowest */
 #else
     CHECK(STAGE_CEIL_DVC == TAS2770_DVC_LOCK_FLOOR && AA_SPK_STAGE_ID == 0u);
 #endif
@@ -544,6 +546,8 @@ static void TestCeilingWrites(void)
     CHECK(SsAmpGate(&ss, &plan, &out) == 0 && out.ops[0].value == Max3(40u, ceil, 0));
 #ifdef AA_SPK_STAGE_S
     CHECK(ceil == 60u && out.ops[0].value == 60u);
+#elif defined(AA_SPK_STAGE_SILENT)
+    CHECK(ceil == 191u && out.ops[0].value == 191u); /* user level and protection limit louder: still the ceiling */
 #else
     CHECK(out.ops[0].value == TAS2770_DVC_LOCK_FLOOR); /* the floor build passes only the floor */
 #endif

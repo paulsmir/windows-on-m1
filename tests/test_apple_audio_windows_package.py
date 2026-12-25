@@ -528,6 +528,13 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertEqual(proj.count("AA_SPK_STAGE_S=1"), 1)
         self.assertIn("$(AaSpeakerDefines)$(AaSdzL7Defines)$(AaSpkStageDefines)$(AaSpkSenseDefines)%(PreprocessorDefinitions)", proj)
         self.assertNotIn("AA_SPK_STAGE_TEST_UNCAPPED", proj)
+        # the silent stage: unattended checks with the amps on; the volume cannot leave the lowest step
+        self.assertIn("<AaSpkStageDefines Condition=\"'$(AaSpeakerProtection)' == 'true' And '$(AaSpkStage)' == 'silent'\">"
+                      "AA_SPK_STAGE_SILENT=1;</AaSpkStageDefines>", proj)
+        ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
+        self.assertEqual(ps.count("function StageName("), 1)
+        self.assertIn("2 { 'silent' }", ps)
+        self.assertNotIn("$stage -ne 1", ps)  # the amps' volume rule knows all three stages
         hdr = (ROOT / "drivers" / "audio" / "common" / "include" / "speaker_stage.h").read_text()
         self.assertIn('#error "speaker stage ceiling louder than S', hdr)
         self.assertIn('#error "AA_SPK_STAGE_TEST_UNCAPPED is a host-test switch"', hdr)
