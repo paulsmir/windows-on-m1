@@ -574,7 +574,14 @@ class D3d12AbiGate(unittest.TestCase):
         for m in re.finditer(r'extern "C" [^\n(]*\bAgxD3d12Owner(\w+)\(AGX_D3D12_OWNER \*owner[^{;]*\{\n(.*)\n', owner):
             if m.group(1) in ('Destroy', 'Lock', 'Unlock'):
                 continue
-            self.assertEqual(m.group(2).strip(), 'OwnerLock lock(owner);', m.group(1))
+            first = m.group(2).strip()
+            # a forwarder: the function it only calls takes the lock itself
+            forward = re.fullmatch(r'return (owner_\w+)\(owner, .*\);', first)
+            if forward:
+                at = re.search(r'static HRESULT %s\(AGX_D3D12_OWNER \*owner[^{;]*\{\n(.*)\n' % forward.group(1), owner)
+                self.assertIsNotNone(at, forward.group(1))
+                first = at.group(1).strip()
+            self.assertEqual(first, 'OwnerLock lock(owner);', m.group(1))
 
     def test_heaps_the_cpu_cannot_map_stay_unmapped(self):
         # EXP1847 ModelViewer: every heap got a persistent CPU map, so the

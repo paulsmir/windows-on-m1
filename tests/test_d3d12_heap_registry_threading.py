@@ -13,7 +13,7 @@ class HeapRegistryThreading(unittest.TestCase):
     def test_concurrent_valid_heap_registry(self):
         source = (ROOT / 'drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp').read_text()
         actual = '\n'.join(block(source, marker) for marker in (
-            'static void RegisterHeap(', 'static void UnregisterHeap(',
+            'static UINT64 DescriptorHeapBytes(', 'static void RegisterHeap(', 'static void UnregisterHeap(',
             'static AgxD3d12Heap *HeapAt('))
         fixture = (ROOT / 'tests/d3d12_heap_registry_threading_fixture.cpp').read_text()
         with tempfile.TemporaryDirectory(prefix='agx-heap-registry-') as directory:

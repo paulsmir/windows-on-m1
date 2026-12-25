@@ -78,7 +78,7 @@ def check_ddi(ddi):
 
 
 def check_readers(job, owner):
-    """Cross.Compute readers: the cross shadow verdict and the B-E gate only; the shadow verdict is applied inside the
+    """Cross.Compute readers: the cross shadow verdict, its fold verdict and the B-E gate only; the shadow verdict is applied inside the
     OV2-feature branch only"""
     bad = []
     readers = set()
@@ -89,7 +89,7 @@ def check_readers(job, owner):
                           .replace('AgxD3d12JobRangeMerge(&j->Cross.Compute,', '')
         if re.search(r'Cross\.Compute\b', b):
             readers.add(m.group(1))
-    if readers != {'AgxD3d12JobCrossBarrier', 'AgxD3d12JobExpandBeforeRefusal'}:
+    if readers != {'AgxD3d12JobCrossBarrier', 'AgxD3d12JobCrossFold', 'AgxD3d12JobExpandBeforeRefusal'}:
         bad.append('Cross.Compute readers %s' % sorted(readers))
     kind = body(owner, 'static unsigned owner_batch_kind(unsigned kind) {')
     gate = kind.index('if (kind == 2u && (AgxWin32Ov2Feature || AgxWin32Ov2CrossFeature)) {')

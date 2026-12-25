@@ -42,7 +42,9 @@ class NativeOwner(unittest.TestCase):
 
     def test_gpu_copy(self):
         text = OWNER.read_text()
-        copy = body(text, 'extern "C" HRESULT AgxD3d12OwnerCopy(')
+        self.assertIn('return owner_copy_buffer(owner, dst, dst_offset, src, src_offset, bytes, 1);',
+                      body(text, 'extern "C" HRESULT AgxD3d12OwnerCopy('))
+        copy = body(text[text.rindex('static HRESULT owner_copy_buffer('):], 'static HRESULT owner_copy_buffer(')
         self.assertIn('->resource_copy_region(', copy)
         self.assertNotIn('AgxWin32AsahiBufferCopy', text)
         self.assertIn('bytes > dst->Bytes - dst_offset', copy)
