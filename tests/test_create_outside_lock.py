@@ -15,6 +15,7 @@ import tempfile
 import unittest
 
 import umd_slot_mock
+from bounded_run import bounded_run
 from test_g4_bo_cache import SRC, function
 from test_umd_staging_write_watch import function as umd_function
 
@@ -308,10 +309,8 @@ class CreateOutsideLock(unittest.TestCase):
         return tmp / 'outside'
 
     def run_case(self, exe, number):
-        try:
-            return subprocess.run([str(exe), str(number)], capture_output=True, text=True, timeout=40)
-        except subprocess.TimeoutExpired:
-            return subprocess.CompletedProcess([], 99, '', 'timeout')
+        # -SIGXCPU when it hangs
+        return bounded_run([str(exe), str(number)], 40, capture_output=True, text=True)
 
     def test_each_assumption_with_real_threads(self):
         for sanitizer in ('thread', 'address,undefined'):
@@ -336,7 +335,7 @@ class CreateOutsideLock(unittest.TestCase):
             with self.subTest(case=number, mutation=mutation[1][:50]), tempfile.TemporaryDirectory() as tmp:
                 run = self.run_case(self.build(Path(tmp), 'thread', mutation), number)
                 self.assertNotEqual(run.returncode, 0)
-                self.assertRegex(run.stderr, 'case %d line|ThreadSanitizer|timeout' % number)
+                self.assertRegex(run.stderr, 'case %d line|ThreadSanitizer' % number)
                 self.assertNotIn('Initialize', run.stderr)
 
 
