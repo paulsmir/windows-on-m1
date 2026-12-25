@@ -55,7 +55,7 @@ def problems(r):
         p.append("chunks %d/%d, short %d/%d, DMA errors %d" % (r["chunks"], r["sense_chunks"], r["short"], r["sense_short"], r["errors"]))
     if r["added"] * r["chunk"] < 50 * 48000:
         p.append("less than 50 s summed")
-    if r["frames"] != FMAX or r["mean"] is None:
+    if r["frames"] not in (FMAX, 960) or r["mean"] is None:
         p.append("ring of %d frames or not every place summed" % r["frames"])
     return p
 
@@ -109,11 +109,11 @@ def folds(r):
                  unstable=[(lo * 48000 / f, hi * 48000 / f) for lo, hi in bands], unclear=len(bad) > f // 20, sigma=5 * whole / limit)
         # a snapshot of the 1 kHz tone in the ring keeps at least 86 % of its power at 750..1256 Hz, also with 8 cuts; a flat
         # block has 2 % there.  None: nothing repeats.
-        d["near_tone"] = sum(cross.get(k, 0.0) for k in range(40, 68)) / whole if d["repeats"] else None
-        d["kind"] = None if not d["repeats"] else "FROZEN TONE" if d["near_tone"] >= 0.5 else "NOT THE TONE" if d["near_tone"] < 0.2 else "MIXED"
+        d["near_tone"] = sum(cross.get(k, 0.0) for k in range(40 * f // FMAX, 67 * f // FMAX + 1)) / whole if d["repeats"] else None
+        d["kind"] = None if not d["repeats"] else "TONE" if f % 48 == 0 and d["near_tone"] >= 0.5 else "FROZEN TONE" if d["near_tone"] >= 0.5 else "NOT THE TONE" if d["near_tone"] < 0.2 else "MIXED"
         if d["repeats"]:
             d["period"] = f
-            for n in (1280, 640, 512, 256, 128, 64, 32, 16):
+            for n in [n for n in (1280, 640, 512, 480, 256, 240, 128, 64, 32, 16) if f % n == 0 and n < f]:
                 d["share"][n] = sum(c for k, c in cross.items() if k % (f // n) == 0) / whole
                 if d["share"][n] >= 0.8:
                     d["period"] = n
@@ -148,6 +148,47 @@ def compare(r1, r2):
     return dict(verdict=verdict, shift=shift, match=match)
 
 
+def halves(r, ref=None):
+    """A ring of two packets, each at its own device address: the 1 kHz amplitude of each half, and where the half
+    without a tone lies in the 2560-frame block of `ref`.  The cut between the packets is searched: the capture starts
+    anywhere in the ring."""
+    f, h = r["frames"], r["frames"] // 2
+    mean = [[(a + b) / 2 for a, b in zip(*r["mean"][v])] for v in (0, 1)]
+    noise = [sum((a - b) ** 2 for a, b in zip(*r["mean"][v])) / 4 / f for v in (0, 1)]
+    rot = [cmath.exp(-2j * math.pi * i / 48) for i in range(f)]  # both halves hold whole periods
+    amp = {}
+    for v in (0, 1):
+        x = [m * w for m, w in zip(mean[v], rot)] * 2
+        c = [0j]
+        for z in x:
+            c.append(c[-1] + z)
+        amp[v] = [2 * abs(c[s + h] - c[s]) / h for s in range(f)]
+    cut = max(range(f), key=lambda s: sum((amp[v][s] - amp[v][(s + h) % f]) / noise[v] ** 0.5 for v in (0, 1)))
+    sides = []
+    for v in (0, 1):
+        d = dict(v=v, tone=amp[v][cut], other=amp[v][(cut + h) % f], sigma=math.sqrt(2 * noise[v] / h), block_at=None, match=None)
+        if ref and ref["frames"] == FMAX and d["other"] < 0.05:
+            y = _centred([mean[v][(cut + h + i) % f] for i in range(h)])
+            s = _spectra(ref, v)
+            x = _clean(s[0], s[1], s[3]) * 2
+            c = [sum(map(mul, x[k:k + h], y)) for k in range(FMAX)]
+            best = max(range(FMAX), key=lambda k: c[k])
+            sd = math.sqrt(sum(z * z for k, z in enumerate(c) if k != best) / (FMAX - 1))
+            d["match"] = c[best] / sd
+            d["block_at"] = best if d["match"] >= 5 else None  # to some frames: as good as the cut
+        sides.append(d)
+    good, bad = [d["tone"] >= 0.15 for d in sides], [d["other"] >= 0.15 for d in sides]
+    low = [d["other"] < 0.05 for d in sides]
+    verdict = ("TONE IN BOTH HALVES" if all(good) and all(bad) else "TONE IN ONE HALF" if all(good) and all(low)
+               else "NO TONE" if all(d["tone"] < 0.05 for d in sides) else "UNCLEAR")
+    return dict(verdict=verdict, cut=cut, sides=sides)
+
+
+def _centred(x):
+    m = sum(x) / len(x)
+    return [a - m for a in x]
+
+
 def main(names):
     runs, bad = [], False
     for name in names:
@@ -172,7 +213,16 @@ def main(names):
                 print("       not the same in both halves, left out: %s" % ", ".join("%.0f-%.0f Hz" % b for b in d["unstable"][:12]))
             if d["unclear"]:
                 print("       UNCLEAR: more than a tenth of the spectrum changes during the run")
-    if len(names) == 2 and len(runs) == 2:
+    two = [r for r in runs if r["frames"] == 960]
+    if two:
+        ref = next((r for r in runs if r["frames"] == FMAX), None)
+        h = halves(two[0], ref)
+        for d in h["sides"]:
+            print("  %s: 1 kHz %.3f LSB in one half, %.3f in the other, one sigma %.3f (right data: 0.209)%s" % (
+                  SIDES[d["v"]], d["tone"], d["other"], d["sigma"], "" if d["match"] is None else
+                  "; other half %s the known block (%.1f sigma)" % ("is NOT found in" if d["block_at"] is None else "= frame %d of" % d["block_at"], d["match"])))
+        print("RING HALVES: " + h["verdict"])
+    elif len(names) == 2 and len(runs) == 2:
         c = compare(*runs)
         print("RING PATTERNS: %s%s" % (c["verdict"], "" if c["shift"] is None else ", shift %d frames, match %s" % (c["shift"], " ".join("%.2f" % m for m in c["match"]))))
     return 1 if bad else 0
