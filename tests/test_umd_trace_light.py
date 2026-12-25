@@ -14,6 +14,7 @@ from test_d3d12_view_mapping import block
 
 ROOT = Path(__file__).resolve().parents[1]
 TEXT = (ROOT / 'drivers/apple-agx/render-admission/umd/src/umd_runtime_device.c').read_text()
+UMD = (ROOT / 'drivers/apple-agx/render-admission/umd/src/umd.c').read_text()
 
 PROGRAM = r'''
 #include <assert.h>
@@ -76,6 +77,67 @@ int main(int argc, char **argv) {
 }
 '''
 
+LOCK = r'''
+#include <assert.h>
+#include <string.h>
+#include <stdint.h>
+typedef int BOOL, SRWLOCK; typedef uint32_t DWORD; typedef int32_t LONG; typedef long long LONGLONG; typedef void *HANDLE; typedef const void *PCWSTR;
+typedef union { LONGLONG QuadPart; } LARGE_INTEGER;
+#define VOID void
+#define SRWLOCK_INIT 0
+#define INVALID_HANDLE_VALUE ((HANDLE)-1)
+static int written;
+static BOOL TryAcquireSRWLockExclusive(SRWLOCK *l) { if (*l) return 0; *l = 1; return 1; }
+static void AcquireSRWLockExclusive(SRWLOCK *l) { assert(!*l); *l = 1; } /* its owner is dead: this would never return */
+static void ReleaseSRWLockExclusive(SRWLOCK *l) { *l = 0; }
+static LONG InterlockedExchange(volatile LONG *v, LONG n) { LONG o = *v; *v = n; return o; }
+static LONG InterlockedCompareExchange(volatile LONG *v, LONG n, LONG c) { LONG o = *v; if (o == c) *v = n; return o; }
+static BOOL QueryPerformanceFrequency(LARGE_INTEGER *q) { q->QuadPart = 10000000; return 1; }
+static DWORD GetLastError(void) { return 0; } static void SetLastError(DWORD e) { (void)e; }
+static PCWSTR AdmissionUmdTraceConfig(BOOL *r) { *r = 0; return "t"; }
+static HANDLE AdmissionUmdTraceHandle(PCWSTR p) { return (HANDLE)p; }
+static BOOL WriteFile(HANDLE h, const void *b, DWORD n, DWORD *w, void *o) { (void)h; (void)b; (void)o; written += (int)(*w = n); return 1; }
+static BOOL AdmissionUmdTraceSync;
+CODE
+int main(void) {
+  AdmissionUmdTraceAppend("a", 1, 1, 0);
+  assert(written == 1);
+  AdmissionUmdTraceLock = 1;                /* a thread died inside WriteFile */
+  AdmissionUmdDiagnosticDetach();
+  AdmissionUmdTraceAppend("b", 1, 1, 0);
+  AdmissionUmdDiagnosticFlush();
+  assert(written == 1);
+  AdmissionUmdTraceLock = 0;                /* the usual exit: the line is written */
+  AdmissionUmdTraceAppend("c", 1, 0, 0);
+  AdmissionUmdDiagnosticFlush();
+  assert(written == 2 && !AdmissionUmdTraceLock);
+  return 0;
+}
+'''
+
+OFFSET = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+typedef uintptr_t ULONG_PTR; typedef unsigned UINT; typedef uint32_t DWORD; typedef void *HMODULE; typedef unsigned short WCHAR; typedef const WCHAR *PCWSTR, *LPCWSTR;
+#define MAX_PATH 260
+#define GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS 4
+#define GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT 2
+static DWORD error = 1234;
+static DWORD GetLastError(void) { return error; } static void SetLastError(DWORD e) { error = e; }
+static int GetModuleHandleExW(DWORD f, LPCWSTR a, HMODULE *m) { (void)f; error = 126; if ((ULONG_PTR)a < 0x1000) return 0; *m = (HMODULE)0x1000; return 1; }
+static DWORD GetModuleFileNameW(HMODULE m, WCHAR *p, DWORD n) { static const WCHAR t[] = L"C:\\x\\game.exe"; (void)m; (void)n; error = 0; memcpy(p, t, sizeof(t)); return 13; }
+CODE
+int main(void) {
+  UINT name[2], offset;
+  AdmissionUmdModuleOffset(0x1010, name, &offset);
+  assert(error == 1234 && offset == 0x10 && !memcmp(name, "game.exe", 8));
+  AdmissionUmdModuleOffset(0x10, name, &offset); /* in no module */
+  assert(error == 1234 && !name[0] && offset == 0x10);
+  return 0;
+}
+'''
+
 
 class TraceLight(unittest.TestCase):
     def test_levels(self):
@@ -89,6 +151,30 @@ class TraceLight(unittest.TestCase):
             for mode in ('absent', '0', '1', '2'):
                 ran = subprocess.run([str(exe), mode], capture_output=True, text=True)
                 self.assertEqual(ran.returncode, 0, mode + ran.stderr[-3000:])
+
+    def test_the_exit_line_never_waits_for_a_killed_thread(self):
+        """ExitProcess ends the other threads first; one of them may own the trace lock for ever."""
+        start = TEXT.index('#define ADMISSION_UMD_TRACE_BUFFER_BYTES')
+        code = TEXT[start:TEXT.index('static VOID AdmissionUmdTraceWriteLocked')]
+        for name in ('static VOID AdmissionUmdTraceWriteLocked(', 'VOID AdmissionUmdDiagnosticDetach(',
+                     'static VOID AdmissionUmdTraceAppend(', 'VOID AdmissionUmdDiagnosticFlush('):
+            code += block(TEXT, name) + '\n'
+        self.run_c(LOCK.replace('CODE', code, 1))
+        main = UMD[UMD.index('if (Reason == DLL_PROCESS_DETACH) {'):]
+        self.assertLess(main.index('AdmissionUmdDiagnosticDetach();'), main.index('AdmissionUmdDiagnostic("measure-process-exit"'))
+
+    def test_a_handled_fault_keeps_its_last_error(self):
+        self.run_c(OFFSET.replace('CODE', block(UMD, 'static void AdmissionUmdModuleOffset('), 1))
+
+    def run_c(self, text):
+        with tempfile.TemporaryDirectory(prefix='umd-trace-exit-') as tmp:
+            src, exe = Path(tmp) / 'a.c', Path(tmp) / 'a'
+            src.write_text(text)
+            built = subprocess.run(['clang', '-fshort-wchar', '-fsanitize=address,undefined', str(src), '-o', str(exe)],
+                                   capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr[-3000:])
+            ran = subprocess.run([str(exe)], capture_output=True, text=True, timeout=20)
+            self.assertEqual(ran.returncode, 0, ran.stderr[-3000:])
 
 
 if __name__ == '__main__':

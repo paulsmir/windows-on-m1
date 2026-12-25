@@ -191,6 +191,7 @@ static SRWLOCK AdmissionUmdTraceLock = SRWLOCK_INIT;
 static char AdmissionUmdTraceBuffer[ADMISSION_UMD_TRACE_BUFFER_BYTES];
 static DWORD AdmissionUmdTraceUsed;
 static LONGLONG AdmissionUmdTraceOldestQpc;
+static volatile LONG AdmissionUmdTraceDetached;
 
 static VOID AdmissionUmdTraceWriteLocked(VOID) {
   BOOL refusalsOnly;
@@ -217,6 +218,12 @@ VOID AdmissionUmdDiagnosticFlush(VOID) {
   SetLastError(saved);
 }
 
+/* ExitProcess has ended every other thread, one of them perhaps inside a write
+ * with the lock: from here on a line is dropped when the lock is not free. */
+VOID AdmissionUmdDiagnosticDetach(VOID) {
+  InterlockedExchange(&AdmissionUmdTraceDetached, 1);
+}
+
 static DWORD AdmissionUmdTraceSession(VOID) {
   static volatile LONG cached = -1;
   LONG value = InterlockedCompareExchange(&cached, -1, -1);
@@ -233,7 +240,10 @@ static VOID AdmissionUmdTraceAppend(const char *Line, DWORD Bytes,
                                     BOOL Urgent, LONGLONG Qpc) {
   LARGE_INTEGER frequency;
   (void)QueryPerformanceFrequency(&frequency);
-  AcquireSRWLockExclusive(&AdmissionUmdTraceLock);
+  if (!TryAcquireSRWLockExclusive(&AdmissionUmdTraceLock)) {
+    if (InterlockedCompareExchange(&AdmissionUmdTraceDetached, 0, 0)) return;
+    AcquireSRWLockExclusive(&AdmissionUmdTraceLock);
+  }
   if (AdmissionUmdTraceUsed + Bytes > ADMISSION_UMD_TRACE_BUFFER_BYTES)
     AdmissionUmdTraceWriteLocked();
   if (AdmissionUmdTraceUsed == 0u) AdmissionUmdTraceOldestQpc = Qpc;

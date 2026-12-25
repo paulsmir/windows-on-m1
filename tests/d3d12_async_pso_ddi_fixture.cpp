@@ -59,6 +59,7 @@ struct AgxD3d12PipelineState {
 };
 template <typename T> static bool SameSlots(const T &a, const T &b) { return !memcmp(&a, &b, sizeof(a)); }
 static bool SameGraphicsSlots(const AGX_D3D12_GRAPHICS &a, const AGX_D3D12_GRAPHICS &b) { return a.VsBindings == b.VsBindings; }
+static thread_local bool t_ingress_worker; // set: an owner error waits in the device for the next Execute
 static bool enabled = true;
 static bool AsyncPsoEnabled() { return enabled; }
 static bool EagerPsoEnabled() { return true; }
@@ -98,6 +99,8 @@ static HRESULT compile(AgxD3d12Device *device, AgxD3d12PipelineState *pso, const
         at_gate();
         // its buffers: a replay that waited for this thread under the owner's lock would never end
         std::lock_guard<std::recursive_mutex> buffers(static_cast<AGX_D3D12_OWNER *>(device->owner)->lock);
+        // an error here must not call the runtime from a worker a destruction waits for, nor be delayed elsewhere
+        if (t_ingress_worker != pool_thread) std::abort();
         ++pso->compiles;
         pso->compute.Bindings = pso->graphics.VsBindings = pso->root_views.Count * (pso->bad == 3 ? 3 : 2);
         pso->compiled = pso->bad == 2 ? E_OUTOFMEMORY : S_OK;

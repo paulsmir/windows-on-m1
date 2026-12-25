@@ -440,8 +440,11 @@ static PVOID AdmissionUmdNullCallHandler;
 /* AdmissionUmdDeviceIds: umd_internal.h (PL-1b). */
 
 
+/* Leaves the thread's last error: a program may read it after a fault it
+ * handles itself. */
 static void AdmissionUmdModuleOffset(ULONG_PTR Address, UINT *Name,
                                      UINT *Offset) {
+  const DWORD saved = GetLastError();
   HMODULE module = NULL;
   WCHAR path[MAX_PATH];
   PCWSTR leaf = NULL;
@@ -451,15 +454,19 @@ static void AdmissionUmdModuleOffset(ULONG_PTR Address, UINT *Name,
       !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                           (LPCWSTR)Address, &module) ||
-      module == NULL)
+      module == NULL) {
+    SetLastError(saved);
     return;
+  }
   *Offset = (UINT)(Address - (ULONG_PTR)module);
-  if (GetModuleFileNameW(module, path, MAX_PATH) == 0u) return;
-  leaf = path;
-  for (PCWSTR c = path; *c != 0; ++c)
-    if (*c == L'\\') leaf = c + 1;
-  for (UINT i = 0; i < 8u && leaf[i] != 0; ++i)
-    Name[i / 4u] |= (UINT)(leaf[i] & 0x7f) << (8u * (i % 4u));
+  if (GetModuleFileNameW(module, path, MAX_PATH) != 0u) {
+    leaf = path;
+    for (PCWSTR c = path; *c != 0; ++c)
+      if (*c == L'\\') leaf = c + 1;
+    for (UINT i = 0; i < 8u && leaf[i] != 0; ++i)
+      Name[i / 4u] |= (UINT)(leaf[i] & 0x7f) << (8u * (i % 4u));
+  }
+  SetLastError(saved);
 }
 
 static LONG CALLBACK AdmissionUmdNullCall(EXCEPTION_POINTERS *Info) {
@@ -869,6 +876,7 @@ BOOL WINAPI DllMain(HINSTANCE Instance, DWORD Reason, LPVOID Reserved) {
      * of a trace it was killed, faulted, or still runs. */
     if (Reserved != NULL) {
       const UINT values[] = {GetCurrentThreadId()};
+      AdmissionUmdDiagnosticDetach();
       AdmissionUmdDiagnostic("measure-process-exit", S_OK, values, 1u);
     }
     if (AdmissionUmdNullCallHandler != NULL && Reserved == NULL)
