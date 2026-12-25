@@ -99,7 +99,18 @@ typedef struct {UINT StandardAllocationType;union {
  void *pAllocationPrivateDriverData;UINT AllocationPrivateDriverDataSize;
  void *pResourcePrivateDriverData;UINT ResourcePrivateDriverDataSize,PhysicalAdapterIndex;
 } DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA;
-typedef struct {BOOLEAN PresentStagingOff;} ADMISSION_CONTEXT;
+typedef struct {BOOLEAN PresentStagingOff,GdiAccel;} ADMISSION_CONTEXT;
+#ifndef ADMISSION_PRESENT_RESOURCE_GDI /* a tree before Wom1GdiAccel */
+#define ADMISSION_PRESENT_RESOURCE_GDI 8u
+#endif
+#define STATUS_NO_MEMORY ((int32_t)0xc0000017)
+typedef unsigned long long ULONGLONG;
+typedef enum {AdmissionGdiDescribed=1,AdmissionGdiRefused=3} GDI_EVENT;
+static unsigned gdi_described,gdi_refused,gdi_type;
+static void AdmissionNoteGdiSurface(ADMISSION_CONTEXT *c,GDI_EVENT e,ULONG t,ULONG g,
+ ULONGLONG b,NTSTATUS s,const ULONG *d,ULONG n){assert(c->GdiAccel && !g && !b && d && n==6);
+ assert(NT_SUCCESS(s)==(e==AdmissionGdiDescribed) && d[4]==(ULONG)s);
+ if(e==AdmissionGdiDescribed)++gdi_described;else ++gdi_refused;gdi_type=t;}
 static int AdmissionScanoutFormatSupported(ADMISSION_CONTEXT *c,D3DDDIFORMAT f){(void)c;return f==21;}
 static int AdmissionScanoutSourceModeSupported(ADMISSION_CONTEXT *c,UINT w,UINT h,UINT p){
  (void)c;return w==2560 && h==1600 && p==10240;}

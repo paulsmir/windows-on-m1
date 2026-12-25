@@ -33,7 +33,7 @@ static void test_displayable_resource_metadata(void) {
   assert(!AdmissionPresentResourceDataValid(&opened));
   opened.Flags = ADMISSION_PRESENT_RESOURCE_POOL;opened.Version = 3u;
   assert(!AdmissionPresentResourceDataValid(&opened));
-  opened = data;opened.Flags = 8u;
+  opened = data;opened.Flags = 16u;
   assert(!AdmissionPresentResourceDataValid(&opened));
   opened = data;opened.Format = 65u; /* the creator's DXGI format: opaque */
   assert(AdmissionPresentResourceDataValid(&opened));

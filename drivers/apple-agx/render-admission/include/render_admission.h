@@ -1019,6 +1019,11 @@ typedef struct _ADMISSION_CONTEXT {
   /* D1: segment-2-only presentation bytes per process, guarded by the lock
    * (render_local_charge.h). Wom1LocalChargeOff=1: recorded, never refused. */
   BOOLEAN LocalChargeOff;
+  /* Wom1GdiAccel=1: GDI hardware acceleration, one contract: the caps
+   * (lifecycle.c), the GDI surfaces with their resource data (allocation_
+   * windows.c) and GPU-only present blts into them (present_windows.c).
+   * GdiAccel is the effective switch, GdiAccelRequested the registry's. */
+  BOOLEAN GdiAccelRequested, GdiAccel;
   KSPIN_LOCK LocalChargeLock;
   ADMISSION_LOCAL_CHARGE_TABLE LocalCharge;
   /* Sequence number of the last encoded paging record. */
@@ -1524,6 +1529,9 @@ typedef struct _ADMISSION_ALLOCATION_HANDLE {
   /* D1: what LocalCharge counts for this allocation; slot 0: nothing. */
   ULONGLONG LocalChargeBytes;
   ULONG LocalChargeSlot;
+  /* Wom1GdiAccel: the D3DKMDT_GDISURFACETYPE of a GDI surface, else 0, and
+   * the segment it was given (the receipt's counts). */
+  ULONG GdiType, GdiSegment;
   /* CUR-1 receipt: 1 + the local-segment (segment 2) offset of the
    * allocation's base from the last user-process page-table update that
    * mapped it consistently there; 0 unknown.  Receipt input only. */
@@ -2060,6 +2068,49 @@ void AdmissionNotePresentStaging(_In_opt_ ADMISSION_CONTEXT *Context,
     _In_ ADMISSION_PRESENT_STAGING_EVENT Event, _In_ ULONG Reason,
     _In_ NTSTATUS Status, _In_reads_opt_(DetailCount) const ULONG *Detail,
     _In_ ULONG DetailCount);
+/* DXGK_PRESENTATIONCAPS.SupportKernelModeCommandBuffer promises that every
+ * command of the WDK reaches the GPU through DxgkDdiRenderGdi (this driver's
+ * contexts use GPU virtual addresses). Without that code Wom1GdiAccel=1 has
+ * no effect but its receipt. The change that registers the DDI sets this. */
+#ifndef ADMISSION_GDI_RENDER_IMPLEMENTED
+#define ADMISSION_GDI_RENDER_IMPLEMENTED 0
+#endif
+/* Receipt Wom1GdiSurface: GDI surfaces and the present blts into them.
+ * ULONG words: 0 version 1, 1 the switch (bit 0 requested, bit 1 effective),
+ * 2-3 QPC of the write; from 4 four words per type TEXTURE, STAGING_CPU-
+ * VISIBLE, STAGING, LOOKUPTABLE, EXISTINGSYSMEM: described, created, refused,
+ * live; ULONGLONG from 24: live bytes in segment 1, 2, 3, then the highest of
+ * each (to word 35); 36, 37 the 16 KiB groups of STAGING_CPUVISIBLE surfaces
+ * mapped for the GPU and left out (scattered 4 KiB system pages); 38-43 the
+ * present events below; 44-49 last refused surface: type, format, width,
+ * height, status, creation flags; 50-59 last present refused, skipped or
+ * failed: reason, status, source type, format, width, height, destination
+ * the same. Written at driver start, at the first of each count, at a refusal
+ * and otherwise at most every 2 s. */
+typedef enum _ADMISSION_GDI_EVENT {
+  AdmissionGdiStart = 0,          /* clears the counts */
+  AdmissionGdiDescribed,          /* of a surface: Detail[0..3], [5] flags */
+  AdmissionGdiCreated,
+  AdmissionGdiRefused,
+  AdmissionGdiDestroyed,
+  AdmissionGdiPresentBuilt,
+  AdmissionGdiPresentRefused,
+  AdmissionGdiPresentQueued,      /* one GPU job, no lock, no CPU copy */
+  AdmissionGdiPresentConverted,   /* of these, with a format change */
+  AdmissionGdiPresentSkipped,     /* fence completed, nothing copied */
+  AdmissionGdiPresentFailed,
+  AdmissionGdiEventCount
+} ADMISSION_GDI_EVENT;
+#define ADMISSION_GDI_TYPES 5u
+#define ADMISSION_GDI_RECEIPT_WORDS 60u
+/* Surface events: Type, Segment and Bytes; present events: Detail as in
+ * AdmissionNotePresentStaging. */
+void AdmissionNoteGdiSurface(_In_opt_ ADMISSION_CONTEXT *Context,
+    _In_ ADMISSION_GDI_EVENT Event, _In_ ULONG Type, _In_ ULONG Segment,
+    _In_ ULONGLONG Bytes, _In_ NTSTATUS Status,
+    _In_reads_opt_(DetailCount) const ULONG *Detail, _In_ ULONG DetailCount);
+/* One published (Mapped) or omitted 16 KiB group; any IRQL, never writes. */
+void AdmissionNoteGdiGroup(_In_ BOOLEAN Mapped);
 /* G2 HW3 receipt: what DxgkDdiPresent Blt receives on a virtual-addressing,
  * non-system context (an OpenGL ICD's D3DKMTPresent as dxgkrnl redirects it,
  * or a D3D process's blt). Wom1G2PresentDdi: version, calls, refusals, last

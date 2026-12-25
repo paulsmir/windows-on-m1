@@ -231,6 +231,13 @@ static NTSTATUS AdmissionG3RejectPaging(ADMISSION_G3_PAGING_FAILURE *f, UINT bra
   (void)f; (void)branch; (void)index; (void)pte; (void)ipa; return status;
 }
 static BOOLEAN AdmissionG3LeafGpuPrivate(const void *update) { (void)update; return FALSE; }
+/* No surface of Wom1GdiAccel here (tests/g4_aperture_native_leaf.c counts). */
+#define ADMISSION_ALLOCATION_TYPE_GDI_STAGING_CPUVISIBLE 2u
+typedef struct { ULONG GdiType; } ADMISSION_ALLOCATION_HANDLE;
+static const ADMISSION_ALLOCATION_HANDLE *AdmissionG3LeafHandle(const void *update) {
+  (void)update; return NULL;
+}
+static void AdmissionNoteGdiGroup(BOOLEAN mapped) { (void)mapped; abort(); }
 static bool AdmissionG3GcSegment(const void *adapter, unsigned segment) {
   (void)adapter; return segment == ADMISSION_MEMORY_LOCAL_SEGMENT;
 }

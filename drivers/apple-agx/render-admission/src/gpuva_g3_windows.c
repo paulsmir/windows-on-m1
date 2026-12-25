@@ -6750,20 +6750,20 @@ static NTSTATUS AdmissionG3SubmitPresentComputeInner(ADMISSION_CONTEXT *adapter,
   ADMISSION_RENDER_PACKET_DESCRIPTION packet;
   ULONGLONG mapping_generation;
   KIRQL old_irql;
-  BOOLEAN deferred, prepared = FALSE, queued = FALSE;
+  BOOLEAN deferred, prepared = FALSE, queued = FALSE, gpu_only;
   ULONG i, pair;
   if (adapter == NULL || context == NULL || args == NULL || command == NULL ||
       rects == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
     ADMISSION_PRESENT_CPU(1u);
-  pair = AdmissionPresentFormatPair(command->SourceDescription.Format,
-      command->DestinationDescription.Format);
+  pair = AdmissionPresentPair(command);
+  gpu_only = command->Version == ADMISSION_PRESENT_BLT_GPUONLY_VERSION;
   state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
   process = (ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
   if (state == NULL || process == NULL || process->State != state ||
       process->Poisoned || context->GpuvaG3Poisoned ||
       context->GpuvaG3RootIpa == 0ULL || !context->SchedulerContext.Active ||
       (context->Object.Flags & ADMISSION_CONTEXT_VIRTUAL_ADDRESSING) == 0u ||
-      command->Version != ADMISSION_PRESENT_BLT_GPUVA_VERSION ||
+      (command->Version != ADMISSION_PRESENT_BLT_GPUVA_VERSION && !gpu_only) ||
       pair == ADMISSION_PRESENT_PAIR_REFUSED ||
       command->SourceDescription.BytesPerPixel != 4u ||
       command->DestinationDescription.BytesPerPixel != 4u ||
@@ -6789,9 +6789,16 @@ static NTSTATUS AdmissionG3SubmitPresentComputeInner(ADMISSION_CONTEXT *adapter,
   present.Destination.Width = command->DestinationDescription.Width;
   present.Destination.Height = command->DestinationDescription.Height;
   if (!AdmissionG3PresentRect(&command->SourceRect, &present.SourceRect) ||
-      !AdmissionG3PresentRect(&command->DestinationRect,
-                              &present.DestinationRect))
+      (!gpu_only && !AdmissionG3PresentRect(&command->DestinationRect,
+                                            &present.DestinationRect)))
     ADMISSION_PRESENT_CPU(3u);
+  if (gpu_only) {
+    /* Signed, within the range AdmissionPresentBltValidate accepted. */
+    present.DestinationRect.Left = (int)command->DestinationRect.Left;
+    present.DestinationRect.Top = (int)command->DestinationRect.Top;
+    present.DestinationRect.Right = (int)command->DestinationRect.Right;
+    present.DestinationRect.Bottom = (int)command->DestinationRect.Bottom;
+  }
   for (i = 0u; i < count; ++i)
     if (!AdmissionG3PresentRect(&rects[i], &present.Rects[i]))
       ADMISSION_PRESENT_CPU(3u);
