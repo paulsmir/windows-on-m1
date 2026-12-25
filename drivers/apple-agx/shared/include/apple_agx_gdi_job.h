@@ -37,6 +37,8 @@
 #define APPLE_AGX_GDI_JOB_MAX_RECTS 128u
 #define APPLE_AGX_GDI_JOB_MAX_LAUNCHES 512u
 #define APPLE_AGX_GDI_MAX_EXTENT 16384u
+/* 256 gamma entries, then 256 of the inverse. */
+#define APPLE_AGX_GDI_GAMMA_ROW_BYTES 512u
 /* Source pixels one invocation of a monochrome reduction reads at most. */
 #ifndef APPLE_AGX_GDI_COMBINE_PIXELS
 #define APPLE_AGX_GDI_COMBINE_PIXELS 0x80000u

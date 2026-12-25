@@ -46,6 +46,7 @@
 #include "render_visible_scanout.h"
 #include "render_submit_trace.h"
 #include "render_submission.h"
+#include "render_gdi_job.h"
 #include "render_backend_image.h"
 #include "render_dynamic_overlay.h"
 #include "render_dynamic_dma.h"
@@ -91,6 +92,7 @@ static inline const APPLE_AGX_PANEL_LIMITS *AdmissionPanelLimits(void) {
 #define ADMISSION_ALLOCATION_LIST_SIZE 64u
 #define ADMISSION_PATCH_LIST_SIZE 64u
 #define ADMISSION_GDI_DMA_PRIVATE_SIZE 0x51000u
+C_ASSERT(sizeof(ADMISSION_GDI_SUBMISSION) <= ADMISSION_GDI_DMA_PRIVATE_SIZE);
 #define ADMISSION_GDI_ALLOCATION_LIST_SIZE 256u
 #define ADMISSION_GDI_PATCH_LIST_SIZE 256u
 #define ADMISSION_MAX_PAGING_RECORDS 64u
@@ -940,6 +942,7 @@ typedef struct _ADMISSION_G4_PENDING {
   /* G2 HW2b: a present blt compute entry binds this job instead. */
   BOOLEAN Present;
   ADMISSION_PRESENT_COMPUTE PresentJob;
+  APPLE_AGX_GDI_JOB GdiJob; /* PresentJob.Gdi points here */
 } ADMISSION_G4_PENDING;
 
 /* F1-k start policy runtime (lifecycle.c, apple_agx_start_policy.h).
@@ -1285,6 +1288,13 @@ typedef struct _ADMISSION_CONTEXT {
    * ADMISSION_G4_PENDING). The worker binds the head into RenderPacket. */
   ADMISSION_G4_PENDING G4Pending[ADMISSION_G4_PENDING_CAPACITY];
   ULONG G4PendingHead, G4PendingCount;
+  /* GDI hardware acceleration as decided at start; 0: never offered to
+   * Windows, and DxgkDdiRenderGdi draws nothing. */
+  ULONG GdiAccel;
+  /* The job BackendImage.Present.Gdi points to while one is bound. */
+  APPLE_AGX_GDI_JOB GdiBoundJob;
+  volatile LONG GdiJobs[AdmissionGdiJobCounters];
+  volatile LONG64 GdiJobsQpc;
   /* rc90 build-ahead: fence of the head entry bound (Prebound, or Binding/
    * Dropped while the worker binds or unbinds it) into BackendImage while
    * RenderPacket still holds the running job; 0 = none. Worker-owned,
@@ -1994,6 +2004,8 @@ void AdmissionRecordG3Reservation(_In_opt_ ADMISSION_CONTEXT *Context,
  * reason 0 GPU .. 9 GPU refused, last reason, last fence). */
 #define ADMISSION_G2_PRESENT_PATH_REASONS 10u
 #define ADMISSION_G2_PRESENT_PATH_RECEIPT_WORDS (3u + ADMISSION_G2_PRESENT_PATH_REASONS)
+/* Wom1GdiJobs: version 1, then the AdmissionGdiJob* counters. */
+void AdmissionRecordGdiJobs(_In_opt_ ADMISSION_CONTEXT *Context);
 void AdmissionRecordG2PresentPath(_In_opt_ ADMISSION_CONTEXT *Context,
     _In_reads_(ADMISSION_G2_PRESENT_PATH_RECEIPT_WORDS) const ULONG *Values);
 /* Receipt Wom1PresentStaging: redirected (blt-model) presents, end to end.
@@ -3213,6 +3225,7 @@ DXGKDDI_CONTROLINTERRUPT AdmissionDdiControlInterrupt;
 DXGKDDI_CREATECONTEXT AdmissionDdiCreateContext;
 DXGKDDI_DESTROYCONTEXT AdmissionDdiDestroyContext;
 DXGKDDI_RENDERKM AdmissionDdiRenderKm;
+DXGKDDI_RENDERGDI AdmissionDdiRenderGdi;
 DXGKDDI_QUERYDEPENDENTENGINEGROUP AdmissionDdiQueryDependentEngineGroup;
 DXGKDDI_QUERYENGINESTATUS AdmissionDdiQueryEngineStatus;
 DXGKDDI_RESETENGINE AdmissionDdiResetEngine;
@@ -3238,6 +3251,8 @@ NTSTATUS AdmissionGpuvaG3AttachContext(ADMISSION_RENDER_CONTEXT *Context,
 /* G2 HW2b: give the context's process its present arena when it is idle;
  * failure leaves the process without one (receipt Wom1G2PresentArena). */
 NTSTATUS AdmissionGpuvaG3EnsurePresentArena(ADMISSION_RENDER_CONTEXT *Context);
+/* The same for the arena of a GDI context (apple_agx_gdi_job.h). */
+NTSTATUS AdmissionGpuvaG3EnsureGdiArena(ADMISSION_RENDER_CONTEXT *Context);
 /* G2 HW2b: queue a GPUVA present blt as a KMD compute job in the presenting
  * process's VM. STATUS_NOT_SUPPORTED: no job was queued and the fence is unclaimed.
  * *Path is the Wom1G2PresentPath reason. */

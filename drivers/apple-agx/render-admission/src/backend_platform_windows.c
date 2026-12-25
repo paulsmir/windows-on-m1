@@ -5006,7 +5006,15 @@ static APPLE_AGX_BACKEND_BOOL AdmissionExternalBuildComputeJob(
      * and submission proved every input (AppleAgxPresentValidate). */
     const ADMISSION_PRESENT_COMPUTE *present = &image->Present;
     APPLE_AGX_PRESENT_JOB job;
-    if (!AppleAgxPresentBuild(&present->Arena, (int)present->Fill,
+    if (present->Gdi != NULL) {
+      APPLE_AGX_GDI_ARENA arena = AdmissionPresentGdiArena(present);
+      APPLE_AGX_GDI_BUILT_JOB gdi;
+      if (!AppleAgxGdiJobBuild(&arena, present->Gdi, &gdi))
+        return APPLE_AGX_BACKEND_FALSE;
+      job.CdmStreamBase = gdi.CdmStreamBase;
+      job.CdmStreamEnd = gdi.CdmStreamEnd;
+      job.PreemptionVa = gdi.PreemptionVa;
+    } else if (!AppleAgxPresentBuild(&present->Arena, (int)present->Fill,
             present->Colour, &present->Source, &present->SourceRect,
             &present->Destination, &present->DestinationRect, present->Rects,
             present->RectCount, &job))

@@ -691,3 +691,173 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiPatch(
 }
 
 #undef ADMISSION_CORRELATE_PATCH_EXIT
+
+/* ---- GDI hardware acceleration: DxgkDdiRenderGdi ------------------------- */
+
+#define ADMISSION_GDI_SAME(Theirs, Ours)                                      \
+  C_ASSERT(FIELD_OFFSET(DXGK_RENDERKM_COMMAND, Command.Theirs) ==             \
+           FIELD_OFFSET(APPLE_AGX_GDI_CMD, u.Ours))
+C_ASSERT(sizeof(DXGK_RENDERKM_COMMAND) == sizeof(APPLE_AGX_GDI_CMD));
+C_ASSERT(sizeof(RECT) == sizeof(APPLE_AGX_GDI_JOB_RECT));
+C_ASSERT(FIELD_OFFSET(RECT, bottom) ==
+         FIELD_OFFSET(APPLE_AGX_GDI_JOB_RECT, Bottom));
+C_ASSERT((UINT)DXGK_GDIOP_BITBLT == (UINT)APPLE_AGX_GDI_OP_BITBLT);
+C_ASSERT((UINT)DXGK_GDIOP_COLORFILL == (UINT)APPLE_AGX_GDI_OP_COLORFILL);
+C_ASSERT((UINT)DXGK_GDIOP_ALPHABLEND == (UINT)APPLE_AGX_GDI_OP_ALPHABLEND);
+C_ASSERT((UINT)DXGK_GDIOP_STRETCHBLT == (UINT)APPLE_AGX_GDI_OP_STRETCHBLT);
+C_ASSERT((UINT)DXGK_GDIOP_ESCAPE == (UINT)APPLE_AGX_GDI_OP_ESCAPE);
+C_ASSERT((UINT)DXGK_GDIOP_TRANSPARENTBLT ==
+         (UINT)APPLE_AGX_GDI_OP_TRANSPARENTBLT);
+C_ASSERT((UINT)DXGK_GDIOP_CLEARTYPEBLEND == (UINT)APPLE_AGX_GDI_OP_CLEARTYPE);
+C_ASSERT((UINT)DXGK_GDIROP_ROP3 == 5u && (UINT)DXGK_GDIROPCF_ROP3 == 7u);
+ADMISSION_GDI_SAME(BitBlt.SrcRect, BitBlt.Src);
+ADMISSION_GDI_SAME(BitBlt.DstRect, BitBlt.Dst);
+ADMISSION_GDI_SAME(BitBlt.SrcAllocationIndex, BitBlt.SrcIndex);
+ADMISSION_GDI_SAME(BitBlt.DstAllocationIndex, BitBlt.DstIndex);
+ADMISSION_GDI_SAME(BitBlt.NumSubRects, BitBlt.NumSubRects);
+ADMISSION_GDI_SAME(BitBlt.pSubRects, BitBlt.SubRects);
+ADMISSION_GDI_SAME(BitBlt.Rop, BitBlt.Rop);
+ADMISSION_GDI_SAME(BitBlt.Rop3, BitBlt.Rop3);
+ADMISSION_GDI_SAME(BitBlt.SrcPitch, BitBlt.SrcPitch);
+ADMISSION_GDI_SAME(BitBlt.DstPitch, BitBlt.DstPitch);
+ADMISSION_GDI_SAME(ColorFill.DstRect, ColorFill.Dst);
+ADMISSION_GDI_SAME(ColorFill.DstAllocationIndex, ColorFill.DstIndex);
+ADMISSION_GDI_SAME(ColorFill.NumSubRects, ColorFill.NumSubRects);
+ADMISSION_GDI_SAME(ColorFill.pSubRects, ColorFill.SubRects);
+ADMISSION_GDI_SAME(ColorFill.Color, ColorFill.Color);
+ADMISSION_GDI_SAME(ColorFill.Rop, ColorFill.Rop);
+ADMISSION_GDI_SAME(ColorFill.Rop3, ColorFill.Rop3);
+ADMISSION_GDI_SAME(AlphaBlend.SrcRect, AlphaBlend.Src);
+ADMISSION_GDI_SAME(AlphaBlend.DstRect, AlphaBlend.Dst);
+ADMISSION_GDI_SAME(AlphaBlend.SrcAllocationIndex, AlphaBlend.SrcIndex);
+ADMISSION_GDI_SAME(AlphaBlend.DstAllocationIndex, AlphaBlend.DstIndex);
+ADMISSION_GDI_SAME(AlphaBlend.NumSubRects, AlphaBlend.NumSubRects);
+ADMISSION_GDI_SAME(AlphaBlend.pSubRects, AlphaBlend.SubRects);
+ADMISSION_GDI_SAME(AlphaBlend.SourceConstantAlpha, AlphaBlend.SourceConstantAlpha);
+ADMISSION_GDI_SAME(AlphaBlend.SourceHasAlpha, AlphaBlend.SourceHasAlpha);
+ADMISSION_GDI_SAME(AlphaBlend.SrcPitch, AlphaBlend.SrcPitch);
+ADMISSION_GDI_SAME(StretchBlt.SrcRect, StretchBlt.Src);
+ADMISSION_GDI_SAME(StretchBlt.DstRect, StretchBlt.Dst);
+ADMISSION_GDI_SAME(StretchBlt.DstAllocationIndex, StretchBlt.DstIndex);
+ADMISSION_GDI_SAME(StretchBlt.SrcAllocationIndex, StretchBlt.SrcIndex);
+ADMISSION_GDI_SAME(StretchBlt.NumSubRects, StretchBlt.NumSubRects);
+ADMISSION_GDI_SAME(StretchBlt.pSubRects, StretchBlt.SubRects);
+ADMISSION_GDI_SAME(StretchBlt.Flags, StretchBlt.Flags);
+ADMISSION_GDI_SAME(StretchBlt.SrcPitch, StretchBlt.SrcPitch);
+ADMISSION_GDI_SAME(TransparentBlt.SrcRect, TransparentBlt.Src);
+ADMISSION_GDI_SAME(TransparentBlt.DstRect, TransparentBlt.Dst);
+ADMISSION_GDI_SAME(TransparentBlt.SrcAllocationIndex, TransparentBlt.SrcIndex);
+ADMISSION_GDI_SAME(TransparentBlt.DstAllocationIndex, TransparentBlt.DstIndex);
+ADMISSION_GDI_SAME(TransparentBlt.Color, TransparentBlt.Color);
+ADMISSION_GDI_SAME(TransparentBlt.NumSubRects, TransparentBlt.NumSubRects);
+ADMISSION_GDI_SAME(TransparentBlt.pSubRects, TransparentBlt.SubRects);
+ADMISSION_GDI_SAME(TransparentBlt.Flags, TransparentBlt.Flags);
+ADMISSION_GDI_SAME(TransparentBlt.SrcPitch, TransparentBlt.SrcPitch);
+ADMISSION_GDI_SAME(ClearTypeBlend.DstRect, ClearType.Dst);
+ADMISSION_GDI_SAME(ClearTypeBlend.GammaSurfAllocationIndex, ClearType.GammaIndex);
+ADMISSION_GDI_SAME(ClearTypeBlend.AlphaSurfAllocationIndex, ClearType.AlphaIndex);
+ADMISSION_GDI_SAME(ClearTypeBlend.DstAllocationIndex, ClearType.DstIndex);
+ADMISSION_GDI_SAME(ClearTypeBlend.DstToAlphaOffsetX, ClearType.DstToAlphaOffsetX);
+ADMISSION_GDI_SAME(ClearTypeBlend.DstToAlphaOffsetY, ClearType.DstToAlphaOffsetY);
+ADMISSION_GDI_SAME(ClearTypeBlend.Color, ClearType.Color);
+ADMISSION_GDI_SAME(ClearTypeBlend.Gamma, ClearType.Gamma);
+ADMISSION_GDI_SAME(ClearTypeBlend.NumSubRects, ClearType.NumSubRects);
+ADMISSION_GDI_SAME(ClearTypeBlend.pSubRects, ClearType.SubRects);
+ADMISSION_GDI_SAME(ClearTypeBlend.AlphaSurfPitch, ClearType.AlphaPitch);
+ADMISSION_GDI_SAME(ClearTypeBlend.Color2, ClearType.Color2);
+
+typedef struct _ADMISSION_GDI_LOOKUP {
+  const ADMISSION_RENDER_CONTEXT *Context;
+  const DXGK_ALLOCATIONLIST *Allocations;
+  UINT Count;
+} ADMISSION_GDI_LOOKUP;
+
+static int AdmissionGdiLookupSurface(void *Opaque, unsigned int Index,
+                                     int Write,
+                                     APPLE_AGX_GDI_SURFACE_VIEW *View) {
+  const ADMISSION_GDI_LOOKUP *lookup = (const ADMISSION_GDI_LOOKUP *)Opaque;
+  const ADMISSION_OPEN_ALLOCATION *opened;
+  const ADMISSION_ALLOCATION_DESCRIPTION *surface;
+  if (!AdmissionGdiOpenValid(lookup->Context, lookup->Allocations,
+                             lookup->Count, Index, Write ? TRUE : FALSE))
+    return 0;
+  opened = (const ADMISSION_OPEN_ALLOCATION *)
+      lookup->Allocations[Index].hDeviceSpecificAllocation;
+  if (opened->NativeLayout != 0u) return 0; /* GDI surfaces are linear */
+  surface = &opened->Allocation->Description;
+  View->Va = (ULONGLONG)lookup->Allocations[Index].VirtualAddress;
+  View->Bytes = surface->Size;
+  View->Pitch = surface->Pitch;
+  View->Width = surface->Width;
+  View->Height = surface->Height;
+  View->BytesPerPixel = surface->BytesPerPixel;
+  View->CommandPitch =
+      surface->Type == (UINT)D3DKMDT_GDISURFACE_STAGING_CPUVISIBLE ||
+      surface->Type == (UINT)D3DKMDT_GDISURFACE_EXISTINGSYSMEM ? 1u : 0u;
+  return 1;
+}
+
+/* Returns only the two statuses the DDI has: success, or "DMA buffer full"
+ * after progress. Any other one stops Windows, so what cannot be drawn is
+ * skipped and counted (Wom1GdiJobs). The DMA buffer itself holds a marker;
+ * the job goes by value into the private data. */
+_Use_decl_annotations_ NTSTATUS AdmissionDdiRenderGdi(
+    HANDLE Context, DXGKARG_RENDERGDI *Args) {
+  ADMISSION_RENDER_CONTEXT *context = (ADMISSION_RENDER_CONTEXT *)Context;
+  ADMISSION_CONTEXT *adapter;
+  ADMISSION_GDI_SUBMISSION *submission;
+  ADMISSION_GDI_LOOKUP lookup;
+  APPLE_AGX_GDI_TRANSLATION result;
+  UINT cursor;
+  int finished = 1;
+  if (context == NULL ||
+      context->Object.Magic != ADMISSION_OBJECT_CONTEXT_MAGIC ||
+      context->Object.Device == NULL ||
+      context->Object.Device->Adapter == NULL || Args == NULL)
+    return STATUS_SUCCESS;
+  adapter = CONTAINING_RECORD(context->Object.Device->Adapter,
+                              ADMISSION_CONTEXT, ObjectAdapter);
+  InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobRenders]);
+  if (Args->pDmaBuffer == NULL || Args->DmaSize < 16u ||
+      Args->pDmaBufferPrivateData == NULL ||
+      Args->DmaBufferPrivateDataSize < sizeof(*submission)) {
+    InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobRefused]);
+    return STATUS_SUCCESS;
+  }
+  submission = (ADMISSION_GDI_SUBMISSION *)Args->pDmaBufferPrivateData;
+  submission->Magic = ADMISSION_GDI_SUBMISSION_MAGIC;
+  submission->Bytes = sizeof(*submission);
+  submission->ContextToken = (ULONGLONG)(ULONG_PTR)context;
+  submission->Job.Magic = APPLE_AGX_GDI_JOB_MAGIC;
+  submission->Job.OpCount = 0u;
+  if (adapter->GdiAccel != 0u && Args->pCommand != NULL &&
+      ((ULONG_PTR)Args->pCommand & 7u) == 0u) {
+    lookup.Context = context;
+    lookup.Allocations = Args->pAllocationList;
+    lookup.Count = Args->AllocationListSize;
+    cursor = Args->MultipassOffset;
+    finished = AppleAgxGdiTranslate(Args->pCommand, Args->CommandLength,
+        AdmissionGdiLookupSurface, &lookup, &cursor, &submission->Job, &result);
+    if (!finished && cursor == Args->MultipassOffset)
+      finished = 1; /* never ask for the same pass again */
+    Args->MultipassOffset = cursor;
+    if (result.Refused != 0u) {
+      InterlockedExchangeAdd(&adapter->GdiJobs[AdmissionGdiJobRefused],
+                             (LONG)result.Refused);
+      InterlockedExchange(&adapter->GdiJobs[AdmissionGdiJobRefusedWhy],
+          (LONG)(result.RefusedReason | (result.RefusedOpCode << 16)));
+    }
+    if (result.Overlapped != 0u)
+      InterlockedExchangeAdd(&adapter->GdiJobs[AdmissionGdiJobOverlapped],
+                             (LONG)result.Overlapped);
+    InterlockedOr(&adapter->GdiJobs[AdmissionGdiJobOperations],
+                  (LONG)result.OpcodeMask);
+  }
+  ((ULONGLONG *)Args->pDmaBuffer)[0] = ADMISSION_GDI_SUBMISSION_MAGIC;
+  ((ULONGLONG *)Args->pDmaBuffer)[1] = submission->Job.OpCount;
+  Args->pDmaBuffer = (PUCHAR)Args->pDmaBuffer + 16u;
+  Args->pDmaBufferPrivateData = submission + 1;
+  if (finished) return STATUS_SUCCESS;
+  InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobPasses]);
+  return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+}

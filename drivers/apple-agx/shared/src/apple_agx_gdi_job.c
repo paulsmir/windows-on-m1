@@ -310,7 +310,7 @@ static unsigned int describe(const APPLE_AGX_GDI_CMD *cmd,
       if (c->Gamma > 15u ||
           (why = get_surface(surfaces, c->GammaIndex, 0, 0u, &table)) != 0u)
         return APPLE_AGX_GDI_REFUSED_SURFACE;
-      if (table.BytesPerPixel != 1u || table.Width < 512u ||
+      if (table.BytesPerPixel != 1u || table.Width < APPLE_AGX_GDI_GAMMA_ROW_BYTES ||
           table.Height <= c->Gamma)
         return APPLE_AGX_GDI_REFUSED_FORMAT;
       op->Kernel = AppleAgxGdiKernelIdClearTypeGamma;

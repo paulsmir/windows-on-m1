@@ -17,6 +17,7 @@
 #include "apple_agx_g4_submit.h"
 #include "apple_agx_g13_compute_work.h"
 #include "apple_agx_present_job.h"
+#include "../drivers/apple-agx/render-admission/include/render_gdi_job.h"
 #include "apple_agx_state.h"
 #include "apple_agx_vsync.h"
 #include "apple_agx_g3_private_abi.h"
@@ -406,7 +407,7 @@ struct _ADMISSION_G3_PROCESS {
   ULONGLONG PrivateCacheClock; /* EXP1087 */
   ULONG MaxTvbBlocks, MaxShape; /* EXP1114 */
   APPLE_AGX_G3_PRIVATE_EXTENT PrivateTables[2];
-  APPLE_AGX_G3_PRIVATE_EXTENT PresentArena;
+  APPLE_AGX_G3_PRIVATE_EXTENT PresentArena, GdiArena;
   APPLE_AGX_G3_PRIVATE_MANAGER PrivateManager;
   APPLE_AGX_RENDER_MANAGER_STATE FirmwareManager;
   ULONGLONG TvbVa;
@@ -437,6 +438,7 @@ typedef struct _ADMISSION_PRESENT_COMPUTE {
   APPLE_AGX_PRESENT_RECT SourceRect, DestinationRect;
   APPLE_AGX_PRESENT_RECT Rects[APPLE_AGX_PRESENT_MAX_RECTS];
   APPLE_AGX_U32 RectCount, Fill, Colour;
+  APPLE_AGX_GDI_JOB *Gdi;
 } ADMISSION_PRESENT_COMPUTE;
 typedef struct { int unused; } REPLAY_APERTURE;
 typedef struct {
@@ -474,6 +476,7 @@ struct _ADMISSION_CONTEXT { REPLAY_PACKET RenderPacket; BOOLEAN InterfaceValid; 
   ULONG CpuQueueCount,PagingFence,PagingLastSubmittedFence,PagingLastCompletedFence;
   volatile LONG PagingPending,PagingWorkersActive,PagingDpcPending,PagingDpcsActive,SchedulerFaulted;
   ADMISSION_BACKEND_IMAGE BackendImage;
+  volatile LONG GdiJobs[AdmissionGdiJobCounters];
   ADMISSION_BACKEND_IMAGE_SNAPSHOT BackendSnapshot;
   struct { REPLAY_APERTURE Aperture; } Memory;
   /* M2-f3 demand pool. */
@@ -818,6 +821,7 @@ static NTSTATUS AdmissionGpuvaG3BrokerTable(ADMISSION_G3_PROCESS *,ULONGLONG,BOO
 static NTSTATUS AdmissionGpuvaG3MirrorTable(ADMISSION_G3_PROCESS *,ULONGLONG,PVOID);
 static NTSTATUS AdmissionGpuvaG3AttachContext(ADMISSION_RENDER_CONTEXT *,ADMISSION_DEVICE *);
 static NTSTATUS AdmissionGpuvaG3EnsurePresentArena(ADMISSION_RENDER_CONTEXT *);
+static NTSTATUS AdmissionGpuvaG3EnsureGdiArena(ADMISSION_RENDER_CONTEXT *);
 static void AdmissionGpuvaG3DetachContext(ADMISSION_RENDER_CONTEXT *);
 #if defined(G3_PRIVATE_COMBINED)
 #include "g3_r137_completion_shim.h"

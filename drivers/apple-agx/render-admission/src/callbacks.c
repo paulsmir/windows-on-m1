@@ -584,6 +584,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateContext(
      * arena is made here, before this context submits anything. */
     if (Args->Flags.VirtualAddressing && !systemOrGdi)
       (void)AdmissionGpuvaG3EnsurePresentArena(context);
+    if (Args->Flags.VirtualAddressing && Args->Flags.GdiContext &&
+        adapter->GdiAccel != 0u)
+      (void)AdmissionGpuvaG3EnsureGdiArena(context);
   }
 #endif
 
