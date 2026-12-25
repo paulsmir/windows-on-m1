@@ -113202,3 +113202,12 @@ EXP3322 NOTE 2026-12-25T22:59:54Z: the hung job of draw 1 was a compute job, and
 - Wom1GpuReset decoded: queue mask 4 (compute only), job kind 3 (compute), ring read 0x3b5, write 0x3b5, done 0x3b3, expected done 0x3b5, stamp 0x2ad1000, expected 0x2ad1100. The TA and 3D queues of this job are empty.
 - All three resets ended in stage Quiesce with outcome Timeout after 1000 to 1002 ms. Before that the firmware reported a timeout and was resumed once, and the job still did not retire (failure class F1). The warm firmware restart was not attempted.
 - So the KMD has no way to end a job of class F1, and any such hang ends in bugcheck 0x116. Which command of draw 1 made the compute job and why it hung are open.
+
+EXP3325 HARDWARE BEFORE 2026-12-25T23:00:48Z: control pair of 30.0.3131.0 (a2b540d0d5047f28b94c49cd4aa880c4f83f81e2) for package 3132, architect order. Boot EXP3323-std, standing pair 750619fa + 170a91b4. No install, no switch, 3131 instead of the standing 3119 by order, emergency fallback 3113.
+- Order as in EXP3315 and EXP3320: health, smoke set, settle, three short runs, two FULL runs.
+- SINGLE VARIABLE against EXP3315: the host Mac is held quiet for the whole series (bench-tools/QUIET-HOLD), because an orphan process loaded one core of it on the evening before.
+- HYPOTHESIS: the load of the Mac lowered the FULL score. WHY THIS HYPOTHESIS: the package is excluded by EXP3320, the score of 3123 fell 0.45 percent between morning and evening, and that process ran in the evening runs only. AGAINST IT: the short runs did not show it.
+- KNOWN DIFFERENCES that are not controlled: this boot follows a bugcheck, it was started from the proxy without a kit, and the loader test EXP3324 and an in-place compression of old traces ran on it before.
+- EXPECTED: FULL mean near 10149 supports the hypothesis, near 10123 (EXP3315) does not. One pair proves neither. For 3132 this pair is the control under the rule of the same evening.
+- The reset receipt of the EXP3322 crash is still in the registry. The scripts count it as 0 only while it is byte for byte the saved one; any other content counts.
+- STOP: reset, bugcheck, dwm restarted, disk gate, a program opened by the owner. RECOVERY: standing pair, 3131. Scripts experiments/EXP3325-n3131/SHA256SUMS.
