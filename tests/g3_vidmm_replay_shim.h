@@ -392,6 +392,7 @@ typedef struct _ADMISSION_G3_STATE { ADMISSION_CONTEXT *Adapter; FAST_MUTEX Lock
   APPLE_AGX_GPUVA_G3_LEAF_WORK LeafWork; ADMISSION_OMITTED_LEAVES OmittedLeaves;
   void *SuccessorContext; ULONG SuccessorFence; ADMISSION_G3_PROCESS *SuccessorProcess;
   APPLE_AGX_GPUVA_G3_SLOTS Slots;
+  APPLE_AGX_G3_NATIVE_CACHE_STATS NativeCacheStats;
   struct { APPLE_AGX_G4_PRIVATE_HEADER_V5 Header; unsigned char Command[APPLE_AGX_G4_NATIVE_MAX_BYTES]; } G4ReparseV5;
 #endif
 } ADMISSION_G3_STATE;
