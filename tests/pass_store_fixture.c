@@ -259,7 +259,7 @@ static void differ(const char *arg)
       }
    }
    name = "record";
-   CHECK(covered + 2 == sizeof(struct agx_win32_pass_record)); /* every field; two bytes of padding */
+   CHECK(covered + 2 == sizeof(struct agx_win32_pass_record)); /* every field, and zero[2] */
    /* the last row: once, never for a lock a dead thread owns */
    const unsigned was = rows;
    CHECK(!last_rows);
