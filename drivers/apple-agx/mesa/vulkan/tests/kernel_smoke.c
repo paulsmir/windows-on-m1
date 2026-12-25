@@ -4,7 +4,8 @@
  *
  * Every cycle creates, maps, writes, binds, rebinds, reads back and closes real
  * BOs. The memory the process uses on the adapters must be the same before and
- * after. Nothing is submitted. Exit code 0 = all passed. */
+ * after. A thread then signals the fence of the device from the CPU, as the GPU
+ * will after a submission, and waits for it must end. Nothing is submitted. Exit code 0 = all passed. */
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,6 +14,8 @@
 #include "agx_win32_backend.h"
 #include "agx_win32_backend_wddm.h"
 #include "agx_win32_kernel.h"
+#include "agx_win32_sync.h"
+#include "util/os_time.h"
 #include "drm-uapi/asahi_drm.h"
 #include <sys/mman.h>
 
@@ -154,6 +157,46 @@ cycle(int fd, unsigned i)
    close_bo(fd, b);
 }
 
+static DWORD WINAPI
+signal_later(void *fd)
+{
+   for (uint64_t value = 1; value <= 200; ++value) {
+      Sleep(value % 50 ? 0 : 20);
+      CHECK(!agx_win32_fence_signal((int)(intptr_t)fd, value));
+   }
+   return 0;
+}
+
+/* Sync objects over the real monitored fence. */
+static void
+fence(int fd)
+{
+   struct agx_win32_syncs *syncs = agx_win32_syncs_get(fd);
+   uint32_t timeline, binary;
+   uint64_t point;
+   CHECK(!agx_win32_syncobj_create(fd, 0, &timeline));
+   CHECK(!agx_win32_syncobj_create(fd, 0, &binary));
+   for (point = 1; point <= 200; ++point)
+      CHECK(!agx_win32_syncs_attach(syncs, timeline, point, point));
+   CHECK(!agx_win32_syncobj_transfer(fd, binary, 0, timeline, 200, 0));
+   point = 1;
+   CHECK(agx_win32_syncobj_timeline_wait(fd, &timeline, &point, 1,
+                                         os_time_get_nano() + 50000000, 0, NULL) == -1 &&
+         errno == ETIME);
+
+   HANDLE thread = CreateThread(NULL, 0, signal_later, (void *)(intptr_t)fd, 0, NULL);
+   CHECK(thread);
+   const int64_t start = os_time_get_nano(), limit = start + 10000000000ll;
+   for (point = 1; point <= 200; ++point)
+      CHECK(!agx_win32_syncobj_timeline_wait(fd, &timeline, &point, 1, limit, 0, NULL));
+   CHECK(!agx_win32_syncobj_timeline_wait(fd, &binary, NULL, 1, limit, 0, NULL));
+   printf("fence: 200 values in %lld ms\n",
+          (long long)((os_time_get_nano() - start) / 1000000));
+   CHECK(WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0);
+   CloseHandle(thread);
+   CHECK(!agx_win32_syncobj_destroy(fd, timeline) && !agx_win32_syncobj_destroy(fd, binary));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -223,6 +266,8 @@ main(int argc, char **argv)
           (unsigned long long)late);
    CHECK(late <= early);
 
+   if (!strcmp(argv[1], "wddm"))
+      fence(logical);
    agx_win32_close(logical);
    CHECK(!queue(physical));
    printf("address space: free again after close\n");

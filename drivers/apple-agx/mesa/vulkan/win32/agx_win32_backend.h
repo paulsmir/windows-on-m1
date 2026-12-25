@@ -57,10 +57,25 @@ struct agx_win32_backend {
               uint64_t va, uint64_t offset, uint64_t size, bool write,
               bool execute);
    int (*unmap)(struct agx_win32_device *device, uint64_t va, uint64_t size);
+
+   /* The one fence of the device, from the first queue until close. Its value
+    * only grows and starts at 0. */
+   int (*queue_open)(struct agx_win32_device *device);
+   /* May be called at any time, on any thread; 0 without a queue. */
+   int (*fence_done)(struct agx_win32_device *device, uint64_t *value);
+   /* Sets the event (a HANDLE) once the fence has the value; does not block. */
+   int (*fence_wait)(struct agx_win32_device *device, uint64_t value, void *event);
+   /* From the CPU. Only tests do this. */
+   int (*fence_signal)(struct agx_win32_device *device, uint64_t value);
+   /* EIO when Windows has stopped the device. */
+   int (*check)(struct agx_win32_device *device);
 };
 
 extern const struct agx_win32_backend agx_win32_backend_stub;
 extern const struct agx_win32_backend agx_win32_backend_wddm;
+
+/* For tests: the fence functions of a live token. */
+int agx_win32_fence_signal(int fd, uint64_t value);
 
 /* The backend AGX_VK_DEVICE names ("stub" or "wddm"), or NULL. */
 const struct agx_win32_backend *agx_win32_backend_select(void);

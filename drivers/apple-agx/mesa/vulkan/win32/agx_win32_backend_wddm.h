@@ -24,7 +24,12 @@
    X(Unlock2, PFND3DKMT_UNLOCK2)                                               \
    X(ReserveGpuVirtualAddress, PFND3DKMT_RESERVEGPUVIRTUALADDRESS)             \
    X(MapGpuVirtualAddress, PFND3DKMT_MAPGPUVIRTUALADDRESS)                     \
-   X(FreeGpuVirtualAddress, PFND3DKMT_FREEGPUVIRTUALADDRESS)
+   X(FreeGpuVirtualAddress, PFND3DKMT_FREEGPUVIRTUALADDRESS)                   \
+   X(CreateSynchronizationObject2, PFND3DKMT_CREATESYNCHRONIZATIONOBJECT2)     \
+   X(DestroySynchronizationObject, PFND3DKMT_DESTROYSYNCHRONIZATIONOBJECT)     \
+   X(SignalSynchronizationObjectFromCpu,                                       \
+     PFND3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU)                             \
+   X(GetDeviceState, PFND3DKMT_GETDEVICESTATE)
 
 struct agx_wddm_thunks {
 #define FIELD(name, type) type name;

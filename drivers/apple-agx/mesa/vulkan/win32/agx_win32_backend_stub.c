@@ -91,6 +91,37 @@ stub_map(struct agx_win32_device *device, struct agx_win32_alloc *alloc,
    return 0;
 }
 
+/* The stub has no fence: nothing is ever submitted, so no sync object waits for
+ * one. */
+static int
+stub_ready(struct agx_win32_device *device)
+{
+   (void)device;
+   return 0;
+}
+
+static int
+stub_fence_done(struct agx_win32_device *device, uint64_t *value)
+{
+   (void)device;
+   *value = 0;
+   return 0;
+}
+
+static int
+stub_fence_wait(struct agx_win32_device *device, uint64_t value, void *event)
+{
+   (void)device, (void)value, (void)event;
+   return ENODEV;
+}
+
+static int
+stub_fence_signal(struct agx_win32_device *device, uint64_t value)
+{
+   (void)device, (void)value;
+   return ENODEV;
+}
+
 static int
 stub_unmap(struct agx_win32_device *device, uint64_t va, uint64_t size)
 {
@@ -108,4 +139,9 @@ const struct agx_win32_backend agx_win32_backend_stub = {
    .release = stub_release,
    .map = stub_map,
    .unmap = stub_unmap,
+   .queue_open = stub_ready,
+   .fence_done = stub_fence_done,
+   .fence_wait = stub_fence_wait,
+   .fence_signal = stub_fence_signal,
+   .check = stub_ready,
 };

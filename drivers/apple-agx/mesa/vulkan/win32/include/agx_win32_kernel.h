@@ -34,6 +34,9 @@ void agx_win32_close(int fd);
 /* 0, or -1 with errno set, as ioctl(). */
 int agx_win32_ioctl(int fd, unsigned long cmd, void *arg);
 
+/* An earlier call or the GPU failed with an unknown result. */
+bool agx_win32_lost(int fd);
+
 int agx_win32_prime_fd_to_handle(int fd, int prime_fd, uint32_t *handle);
 int agx_win32_prime_handle_to_fd(int fd, uint32_t handle, uint32_t flags,
                                  int *prime_fd);

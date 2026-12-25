@@ -46,7 +46,7 @@ NO_SPARSE = ['sparseBinding', 'sparseResidencyAliased', 'sparseResidencyImage2D'
              'sparseResidencyBuffer']
 
 # The layer under win32/, and the driver's own description of an allocation.
-WIN32_SOURCES = ('agx_win32_kernel', 'agx_win32_vm', 'agx_win32_sync_host',
+WIN32_SOURCES = ('agx_win32_kernel', 'agx_win32_vm', 'agx_win32_sync',
                  'agx_win32_backend_stub', 'agx_win32_backend_wddm',
                  'agx_win32_module', 'abi/render_allocation')
 ABI = ('shared/include/j313_agx_g2.generated.h', 'shared/include/apple_agx_state.h',
@@ -203,6 +203,10 @@ CHANGES = {
     'src/asahi/vulkan/hk_device.c': {
         'replace': [
             ("   drmFreeDevice(&drm_device);\n   if (!succ)", "   if (!succ)"),
+            ("   return vk_check_printf_status(&dev->vk, &dev->dev.printf);",
+             "   if (agx_win32_lost(dev->dev.fd))\n"
+             "      return vk_device_set_lost(&dev->vk, \"the GPU or its kernel driver failed\");\n"
+             "   return vk_check_printf_status(&dev->vk, &dev->dev.printf);"),
         ],
         'between': [
             ("   drmDevicePtr drm_device = NULL;\n",
@@ -235,7 +239,9 @@ CHANGES = {
              "      return vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,\n"
              "                       \"the GPU address space is not available\");\n"
              "   }\n")],
-        'regex': [PERCENT_M],
+        # upstream ignores the result; a lost signal would hang its waiter
+        'regex': [PERCENT_M, (re.compile(r'\n      (drmSyncobjTransfer\([^;]*\));'),
+                              r'\n      if (\1)\n         return VK_ERROR_DEVICE_LOST;')],
     },
     'src/asahi/vulkan/hk_wsi.c': {
         'replace': [

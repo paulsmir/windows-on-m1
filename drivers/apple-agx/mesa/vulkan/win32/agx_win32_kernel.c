@@ -10,6 +10,7 @@
  * device is refused while the first one lives. */
 #include "agx_win32_kernel.h"
 #include "agx_win32_backend.h"
+#include "agx_win32_sync.h"
 #include "agx_win32_vm.h"
 
 #include <errno.h>
@@ -54,7 +55,7 @@ struct kernel_file {
    struct agx_win32_vm vm;
    bool has_vm;
    bool attached; /* the bindings are in the page tables */
-   bool lost;
+   struct agx_win32_syncs *syncs; /* also knows whether the device is lost */
    uint32_t next_queue, next_object;
 };
 
@@ -101,8 +102,29 @@ note(struct kernel_file *file, const char *what, int error)
       fprintf(stderr, "agx_win32: %s failed, errno %d%s\n", what, error,
               error == EIO ? ", the device is lost" : "");
    if (error == EIO)
-      file->lost = true;
+      agx_win32_syncs_stop(file->syncs);
    return error;
+}
+
+struct agx_win32_syncs *
+agx_win32_syncs_get(int fd)
+{
+   struct kernel_file *file = file_get(fd);
+   return file ? file->syncs : NULL;
+}
+
+bool
+agx_win32_lost(int fd)
+{
+   struct agx_win32_syncs *syncs = agx_win32_syncs_get(fd);
+   return !syncs || agx_win32_syncs_stopped(syncs);
+}
+
+int
+agx_win32_fence_signal(int fd, uint64_t value)
+{
+   struct kernel_file *file = file_get(fd);
+   return file ? file->backend->fence_signal(file->device, value) : EBADF;
 }
 
 int
@@ -124,9 +146,14 @@ agx_win32_open(void)
       memset(file, 0, sizeof(*file));
       file->backend = backend;
       if (!backend->open(&file->device, &file->info)) {
-         mtx_init(&file->lock, mtx_plain);
-         /* Never reused, so a second close of one token finds nothing. */
-         token = file->token = next_token++;
+         file->syncs = agx_win32_syncs_create(backend, file->device);
+         if (file->syncs) {
+            mtx_init(&file->lock, mtx_plain);
+            /* Never reused, so a second close of one token finds nothing. */
+            token = file->token = next_token++;
+         } else {
+            backend->close(file->device);
+         }
       }
    }
    mtx_unlock(&files_lock);
@@ -148,6 +175,7 @@ agx_win32_close(int fd)
       if (file->bos[i].size)
          note(file, "free", file->backend->free(file->device, file->bos[i].alloc));
    file->backend->close(file->device);
+   agx_win32_syncs_destroy(file->syncs);
    free(file->bos);
    agx_win32_vm_finish(&file->vm);
    mtx_destroy(&file->lock);
@@ -337,7 +365,7 @@ bind_one(struct kernel_file *file, const struct drm_asahi_gem_bind_op *op)
       if (error) {
          /* Repeated pages before the failed one are mapped but not recorded. */
          if (binding.single_page)
-            file->lost = true;
+            agx_win32_syncs_stop(file->syncs);
          return error;
       }
    }
@@ -374,6 +402,8 @@ queue_create(struct kernel_file *file, struct drm_asahi_queue_create *create)
       file->attached = true;
       for (uint32_t i = 0; i < file->vm.count && !error; ++i)
          error = map_binding(file, &file->vm.items[i]);
+      if (!error)
+         error = note(file, "opening the queue", file->backend->queue_open(file->device));
       if (error) {
          /* Releasing the ranges removes what was mapped. */
          file->attached = false;
@@ -440,7 +470,7 @@ agx_win32_ioctl(int fd, unsigned long cmd, void *arg)
    if (!file)
       return finish(EBADF);
    mtx_lock(&file->lock);
-   error = file->lost ? EIO : dispatch(file, cmd, arg);
+   error = agx_win32_syncs_stopped(file->syncs) ? EIO : dispatch(file, cmd, arg);
    mtx_unlock(&file->lock);
    return finish(error);
 }
@@ -458,7 +488,7 @@ agx_win32_mmap(void *addr, size_t size, int prot, int flags, int fd,
        offset / AGX_WIN32_PAGE <= UINT32_MAX) {
       mtx_lock(&file->lock);
       struct kernel_bo *bo = bo_get(file, (uint32_t)(offset / AGX_WIN32_PAGE));
-      if (file->lost)
+      if (agx_win32_syncs_stopped(file->syncs))
          error = EIO;
       else if (bo && size && size <= bo->size) {
          error = bo->map ? 0

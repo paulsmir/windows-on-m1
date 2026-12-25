@@ -8,7 +8,7 @@
  * AGX CONTRACT (render-admission): 16 KiB pages, 39 address bits, allocations
  * described by ADMISSION_WIN32_ALLOCATION_CREATE.
  *
- * No command queue is made here and no thunk that submits is loaded. */
+ * No context is made here and no thunk that submits is loaded. */
 #include "agx_win32_backend.h"
 
 #include <errno.h>
@@ -28,6 +28,8 @@
 struct agx_win32_device {
    D3DKMT_HANDLE adapter, device, paging_queue, paging_sync;
    const volatile LONG64 *paging_fence;
+   D3DKMT_HANDLE sync; /* the monitored fence, from the first queue */
+   const volatile LONG64 *fence;
    unsigned reserved; /* how many of agx_win32_va_ranges are ours */
 };
 
@@ -193,9 +195,101 @@ wddm_release(struct agx_win32_device *device)
 }
 
 static void
+destroy_fence(struct agx_win32_device *device)
+{
+   if (device->sync) {
+      D3DKMT_DESTROYSYNCHRONIZATIONOBJECT destroy = {device->sync};
+      (void)kmt.DestroySynchronizationObject(&destroy);
+   }
+   device->sync = 0;
+   device->fence = NULL;
+}
+
+/* After the reservation, so that the address Windows gives the fence cannot
+ * lie in our ranges. */
+static int
+wddm_queue_open(struct agx_win32_device *device)
+{
+   D3DKMT_CREATESYNCHRONIZATIONOBJECT2 create = {
+      .hDevice = device->device,
+      .Info.Type = D3DDDI_MONITORED_FENCE,
+      .Info.MonitoredFence.EngineAffinity = 1,
+   };
+   NTSTATUS status = kmt.CreateSynchronizationObject2(&create);
+   if (status < 0)
+      return refused("CreateSynchronizationObject2", status);
+   device->sync = create.hSyncObject;
+   device->fence = create.Info.MonitoredFence.FenceValueCPUVirtualAddress;
+   if (!device->sync || !device->fence) {
+      destroy_fence(device);
+      return fail("no fence address", status, ENODEV);
+   }
+   return 0;
+}
+
+/* Windows sets the fences of a device it has reset to the largest value. */
+static int
+wddm_fence_done(struct agx_win32_device *device, uint64_t *value)
+{
+   *value = device->fence ? (uint64_t)ReadAcquire64(device->fence) : 0;
+   return *value == UINT64_MAX ? fail("the GPU was reset", 0, EIO) : 0;
+}
+
+static int
+wddm_fence_wait(struct agx_win32_device *device, uint64_t value, void *event)
+{
+   const UINT64 target = value;
+   D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {
+      .hDevice = device->device,
+      .ObjectCount = 1,
+      .ObjectHandleArray = &device->sync,
+      .FenceValueArray = &target,
+      .hAsyncEvent = event,
+   };
+   NTSTATUS status = device->sync ? kmt.WaitForSynchronizationObjectFromCpu(&wait) : -1;
+   return status < 0 ? fail("wait for the fence", status, EIO) : 0;
+}
+
+static int
+wddm_fence_signal(struct agx_win32_device *device, uint64_t value)
+{
+   const UINT64 target = value;
+   D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU signal = {
+      .hDevice = device->device,
+      .ObjectCount = 1,
+      .ObjectHandleArray = &device->sync,
+      .FenceValueArray = &target,
+   };
+   NTSTATUS status = device->sync ? kmt.SignalSynchronizationObjectFromCpu(&signal) : -1;
+   return status < 0 ? fail("signal of the fence", status, EIO) : 0;
+}
+
+static int
+wddm_check(struct agx_win32_device *device)
+{
+   D3DKMT_GETDEVICESTATE get = {
+      .hDevice = device->device, .StateType = D3DKMT_DEVICESTATE_EXECUTION};
+   NTSTATUS status = kmt.GetDeviceState(&get);
+   if (status < 0)
+      return fail("GetDeviceState", status, EIO);
+   if (get.ExecutionState == D3DKMT_DEVICEEXECUTION_ACTIVE)
+      return 0;
+   fprintf(stderr, "agx_wddm: Windows stopped the device, execution state %d\n",
+           (int)get.ExecutionState);
+   get.StateType = D3DKMT_DEVICESTATE_PAGE_FAULT;
+   if (kmt.GetDeviceState(&get) >= 0)
+      fprintf(stderr, "agx_wddm: page fault address 0x%llx flags 0x%x code 0x%x\n",
+              (unsigned long long)get.PageFaultState.FaultedVirtualAddress,
+              (unsigned)get.PageFaultState.PageFaultFlags,
+              (unsigned)get.PageFaultState.FaultErrorCode.DeviceSpecificCode);
+   return EIO;
+}
+
+static void
 wddm_close(struct agx_win32_device *device)
 {
    (void)wddm_release(device);
+   destroy_fence(device);
    if (device->paging_queue) {
       D3DDDI_DESTROYPAGINGQUEUE queue = {device->paging_queue};
       (void)kmt.DestroyPagingQueue(&queue);
@@ -463,4 +557,9 @@ const struct agx_win32_backend agx_win32_backend_wddm = {
    .release = wddm_release,
    .map = wddm_map,
    .unmap = wddm_unmap,
+   .queue_open = wddm_queue_open,
+   .fence_done = wddm_fence_done,
+   .fence_wait = wddm_fence_wait,
+   .fence_signal = wddm_fence_signal,
+   .check = wddm_check,
 };
