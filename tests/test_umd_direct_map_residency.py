@@ -62,6 +62,14 @@ static int AdmissionUmdGpuvaPrepareCpuMap(ADMISSION_UMD_DEVICE *,uint64_t) { ret
 static int AdmissionUmdGpuvaPrepareDirectMap(ADMISSION_UMD_DEVICE *,uint64_t) { return 1; }
 static int AdmissionUmdGpuvaFinishDirectMap(ADMISSION_UMD_DEVICE *,uint64_t) { return 1; }
 static void AdmissionUmdStagingInvalidate(int *) {}
+static unsigned lock_receipts; /* each lock, with its buffer, before the slot can go */
+static long long slow_begin() { lock_receipts=locks;return 5; }
+static void slow_end(void *d,unsigned kind,unsigned site,unsigned long long token,long long start) {
+ assert(d==current && kind==AgxSlowWaitLock && !site && token==10 && start==5 && current->ScreenBuffers[0].Transition);
+ assert(locks==lock_receipts+1);lock_receipts=locks;
+}
+#define AdmissionUmdSlowWaitBegin slow_begin
+#define AdmissionUmdSlowWaitEnd slow_end
 @@PRODUCTION@@
 static void try_trim() {
  UINT trimmed=99;assert(trim_residency(current,1,&trimmed)==0 && !trimmed);
@@ -89,6 +97,7 @@ int main() {
    int ok=AdmissionUmdScreenMapBuffer(&d,10,4,4,1,&address);
    if(scenario==0 || scenario==3 || scenario==7 || scenario==10 || scenario==11) {
      assert(ok && address==data+1 && s.Mapped && !s.Transition && s.Resident);
+     assert(lock_receipts==1);
      assert(made==(scenario==11?0u:1u) && locks==1 && waits==expected_waits);
      assert(s.CpuAccess.Maps==1 && s.CpuAccess.Locks==1 && s.CpuAccess.ActiveLocks==1);
      try_trim();assert(evicted==0);

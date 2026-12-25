@@ -1534,8 +1534,14 @@ static int AdmissionUmdScreenMapBuffer(void *Context, APPLE_AGX_U64 Token,
 #endif
     {
       unsigned wait_pfnLockCb_1=AdmissionUmdWaitBegin(AgxWaitLock);
+#ifdef APPLE_AGX_GPUVA_WINSYS
+      const long long slow_start = AdmissionUmdSlowWaitBegin();
+#endif
       result = device->KernelCallbacks->pfnLockCb(
           device->RuntimeDevice.handle, &lock);
+#ifdef APPLE_AGX_GPUVA_WINSYS
+      AdmissionUmdSlowWaitEnd(device, AgxSlowWaitLock, 0u, Token, slow_start);
+#endif
       AdmissionUmdWaitEnd(wait_pfnLockCb_1);
     }
     {

@@ -332,6 +332,7 @@ static void keep_unpublished(AGX_WIN32_ASAHI_BACKEND *b,struct windows_bo *bo) {
   bo->NextUnpublished=(struct windows_bo *)b->UnpublishedBo;
   b->UnpublishedBo=bo;
 }
+const char *AgxWin32AsahiBoLabel(const void *bo) { return ((const struct agx_bo *)bo)->label; }
 static int dispose(struct windows_bo *bo) {
   AGX_WIN32_ASAHI_BACKEND *b=bo->Backend;
 #ifdef APPLE_AGX_GPUVA_WINSYS

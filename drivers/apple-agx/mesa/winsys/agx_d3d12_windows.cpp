@@ -2248,6 +2248,7 @@ extern "C" HRESULT AgxD3d12OwnerCreate(const AGX_D3D12_OWNER_ARGS *args, AGX_D3D
             ? 0u : ADMISSION_UMD_NATIVE_READBACK_RESERVE;
 #endif
     owner->Runtime.CreateOutside = owner_create_outside;
+    owner->Runtime.NativeBoLabel = AgxWin32AsahiBoLabel;
     owner->Owner.Device = &owner->Runtime;
     owner->Owner.Backend = &owner->Backend;
     AdmissionUmdAsahiOwnerOperations(&owner->OwnerOperations);

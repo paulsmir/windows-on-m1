@@ -923,6 +923,47 @@ static void paging_mark(volatile LONG64 *mark, uint64_t fence) {
   }
 }
 
+/* A pfnLockCb or a paging-fence wait of 1 ms or more, with the buffer it was
+ * for. Site: 0 for a lock, else as wait_paging_at. Token 0, or a slot that is
+ * gone: class, KiB and label are 0. A buffer has no label before its creation
+ * is complete. */
+#ifdef __cplusplus
+extern "C"
+#endif
+long long AdmissionUmdSlowWaitBegin(void) {
+  LARGE_INTEGER now = {};
+  if (!AdmissionUmdMeasureEnabled()) return 0;
+  (void)QueryPerformanceCounter(&now);
+  return now.QuadPart;
+}
+#ifdef __cplusplus
+extern "C"
+#endif
+void AdmissionUmdSlowWaitEnd(void *opaque, unsigned kind, unsigned site,
+                                        unsigned long long token, long long start) {
+  auto *device = static_cast<ADMISSION_UMD_DEVICE *>(opaque);
+  if (!start || !device) return;
+  LARGE_INTEGER now = {};
+  (void)QueryPerformanceCounter(&now);
+  const UINT us = qpc_us(now.QuadPart - start);
+  if (us < 1000u) return;
+  UINT values[10] = {kind, site, 0u, 0u, us, (UINT)token};
+  if (token) {
+    AcquireSRWLockShared(&device->ScreenBufferLock);
+    const auto *slot = find_slot(device, token);
+    if (slot) {
+      values[2] = (UINT)slot->ClassId;
+      values[3] = (UINT)(slot->Bytes >> 10);
+      const char *label = slot->NativeBo && device->NativeBoLabel
+          ? device->NativeBoLabel(slot->NativeBo) : NULL;
+      for (UINT i = 0u; label && label[i] && i < 16u; ++i)
+        values[6u + i / 4u] |= (UINT)(BYTE)label[i] << (i % 4u * 8u);
+    }
+    ReleaseSRWLockShared(&device->ScreenBufferLock);
+  }
+  AdmissionUmdDiagnostic("measure-slow-buffer-wait", S_OK, values, ARRAYSIZE(values));
+}
+
 /* DEFER-MAP: the paging queue reached fence. Closes every deferred map at or
  * below it. Receipt measure-paging-defer: site (1-7 as wait_paging_at: a
  * later paging wait covered the maps; 16 + ADMISSION_UMD_SETTLE_*: a use
@@ -955,7 +996,9 @@ static int wait_paging_at(ADMISSION_UMD_DEVICE *device, uint64_t fence,
   LARGE_INTEGER phase_start;
   (void)QueryPerformanceCounter(&phase_start);
 #endif
+  const long long slow_start = AdmissionUmdSlowWaitBegin();
   int ok=wait_object(device, device ? device->PagingSyncObject : 0, fence);
+  AdmissionUmdSlowWaitEnd(device, AgxSlowWaitPaging, site, token, slow_start);
   if (deferred && ok) {
     (void)QueryPerformanceCounter(&defer_end);
     paging_defer_reached(device, fence, site, true,
@@ -987,11 +1030,9 @@ static int wait_paging_at(ADMISSION_UMD_DEVICE *device, uint64_t fence,
  * touch), copy escapes, CPU maps of canonical storage, trims, VA frees and
  * buffer destruction. One mark for the whole device, not one per buffer: a
  * submission needs no complete reference list for the ordering to hold. The
- * paging queue completes in order, so its highest fence covers the rest. */
-#ifdef __cplusplus
-extern "C"
-#endif
-int AdmissionUmdGpuvaSettlePaging(ADMISSION_UMD_DEVICE *device, UINT reason) {
+ * paging queue completes in order, so its highest fence covers the rest.
+ * Token: the buffer that asks, for the receipt; 0: none in particular. */
+static int settle_paging(ADMISSION_UMD_DEVICE *device, UINT reason, uint64_t token) {
   if (!device || !device->PagingDefer ||
       (reason == ADMISSION_UMD_SETTLE_RESTORE && device->PagingDefer < 2u)) return 1;
   const uint64_t pending =
@@ -1010,7 +1051,7 @@ int AdmissionUmdGpuvaSettlePaging(ADMISSION_UMD_DEVICE *device, UINT reason) {
     }
   }
 #endif
-  if (wait_paging_at(device, pending, 16u + reason, 0)) return 1;
+  if (wait_paging_at(device, pending, 16u + reason, token)) return 1;
   /* The maps were accepted; their completion is unknown. Same terminal state
    * as a failed wait at the bind, reached at the first use instead. */
   AcquireSRWLockExclusive(&device->ScreenBufferLock);
@@ -1020,6 +1061,12 @@ int AdmissionUmdGpuvaSettlePaging(ADMISSION_UMD_DEVICE *device, UINT reason) {
   UINT values[3] = {16u + reason, (UINT)pending, (UINT)device->PagingDeferOpen};
   AdmissionUmdDiagnostic("reject-paging-defer", E_FAIL, values, ARRAYSIZE(values));
   return 0;
+}
+#ifdef __cplusplus
+extern "C"
+#endif
+int AdmissionUmdGpuvaSettlePaging(ADMISSION_UMD_DEVICE *device, UINT reason) {
+  return settle_paging(device, reason, 0u);
 }
 
 /* DEFER-MAP: whether a paging fence of this buffer may stay pending. Only a
@@ -2624,7 +2671,7 @@ int AdmissionUmdGpuvaRestoreCpuMapResidency(ADMISSION_UMD_DEVICE *device,
   if(!valid) return 0;
   /* DEFER-MAP: MapGpuVirtualAddress allows no access to the allocation
    * before its fence. */
-  if(!AdmissionUmdGpuvaSettlePaging(device,ADMISSION_UMD_SETTLE_CPU_MAP)) return 0;
+  if(!settle_paging(device,ADMISSION_UMD_SETTLE_CPU_MAP,token)) return 0;
   /* restore_residency owns accepted-work uncertainty. A clean budget
    * refusal has no paging reference to retain and must not poison the device. */
   return restore_residency(device,token);

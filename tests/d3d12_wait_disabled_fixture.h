@@ -11,6 +11,8 @@ __attribute__((weak)) void (*AgxWin32WaitEndHook)(unsigned);
 __attribute__((weak)) unsigned AdmissionUmdWaitBegin(unsigned site) { (void)site; return 0; }
 __attribute__((weak)) void AdmissionUmdWaitEnd(unsigned token) { (void)token; }
 __attribute__((weak)) void AdmissionUmdWaitSetPhase(unsigned phase) { (void)phase; }
+__attribute__((weak)) long long AdmissionUmdSlowWaitBegin(void) { return 0; }
+__attribute__((weak)) void AdmissionUmdSlowWaitEnd(void *d, unsigned k, unsigned s, unsigned long long t, long long q) { (void)d; (void)k; (void)s; (void)t; (void)q; }
 #ifdef __cplusplus
 }
 #endif
@@ -21,5 +23,6 @@ enum { ADMISSION_UMD_SETTLE_SUBMIT = 1, ADMISSION_UMD_SETTLE_TOUCH, ADMISSION_UM
   ADMISSION_UMD_SETTLE_CPU_MAP, ADMISSION_UMD_SETTLE_TRIM, ADMISSION_UMD_SETTLE_FREE_VA,
   ADMISSION_UMD_SETTLE_DESTROY, ADMISSION_UMD_SETTLE_RESTORE };
 template <class Device> static inline int AdmissionUmdGpuvaSettlePaging(Device *, unsigned) { return 1; }
+template <class Device> static inline int settle_paging(Device *, unsigned, unsigned long long) { return 1; }
 #endif
 #endif

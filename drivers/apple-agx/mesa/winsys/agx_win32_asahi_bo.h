@@ -325,5 +325,7 @@ void AgxWin32AsahiCensusRefs(AGX_WIN32_ASAHI_BACKEND *,
 extern unsigned (*AgxWin32BoCensusHook)(unsigned Event, uint32_t *Values,
                                         unsigned Count);
 struct agx_bo *AgxWin32AsahiLookupBo(struct agx_device *, uint32_t);
+/* of a struct agx_bo, for receipts */
+const char *AgxWin32AsahiBoLabel(const void *Bo);
 
 #endif
