@@ -21,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tb_extdisplay.adt import find, load_adt  # noqa: E402
+from tb_extdisplay.adt import find, load_adt, walk  # noqa: E402
 
 DEV_SIZE = 0x30
 FLAG_VIRTUAL = 0x10
@@ -86,11 +86,68 @@ def report(adt_blob: bytes, paths):
     return out
 
 
+def switchable(root, owned):
+    """Split the domains that `owned` nodes use into (may_switch, must_stay).
+
+    A domain may be switched off by the owner of `owned` only if nothing else
+    can depend on it: no other device tree node uses it, directly or through a
+    parent chain, and no domain below it is outside the switchable set.  A
+    domain that only looks unused (a child without a device tree node) counts
+    as used, because we cannot know who needs it.
+
+    Virtual domains have no register and are left out of may_switch.
+    must_stay maps each refused domain name to the reasons.
+    """
+    table = parse_devices(find(root, "/arm-io/pmgr"))
+    owned = set(owned)
+    users = {}
+    mine = {}
+    for path, node in walk(root):
+        gates = [g for key in ("clock-gates", "power-gates") if key in node.props
+                 for g in node.u32s(key)]
+        for gate in gates:
+            stack, seen = [gate & 0xFFFF], set()
+            while stack:
+                dev_id = stack.pop()
+                if dev_id in seen or dev_id not in table:
+                    continue
+                seen.add(dev_id)
+                stack.extend(table[dev_id]["parents"])
+                (mine if path in owned else users).setdefault((gate >> 28, dev_id), set()).add(path)
+    missing = owned - {p for paths in mine.values() for p in paths}
+    if missing:
+        raise KeyError(f"no power domain: {sorted(missing)}")
+
+    refused = {key: sorted(users[key]) for key in mine if key in users}
+    changed = True
+    while changed:
+        changed = False
+        for key in mine:
+            if key in refused:
+                continue
+            die, dev_id = key
+            below = sorted(d["name"] for d in table.values() if dev_id in d["parents"]
+                           and ((die, d["id"]) not in mine or (die, d["id"]) in refused))
+            if below:
+                refused[key] = ["domain " + name for name in below]
+                changed = True
+    name = {key: table[key[1]]["name"] for key in mine}
+    return (sorted(name[k] for k in mine if k not in refused
+                   and not table[k[1]]["flags"] & FLAG_VIRTUAL),
+            {name[k]: v for k, v in sorted(refused.items())})
+
+
 def main(argv) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("adt")
     ap.add_argument("paths", nargs="+")
+    ap.add_argument("--switchable", action="store_true",
+                    help="which domains of these nodes may be switched off")
     args = ap.parse_args(argv)
+    if args.switchable:
+        may, stay = switchable(load_adt(Path(args.adt).read_bytes()), args.paths)
+        print(json.dumps({"may_switch": may, "must_stay": stay}, indent=1))
+        return 0
     print(json.dumps(report(Path(args.adt).read_bytes(), args.paths), indent=1))
     return 0
 

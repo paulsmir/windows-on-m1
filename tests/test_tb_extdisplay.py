@@ -701,6 +701,61 @@ class PmgrClosureTests(unittest.TestCase):
         self.assertTrue(ext - panel)
 
 
+class SwitchableDomainTests(unittest.TestCase):
+    """Which power domains the Windows drivers may ever switch off (E1, 5)."""
+
+    ADT = LIVE_ADT if LIVE_ADT.exists() else ROOT / ".local/tbx/adt-wbt000.bin"
+
+    @staticmethod
+    def _tree(devices, users):
+        raw = b""
+        for dev_id, (name, parents) in devices.items():
+            parents = (list(parents) + [0, 0])[:2]
+            raw += (bytes([0, 0, 0, dev_id, *parents]) + bytes(26) + name.encode().ljust(16, b"\0"))
+        pmgr = _node([("name", b"pmgr\0"), ("devices", raw)])
+        nodes = [_node([("name", n.encode() + b"\0"),
+                        ("clock-gates", struct.pack(f"<{len(g)}I", *g))]) for n, g in users.items()]
+        blob = _node([("name", b"device-tree\0")], [_node([("name", b"arm-io\0")], [pmgr, *nodes])])
+        return adtmod.load_adt(blob)
+
+    def test_rules(self):
+        from tb_extdisplay.pmgr_closure import switchable
+        devices = {1: ("ROOT", []), 2: ("PANEL", [1]), 3: ("EXT", [1]), 4: ("CPU", [3]),
+                   5: ("ORPHAN", [3])}
+        users = {"panel": [2], "ext": [4]}
+        # ORPHAN has no node, so nobody knows who needs EXT.
+        may, stay = switchable(self._tree(devices, users), ["/arm-io/ext"])
+        self.assertEqual(may, ["CPU"])
+        self.assertEqual(stay, {"ROOT": ["/arm-io/panel"], "EXT": ["domain ORPHAN"]})
+        del devices[5]
+        may, stay = switchable(self._tree(devices, users), ["/arm-io/ext"])
+        self.assertEqual((may, sorted(stay)), (["CPU", "EXT"], ["ROOT"]))
+        # Refusal climbs: a user of CPU keeps EXT on as well.
+        users["late"] = [4]
+        may, stay = switchable(self._tree(devices, users), ["/arm-io/ext"])
+        self.assertEqual((may, sorted(stay)), ([], ["CPU", "EXT", "ROOT"]))
+        with self.assertRaises(KeyError):
+            switchable(self._tree(devices, users), ["/arm-io/nothing"])
+
+    def test_live_machine(self):
+        if not self.ADT.exists():
+            self.skipTest("J313 ADT dump not present")
+        from tb_extdisplay.pmgr_closure import report, switchable
+        blob = self.ADT.read_bytes()
+        root = adtmod.load_adt(blob)
+        display, _ = switchable(root, ["/arm-io/dcpext"])
+        port, port_stay = switchable(root, ["/arm-io/atc-phy1", "/arm-io/usb-drd1",
+                                            "/arm-io/dart-usb1"])
+        self.assertEqual(display, ["DISPEXT_CPU0", "DISPEXT_FE"])
+        self.assertIn("ATC1_USB", port)
+        self.assertEqual(sorted(port_stay), ["ATC1_COMMON", "ATC1_USB_AON", "USB-AUDIO-V"])
+        # Panel, proxy port and storage keep every domain they stand on.
+        keep = report(blob, ["/arm-io/disp0", "/arm-io/dcp", "/arm-io/ans", "/arm-io/atc-phy0",
+                             "/arm-io/usb-drd0", "/arm-io/dart-usb0", "/arm-io/i2c0"])
+        names = {row["name"] for rows in keep.values() for row in rows}
+        self.assertFalse(names & set(display + port))
+
+
 class Stage1c2DpxbarRouteTests(unittest.TestCase):
     S1B = {"verdict": "PASS", "atc_instance": 1, "mode": 3}
     HEADER = ROOT / ".local/m1n1-wt-tbx-atcphy/src/tbx_dpxbar.h"

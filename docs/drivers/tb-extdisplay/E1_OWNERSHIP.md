@@ -1,6 +1,7 @@
 # E1: Windows owns the external display (J313, USB-C DisplayPort)
 
-Status: design for review, 2026-12-25. Offline only; nothing here has run.
+Status: accepted by the architect on 2026-12-26 (84de5ad17) with conditions, which
+section 5b answers. Offline only; nothing here has run.
 Follows Pavel's order of 2026-12-25 (plan `.local/DRIVER-PLAN-2026-12-25.md`,
 rule 2: the hypervisor does as little as possible). It replaces decisions D2,
 D3 and D6 of [DESIGN.md](DESIGN.md) and the instance-page path
@@ -40,7 +41,7 @@ Marks: **[HW]** measured on J313, **[SRC]** read in source or ADT,
 | ATC PHY 1 | tunables in the ADT `atc-phy1` | Port driver | The PHY may not change mode while DWC3 runs (Asahi `dwc3-apple.c`) [SRC], so one owner must hold both |
 | Display crossbar of port 1 | 0x50304c000, domain `ps_atc1_usb` | Port driver | One block per port, in the port's power domain [SRC] |
 | DWC3 globals, xHCI lifetime | 0x502280000; AIC 857 | Port driver (URS parent), child = inbox `usbxhci` | Same DWC3 rule |
-| dart-usb1 | AIC 861; power gate 0x143 | Port driver, before it creates the xHCI child | m1n1 programs it only once per boot (M4). A port that powers off and on needs it again. The port driver builds the same 32-bit view from the platform table |
+| dart-usb1 | AIC 861; power gate 0x143 | Port driver, before it creates the xHCI child (decided 2026-12-26, conditions in 5b) | m1n1 programs it only once per boot (M4). A port that powers off and on needs it again. The port driver builds the same 32-bit view from the platform table |
 | DP audio stream | `dp-audio1`, power gate 0x46, DMA through SIO | Audio line; KMD supplies the link side | Asahi `dpaudio1`: `dmas = <&sio 0x66>` [SRC]. Section 8 |
 | Port 0 (HPM0 0x38, `atc0`) | | nobody in the bench profile | It carries the m1n1 proxy link. A table row, not a rule in code |
 
@@ -65,7 +66,9 @@ sync. The DCP code is still a separate library with no Windows types.
 Proposal for M1: use the AIC number as the guest number (469 -> 469). These
 numbers are free in the GSIV registry, and a later chip needs only its own
 ADT values. The launch contract holds 32 rows; `hv_launch_budget.h` needs the
-new owner. The architect assigns the numbers.
+new owner. Accepted provisionally on 2026-12-26. E7 checks the numbers in its
+exact images against the generated AGX rows, the launch contract rows and Mu's
+ACPI, and enters them in the registry.
 
 **Not** in m1n1, against the earlier design: DCP start, RTKit, AFK, DPTX,
 modes, frames, crossbar, PHY, HPM, the instance pages at 0x300030000 and the
@@ -77,9 +80,9 @@ decision. For USB the earlier design refused it (threat D1 of the USB line).
 Today's m1n1 view of `dart-usb1` is a translation, not a protection: it maps
 all guest memory in the 32-bit view for the device. The port driver would
 use the USB line's stricter plan (guest memory below 4 GiB only). What is
-lost by moving it is that a faulty Windows driver could also reach m1n1's own memory. **The
-architect decides this point before E3**; the alternative is that m1n1 keeps
-the DART and restores it on each power-up, which needs a call from Windows.
+lost by moving it is that a faulty Windows driver could also reach m1n1's own
+memory. **Decided on 2026-12-26: the port driver owns it**, under the
+conditions in section 5b.
 
 ## 3. Drivers and files
 
@@ -170,8 +173,7 @@ If the port driver is absent, the GPU driver runs with the panel only.
 ## 5. Power, start, stop
 
 Power words belong to the PMGR block, which also holds unrelated devices.
-Mu emits ACPI PowerResources for the display and port domains (gates 0x191 to
-0x193 with parents, `ATC1_*`, `I2C0`, DPA1) and one reset method per
+Mu emits ACPI PowerResources for the display and port domains and one reset method per
 coprocessor. The drivers contain no PMGR layout. The KMD calls methods
 through `DxgkCbEvalAcpiMethod`, so display power follows the monitor and not
 the adapter's D-state.
@@ -180,8 +182,9 @@ the adapter's D-state.
 internal panel) and `DISPEXT_FE` [SRC, live ADT]. ACPI's reference count does
 not know the panel, which m1n1 still drives, so counting alone would black
 out the internal screen when the monitor is unplugged. The external pipe's
-off-list is `DISPEXT_CPU0` and `DISPEXT_FE` only. The Mu generator refuses to
-emit an off method for a domain that is also an ancestor of a panel domain.
+off-list is `DISPEXT_CPU0` and `DISPEXT_FE` only. The Mu generator emits an
+off method only for a domain that `pmgr_closure.py --switchable` allows
+(section 5b, d).
 
 | Event | Order |
 |---|---|
@@ -234,7 +237,79 @@ failure in the same boot leaves the pipe off until the next start.
 `DISPEXT_*` as unused, and `HV_LEVER_PS_AUTO_ALL` changes the same words. An
 image for this driver must not contain the `DISPEXT` group. The current
 Makefile check covers only the old `TBX_DCPEXT` flag; E7 moves it to the new
-interrupt-row flag.
+interrupt-row flag. It is a build error there, not a note.
+
+## 5b. The architect's further conditions
+
+**a. Stop and update inside one Windows session.** The order is fixed:
+
+1. No new frames; wait for the last swap or its deadline.
+2. Reset the pipe (`DISPEXT_CPU0`) and read back that the coprocessor does not run.
+3. Remove every entry the driver added: L2 entries first, then its L1 entries.
+4. Invalidate the TLB of both DARTs and wait until it is no longer busy.
+5. Only now free frames, message buffers and L2 tables.
+
+If step 2 or 4 is not confirmed, nothing is freed. The memory stays allocated
+until the machine restarts, the driver records it, and a new start is refused.
+Losing some megabytes is better than a device that writes into reused memory.
+
+| Event | Who removes the entries |
+|---|---|
+| Driver stop, driver update, disable | KMD, steps 1 to 5 |
+| Next start, whatever happened before | KMD, with the pipe held in reset: every entry of `dart-dcpext` outside the ADT's `segment-ranges` is cleared and the TLB invalidated before the reset is released. `dart-dispext0` gets new tables |
+| Bugcheck, restart, power loss | the chip reset stops the pipe; iBoot writes its tables again; then the row above |
+
+**b. GPIO.** The port driver writes only the registers of pin 106 and clears
+only its status bit. Five other devices use pins of the same block: Touch ID
+(104), wireless (136, 196) and audio (182, 183) [SRC, ADT]. A pin chooses its
+group in its own register, so:
+
+* at start the driver reads, without writing, the group and mode of all pins.
+  If another enabled pin uses the chosen group, it does not connect the
+  interrupt and reads the port controller once per second instead;
+* if the line fires while the bit of pin 106 is clear, the handler returns
+  "not mine". A level line would then fire for ever, so after 1000 such calls
+  in a row the driver disconnects it, records the pin that caused it and
+  changes to reading once per second. Hot plug is then slower, not lost.
+
+**c. I2C0.** Only the two port controllers sit on this bus: HPM0 at 0x38 and
+HPM1 at 0x3f, both behind one interrupt pin [SRC, ADT]. HPM0 belongs to the
+port with the m1n1 link. No other Windows driver has the bus. m1n1 uses it
+before Windows starts, and **also while Windows runs if it was built with
+`HV_USB_TYPEC_OBSERVE`** (`hv_usb_observe.c` reads both controllers from the
+hypervisor tick) [SRC]. Two users would break each other's transfers, so an
+image for this driver must be built without that flag; E7 makes it a build
+error next to the `DISPEXT` rule. The transfer function takes a port
+index and looks up the address in the platform table. A port whose row is not
+marked "owned by Windows" gets **no bus access at all, also no read**, because
+even selecting a register is a write on the bus. One consequence: the shared
+pin can stay active because of HPM0. That is the case of condition b.
+
+**d. Power domains.** `tools/tb_extdisplay/pmgr_closure.py --switchable`
+computes from the ADT which domains an owner may switch off: only those that
+no other device uses, directly or through a parent, and that have no child
+whose user is unknown. A test runs it on this machine's tree.
+
+| Owner | May switch off | Must stay on, with other users |
+|---|---|---|
+| External pipe | `DISPEXT_CPU0`, `DISPEXT_FE` | `RMX` (panel, camera) |
+| Port 1 | `ATC1_USB` | `ATC1_COMMON` (Thunderbolt, PCIe of the port), `ATC1_USB_AON` |
+| I2C0 | none | the bus serves HPM0 as well; its parents `SIO`, `SIO_BUSIF` serve keyboard, audio and more |
+
+No domain of the panel, of the proxy port or of storage is in the second
+column; the test asserts it.
+
+**dart-usb1.** The port driver maps only memory that Windows owns, below
+4 GiB, never m1n1 or firmware ranges; the ranges come from the platform table.
+Without a complete and consistent table it does not start. It has its own
+switch (`UsbDartOwner`). One profile bit in the platform table names the
+owner: m1n1 skips its set-up when the bit names Windows, the driver refuses to
+start when it does not. Both check it, so there are never two owners in one
+boot. m1n1's set-up stays as the way back until E3 has passed on hardware.
+
+**e. Recordings.** Inventory: U7. **f. Order:** E2, E3, then E4 on a KMD base
+that the architect names. **g. Panel:** stays with its broker until the
+external display has passed on hardware.
 
 ## 6. Firmware (Mu) and ACPI
 
@@ -302,8 +377,8 @@ E6 delivers the interface and says so; it cannot deliver sound alone.
 | U3 | A GPU miniport using another driver's interface | Documentation check in E3; fallback is a shared export library |
 | U4 | Rotation: source size for 90/270, meaning of identity-only support | The pages read do not say. E5: WDK headers, then a test on the panel |
 | U5 | ACPI PowerResources that write PMGR words | Offline AML evaluation in E2, then hardware |
-| U6 | Whether the port driver may own `dart-usb1` (section 2) | Architect, before E3 |
-| U7 | Raw recordings of IOMFB traffic on `dcpext` | None known. E2 starts with an inventory; without them the tests use a protocol model, which is weaker proof than the plan asks for |
+| U6 | Whether the port driver may own `dart-usb1` (section 2) | Settled 2026-12-26: yes, with the conditions in 5b |
+| U7 | Raw recordings of IOMFB traffic on `dcpext` | Inventory done: no raw recording exists. The EXP24xx files hold decoded calls and modes only. Real *values* are available: macOS publishes the DCP's mode list and the EDID of the same monitor model as EXP2477, now a test fixture. The byte form is still rebuilt from Asahi's description. A raw recording needs one bench run |
 
 ## 10. Corrections to the plan
 
