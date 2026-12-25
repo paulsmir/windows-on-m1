@@ -122,7 +122,8 @@ class WindowSurfaceUpload(unittest.TestCase):
                   + body[:body.index("''')")] + '\n}\n')
         with tempfile.TemporaryDirectory(prefix='window-surface-upload-') as tmp:
             source = Path(tmp) / 'upload.cpp'
-            source.write_text(SHIM + storage + function(text, 'AgxD3d10WindowSurfaceUpload') + update + MAIN)
+            source.write_text(SHIM + storage + function(text, 'AgxD3d10CopyExtent')
+                              + function(text, 'AgxD3d10WindowSurfaceUpload') + update + MAIN)
             objects = []
             for path in SOURCES:
                 objects.append(str(Path(tmp) / (path.stem + '.o')))
