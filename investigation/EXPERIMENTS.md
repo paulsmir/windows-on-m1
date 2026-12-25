@@ -112318,3 +112318,18 @@ No GPU reset is provoked, the display stays on.
 Launch: CAND_DIR=AGX-S123B-0bc88ffac-signed/package promo-boot.sh 3292 3288 EXP3288-std bef3292body.txt, started by chain3292.sh.
 was the first start of this run: its kit stopped before the staging step, because its own new check expected the word absent with a prefix and the reader gives it without one. Nothing was changed on the guest. KIT-VIS3123R has only that comparison corrected (four places).
 - Launcher launch-kbd3292.sh sha256 5d0ed3cc2cdce5a9 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 791a1d4fa.
+
+EXP3292 HARDWARE ACTUAL 2026-12-25T06:38:30Z: first run of 30.0.3123.0 (0bc88ffac) passed the stability and D3D12 checks. Seven of 66 new picture cases fail; one of them is a lost D3D11 device when a window goes to full screen.
+- Boot: 3123 bound, desktop at 06:14:02Z, dwm.exe the same process (started 06:12:40Z) up to the last check at 06:37:48Z, no reset, no 4101, no bugcheck. APPLE_AGX_D3D12_GPU_WAIT was 1 for the user before the boot and was removed; it is absent in the environment of the running explorer.exe.
+- dxv full set: 128 cases, 82 PASS, 46 NOT_PROVABLE, each verdict the same as on 3122. Display mode restored.
+- dxv games set (new, never run on 3122): 66 cases, 33 PASS, 26 NOT_PROVABLE, 5 REFUSED, 2 INVISIBLE, 0 WRONG. Display mode restored after every case.
+- Lost device: x64 d3d11-altenter-win and d3d11-alttab-win, 0x887a0005 at the change to full screen, DISCARD chain in a window. Repeated in every traced run, also with APPLE_AGX_D3D_BACK_BUFFER_FORMATS=0, APPLE_AGX_D3D_MSAA_CAPS=0 and APPLE_AGX_COPY_BUSY_RETRY=0, one per run. Driver log: the old back buffer is destroyed, umd-deallocate-failure 0x80070057, umd-retirement-failure for the same allocation, then reject-seterror fn=Flush line=627.
+- x64 d3d11on12-flip-win: only the clear colour is visible, also when repeated; the driver log has no error line, a draw and a present in every frame.
+- x86 d3d9-rects-win: torn in the set, PASS when run alone with the log. Not stable, cause open.
+- R5G6B5 (16-bit colour), three cases refused: d3d9 in a window fails in the present (measure-d3d12-present 0x80070057), the two exclusive modes at 800x600 fail with 0x8876086a without a driver error line.
+- D3D12 suites with the variable absent: arm64, x64, x86 126 PASS and 0 FAIL each, measure-d3d12-queue-sync 1 1 in each log.
+- QWAIT on arm64, variable absent and variable 0: the same result both times. CPULATE and OTHERQ FAIL, ALREADY, CROSS and TEARDOWN PASS. This is the known limitation; the variable 0 does not cure these two lines.
+- Bench faults: the first QWAIT try ran without its argument and repeated the standard suite; it does not count as a QWAIT result. The first watcher of the display mode read a file that is locked during the run; a second one read stdout.txt from 06:28:25Z on. The final result shows no case with a changed mode.
+- Receipts: Wom1PresentStaging word 12 = 7592, 13 = 2714, 14 = 0, 15 = 0. No measure-copy-busy line in the suites or the traced cases. Wom1DisplayModesReceipt present.
+- Not done: Portal 2 (no permission for the day), driver log of dwm.exe during the flip cases (needs its own restart).
+Evidence: .local/experiments/EXP3292-dx and EXP3292-vis. Verdict: 3123 stays bound and goes to its KEEP kit; the architect was asked and does not hold it for the D3D11 failure. No promotion.
