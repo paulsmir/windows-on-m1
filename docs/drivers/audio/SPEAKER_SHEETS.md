@@ -703,6 +703,34 @@ real output, which step 1s is the first to test. Independent of that, EXP2770 ha
 
 **No tone at -80 dB:** cutting at 16 bits is then ruled out as the cause. The ladder stays closed.
 
+**Result (EXP3308, 2026-12-25, 0.1.12.26): the tone does not arrive, but the amplifiers are not silent either.
+The ladder stays closed.** Tone 13:45:45-13:46:49Z, muted control 13:50:22-13:51:26Z (third try; the first two lasted only
+seconds). Both have 599 + 600 chunks. V in LSB peak:
+
+| | Left | Right |
+|---|---|---|
+| 1 kHz at -80 dB, expected 2.09 | 0.0070 (noise 0.012) | 0.0052 (noise 0.003) |
+| 3, 6, 9 kHz at -80 dB | 0.068, 0.073, 0.034 | 0.041, 0.042, 0.034 |
+| 3, 6, 9 kHz muted | 0.006, 0.000, 0.010 | 0.007, 0.006, 0.008 |
+| 2, 4, 5, 7, 8, 10 kHz at -80 dB | 0.003 to 0.019 | 0.001 to 0.005 |
+| Power between the lines, against muted | +3.8 % +- 2.2 % | +11.1 % +- 2.2 % |
+
+- **Measured:** the 3, 6 and 9 kHz lines are there at -80 dB and gone when muted, so they come through the amplifier.
+  They do not belong to the 1 kHz tone, which is absent on both sides (V and I).
+- **Excluded:** cutting at 16 bits (would leave 1.7 LSB at 1 kHz) and words shifted by 1 to 22 bits (would leave at least
+  0.35 LSB in several harmonics).
+- **Fits best [inference]:** both amplifiers repeat a fixed block of unrelated data. A block that repeats every 2560 frames,
+  the length of the DMA ring, can show only 3, 6 and 9 kHz among the ten measured frequencies. Full-scale random data would give
+  0.05 LSB per line and the same per bin between the lines (simulated); measured are 0.061 / 0.039 and 0.044 / 0.040. A
+  256-frame block (one ADMAC SRAM block) would leave nothing measurable between the lines, so it fits worse.
+  At -30 dB such data would be loud and harsh, as heard in EXP2770.
+- **Not excluded:** noise and idle tones that the amplifier makes itself when it is not muted.
+- **Proven only up to memory:** the CPU reads the right sine in the ring (`SpkPcmRcpt`), and the DMA ran in step (2252
+  completions, no error). No receipt shows which words the DMA fetched or the MCA sent.
+- `covered_long` rises by one with every m1n1 report, also with no tone in between; `gap_max_clr` stays below 1 ms.
+- **Next (needs a new package and an order):** add up the V sense over the 2560-frame ring for 60 s. The noise falls to about
+  0.26 LSB per sample against a signal of about 1.2 LSB rms, which shows the block itself, or shows that there is none.
+
 **What the harmonics say** (calculated, V in LSB peak, tone 3.23 steps of 16 bits; noise per bin 0.005 to 0.008):
 
 | Behind the volume | Fundamental | h3 | h5 | h7 | Sum of h2 to h10 |
