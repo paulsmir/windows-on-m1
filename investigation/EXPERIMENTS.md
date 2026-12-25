@@ -112979,3 +112979,16 @@ STEPS: health; smoke set against 3130; KEEP in the fresh boot (settle, three sho
 STOP: a bugcheck, a GPU reset, a GPU fault, a wrong pixel, dwm restarted, wrong pictures: evidence, back to 3130. No GPU reset is provoked, the display stays on.
 Launch: CAND_DIR=AGX-S131-a2b540d0d-signed/package promo-boot.sh 3315 3314 EXP3314-vis bef3315body.txt, started by chain3315.sh.
 - Launcher launch-kbd3315.sh sha256 7d0135a4ff6b9d68 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD c37375eff.
+
+### EXP3315 ACTUAL (2026-12-25, 30.0.3131.0 = a2b540d0d5047f28b94c49cd4aa880c4f83f81e2, pair 750619fa + 170a91b4)
+
+- Boot: launch from 17:34Z, dwm since 17:37:56Z, chain ended rc 0 at 17:41:45Z, same-build check of the three architectures passed, package guard accepted. The audio package of EXP3314 was removed before. Health OK to 18:35:12Z, same dwm, 0 resets, 0 bugchecks, display and SSH alive.
+- Smoke set 18 cases, 0 different from 3130.
+- Speed first, after a settle of 17 minutes. Short runs 62.649, 62.632, 62.832, limit 62.034: PASS. Shader set equal.
+- Speed, FULL: 10113 (32 minutes after the boot) and 10133 (38 minutes), mean 10123.0, limit 10128.0: BELOW. Memory at the start 3939 MB before the short runs, 4186 MB before both FULL runs, below the 4300 MB wished for. So the fresh boot and the order before the soak did not bring the speed of 3123 back.
+- SOAK4X arm64 5 minutes 31691 scenes and x64 1 minute 6322 scenes, 0 wrong. The fault receipts before and after are the same.
+- MSRES: 2x colour AVERAGE right, then 0x80070057 at close, execute or wait at 2x depth AVERAGE, 1 of 12 judged. 3131 does not repair this gap. This corrects the expectation written in EXP3313. A second run with the full driver trace gave the same; the trace has the colour resolve and three depth views, no record of a depth resolve and no refusal line. Trace sha256 begins 0f4050c6aa284af2, folder evidence/msr-trace.
+- FP16 window cases, 5 cases on arm64, x64, x86: 15 of 15 PASS.
+- The desktop was made ready for the owner at 18:35:22Z (watcher o3315, journal empty). A session of the owner in this boot, if there is one, is recorded as a separate observation.
+
+Verdict: function PASS for the parts run, the depth resolve stays open; speed below the limit. By the order of the architect this is called a regression only after 3123 has run the same evening under the same conditions. Next: EXP3316, control pair on 3123.
