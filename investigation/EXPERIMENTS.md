@@ -112533,3 +112533,25 @@ STOP: a bugcheck, a GPU reset, a removed device outside a probe that names it, o
 No GPU reset is provoked, the display stays on.
 Launch: CAND_DIR=AGX-S124C-3e374be9f-signed/package promo-boot.sh 3297 3296 EXP3296-vis bef3297body.txt, started by chain3297.sh.
 - Launcher launch-kbd3297.sh sha256 4039b2c4db415fb5 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD b27f009c9.
+
+EXP3297 HARDWARE ACTUAL 2026-12-25T09:51:59Z: first run of 30.0.3124.0: boot and everything known from 3123 are fine, but three of the new functions do not work on the GPU. No KEEP kit for 3124 (architect); the fixes go into 3125.
+- Boot: CHAIN3297_END rc=0 at 09:25:53Z, 3124 bound, resets 0, dwm the same process (1324) through all steps, display, SSH, Wi-Fi and storage alive. No bugcheck, no 4101.
+- HYPOTHESIS 1 rejected: N3124 gives 2 of 8 on arm64, x64 and x86, with the same first wrong pixels. PASS: INT64 (20480 values) and SREF. FAIL: VPRTVS, VPRTDS (device removed, 0x887a0020), VP16E, VP16D (depth), RRGN, RRGNDEP (call refused, device not removed). SREFCOPY fails as expected, with a removed device.
+- VPRTVS and VPRTDS alone in a fresh process each write reject-private-escape 0x80070057 and two reject-batch 0x80004005 lines. With APPLE_AGX_D3D12_VPRT=0 both report NOT_OFFERED and no device is lost; INT64=0 and STENCIL_REF=0 also turn their steps to NOT_OFFERED.
+- Causes as named by the architect after this evidence: VP16 is an old defect in the depth readback, the viewports are right; VPRT is refused by the kernel driver for renders with more than one layer; the region resolve is refused by D3D12Core because of the reported sample position tier.
+- HYPOTHESIS 2 holds: dxv full 128 of 128 results as on 3123, D3D12 suites 126 / 0 on arm64, x64 and x86.
+- HYPOTHESIS 3 holds: 243 shaders, same hashes and same statistics as on 3123.
+- GravityMark short: 62.651 and 62.536 frames per second, both VALID, queue-sync 1 1. On 3123 the three runs with default settings in the boot before gave 62.663, 62.920 and 62.732. The mean is 0.18 lower, across two boots, so this is a hint and not a proven loss.
+- Lines reject-cxx-throw 887e0002 appear 240 times in the first run and 191 times in the second, exactly as in the runs of 3123 and of earlier packages; they are not new.
+VERDICT: 3124 is not accepted. Way back 3123.
+Evidence: experiments/EXP3297-vis, experiments/EXP3297-n3124 (steps.out, extra.out, gm2.out, evidence, runs).
+
+EXP3298 HARDWARE BEFORE 2026-12-25T09:51:59Z: Vulkan step 1, memory and mapping over WDDM (architect order 2026-12-25, sheet handoff/vulkan/SHEET-step1.md), in the boot EXP3297-vis with 30.0.3124.0, m1n1 750619fa + Mu 170a91b4. STANDING stays 3119.
+Files: handoff/vulkan/step1, SHA256SUMS sha256 a7b854d2d2aee3bebd1d2782fcdcb14aabfe97de7440d40a2d6c3bd6ba5f996e, source arch/vulkan 61ac8e5f1c4304fee8ea231c2004384fd4746d47. Nothing is installed, no context is created, nothing is submitted.
+HYPOTHESIS: the kernel driver accepts from a process without a context the same allocation, reservation, map and unmap calls that the D3D12 driver already uses, and the run ends with STEP1 PASS.
+WHY THIS HYPOTHESIS: the D3D12 driver creates the same allocation class and maps 16 KiB pieces inside reserved ranges on this kernel driver (C53); the x64 builder accepted the four exact reservations and refused a second owner.
+SINGLE VARIABLE: the test programs. WINDOWS CONTRACT, AGX/ASAHI CONTRACT and TRANSLATION: as in the sheet.
+WHAT IS STILL UNKNOWN: whether the 128 GiB reservation and the unmapping with NoAccess are accepted, whether the ranges are free in a process on this guest, and whether new memory reads as zero.
+STEPS: event id, faults and resets before; run-step1.ps1 once in the user session; the same reads after; D3D12 suite arm64 126 / 0.
+STOP: the first failure, a new fault or reset, a frozen desktop, a bugcheck. No second try.
+RECOVERY: end the test programs, leave the folder; restart when a process cannot be ended. Run: experiments/EXP3298-vk1/run.sh, evidence beside it.
