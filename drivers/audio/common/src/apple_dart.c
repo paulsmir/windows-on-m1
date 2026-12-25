@@ -51,10 +51,10 @@ static int Push(struct aa_plan *plan, uint8_t kind, uint32_t off, uint32_t mask,
     return 0;
 }
 
-static int Invalidate(uint32_t sid, struct aa_plan *plan)
+static int Invalidate(uint32_t streams, struct aa_plan *plan)
 {
     int r = 0;
-    r |= Push(plan, AA_OP_WRITE, AA_DART_REG_STREAM_SELECT, 0xffffffffu, 1u << sid);
+    r |= Push(plan, AA_OP_WRITE, AA_DART_REG_STREAM_SELECT, 0xffffffffu, streams);
     r |= Push(plan, AA_OP_WRITE, AA_DART_REG_STREAM_COMMAND, 0xffffffffu, AA_DART_STREAM_COMMAND_INVALIDATE);
     /* EXPECT_CLEAR after a 100 us bound mirrors m1n1's poll32(..., BUSY, 0, 100). */
     r |= Push(plan, AA_OP_DELAY_US, 0, 0, 100u);
@@ -78,7 +78,7 @@ int AaDartPlanStreamEnable(uint32_t sid, uint64_t l1_pa, struct aa_plan *plan)
     for (i = 1; i < 4u; i++)
         r |= Push(plan, AA_OP_WRITE, AA_DART_REG_TTBR(sid, i), 0xffffffffu, 0);
     r |= Push(plan, AA_OP_WRITE, AA_DART_REG_TCR(sid), 0xffffffffu, AA_DART_TCR_TRANSLATE_ENABLE);
-    r |= Invalidate(sid, plan);
+    r |= Invalidate(1u << sid, plan);
     return r ? -1 : 0;
 }
 
@@ -89,7 +89,29 @@ int AaDartPlanInvalidate(uint32_t sid, struct aa_plan *plan)
     plan->count = 0;
     if (sid >= AA_DART_MAX_STREAMS)
         return -1;
-    return Invalidate(sid, plan) ? -1 : 0;
+    return Invalidate(1u << sid, plan) ? -1 : 0;
+}
+
+int AaDartPlanInvalidateAll(struct aa_plan *plan)
+{
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    return Invalidate((1u << AA_DART_MAX_STREAMS) - 1u, plan) ? -1 : 0;
+}
+
+int AaDartRangeBusy(const volatile uint64_t *l2, uint64_t iova, uint64_t pa, uint64_t bytes)
+{
+    uint64_t off, e;
+
+    if (!l2 || !bytes || ((iova | pa | bytes) & (AA_DART_PAGE - 1u)) || AaDartL1Index(iova) != AaDartL1Index(iova + bytes - 1u))
+        return 1;
+    for (off = 0; off < bytes; off += AA_DART_PAGE) {
+        e = l2[AaDartL2Index(iova + off)];
+        if (e && e != AaDartPte(pa + off))
+            return 1;
+    }
+    return 0;
 }
 
 int AaDartPlanStreamDisable(uint32_t sid, struct aa_plan *plan)
@@ -105,7 +127,7 @@ int AaDartPlanStreamDisable(uint32_t sid, struct aa_plan *plan)
     r |= Push(plan, AA_OP_WRITE, AA_DART_REG_TCR(sid), 0xffffffffu, 0); /* off, not bypass */
     for (i = 0; i < 4u; i++)
         r |= Push(plan, AA_OP_WRITE, AA_DART_REG_TTBR(sid, i), 0xffffffffu, 0);
-    r |= Invalidate(sid, plan);
+    r |= Invalidate(1u << sid, plan);
     return r ? -1 : 0;
 }
 

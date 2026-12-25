@@ -320,6 +320,9 @@ typedef struct _AA_DEVICE_CONTEXT {
     ULONG SpkDmaDesc[2][4];    /* SpkDmaRcpt: the last descriptor words pushed (SpkRcptLock) */
     ULONG SpkDmaSeq;           /* SpkDmaRcpt: stream starts captured (SpkLock) */
     struct aa_spk_dart_rcpt SpkDart; /* SpkDartRcpt: the stream since its start; points = 0: none (SpkLock) */
+#ifdef AA_SPK_DART_TEST
+    struct aa_spk_dart_test_rcpt SpkDartTest; /* S-RING test build: switches and result of the last mapping (LinkLock) */
+#endif
     struct aa_spk_pcm_rcpt SpkPcm;
     struct aa_spr_state SpkPcmState;
     /* Speaker stage 3 (build flag AA_SPEAKER_PROTECTION, INF switch SpeakerProtection, both

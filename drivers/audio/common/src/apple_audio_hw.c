@@ -579,6 +579,22 @@ int AaRtIovaOffset(enum aa_rt_dir dir, uint32_t packet, uint32_t window_bytes, u
     return 0;
 }
 
+int AaRtSpeakerTestOffset(uint32_t place, uint32_t packet, uint32_t window_bytes, uint64_t *offset)
+{
+    uint32_t slot = AaRtSlotBytes(window_bytes);
+
+    switch (place) {
+    case AA_SPK_PLACE_NORMAL: return AaRtIovaOffset(AA_RT_SPEAKER, packet, window_bytes, offset);
+    case AA_SPK_PLACE_HEADPHONE: return AaRtIovaOffset(AA_RT_RENDER, packet, window_bytes, offset);
+    case AA_SPK_PLACE_FREE: break;
+    default: return -1;
+    }
+    if (!offset || !slot || packet >= AA_RT_RING_PACKETS)
+        return -1;
+    *offset = (uint64_t)(((uint32_t)AA_RT_SENSE + 1u) * AA_RT_RING_PACKETS + packet) * slot;
+    return 0;
+}
+
 uint32_t AaRtPacketIndex(uint64_t completion)
 {
     return (uint32_t)(completion % AA_RT_RING_PACKETS);

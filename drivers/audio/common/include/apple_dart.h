@@ -53,6 +53,12 @@ uint32_t AaDartL2Index(uint64_t iova);
 int AaDartPlanStreamEnable(uint32_t sid, uint64_t l1_pa, struct aa_plan *plan);
 /* Invalidate this stream's TLB (after PTE changes). */
 int AaDartPlanInvalidate(uint32_t sid, struct aa_plan *plan);
+/* The cached translations of all streams at once (Linux apple_dart_hw_reset selects every stream); no table, TCR or
+ * TTBR changes.  Used by the S-RING test build only. */
+int AaDartPlanInvalidateAll(struct aa_plan *plan);
+/* 1: an entry of the range [iova, iova + bytes) already leads to other memory than [pa, pa + bytes), or the range
+ * leaves the one table at l2, or an argument is not usable.  Used by the S-RING test build only. */
+int AaDartRangeBusy(const volatile uint64_t *l2, uint64_t iova, uint64_t pa, uint64_t bytes);
 /* Stream teardown: TCR <- 0 (translation off, no bypass), TTBRs invalid, invalidate. */
 int AaDartPlanStreamDisable(uint32_t sid, struct aa_plan *plan);
 int AaDartLocked(uint32_t config_value);
