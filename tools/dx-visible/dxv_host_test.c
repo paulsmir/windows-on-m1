@@ -166,6 +166,14 @@ int main(void) {
     }
     printf("smoke %u full %u\n", smoke, full);
     CHECK(smoke <= 24); /* 2 minutes at 5 s */
+    /* left-out cases: exactly the named ones, and a pattern without a case is refused */
+    CHECK(dxv_matches("d3d9ex-flipex-x8-win", "d3d9ex-flipex*") && !dxv_matches("d3d9-discard-x8-win", "d3d9ex-flipex*"));
+    CHECK(dxv_matches("d3d11-discard-4x-win", "gl-*,*-4x-*") && dxv_matches("d3d11-discard-win", "d3d11-discard-win"));
+    CHECK(!dxv_matches("d3d11-discard-win", "d3d11-discard") && !dxv_matches("d3d11-discard-win", "") && dxv_matches("a", "*"));
+    CHECK(dxv_patterns_hit("d3d9ex-flipex*", "full", DXV_ALL) && dxv_patterns_hit("d3d9ex-flipex*,*-4x-*", "full", DXV_X86));
+    CHECK(!dxv_patterns_hit("d3d9ex-flipx*", "full", DXV_ALL) && !dxv_patterns_hit("d3d9ex-flipex*,typo", "full", DXV_ALL));
+    CHECK(!dxv_patterns_hit("", "full", DXV_ALL) && !dxv_patterns_hit("d3d9ex-flipex*,", "full", DXV_ALL));
+    CHECK(!dxv_patterns_hit("gl-swapbuffers-win", "full", DXV_ARM64) && !dxv_patterns_hit("control-gdi-win", "full", DXV_ALL));
     printf(failures ? "DXV_HOST_TEST FAIL %d\n" : "DXV_HOST_TEST PASS\n", failures);
     return failures != 0;
 }

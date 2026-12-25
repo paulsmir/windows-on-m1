@@ -35,4 +35,8 @@ int dxv_is_blt(const dxv_case *c);
 const char *dxv_arch_name(unsigned arch);
 /* set is "smoke", "full" or "extra"; arch is one DXV_* bit */
 int dxv_in_set(const dxv_case *c, const char *set, unsigned arch);
+/* patterns: "a,b*": whole names, "*" stands for any characters. 1 = the name matches one of them */
+int dxv_matches(const char *name, const char *patterns);
+/* 1 if every pattern matches a case of the set on one of the archs: a mistyped exclusion must not run what it names */
+int dxv_patterns_hit(const char *patterns, const char *set, unsigned archs);
 #endif

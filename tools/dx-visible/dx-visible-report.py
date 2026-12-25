@@ -40,6 +40,8 @@ def report(text, expected):
             differ += 1
         fields = dict(re.findall(r"(\S+?)=(\S+)", rest))
         out.append(f"{arch:5} {case:32} {verdict:12} {fields.get('hr', '-'):10} {fields.get('reason', '-')}{mark}")
+    skipped = re.findall(r"^DXV SKIPPED (\S+) (\S+)", text, re.M)
+    out += [f"{arch:5} {case:32} SKIPPED      excluded by the caller" for arch, case in skipped]
     void = re.findall(r"^DXV (CONTROL_FAIL .*|VOID .*)$", text, re.M)
     if any(v.startswith("VOID") for v in void):
         return out + void, 2
@@ -49,6 +51,8 @@ def report(text, expected):
     if not ended or code is None or not rows:
         out.append("INCOMPLETE: no summary, the run was cut")
         return out, 4
+    if skipped:
+        out.append(f"skipped {len(skipped)}: this is not the whole set")
     out.append(f"cases {len(rows)}, different from the expectation {differ}, suite exit code {code}")
     return out, code
 

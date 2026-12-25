@@ -76,3 +76,34 @@ int dxv_in_set(const dxv_case *c, const char *set, unsigned arch) {
     if (!strcmp(set, "extra")) return c->extra && (c->archs & arch) != 0;
     return !strcmp(set, "full") && !c->extra && (c->archs & arch) != 0;
 }
+
+static int match(const char *name, const char *p, const char *end) {
+    if (p == end) return !*name;
+    if (*p == '*') return match(name, p + 1, end) || (*name && match(name + 1, p, end));
+    return *name == *p && match(name + 1, p + 1, end);
+}
+
+static const char *pattern_end(const char *p) {
+    while (*p && *p != ',') ++p;
+    return p;
+}
+
+int dxv_matches(const char *name, const char *patterns) {
+    for (const char *p = patterns, *end;; p = end + 1) {
+        end = pattern_end(p);
+        if (p != end && match(name, p, end)) return 1;
+        if (!*end) return 0;
+    }
+}
+
+int dxv_patterns_hit(const char *patterns, const char *set, unsigned archs) {
+    for (const char *p = patterns, *end;; p = end + 1) {
+        int hit = 0;
+        end = pattern_end(p);
+        for (unsigned i = 0; p != end && i < dxv_case_count; ++i)
+            for (unsigned arch = DXV_X86; arch <= DXV_ARM64; arch <<= 1)
+                hit |= (archs & arch) && dxv_in_set(&dxv_cases[i], set, arch) && match(dxv_cases[i].name, p, end);
+        if (!hit) return 0;
+        if (!*end) return 1;
+    }
+}

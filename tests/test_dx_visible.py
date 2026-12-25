@@ -46,6 +46,12 @@ class DxVisible(unittest.TestCase):
         self.assertEqual(module.report(text, {})[1], 4)  # cut before the end
         self.assertEqual(module.report("DXV BEGIN\nDXV REFUSED_TO_RUN display-off\n", {})[1], 2)
         self.assertEqual(module.report("", {})[1], 4)
+        # a run with left-out cases names them and never looks like the whole set
+        skipped = text.replace("DXV SUMMARY", "DXV SKIPPED x64 d3d9ex-flipex-x8-win reason=excluded\nDXV SUMMARY")
+        lines, code = module.report(skipped + "DXV END\n", {})
+        self.assertEqual(code, 1)
+        self.assertTrue(any("d3d9ex-flipex-x8-win" in line and "SKIPPED" in line for line in lines))
+        self.assertIn("skipped 1: this is not the whole set", lines)
         void = "DXV CONTROL_FAIL wanted PASS\nDXV VOID the controls\nDXV END\n"
         self.assertEqual(module.report(void, {})[1], 2)
 

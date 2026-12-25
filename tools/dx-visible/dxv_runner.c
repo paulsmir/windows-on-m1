@@ -697,8 +697,8 @@ static int flag(int argc, wchar_t **argv, const wchar_t *name) {
 static int runner_main(int argc, wchar_t **argv) {
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {0};
     const wchar_t *w = option(argc, argv, L"--set");
-    char set[16] = "smoke", only[64] = "";
-    unsigned archs = 0, counts[6] = {0};
+    char set[16] = "smoke", only[64] = "", exclude[256] = "";
+    unsigned archs = 0, counts[6] = {0}, skipped = 0;
     int seconds, code;
     const char *problem;
     wchar_t path[MAX_PATH + 32];
@@ -714,6 +714,14 @@ static int runner_main(int argc, wchar_t **argv) {
     if (!w || wcsstr(w, L"x86")) archs |= DXV_X86;
     if (!w || wcsstr(w, L"x64")) archs |= DXV_X64;
     if (!w || wcsstr(w, L"arm64")) archs |= DXV_ARM64;
+    if (flag(argc, argv, L"--exclude")) {
+        w = option(argc, argv, L"--exclude");
+        if (only[0] || !w || !WideCharToMultiByte(CP_ACP, 0, w, -1, exclude, sizeof(exclude), NULL, NULL) ||
+            !dxv_patterns_hit(exclude, set, archs)) {
+            puts("DXV USAGE --exclude: a pattern matches no case of this set and architecture (not with --case)");
+            return 2;
+        }
+    }
     w = option(argc, argv, L"--deadline");
     seconds = w ? _wtoi(w) : !strcmp(set, "smoke") && !only[0] ? 120 : 1200;
     use_dup = flag(argc, argv, L"--dup");
@@ -766,6 +774,11 @@ static int runner_main(int argc, wchar_t **argv) {
         for (unsigned i = 0; i < dxv_case_count; ++i) {
             const dxv_case *c = &dxv_cases[i];
             if (!(archs & arch) || (only[0] ? strcmp(only, c->name) || !(c->archs & arch) : !dxv_in_set(c, set, arch))) continue;
+            if (exclude[0] && dxv_matches(c->name, exclude)) {
+                say("DXV SKIPPED %s %s reason=excluded", dxv_arch_name(arch), c->name);
+                ++skipped;
+                continue;
+            }
             if (GetTickCount64() + 6000 > deadline) {
                 say("DXV RESULT %s %s NOT_RUN reason=deadline", dxv_arch_name(arch), c->name);
                 ++counts[DXV_NOT_RUN];
@@ -781,9 +794,9 @@ static int runner_main(int argc, wchar_t **argv) {
             rest(150);
         }
     code = mechanics ? 5 : dxv_exit_code(counts); /* a mechanics run is never a result */
-    say("DXV SUMMARY pass=%u invisible=%u refused=%u crash=%u not-provable=%u not-run=%u mode-restored=%d seconds=%llu exit=%d",
+    say("DXV SUMMARY pass=%u invisible=%u refused=%u crash=%u not-provable=%u not-run=%u skipped=%u mode-restored=%d seconds=%llu exit=%d",
         counts[DXV_PASS], counts[DXV_INVISIBLE], counts[DXV_REFUSED], counts[DXV_CRASH], counts[DXV_NOT_PROVABLE], counts[DXV_NOT_RUN],
-        restore_mode(), (GetTickCount64() - begin) / 1000, code);
+        skipped, restore_mode(), (GetTickCount64() - begin) / 1000, code);
     say("DXV END");
     fclose(results);
     results = NULL;
@@ -802,7 +815,7 @@ int wmain(int argc, wchar_t **argv) {
         return 0;
     }
     if (argc > 1 && !wcscmp(argv[1], L"run")) return runner_main(argc, argv);
-    puts("agx_dx_visible run [--set smoke|full|extra] [--case NAME] [--arch x86,x64,arm64] [--out DIR] [--dup] [--crops] [--wer] [--deadline S]\n"
+    puts("agx_dx_visible run [--set smoke|full|extra] [--case NAME] [--exclude PATTERN,...] [--arch x86,x64,arm64] [--out DIR] [--dup] [--crops] [--wer] [--deadline S]\n"
          "agx_dx_visible list\n"
          "exit: 0 all PASS, 1 a failure or a case not run, 2 refused to run or the controls failed, 3 only NOT_PROVABLE beside PASS, 4 aborted by the watchdog");
     return 2;
