@@ -2,7 +2,8 @@
 # bench arm-task wrapper): writes a 1 kHz sine at -20 dBFS (48 kHz, 16-bit
 # stereo, 10 s) and plays it on the default render endpoint, then records the
 # AppleAudio device state.  Never changes the default endpoint or any volume.
-param([string]$Out = "C:\ProgramData\AudioH2", [int]$Seconds = 10)
+param([string]$Out = "C:\ProgramData\AudioH2", [int]$Seconds = 10,
+      [ValidateSet('both', 'left', 'right')][string]$Side = 'both')
 $ErrorActionPreference = "Stop"
 New-Item -ItemType Directory -Force $Out | Out-Null
 $rate = 48000; $ch = 2; $amp = [int](32767 * 0.1)   # -20 dBFS
@@ -16,7 +17,9 @@ $bw.Write([int16]$ch); $bw.Write([int]$rate); $bw.Write([int]($rate * $ch * 2));
 $bw.Write([Text.Encoding]::ASCII.GetBytes("data")); $bw.Write([int]$data)
 for ($i = 0; $i -lt $frames; $i++) {
     $s = [int16]([math]::Round($amp * [math]::Sin(2 * [math]::PI * 1000 * $i / $rate)))
-    $bw.Write($s); $bw.Write($s)
+    $l = if ($Side -eq 'right') { [int16]0 } else { $s }
+    $r = if ($Side -eq 'left') { [int16]0 } else { $s }
+    $bw.Write($l); $bw.Write($r)
 }
 $bw.Close()
 "AUDIO_H2_WAV " + (Get-FileHash $wav -Algorithm SHA256).Hash.ToLower() | Tee-Object (Join-Path $Out "h2.txt")
