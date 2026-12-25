@@ -111901,3 +111901,52 @@ EXP3280 HARDWARE BEFORE 2026-12-25T01:33:46Z: package 3120, last action of the E
 - WHAT IS STILL UNKNOWN: which call fails.
 - EXPECTED: dwm restarts once or twice. STOP: GPU reset, bugcheck or a third dwm crash. No second run.
 - Evidence: .local/experiments/EXP3280-flipex/evidence. A dump holds desktop content and stays local, never in git.
+
+EXP3280 ACTUAL 2026-12-25T01:36:41Z: one run, 01:34:00Z to 01:34:22Z. The case was REFUSED 0x80004005 at present 15. dwm crashed once at 01:34:16.512Z (dwmcore.dll, 0x8898008d, offset 0x202c64, as in EXP3279) and restarted at 01:34:21.488Z. No GPU reset seen in the trace window.
+- Seven times from 01:34:12.818286Z to 01:34:16.302946Z the Direct3D 11 runtime of dwm logged "Removing device due to bad UMD error" with 0x80004001 (E_NOTIMPL), then 0x887a0020. dwm crashed 0.21 s after the seventh.
+- Before the first error dwm took over the swap chain of the case: three textures 1280x720, format 88 (B8G8R8X8), at .807811, .808519 and .809194. It composed the frame until .811637; the kernel accepted the last work and fence of the thread at .817999, and the error came 0.29 ms later. Three such textures are created before every one of the seven errors.
+- So the refusal is an E_NOTIMPL returned by our Direct3D 11 UMD in dwm, not a kernel refusal and not a memory error.
+- NOT KNOWN: the name of the call. The trace has no entry for it and UMD lines of dwm were not recorded. HYPOTHESIS only: a draw or shader refusal, or the overlay present (agx_wddm2_ddi.cpp, PresentMultiplaneOverlay, returns E_NOTIMPL when the kernel does not offer two planes).
+- No dump was written. The case process has no refusal line in its 1499 UMD lines.
+- VERDICT: confirmed that a graphics call of dwm returns the error; the call itself stays open. Evidence .local/experiments/EXP3280-flipex/evidence (dwm.txt, dxv.log, start.txt, stop.txt, case folder).
+
+EXP3279 NOTE 2026-12-25T01:36:41Z: DirectX set without the flipex cases on 3120, 37 cases, 107 results, 01:18:21Z to 01:33:34Z, no dwm crash and no reset. It is the reference for 3121.
+- d3d9-discard-x8-win             x86/x64/arm64 INVISIBLE transparent
+- d3d9-discard-x8-a0-win          x86/x64/arm64 INVISIBLE transparent
+- d3d9-discard-a8-win             x86/x64/arm64 INVISIBLE transparent
+- d3d9-discard-x8-4x-win          x86/x64/arm64 INVISIBLE transparent
+- d3d9-discard-a8-4x-win          x86/x64/arm64 INVISIBLE transparent
+- d3d9-copy-x8-win                x86/x64/arm64 INVISIBLE transparent
+- d3d9-copy-a8-win                x86/x64/arm64 INVISIBLE transparent
+- d3d9-discard-x8-borderless      x86/x64/arm64 INVISIBLE transparent
+- d3d9-discard-x8-4x-borderless   x86/x64/arm64 INVISIBLE transparent
+- d3d9-discard-x8-exclusive       x86/x64/arm64 NOT_PROVABLE exclusive-full-screen
+- d3d9-discard-x8-4x-exclusive    x86/x64/arm64 NOT_PROVABLE exclusive-full-screen
+- d3d9ex-discard-x8-win           x86/x64/arm64 INVISIBLE transparent
+- d3d9ex-copy-x8-win              x86/x64/arm64 INVISIBLE transparent
+- d3d9ex-discard-x8-exclusive     x86/x64/arm64 NOT_PROVABLE exclusive-full-screen
+- d3d10-discard-win               x86/x64/arm64 INVISIBLE transparent
+- d3d10-sequential-win            x86/x64/arm64 INVISIBLE transparent
+- d3d10-discard-4x-win            x86/x64/arm64 REFUSED 0x80070057 call-failed
+- d3d10-discard-borderless        x86/x64/arm64 INVISIBLE transparent
+- d3d10-discard-exclusive         x86/x64/arm64 REFUSED 0x887a0005 call-failed
+- d3d11-discard-win               x86/x64/arm64 INVISIBLE transparent
+- d3d11-sequential-win            x86/x64/arm64 INVISIBLE transparent
+- d3d11-discard-4x-win            x86/x64/arm64 REFUSED 0x80070057 call-failed
+- d3d11-flipdiscard-win           x86/x64/arm64 REFUSED 0x887a0005 call-failed
+- d3d11-flipdiscard-a0-win        x86/x64/arm64 REFUSED 0x887a0005 call-failed
+- d3d11-flipsequential-win        x86/x64/arm64 REFUSED 0x887a0005 call-failed
+- d3d11-flipdiscard-bgra-win      x86/x64/arm64 NOT_PROVABLE independent-flip-or-overlay
+- d3d11-discard-borderless        x86/x64/arm64 INVISIBLE transparent
+- d3d11-flipdiscard-borderless    x86/x64/arm64 REFUSED 0x887a0005 call-failed
+- d3d11-discard-exclusive         x86/x64/arm64 REFUSED 0x887a0005 call-failed
+- d3d11-flipdiscard-exclusive     x86/x64/arm64 REFUSED 0x887a0005 call-failed
+- d3d12-flipdiscard-win           x86/x64/arm64 PASS counter-advances
+- d3d12-flipsequential-win        x86/x64/arm64 PASS counter-advances
+- d3d12-flipdiscard-bgra-win      x86/x64/arm64 PASS counter-advances
+- d3d12-flipdiscard-borderless    x86/x64/arm64 NOT_PROVABLE flip-path-unknown
+- d3d12-flipdiscard-exclusive     x86/x64/arm64 NOT_PROVABLE exclusive-full-screen
+- gl-swapbuffers-win              x86 PASS counter-advances
+- gl-swapbuffers-borderless       x86 NOT_PROVABLE flip-path-unknown
+- 18 of the 107 results differ from expected-3119.txt, on all three architectures alike: d3d11 flipdiscard, flipdiscard a0, flipsequential and flipdiscard borderless are REFUSED 0x887a0005 where PASS or NOT_PROVABLE was expected (the RGBA flip defect), and d3d10 and d3d11 discard 4x in a window are REFUSED 0x80070057 where INVISIBLE was expected (new, cause not looked at).
+- d3d10 and d3d11 discard exclusive and d3d11 flipdiscard exclusive are REFUSED 0x887a0005; the loop counts that as expected. None of this was run on 3119, so it is not shown to be a change by 3120.
