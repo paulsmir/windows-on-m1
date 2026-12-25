@@ -204,6 +204,13 @@ class D3d12Interface0033(unittest.TestCase):
         for table in ('DEVICE_FUNCS_CORE_0033', 'COMMAND_LIST_FUNCS_3D_0033'):
             self.assertIn(': Negotiated0033()\n                 ? FillTable<D3D12DDI_%s>' % table, fill)
 
+    def test_sm66_never_comes_with_64_bit_integers(self):
+        # WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? Int64Ops at shader
+        # model 6.6 obliges 64-bit atomics on raw and structured buffers, which
+        # this GPU lacks: whoever reports Int64Ops must leave SM 6.6 out.
+        for line in re.findall(r'.*[.>]Int64Ops = .*', self.source):
+            self.assertIn('!ShaderModel66()', line)
+
 
 if __name__ == '__main__':
     unittest.main()
