@@ -112576,3 +112576,11 @@ SILENT: Windows volume 0 and muted as soon as an endpoint is active, only zero s
 PREPARATION on the running guest: the old package 0.1.12.15 (oem32.inf, archived on the Mac as drv-audio-pkg-8d360d0a) and the absent device APPL0006 are removed, both read back.
 STOP: failed_mask not 0, a different budget, IRQ STORM or PACED, SError, DART fault, bugcheck, reset, ADMAC errors, jack not empty. RECOVERY: disable APPL0006, remove the audio package, ordered restart, boot 750619fa + 170a91b4.
 - Launcher launch-kbd3299.sh sha256 61fdf1eddef3373c (launch-kbd.sh 7a1e552094f7eb2c); m1n1 a41c5572451b7d3885b07cc774b059bf7572e09cf6b87d436046614cf0e2a64c; Mu 9f3c60cacdc1c8d3d8526f69526d20a13aa9d98c3e2ff6b85ccbe42ce8dfdd78; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD d12bcbb5f.
+
+EXP3299 OBSERVATION 2026-12-25T10:00:48Z: steps A, B and C of AU1; the boot stays up, D and step 8 are open.
+- A: package 0.1.12.15 (oem32.inf) and the absent device APPL0006 removed, read back 0 packages and absent. 30.0.3123.0 restaged over 3124.
+- B PASS (09:58:56Z): contract maps 61/61, routes 15/15, the only difference to the standing reference are the two added audio routes; audio platform failed_mask=0x0, SDZ word 0x00076a02 unchanged; PACED, STORM, DART and BUGCHECK 0; 3123 bound with guard ACCEPT pre and post, Ethernet and Wi-Fi up; APPL0006 present with problem 28.
+- C, driver part: AppleAudio 0.1.12.12 (sys 524bcb3c) installed, device OK, AddStep 301 and D0Step 499, both status 0. C is not passed as written, because the endpoints read plugged (0x1) and not unplugged (0x8).
+- OWN RESULT, cold plug: Headphones 0x1 and Microphone 0x1 at the start without a re-plug, raw value 0x0c, atPlug 0x0c, changes 1, transitionReads 2, pollErrors 0, forcedPlugged 0, the same 36 s later. The value is the one a real headset gave in EXP2757. That a headset is really in the jack is not confirmed yet by the owner.
+- Nothing was forced and no stream was opened by the bench. Endpoint volume 0 and mute on, read back at 10:00:00Z.
+- Open: D steps 1 to 4 and step 8 after the owner's answer. The full verdict of step 8 stays open in any case, it needs a signal and belongs to the attended hour.
