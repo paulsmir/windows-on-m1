@@ -1168,8 +1168,9 @@ VOID AdmissionUmdCreateResourceWithMetadata(
   resource->DirectFlip = description;
   resource->DirectFlip.SegmentId =
       AdmissionUmdPresentationSegment(resourceData.Flags);
-  resource->WrittenPrimary =
-      (resourceData.Flags & ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY) != 0u;
+  /* EXP3302: what the submissions report (WrittenPrimaries); the KMD's mark in
+   * resourceData.Flags is narrower (scan-out storage only). */
+  resource->WrittenPrimary = primary.SubmitWritten != 0u;
   resource->DxgiFormat = resourceData.Format;
   retirement->RuntimeResource = RuntimeResource.handle;
   retirement->KernelResource = allocate.hKMResource;

@@ -26,6 +26,14 @@
  * kernel-side capability (AdmissionScanoutFormatSupported), and the KMD
  * derives ScanoutCapable for the allocation itself.
  *
+ * SubmitWritten is the other half and needs no KMD admission: the allocation
+ * goes into D3DDDICB_SUBMITCOMMAND.WrittenPrimaries of every submission that
+ * writes it, so that VidSch holds the rendering until the display has flipped
+ * away from the buffer.  A pPrimaryDesc primary is scanned out in full screen
+ * whatever its format (EXP3302: an RGBA8 exclusive chain was drawn while on
+ * the screen).  A D3D12 RGBA8 PRIMARY back buffer keeps SubmitWritten 0; that
+ * is unchanged behaviour, not a statement that the contract excludes it.
+ *
  * Only a pPrimaryDesc primary is a mode-setting primary: it alone is
  * allocated device-associated (PL-1, umd_primary_retention.h) and recorded
  * as a primary retirement.  A D3D12 PRIMARY back buffer keeps the runtime
@@ -44,6 +52,7 @@ typedef struct _ADMISSION_UMD_PRIMARY_MAPPING {
   unsigned int AllocationPrimary; /* D3DDDI_ALLOCATIONINFO.Flags.Primary */
   unsigned int VidPnSourceId;     /* D3DDDI_ALLOCATIONINFO.VidPnSourceId */
   unsigned int WrittenPrimary;    /* ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY */
+  unsigned int SubmitWritten;     /* D3DDDICB_SUBMITCOMMAND.WrittenPrimaries */
   unsigned int DeviceAssociated;  /* D3DDDICB_ALLOCATE.hResource NULL (PL-1) */
   unsigned int RetirementPrimary; /* the retirement record's Primary */
 } ADMISSION_UMD_PRIMARY_MAPPING;
@@ -67,6 +76,8 @@ static inline ADMISSION_UMD_PRIMARY_MAPPING AdmissionUmdPrimaryMap(
   mapping.WrittenPrimary =
       Displayable != 0u && (HasPrimaryDesc || DisplayableMisc || runtimePrimary)
           ? 1u : 0u;
+  mapping.SubmitWritten =
+      mapping.WrittenPrimary != 0u || HasPrimaryDesc ? 1u : 0u;
   mapping.DeviceAssociated = HasPrimaryDesc && !Shared ? 1u : 0u;
   mapping.RetirementPrimary = HasPrimaryDesc ? 1u : 0u;
   return mapping;
