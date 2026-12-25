@@ -171,6 +171,34 @@ stub_access(void *context, unsigned long long va, unsigned bytes, int write,
    return next >= va + bytes;
 }
 
+/* The form the compute jobs of the other drivers have: first a barrier that drops
+ * old shaders and descriptors from the USC caches, and an end right before the
+ * terminate. The end of a stream with links is only a limit. */
+static bool
+stub_stream_valid(const struct agx_win32_job *job, uint64_t base, uint64_t end)
+{
+   for (uint32_t i = 0; i < job->extent_count; ++i) {
+      const struct agx_win32_extent *e = &job->extents[i];
+      if (base < e->va || base - e->va >= e->size)
+         continue;
+      const uint8_t *stream = (const uint8_t *)e->alloc + (base - e->va);
+      const uint64_t size = end - base, left = e->va + e->size - base;
+      uint32_t first = 0, last[2] = {0};
+      if (left < sizeof(first))
+         return false;
+      memcpy(&first, stream, sizeof(first));
+      if (first != 0x60000168)
+         return false;
+      if (size == 0x10000 || size == left)
+         return true;
+      if (left - size < sizeof(last))
+         return false;
+      memcpy(last, stream + size, sizeof(last));
+      return last[0] == 0x40000000 && !last[1];
+   }
+   return false;
+}
+
 static int
 stub_submit(struct agx_win32_device *device, const struct agx_win32_job *job,
             uint64_t *value)
@@ -186,6 +214,10 @@ stub_submit(struct agx_win32_device *device, const struct agx_win32_job *job,
                       "access %u.%u at 0x%llx, 0x%x bytes, write %u\n",
               result, failure.Subsite, failure.Kind, failure.Va, failure.Bytes,
               failure.Write);
+      return EINVAL;
+   }
+   if (!stub_stream_valid(job, view.Compute.CdmCtrlStreamBase, view.Compute.CdmCtrlStreamEnd)) {
+      fprintf(stderr, "agx_stub: the stream has no start barrier or a wrong end\n");
       return EINVAL;
    }
    if (device->mode != AGX_WIN32_SUBMIT_COMPUTE) {

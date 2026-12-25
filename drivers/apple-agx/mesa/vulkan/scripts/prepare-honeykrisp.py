@@ -300,9 +300,46 @@ CHANGES = {
         ],
         'regex': [CLOSE],
     },
+    # A compute stream starts as in agx_batch_init_state of the Gallium driver, which our
+    # D3D and OpenGL jobs use: Honeykrisp flushes after each launch only, so the first
+    # launch could meet old shaders and descriptors in the USC caches.
+    'src/asahi/vulkan/hk_cmd_buffer.h': {
+        'replace': [
+            ("void hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs);\n",
+             "void hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs);\n"
+             "void hk_cs_init_compute(struct hk_cmd_buffer *cmd, struct hk_cs *cs);\n"),
+            ("      if (!compute)\n         hk_cs_init_graphics(cmd, cs);\n",
+             "      if (compute)\n         hk_cs_init_compute(cmd, cs);\n"
+             "      else\n         hk_cs_init_graphics(cmd, cs);\n")],
+    },
+    'src/asahi/vulkan/hk_cmd_buffer.c': {
+        'replace': [
+            ("void\nhk_cs_init_graphics(",
+             "void\nhk_cs_init_compute(struct hk_cmd_buffer *cmd, struct hk_cs *cs)\n"
+             "{\n"
+             "   struct hk_device *dev = hk_cmd_buffer_device(cmd);\n"
+             "   uint8_t *map = cs->current;\n\n"
+             "   agx_push(map, CDM_BARRIER, cfg) {\n"
+             "      cfg.usc_cache_inval = true;\n"
+             "      cfg.unk_5 = true;\n"
+             "      cfg.unk_6 = true;\n"
+             "      cfg.unk_8 = true;\n"
+             "      cfg.unk_4 = dev->dev.params.num_clusters_total > 1 &&\n"
+             "                  dev->dev.params.gpu_generation == 13;\n"
+             "   }\n"
+             "   cs->current = map;\n"
+             "}\n\n"
+             "void\nhk_cs_init_graphics(")],
+    },
     'src/asahi/vulkan/hk_queue.c': {
         # upstream "XXX: don't trap"; hk_queue_submit marks the queue lost
         'replace': [
+            # The end of a stream is the address of its terminate, as in agx_flush_compute
+            # and in the jobs of our kernel driver.
+            ("size_t len = cs->stream_linked ? 65536 /* XXX */ : (cs->current - cs->start);",
+             "size_t len = cs->stream_linked ? 65536 /* XXX */\n"
+             "                                  : (cs->current - cs->start) -\n"
+             "                                       AGX_CDM_STREAM_TERMINATE_LENGTH;"),
             ('failed: %m\\n");\n      assert(0);\n', 'failed\\n");\n      return VK_ERROR_DEVICE_LOST;\n'),
             ("   queue->drm.virt_ring_idx = drm_priority + 1;\n",
              "   queue->drm.virt_ring_idx = drm_priority + 1;\n"

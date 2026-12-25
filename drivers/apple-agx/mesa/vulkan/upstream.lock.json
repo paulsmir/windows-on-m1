@@ -15,6 +15,8 @@
     "src/asahi/lib/agx_device.c": "0f7304919dc4cd0a274817d4d02fa9e90941195cc07b2e8e17c27758c3ea7132",
     "src/asahi/vulkan/hk_device.c": "dedc6bc876b5b931631a7b36c99dfdb6288c2519c88d3af3db2c5baf06b9e298",
     "src/asahi/vulkan/hk_device_memory.c": "d993982a8d9005d409f1c2faeae3ec97dae3895c831a080c1397c28a80ebcb9b",
+    "src/asahi/vulkan/hk_cmd_buffer.h": "a4096b423449ab062254251abf071f6be6a6d07c022284876a86ed7be5986ce6",
+    "src/asahi/vulkan/hk_cmd_buffer.c": "09619ec9dba0bec4b35057e154ca4e0c1d18dedbd5ebe69911d681d8fa8ca3e6",
     "src/asahi/vulkan/hk_queue.c": "8f528cdbfb9c8d44ba6a69bc99a7ca493ffc9def9649ef1d1110a6dd9d245fa0",
     "src/asahi/vulkan/hk_wsi.c": "f61de81e09582f2b054bd831bd89325889142a7ec1c5401a496b2804b27a2fbd",
     "src/asahi/vulkan/hk_physical_device.h": "f681d824d6fdc1a6932d30ae9772426e2a411f01aa458d36478c8ce4a64e9d33",
