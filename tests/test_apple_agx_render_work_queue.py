@@ -75,6 +75,7 @@ typedef struct _INTERRUPT_DATA {int InterruptType;struct {UINT SubmissionFenceId
  struct {UINT PreemptionFenceId,LastCompletedFenceId,NodeOrdinal,EngineOrdinal;} DmaPreempted;} DXGKARGCB_NOTIFY_INTERRUPT_DATA;
 enum {DXGK_INTERRUPT_DMA_COMPLETED=1,DXGK_INTERRUPT_DMA_PREEMPTED};
 #define _In_
+#define _Inout_
 struct _ADMISSION_CONTEXT {
  int Started,InterfaceValid,PagingLock,SchedulerLock,PagingIdle;
  volatile LONG SchedulerInitialized,SchedulerFaulted,SchedulerDpcPending,RenderDpcFence;
@@ -288,6 +289,8 @@ int main(void){
  c=calloc(1,sizeof(*c));assert(c);c->Started=c->SchedulerInitialized=1;
  c->PagingWorkItem=c;c->Interface.DeviceHandle=c;
  c->Interface.DxgkCbNotifyDpc=notify_dpc;
+ c->InterfaceValid=1;c->Interface.DxgkCbSynchronizeExecution=synchronize;
+ c->Interface.DxgkCbNotifyInterrupt=notify_interrupt;c->Interface.DxgkCbQueueDpc=queue_dpc;
  AppleAgxSchedulerInitialize(&c->Scheduler);
  unsigned char pagingRecord[sizeof(ADMISSION_PAGING_RECORD)]={0};
  a.hContext=NULL;a.Flags.Resubmission=0;a.SubmissionFenceId=20;
@@ -427,6 +430,26 @@ int main(void){
    ++lost;meanwhile=other_loses;meanwhile_fence=lost;reports_before=interrupt_count;c->PagingStopping=1;
    preempt.PreemptionFenceId=304;assert(AdmissionDdiPreemptCommand(c,&preempt)==0);c->PagingStopping=0;
    assert(preemption_notified==304 && preemption_completed==lost-1u && interrupt_count==8 && interrupts[7]==lost);
+   /* Lost behind the running job A, before a successor K that is already
+    * kicked: K may end and be reported at any time, so nothing is sent for
+    * the lost fence, and the report of K covers it. */
+   {
+    const unsigned A=++lost,K=A+2u;const ULONG sent=interrupt_count;
+    assert(AppleAgxSchedulerQueueFence(&c->Scheduler,0,0,A) &&
+           AppleAgxSchedulerActivateFence(&c->Scheduler,0,0,A));c->DispatchedFence=A;
+    LOSE(A+1u);assert(c->GdiLostFence==A+1u);
+    assert(AppleAgxSchedulerQueueFence(&c->Scheduler,0,0,K) &&
+           AppleAgxSchedulerKickQueuedFence(&c->Scheduler,0,0,K));
+    assert(AppleAgxSchedulerCompleteActiveFence(&c->Scheduler,0,0,A) &&
+           c->Scheduler.CompletedFence==A+1u);
+    c->RenderDpcFence=A;c->SchedulerDpcPending=1;AdmissionSchedulerDpc(c);
+    assert(!c->DispatchedFence && interrupt_count==sent && c->GdiLostFence==A+1u && !c->GdiLostReporting);
+    assert(AppleAgxSchedulerActivateFence(&c->Scheduler,0,0,K));c->DispatchedFence=K;
+    assert(AppleAgxSchedulerCompleteActiveFence(&c->Scheduler,0,0,K));
+    c->RenderDpcFence=K;c->SchedulerDpcPending=1;AdmissionSchedulerDpc(c);
+    assert(interrupt_count==sent && !c->GdiLostFence && !c->SchedulerFaulted);
+    lost=K;
+   }
    /* The context of a job stays held while the job waits or is drawn. */
    {
     int running,waiting;
@@ -452,9 +475,7 @@ int main(void){
         lost_helper=re.search(r'typedef struct _ADMISSION_LOST_FENCE_NOTIFICATION.*?(?=_Use_decl_annotations_ VOID AdmissionSchedulerDpc)',scheduler,re.S).group(0)
         release_helper=re.search(r'static VOID AdmissionCpuQueueReleaseContextsLocked\(.*?^}',scheduler,re.S|re.M).group(0)
         notify_helper=re.search(r'typedef struct _ADMISSION_PREEMPTION_NOTIFICATION.*?} ADMISSION_PREEMPTION_NOTIFICATION;',scheduler,re.S).group(0)+''.join(
-            '
-'+re.search(r'static BOOLEAN '+n+r'\(.*?^}',scheduler,re.S|re.M).group(0)+'
-' for n in
+            '\n'+re.search(r'static BOOLEAN '+n+r'\(.*?^}',scheduler,re.S|re.M).group(0)+'\n' for n in
             ('AdmissionNotifyPreemptionAtInterrupt','AdmissionSchedulerTryNotifyPreemption'))
         body=(shim+notify_helper+function(scheduler,'AdmissionSchedulerRecordCompletion')+
               function(scheduler,'AdmissionSchedulerSubmitFence')+queue+

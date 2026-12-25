@@ -384,7 +384,9 @@ static BOOLEAN AdmissionNotifyLostFenceAtInterrupt(_In_ PVOID Opaque) {
  * earlier one is known here and not yet to Windows: DispatchedFence and
  * PagingPending stay set until then, and the DPC of that report comes back
  * here. GdiLostReporting keeps later reports behind this one: whoever finds
- * it set returns at once, and the DPC of this report does that work. */
+ * it set returns at once, and the DPC of this report does that work. A job
+ * already kicked behind the last one needs no dispatch and could be reported
+ * first: then nothing is sent here, its own report covers this fence. */
 _Use_decl_annotations_ void AdmissionSchedulerEndLostFence(
     ADMISSION_CONTEXT *Context) {
   ADMISSION_LOST_FENCE_NOTIFICATION notification;
@@ -406,6 +408,7 @@ _Use_decl_annotations_ void AdmissionSchedulerEndLostFence(
       Context->GdiLostFence = 0u; /* the report of a later one covers it */
     } else if (AppleAgxSchedulerPreemptionPhase(&Context->Scheduler) ==
                    AppleAgxPreemptionIdle &&
+               AppleAgxSchedulerKickedFence(&Context->Scheduler) == 0u &&
                Context->DispatchedFence == 0u &&
                (Context->PagingActiveNode != 0u ||
                 InterlockedCompareExchange(&Context->PagingPending, 0, 0) == 0)) {

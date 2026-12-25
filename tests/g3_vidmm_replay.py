@@ -79,6 +79,10 @@ def body(source, name):
         if not line or line.startswith("#"):
             break
         start = previous
+    # A comment line may end in ";" too: never begin inside a comment.
+    comment = source.rfind("/*", 0, start)
+    if comment > source.rfind("*/", 0, start):
+        start = comment
     result = source[start:pos]
     if "{" not in result:
         raise ValueError(name)
