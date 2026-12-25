@@ -118,6 +118,11 @@ def load_contract(path):
     vints = [c["interrupts"][n]["guest_vintid"] for n in IRQ_ORDER]
     if len(set(vints)) != len(vints) or any(v < 32 or v > 1019 for v in vints):
         raise ValueError(f"{path}: guest vINTIDs must be unique SPIs")
+    init = c["m1n1_platform_init"]
+    guard = init.get("sta_guard_ps")
+    if not guard or not init.get("sta_guard_source") or not set(guard) <= set(init["power_domains"]) \
+            or any(_int(v) % 4 for v in guard.values()):
+        raise ValueError(f"{path}: sta_guard_ps names PMGR words of domains m1n1 powers (with sta_guard_source)")
     soc = c["soc"]
     if len(soc["nco_for_cluster"]) != soc["mca_nclusters"]:
         raise ValueError(f"{path}: nco_for_cluster must list every MCA cluster")
@@ -372,6 +377,33 @@ _ASL_ORDER = {
 }
 
 
+# PMGR power-state word (Linux pmgr-pwrstate.c, m1n1 pmgr.c): bits 3:0 target, 7:4 actual (0xf = on), 10 device
+# disabled, 31 reset.  Powered and out of reset = 0xff under this mask; an all-ones (unmapped) read is not.
+PS_MASK, PS_POWERED = 0x800004FF, 0xFF
+
+
+def render_sta(c):
+    """_STA of AUDI.  Default: present.  With <MACHINE>_AUDIO_STA_GUARD (Mu build flag): present only while the
+    domains m1n1's audio plan powers are on, so an m1n1 without the plan gives no APPL0006 instead of a driver
+    touching unpowered blocks.  Reads only; nothing here changes a power state."""
+    regs = sorted((_int(v), n) for n, v in c["m1n1_platform_init"]["sta_guard_ps"].items())
+    regions = "\n".join(f"""    OperationRegion (RG{i}, SystemMemory, 0x{addr:016X}, 0x04) // {name}
+    Field (RG{i}, DWordAcc, NoLock, Preserve) {{ PW{i}, 32 }}""" for i, (addr, name) in enumerate(regs))
+    checks = "\n".join(f"        If (LNotEqual (And (PW{i}, 0x{PS_MASK:08X}), 0x{PS_POWERED:X})) {{ Return (Zero) }}"
+                       for i in range(len(regs)))
+    return f"""#ifdef {c['machine_id'].upper()}_AUDIO_STA_GUARD
+    // Present only while m1n1 has powered the audio blocks: PMGR target and actual state 0xF, no reset, not disabled.
+{regions}
+    Method (_STA, 0, Serialized)
+    {{
+{checks}
+        Return (0x0F)
+    }}
+#else
+    Name (_STA, 0x0F)
+#endif"""
+
+
 def render_asl(c, optional=()):
     """The AUDI device: the six required ranges, then the optional roles named (an ASL_VARIANTS
     entry).  0.1.12.10 and earlier demand exactly six memory ranges; a variant with optional roles
@@ -402,7 +434,7 @@ Device (AUDI)
     Name (_HID, "{c['acpi_hid']}")
     Name (_UID, Zero)
     Name (_CCA, Zero)
-    Name (_STA, 0x0F)
+{render_sta(c)}
     Name (AMID, "{c['machine_id']}")
     Name (_CRS, ResourceTemplate ()
     {{

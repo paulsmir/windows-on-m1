@@ -529,7 +529,7 @@ class J313AudioContractTests(unittest.TestCase):
             body = (gen.ACPI_DIR / f"J313AppleAudio{variant}.asl.inc").read_text()
             with tempfile.TemporaryDirectory() as d:
                 self._iasl(body, d, "-DJ313_AUDIO_STA_GUARD", methods=fields + calls)
-                batch = ",".join("execute \\_SB.T%03d" % n for n in range(len(cases)))
+                batch = ";".join("execute \\_SB.T%03d" % n for n in range(len(cases)))
                 out = subprocess.run([acpiexec, "-b", batch, str(Path(d) / "dsdt.aml")],
                                      capture_output=True, text=True, cwd=d, timeout=60).stdout
             got = [int(x, 16) for x in re.findall(r"\[Integer\] = ([0-9A-F]{16})", out)]

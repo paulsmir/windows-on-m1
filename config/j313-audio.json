@@ -239,6 +239,13 @@
     ],
     "mca_clock_muxes": "clk_set_mca_muxes() equivalent (mux i <- NCO 5+min(i,4))",
     "speaker_sdz_low": true,
-    "codec_reset_release": true
+    "codec_reset_release": true,
+    "sta_guard_ps": {
+      "ps_i2c3": "0x23b700208",
+      "ps_sio_adma": "0x23b700230",
+      "ps_mca0": "0x23b7002b8",
+      "ps_mca2": "0x23b7002c8"
+    },
+    "sta_guard_source": "PMGR power-state words (Asahi t8103-pmgr.dtsi, base 0x23b700000; addresses and values also read live from the J313 ADT and PMGR in EXP2691: I2C3 0xff and ADMAC 0x2ff on, MCA0 and MCA2 0x200 off before m1n1's audio plan). Only words with a live reading are used."
   }
 }

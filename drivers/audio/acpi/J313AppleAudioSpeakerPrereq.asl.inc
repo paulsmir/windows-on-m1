@@ -11,7 +11,27 @@ Device (AUDI)
     Name (_HID, "APPL0006")
     Name (_UID, Zero)
     Name (_CCA, Zero)
+#ifdef J313_AUDIO_STA_GUARD
+    // Present only while m1n1 has powered the audio blocks: PMGR target and actual state 0xF, no reset, not disabled.
+    OperationRegion (RG0, SystemMemory, 0x000000023B700208, 0x04) // ps_i2c3
+    Field (RG0, DWordAcc, NoLock, Preserve) { PW0, 32 }
+    OperationRegion (RG1, SystemMemory, 0x000000023B700230, 0x04) // ps_sio_adma
+    Field (RG1, DWordAcc, NoLock, Preserve) { PW1, 32 }
+    OperationRegion (RG2, SystemMemory, 0x000000023B7002B8, 0x04) // ps_mca0
+    Field (RG2, DWordAcc, NoLock, Preserve) { PW2, 32 }
+    OperationRegion (RG3, SystemMemory, 0x000000023B7002C8, 0x04) // ps_mca2
+    Field (RG3, DWordAcc, NoLock, Preserve) { PW3, 32 }
+    Method (_STA, 0, Serialized)
+    {
+        If (LNotEqual (And (PW0, 0x800004FF), 0xFF)) { Return (Zero) }
+        If (LNotEqual (And (PW1, 0x800004FF), 0xFF)) { Return (Zero) }
+        If (LNotEqual (And (PW2, 0x800004FF), 0xFF)) { Return (Zero) }
+        If (LNotEqual (And (PW3, 0x800004FF), 0xFF)) { Return (Zero) }
+        Return (0x0F)
+    }
+#else
     Name (_STA, 0x0F)
+#endif
     Name (AMID, "j313")
     Name (_CRS, ResourceTemplate ()
     {
