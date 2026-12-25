@@ -32,6 +32,7 @@ typedef struct {
     volatile LONG hdr10;        /* CheckColorSpaceSupport(HDR10): 0 not asked, 1 no, 2 yes */
     volatile LONG compared;     /* DXV_RENDER: 1 all tiles as the reference, 2 a tile differs */
     char tiles[640];            /* DXV_RENDER: "name=difference/tolerance ..." */
+    volatile LONG hold;         /* a frame of two presents: 1 the runner asks for a whole frame, 2 it is presented and the child waits, 0 go on */
 } dxv_shared;
 
 typedef enum {

@@ -83,6 +83,16 @@ void dxv_note_mode(dxv_context *x) {
     x->s->full_mode[1] = (LONG)m.dmPelsHeight;
 }
 
+/* The runner photographs a frame which takes two presents only when both are done. */
+static void hold_frame(dxv_context *x) {
+    const ULONGLONG end = GetTickCount64() + 1500;
+    if (InterlockedCompareExchange(&x->s->hold, 2, 1) != 1) return;
+    while (x->s->hold == 2 && x->s->phase < 2 && GetTickCount64() < end) {
+        dxv_pump();
+        Sleep(2);
+    }
+}
+
 void dxv_window_back(dxv_context *x) {
     if (IsIconic(x->hwnd)) ShowWindow(x->hwnd, SW_RESTORE);
     SetWindowLongW(x->hwnd, GWL_STYLE, x->style | WS_VISIBLE);
@@ -226,6 +236,7 @@ static HRESULT run_case(dxv_context *x, int left, int top, int offline_frames) {
         }
         m->stats(x, phase);
         dxv_pump();
+        hold_frame(x);
         if (counter == 5 && x->fault == 1) *(volatile int *)(ULONG_PTR)16 = 1;
         if (counter == 5 && x->fault == 2) Sleep(INFINITE);
         if (counter == 5 && x->fault == 3) hr = DXGI_ERROR_INVALID_CALL;
