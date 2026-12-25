@@ -112475,3 +112475,11 @@ STEPS: value set and read back, the other lead and pair values absent; restart; 
 STOP: 0x116, reset, device removed, wrong picture, suite failure. Then the value is deleted and Windows restarted.
 RECOVERY: delete Wom1Ov2CrossLead, restart; package way back 3122 with APPLE_AGX_D3D12_GPU_WAIT=1; STANDING stays 3119, 3113 only in an emergency. The display stays on, no reset is provoked.
 Run: experiments/EXP3296-lead/stage.sh, l0.sh. Evidence experiments/EXP3296-lead/evidence and EXP3296-vis.
+
+EXP3296 HARDWARE NOTE 2026-12-25T08:23:50Z: step L0 (tracking only) is done; the 99 % line of the sheet was MISSED by 0.17 points and waived by the architect before L1.
+- Counters of measure-d3d12-ov2-cross-lead: batches 5381, apply 0, sent 0, ranges refused 63, fold 1, 2, 3 and 4 all 0, folded 5379, both allow 5318, which is 98.83 % of the batches.
+- All 63 refusals lie in the first 128 batches; afterwards 0 of 5253. measure-batch-deps-exact: 5381 rows, 0 conflicts, no overflow.
+- Reason of the waiver, as given by the architect: the line is a yield criterion and not a safety one, because a refused frame does not lead; the safety criteria are met.
+- Suite arm64 126 / 0 with the device value set. Run VALID, 62.644 frames per second, started after one trim (3614 MB before it). No reset, no 4101.
+- Bench fault before it: the first start of the run ended NOT_STARTED (3631 MB) and a function was missing in the script; nothing had run.
+L1 PLAN: APPLE_AGX_D3D12_OV2_CROSS_EXECUTION=1 in the process only. Suite arm64 with the word 1; one picture run with and one without the word; then short runs absent / 1 / 1 / absent in this boot with the same memory gate. Valid only when apply and sent are above 0. STOP at a reset, fault, exact conflict or a picture difference above 0.9 %. No FULL run and no new default before the architect has the result. Undo: delete Wom1Ov2CrossLead and restart.
