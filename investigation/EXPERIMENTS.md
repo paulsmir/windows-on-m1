@@ -112006,3 +112006,18 @@ EXP3282 HARDWARE BEFORE 2026-12-25T02:17:07Z: 30.0.3121.0 again, new boot, the r
 - WHAT IS STILL UNKNOWN: whether Portal 2 runs in full screen, and whether the USB link comes back at the restart.
 - STEPS: ordered restart; the 14 open cases; pixel check in RGBA8 and BGRA8 with eight sizes and resizes (WinPix); Portal 2 in a window, borderless, full screen at least 3 minutes.
 - Launch: EXP3282-games/reboot.sh, evidence .local/experiments/EXP3282-vis and EXP3282-games.
+
+EXP3282 ACTUAL 2026-12-25T02:36:52Z: 30.0.3121.0, guest boot 02:18:03Z, host attached.
+- CORRECTION to the EXP3281 ACTUAL and the EXP3282 BEFORE: 11 cases of the full set were open, not 14.
+- Rest of the dxv full set: 11 cases, 29 results, 3 changed INVISIBLE to PASS (d3d11 discard borderless), 26 equal to 3120. Full set together with EXP3281: 107 results, 51 changed, every one INVISIBLE to PASS.
+- WinPix, D3D11 discard window read back from the composed screen: RGBA8 and BGRA8, eight sizes from 101x63 to 2000x1201 with resizes, odd widths included: 0 wrong pixels in all 16.
+- Portal 2 window 1280x720, 82 s: picture is on the desktop, about 35 frames per second in the menu, no refusal, closed with code 0.
+- Portal 2 borderless 2560x1600, 76 s: 10 to 11 frames per second, no refusal, closed with code 0.
+- The frame rates were measured with the UMD trace and an event trace on.
+- Wom1PresentStaging at the end: 4191 queued, 270 converted, 0 skipped, 0 failed. No reset, dwm the same process since boot.
+- Portal 2 full screen 2560x1600: REFUSED again at the same kind of place. About 60 frames per second for 17 s, then no present any more; the process stayed open for the 217 s of the run with a constant picture and closed with code 0.
+- measure-map-publish hr 0x8007000E: mode 0, 122 polls, 2000 ms, 0 pool pages before and after, VA 0x11_44180000, size 0x40000. Then reject-native-allocation, reject-batch and 0x887a0005.
+- Kernel trace: the range was reserved at 02:31:15.48683Z. Page-table writes of the game went on until about 15.52 s, then the filtered events (page-table, reservation, residency) stop for 1996.2 ms, from 15.523176 to 17.519359. The last UMD line before the wait is 1993.5 ms before the end of the wait. The writes resume with the same process as target, about 3 ms after the wait ended. 123 touches were sent in the wait, every 17.8 ms at most.
+- READING: the wait does not only miss the entries, they are held back while it runs. A longer wait cannot help. INFERENCE: something the game thread does after the refusal lets VidMm go on. Which call that is, is not known.
+- VERDICT: hypothesis 1 confirmed (window visible, all blt cases). Hypothesis 2 REJECTED: the wait does not repair the full-screen case.
+- Evidence: .local/experiments/EXP3282-games/evidence (win1, bless1, full1 with dxg-6104.etl, ev-6104.txt, umd-p6104.txt), dxv runs smoke-3121-on, full-3121-on, rest-3121-on.
