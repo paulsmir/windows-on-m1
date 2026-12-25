@@ -230,15 +230,16 @@ static void *GetProcessHeap(){return nullptr;}
 static void *HeapAlloc(void *,unsigned,size_t n){return malloc(n);}
 static void HeapFree(void *,unsigned,void *p){free(p);}
 struct AGX_D3D12_HEAP_BINDING {
- AGX_D3D12_BUFFER *Heap;unsigned SamplerCount,TextureCount,WriteCount,First[4];
+ AGX_D3D12_BUFFER *Heap;unsigned SamplerCount,TextureCount,WriteCount,First[4];unsigned long long WholeSerial;
  Sampler *Samplers;AGX_D3D12_BUFFER *Textures,*Writes;
 };
-struct AGX_D3D12_OWNER {pipe_context *Context;AGX_D3D12_HEAP_BINDING PendingHeaps[6];uint32_t HeapTables[6][16];bool TirViewportValid;float TirViewport[4];};
+struct AGX_D3D12_OWNER {pipe_context *Context;struct {unsigned long long Batch,Serial;bool Writes;} HeldHeap[2];AGX_D3D12_HEAP_BINDING PendingHeaps[6];uint32_t HeapTables[6][16];bool TirViewportValid;float TirViewport[4];};
 static int AgxWin32AsahiBatchSamplerHandles(pipe_context *,int,const void *,unsigned,unsigned count,uint16_t *handles) {
  void *p=allocate();if(!p)return 0;release(p);for(unsigned i=0;i<count;++i)handles[i]=28;return 1;
 }
 static int AgxWin32AsahiContextFaulted(pipe_context *) {return faulted;}
 static void AdmissionUmdDiagnostic(const char *,HRESULT,const UINT *,unsigned) {}
+static unsigned long long AgxWin32AsahiBatchIdentity(pipe_context *,int) {return 0;}
 static void AgxWin32AsahiBatchReadResources(pipe_context *,pipe_resource **,unsigned,int) {++encoded;}
 static void AgxWin32AsahiBatchWriteResources(pipe_context *,pipe_resource **,unsigned,int) {++encoded;}
 '''
