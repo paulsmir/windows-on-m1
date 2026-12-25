@@ -5716,9 +5716,13 @@ static VOID APIENTRY IASetVertexBuffers(D3D12DDI_HCOMMANDLIST handle, UINT start
         return;
     }
     for (UINT i = 0; i < count; ++i) {
+        const bool bound = views && views[i].BufferLocation;
+        /* unbinding a slot above 15 that was never set (the runtime's reset
+         * may name all 32) must not make every list carry the upper half */
+        if (!bound && start + i >= kDrawVertexBuffers && !list->vb_high_live) continue;
         AgxD3d12VertexBuffer &vb = SetVertexSlot(list, start + i);
         vb = {};
-        if (!views || !views[i].BufferLocation) continue;
+        if (!bound) continue;
         vb.heap = HeapAt(list->device, views[i].BufferLocation, &vb.offset);
         vb.stride = views[i].StrideInBytes;
         vb.size = views[i].SizeInBytes;
