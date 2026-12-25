@@ -112291,3 +112291,5 @@ EXP3291 HARDWARE ACTUAL 2026-12-25T06:01:07Z: Wi-Fi driver 0.1.76.0 is installed
 - VERDICT: A1 confirmed (not slower than P); the hypotheses of B and C are not tested.
 
 NOTE 2026-12-25T06:02:07Z to EXP3291, cause given by the Wi-Fi line from its source: at every device start 0.1.76.0 deletes all values in Device Parameters except Wdf* (BcmClearReceipts) and reads TxEarlyDone and TxBellBatch from the same key only later. Neither switch can take effect in this package. Arm B was a second run with both switches off, so EXP3291 says nothing about either switch. 0.1.76.0 stays installed and is not run again; a corrected package with the switches in the Parameters key of the service follows.
+
+EXP3290 HARDWARE ACTUAL 2026-12-25T06:09:10Z: NOT STARTED, bench fault. The kit of the first run of 30.0.3123.0 stopped at 06:08:18Z before the staging step, on its own wrong comparison (it expected the word absent with a prefix, the reader gives it without one). No package, no setting and no boot was changed; 3122 stays bound. The run follows as EXP3292 with a corrected kit.
