@@ -4770,11 +4770,12 @@ static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
       /* A surface left the GPU's reach since the submit. A GDI job cannot
        * fail: alone, the CPU draws it here and the GPU job runs empty; behind
        * a running job it is refused, and comes back when that has ended. */
-      if (present->Gdi != NULL && !successor && state->ActiveProcess == NULL &&
-          state->PrivateCompletionFence == 0u && !process->Poisoned &&
-          AdmissionG3GdiArenaProven(process, present))
-        AdmissionG3DrawGdiLocked(process, present->Gdi);
-      else
+      if (present->Gdi == NULL || successor || state->ActiveProcess != NULL ||
+          state->PrivateCompletionFence != 0u ||
+          !AdmissionG3GdiArenaProven(process, present) ||
+          !AdmissionG3DrawGdiLocked(state, context, present->Gdi) ||
+          /* It gave the lock up now and then; the rest is read below. */
+          !AdmissionG3PresentAccessible(process, present))
         g4_valid = FALSE;
     }
   } else if (adapter->BackendImage.G4Compute) {
@@ -7297,6 +7298,8 @@ static NTSTATUS AdmissionG3SubmitGdi(ADMISSION_CONTEXT *adapter,
                context->GpuvaG3RootIpa == 0ULL ||
                !context->SchedulerContext.Active) {
       reason = 2u;
+    } else if (AppleAgxGdiJobOverlaps(&submission->Job)) {
+      reason = 4u; /* as for a present: the kernels have no order */
     } else {
       RtlZeroMemory(&present, sizeof(present));
       present.Gdi = &submission->Job;
@@ -7924,6 +7927,7 @@ static NTSTATUS AdmissionG3AcceptGdiContext(ADMISSION_CONTEXT *adapter,
   NTSTATUS accepted;
   LONG deferred;
   if (adapter == NULL || args == NULL || !adapter->Started ||
+      adapter->GdiAccel == 0u || /* off: exactly the driver before it */
       args->hContext == NULL || args->SubmissionFenceId == 0u ||
       args->Flags.Paging || args->NodeOrdinal != 0u || args->EngineOrdinal != 0u)
     return status;

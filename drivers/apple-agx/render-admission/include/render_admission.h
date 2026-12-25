@@ -1390,6 +1390,9 @@ typedef struct _ADMISSION_CONTEXT {
   /* The job BackendImage.Present.Gdi points to while one is bound. */
   APPLE_AGX_GDI_JOB GdiBoundJob;
   volatile LONG GdiJobs[AdmissionGdiJobCounters];
+  /* A GDI fence that was accepted and has no packet of its own (the last
+   * resort of AdmissionCpuQueueSubmit), until it is reported; 0: none. */
+  ULONG GdiLostFence;
   volatile LONG64 GdiJobsQpc;
   /* rc90 build-ahead: fence of the head entry bound (Prebound, or Binding/
    * Dropped while the worker binds or unbinds it) into BackendImage while
@@ -2716,6 +2719,9 @@ NTSTATUS AdmissionMemoryRuntimeExecutePresent(_In_ ADMISSION_CONTEXT *Context,
     _In_reads_bytes_(Bytes) const VOID *Command, UINT Bytes,
     _Out_ ULONGLONG *BytesCopied);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+/* Reports GdiLostFence to Windows once every fence before it has ended and
+ * been reported. IRQL <= DISPATCH_LEVEL, no lock held. */
+void AdmissionSchedulerEndLostFence(_Inout_ ADMISSION_CONTEXT *Context);
 void AdmissionGpuvaG3DrawGdi(_In_ ADMISSION_CONTEXT *Adapter,
                              _Inout_ ADMISSION_GDI_SUBMISSION *Submission);
 NTSTATUS AdmissionGpuvaG3ExecutePresentVirtual(_In_ ADMISSION_CONTEXT *Adapter,

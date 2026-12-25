@@ -665,15 +665,21 @@ static NTSTATUS AdmissionG3GdiArenaEnsureLocked(ADMISSION_G3_PROCESS *process) {
 }
 /* gpuva_g3_paging_windows.c; the real one runs in test_gdi_cpu_draw.py. */
 static unsigned gdi_drawn_here;
-static void AdmissionG3DrawGdiLocked(ADMISSION_G3_PROCESS *process,
-                                     APPLE_AGX_GDI_JOB *job) {
+static int gdi_draw_refused, gdi_draw_poisons;
+static BOOLEAN AdmissionG3DrawGdiLocked(ADMISSION_G3_STATE *state,
+    ADMISSION_RENDER_CONTEXT *context, APPLE_AGX_GDI_JOB *job) {
   unsigned i;
-  assert(process->State->Lock && process->State->ActiveProcess == NULL);
+  assert(state->Lock && state->ActiveProcess == NULL && context->GpuvaG3Process);
+  if (gdi_draw_refused) return FALSE;
   for (i = 0u; i < job->OpCount; ++i) {
     assert(!job->Ops[i].Skip);
     job->Ops[i].Skip = 1u;
   }
   ++gdi_drawn_here;
+  /* The lock was given up on the way: an update may have been refused. */
+  if (gdi_draw_poisons)
+    ((ADMISSION_G3_PROCESS *)context->GpuvaG3Process)->Poisoned = TRUE;
+  return TRUE;
 }
 static int gdi_receipts;
 static void AdmissionRecordGdiJobs(ADMISSION_CONTEXT *adapter) {

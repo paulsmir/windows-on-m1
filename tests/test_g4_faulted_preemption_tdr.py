@@ -62,7 +62,7 @@ typedef struct {void *DeviceHandle;NTSTATUS (*DxgkCbSynchronizeExecution)(void*,
 typedef struct {int PagingLock,SchedulerLock,InterfaceValid;volatile LONG SchedulerInitialized,SchedulerFaulted,SchedulerDpcPending;
  volatile LONG PagingPending,PagingDpcPending,PagingDpcsActive;unsigned DispatchedFence,CpuQueueHead,CpuQueueCount;
  int BackendImage;PACKET RenderPacket;INTERFACE Interface;APPLE_AGX_SCHEDULER Scheduler, PagingScheduler; ULONG LiveAdditivePaging, PagingActiveNode, PagingNodeHead, PagingNodeCount; LONG PagingWorkersActive;
- ULONG PreemptBeganMs,PreemptBeganFence;volatile LONG PreemptRefusals;} ADMISSION_CONTEXT;
+ ULONG GdiLostFence;ULONG PreemptBeganMs,PreemptBeganFence;volatile LONG PreemptRefusals;} ADMISSION_CONTEXT;
 typedef struct {ADMISSION_CONTEXT *Context;APPLE_AGX_PREEMPTION Preemption; ULONG Node;} ADMISSION_PREEMPTION_NOTIFICATION;
 static ADMISSION_CONTEXT *current;
 static int locks,injectAfterUnlock,injectInsideNotify,interrupts,dpcs,dispatches,syncFails;

@@ -208,19 +208,38 @@ int AppleAgxGdiJobBuild(const APPLE_AGX_GDI_ARENA *Arena,
                         const APPLE_AGX_GDI_JOB *Job,
                         APPLE_AGX_GDI_BUILT_JOB *Built);
 
-/* The same job drawn by the CPU, for when the GPU cannot take it. The
- * callback returns the CPU address of Va, good to the end of its 4 KiB page
- * until the next call with the same Role, or 0: that page cannot be reached.
- * Destinations are read and written. Returns the pixels that could not be
- * drawn; a job the GPU path would refuse is all of them (~0). */
+/* The same job drawn by the CPU, for when the GPU cannot take it. Map
+ * returns the CPU address of Va, good to the end of its 4 KiB page until the
+ * next call with the same Role, or 0: that page cannot be reached.
+ * Destinations are read and written.
+ * Stop is asked every few thousand pixels; when it returns nonzero the call
+ * ends, returns 0, and the next one goes on at the same place with nothing
+ * kept but the cursor (all zero at first). Returns 1 at the end of the job.
+ * Lost counts the pixels that could not be drawn, ~0 for a job the GPU path
+ * would refuse. */
 #define APPLE_AGX_GDI_CPU_PAGE_BYTES 0x1000u
 enum { APPLE_AGX_GDI_CPU_SOURCE = 0, APPLE_AGX_GDI_CPU_DESTINATION = 1,
        APPLE_AGX_GDI_CPU_TABLE = 2, APPLE_AGX_GDI_CPU_ROLES = 3 };
 typedef unsigned char *(*APPLE_AGX_GDI_CPU_MAP)(void *Opaque,
                                                 unsigned long long Va,
                                                 unsigned int Role);
-unsigned long long AppleAgxGdiJobDrawCpu(const APPLE_AGX_GDI_JOB *Job,
-                                         APPLE_AGX_GDI_CPU_MAP Map,
-                                         void *Opaque);
+typedef int (*APPLE_AGX_GDI_CPU_STOP)(void *Opaque);
+typedef struct {
+  unsigned int Op, Rect, X, Y;         /* the next pixel */
+  unsigned int Combining, Row, Column, Value; /* ... half combined */
+  unsigned long long Done, Lost;       /* pixels passed; ... and not drawn */
+} APPLE_AGX_GDI_CPU_CURSOR;
+int AppleAgxGdiJobDrawCpu(const APPLE_AGX_GDI_JOB *Job,
+                          APPLE_AGX_GDI_CPU_MAP Map,
+                          APPLE_AGX_GDI_CPU_STOP Stop, void *Opaque,
+                          APPLE_AGX_GDI_CPU_CURSOR *At);
+/* Does an operation read pixels it also writes? GDI wants the result of a
+ * copy of the source made first. The GPU draws a rect in no order at all and
+ * cannot give it; AppleAgxGdiJobDrawCpu does, save for a mirrored stretch. */
+int AppleAgxGdiJobOverlaps(const APPLE_AGX_GDI_JOB *Job);
+/* The pixels the cursor has not passed: lost too when the job ends there. An
+ * operation that overlaps itself counts as a whole. */
+unsigned long long AppleAgxGdiJobCpuRest(const APPLE_AGX_GDI_JOB *Job,
+                                         const APPLE_AGX_GDI_CPU_CURSOR *At);
 
 #endif

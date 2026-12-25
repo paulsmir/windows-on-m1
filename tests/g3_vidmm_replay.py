@@ -119,8 +119,9 @@ def generate(revision=None, function_revisions=None):
                                      current.index("NTSTATUS AdmissionGpuvaG3CopyEscape", marker)])
             if name == "AdmissionG3GdiArenaProven":
                 # Real in test_gdi_cpu_draw.py; no GDI job runs here.
-                parts.append("static void AdmissionG3DrawGdiLocked(ADMISSION_G3_PROCESS *p, "
-                             "APPLE_AGX_GDI_JOB *j) { (void)p; (void)j; assert(0); }\n")
+                parts.append("static BOOLEAN AdmissionG3DrawGdiLocked(ADMISSION_G3_STATE *p, "
+                             "ADMISSION_RENDER_CONTEXT *c, APPLE_AGX_GDI_JOB *j) "
+                             "{ (void)p; (void)c; (void)j; assert(0); return FALSE; }\n")
             parts.append(f'#line 1 "{filename}:{name}"\n')
             function_source = source
             if revision is not None and name in (

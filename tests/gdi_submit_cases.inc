@@ -242,12 +242,29 @@ static void gdi_cases(ADMISSION_CONTEXT *adapter, ADMISSION_G3_STATE *state,
            refusal == 4u && gdi_drawn_here == 0u &&
            !adapter->GdiBoundJob.Ops[0].Skip && !adapter->GdiBoundJob.Ops[1].Skip);
   }
-  /* Alone, the CPU draws all of it, once, and the GPU job runs empty. */
   state->ActiveProcess = NULL; state->ActiveFence = 0u;
+  /* The CPU has no mappings it may use either: refused, nothing touched. */
+  gdi_draw_refused = 1;
+  assert(AdmissionGpuvaG3BeginJob(adapter, context, 54u) != STATUS_SUCCESS &&
+         state->ActiveProcess == NULL && !adapter->GdiBoundJob.Ops[0].Skip &&
+         gdi_drawn_here == 0u);
+  gdi_draw_refused = 0;
+  /* What the job was checked for may have changed while the CPU drew. */
+  {
+    static APPLE_AGX_GDI_JOB keep;
+    keep = adapter->GdiBoundJob;
+    gdi_draw_poisons = 1;
+    assert(AdmissionGpuvaG3BeginJob(adapter, context, 54u) != STATUS_SUCCESS &&
+           state->ActiveProcess == NULL && gdi_drawn_here == 1u);
+    gdi_draw_poisons = 0; process->Poisoned = FALSE; gdi_drawn_here = 0u;
+    adapter->GdiBoundJob = keep;
+    before = (unsigned)adapter->GdiJobs[AdmissionGdiJobSkipped];
+  }
+  /* Alone, the CPU draws all of it, once, and the GPU job runs empty. */
   assert(AdmissionGpuvaG3BeginJob(adapter, context, 54u) == STATUS_SUCCESS);
   assert(gdi_drawn_here == 1u && adapter->GdiBoundJob.Ops[0].Skip == 1u &&
          adapter->GdiBoundJob.Ops[1].Skip == 1u &&
-         (unsigned)adapter->GdiJobs[AdmissionGdiJobSkipped] == before + 2u);
+         (unsigned)adapter->GdiJobs[AdmissionGdiJobSkipped] == before + 1u);
   state->ActiveProcess = NULL; state->ActiveFence = 0u; state->ActiveContext = NULL;
   assert(AdmissionGpuvaG3BeginJob(adapter, context, 54u) == STATUS_SUCCESS &&
          gdi_drawn_here == 1u); /* a second start does not draw again */
@@ -328,6 +345,24 @@ static void gdi_cases(ADMISSION_CONTEXT *adapter, ADMISSION_G3_STATE *state,
   assert(adapter->GdiJobs[AdmissionGdiJobLost] == 0 &&
          adapter->GdiJobs[AdmissionGdiJobRejected] == 0);
 
+  /* A blit onto its own source: the kernels have no order, the CPU draws. */
+  {
+    static const APPLE_AGX_GDI_JOB_RECT to = {8, 8, 40, 40}, from = {0, 0, 32, 32};
+    APPLE_AGX_GDI_CMD blit;
+    memset(&blit, 0, sizeof(blit));
+    blit.OpCode = APPLE_AGX_GDI_OP_BITBLT; blit.CommandSize = sizeof(blit);
+    blit.u.BitBlt.Src = from; blit.u.BitBlt.Dst = to; blit.u.BitBlt.Rop = 1u;
+    blit.u.BitBlt.SubRects = &to; blit.u.BitBlt.NumSubRects = 1u;
+    blit.u.BitBlt.SrcPitch = blit.u.BitBlt.DstPitch = 256u;
+    gdi_idle(adapter, state, &other);
+    offset = 0u; before = gdi_cpu_jobs;
+    assert(gdi_render(&other, &second, &blit, sizeof(blit), &offset) == STATUS_SUCCESS &&
+           second.Private.Job.OpCount == 1u);
+    assert(gdi_submit(adapter, &other, &second, 69u) == STATUS_SUCCESS &&
+           gdi_cpu_jobs == before + 1u &&
+           adapter->GdiJobs[AdmissionGdiJobCpuWhy] == 4);
+  }
+
   /* Unknown private data on a GDI context: only the fence, and counted
    * unless Windows will repeat it. Another context keeps its refusal. */
   gdi_idle(adapter, state, &other);
@@ -341,7 +376,13 @@ static void gdi_cases(ADMISSION_CONTEXT *adapter, ADMISSION_G3_STATE *state,
   assert(gdi_submit(adapter, &other, &second, 71u) == STATUS_SUCCESS &&
          adapter->GdiJobs[AdmissionGdiJobLost] == 1);
   gdi_cpu_deferred = 0;
+  /* The switch is off: a GDI context gets the status it always got. */
+  before = gdi_cpu_fences;
+  adapter->GdiAccel = 0u;
+  assert(gdi_submit(adapter, &other, &second, 72u) == STATUS_INVALID_PARAMETER &&
+         gdi_cpu_fences == before && adapter->GdiJobs[AdmissionGdiJobLost] == 1);
+  adapter->GdiAccel = 1u;
   other.Object.Flags = ADMISSION_CONTEXT_VIRTUAL_ADDRESSING;
   assert(gdi_submit(adapter, &other, &second, 72u) == STATUS_INVALID_PARAMETER &&
-         gdi_cpu_fences == before + 2u);
+         gdi_cpu_fences == before);
 }
