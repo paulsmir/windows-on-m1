@@ -465,3 +465,18 @@ void AdmissionPoolRestartOnConfirm(ADMISSION_POOL_RESTART_RECORD *Record,
   Record->UnconfirmedMaxBytes = 0u;
   Record->UnconfirmedStarts = 0u;
 }
+
+void AdmissionPoolPageInEncoded(ADMISSION_POOL_PAGE_FLOW *Flow, unsigned long long Bytes) {
+  Flow->InFlight += Bytes;
+  if (Flow->InFlight > Flow->InFlightMax) Flow->InFlightMax = Flow->InFlight;
+  Flow->Need += Bytes;
+  if (Flow->Need > Flow->NeedMax) Flow->NeedMax = Flow->Need;
+}
+
+void AdmissionPoolPageExecuted(ADMISSION_POOL_PAGE_FLOW *Flow, unsigned long long OutBytes,
+                               unsigned long long InBytes) {
+  Flow->OutBytes += OutBytes;
+  Flow->InBytes += InBytes;
+  Flow->InFlight -= InBytes < Flow->InFlight ? InBytes : Flow->InFlight;
+  Flow->Need -= OutBytes < Flow->Need ? OutBytes : Flow->Need;
+}

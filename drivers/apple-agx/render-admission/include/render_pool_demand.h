@@ -111,7 +111,7 @@ typedef struct _ADMISSION_POOL_RESERVE_FAILURE {
   unsigned long long PrivateGranules;
 } ADMISSION_POOL_RESERVE_FAILURE;
 
-#define ADMISSION_POOL_DEMAND_RECEIPT_VERSION 17u /* v17: held slabs */
+#define ADMISSION_POOL_DEMAND_RECEIPT_VERSION 18u /* v18: paging flow */
 #define ADMISSION_POOL_DEMAND_RECEIPT_STEP 256u /* 16 MiB */
 typedef struct _ADMISSION_POOL_DEMAND_RECEIPT {
   unsigned int Version, Bytes, GranuleBytes, LastWindowResult;
@@ -191,6 +191,9 @@ typedef struct _ADMISSION_POOL_DEMAND_RECEIPT {
    * creation (ADMISSION_POOL_HOLD_MS), one-step waits inside the FastFail
    * window, and creations that a dropped promise served while they waited. */
   unsigned long long HoldBytes, PressureWindowWaits, PressureDropRetries;
+  /* v18: ADMISSION_POOL_PAGE_FLOW. */
+  unsigned long long PagedOutBytes, PagedInBytes;
+  unsigned long long PageInFlightMax, PageInNeedMax;
 } ADMISSION_POOL_DEMAND_RECEIPT;
 
 /* POOL-PROBE diagnostic receipt Wom1PoolAllocProbe (pool_windows.c,
@@ -447,6 +450,19 @@ unsigned long long AdmissionPoolDemandReclaim(ADMISSION_POOL_DEMAND *Pool);
 /* As Reclaim, for granules releasable for ReleaseDelay by Now (increasing). */
 unsigned long long AdmissionPoolDemandReclaimAged(ADMISSION_POOL_DEMAND *Pool,
                                                   unsigned long long Now);
+
+/* Counts only. What Windows pages out of the pool and back. OutBytes and
+ * InBytes: transfers that have executed. InFlightMax: the most bytes on their
+ * way back at one time (encoded, not executed). NeedMax: the most memory that
+ * had to come back before page-outs completed after it gave as much: the
+ * reserve a pool would need that lends out the backing of what is paged out.
+ * A record that is dropped before it executes (device reset) stays in flight. */
+typedef struct _ADMISSION_POOL_PAGE_FLOW {
+  unsigned long long OutBytes, InBytes, InFlight, InFlightMax, Need, NeedMax;
+} ADMISSION_POOL_PAGE_FLOW;
+void AdmissionPoolPageInEncoded(ADMISSION_POOL_PAGE_FLOW *Flow, unsigned long long Bytes);
+void AdmissionPoolPageExecuted(ADMISSION_POOL_PAGE_FLOW *Flow, unsigned long long OutBytes,
+                               unsigned long long InBytes);
 
 /* rc104 (EXP2033 arm e): a creation refused at the Windows memory floor
  * (LowMemoryCondition set, ADMISSION_POOL_REFUSAL_LOW_MEMORY) waits for the
