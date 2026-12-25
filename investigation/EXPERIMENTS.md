@@ -112055,3 +112055,20 @@ EXP3284 HARDWARE BEFORE 2026-12-25T03:01:18Z: desktop risk of the MSAA caps plan
 - WHAT IS STILL UNKNOWN: whether the runtime of this Windows accepts the caps for D3D10 and D3D11, arm64 and x86.
 - CASES: d3d11-discard-win, d3d11-discard-4x-win, d3d10-discard-4x-win, arm64 and x86, with the UMD trace as proof of the switch (measure-msaa-check).
 - FAIL: a device cannot be created. STOP: bugcheck, GPU reset. Evidence .local/experiments/EXP3284-msaa.
+
+EXP3284 ACTUAL 2026-12-25T03:07:35Z: 30.0.3121.0, same boot (02:18:03Z), caps only in the environment of the test program (5650 measure-msaa-check lines per case).
+- d3d11-discard-win arm64 and x86: PASS, device created at the default feature level (the test passes no level list).
+- d3d11-discard-4x-win and d3d10-discard-4x-win, arm64 and x86: device created, then REFUSED 0x887a0005 at the swap chain. UMD: reject-primary 0x80070057 for the BGRA8 1280x720 buffer with 4 samples. Without the caps the refusal was 0x80070057 (EXP3279 NOTE).
+- 3121 has no code for multisampled back buffers; c694039f1 has it. The 4x cases are open until a package with it runs.
+- Tool dx-visible: --exclude activated (dxv.sh fe12eb1a, before a9bed3e8). A pattern without a match is refused, RC 2. smoke without the two d3d9ex-flipex cases: 13 PASS, 3 REFUSED (d3d11-flipdiscard, known from EXP3281), 2 SKIPPED.
+- VERDICT: hypothesis confirmed for device creation. dwm was not tested with the caps. No reset, dwm the same process since boot.
+- Evidence: .local/experiments/EXP3284-msaa (tool/runs, x-nomatch.out, x-smoke.out).
+
+EXP3285 HARDWARE BEFORE 2026-12-25T03:07:35Z: emergency exit for 3122, tested on 3121 (architect order 2026-12-25). One ordered restart, nothing installed.
+- State: 30.0.3121.0 (080e9a96d, SHA256SUMS ffc64e8eb338d5d0e32a2b4561d887a61baa6238ec40ceee4ac40976464238aa), Wom1PresentStagingOff=0, m1n1 750619fa + Mu 170a91b4. Base of the driver line STANDING 3119; recovery 3120 (BASE-3120-bench), emergency 3113.
+- SINGLE VARIABLE: machine-wide APPLE_AGX_D3D_MSAA_CAPS=0 set over SSH before the restart. 0 is the default of 3121, so its behaviour does not change.
+- HYPOTHESIS: after the restart winlogon and dwm carry the variable, so the same line reaches the desktop process of 3122.
+- WHY THIS HYPOTHESIS: the system environment is read at boot and handed down to winlogon and dwm; before the change both have no APPLE_AGX variable (read in this boot).
+- WHAT IS STILL UNKNOWN: whether dwm, started under its own account, receives it.
+- STEPS: msaa-off.sh off (sets, reads back, restarts, launcher), dwmenv.ps1, state, then msaa-off.sh clear so that the variable cannot mask 3122. Reading for the Wi-Fi line before any connect.
+- FAIL: dwm without the variable. STOP: bugcheck, GPU reset, no return of the guest. Evidence .local/experiments/EXP3285-exit and EXP3285-vis.
