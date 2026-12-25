@@ -112634,3 +112634,9 @@ EXP3301 OBSERVATION 2026-12-25T10:17:50Z: the boot is up and healthy, but the ch
 - Different: flags=3 actions=10 (preregistered 11), no amplifier bus line, amp_getter=0 (preregistered 1).
 - Cause: m1n1 876f8529 was built without APPLE_AUDIO_AMP_BUS=1. Its text for the bus is absent in 876f8529 and in the release image 90d06dc0, and present in the image 4acb7e00 of EXP2768. By the source of 4e261f5a the guard refuses a release when the bus is missing, so 90d06dc0 could not have released the amplifiers either.
 - Next: the architect decides whether the gap windows run in this boot as a diagnostic; checkpoint 1 itself needs a rebuilt image.
+
+EXP3301 OBSERVATION 2026-12-25T10:26:03Z: the idle window ran as a diagnostic (architect) and was ended early after 252 s, because the owner came to the machine. Partial reading: gap_max_clr 481 us, poll gaps since the clear 406 to 10013 us, long 1 and 1, skips 0. Below the 40 ms limit; the load window has not run, both windows are repeated on the rebuilt image. The headset was pulled by the owner: Headphones and Microphone read 0x8, lastRaw 0x00, nothing forced.
+
+EXP3303 HARDWARE BEFORE 2026-12-25T10:26:03Z: Portal 2, one level in full screen, started and played by the owner (architect order P1, 2026-12-25), in the boot EXP3301-vis: 30.0.3123.0, m1n1 876f8529 + Mu 2f460aae, amplifiers off, headset out, no sound. STANDING stays 3119.
+SINGLE VARIABLE: 30.0.3123.0 under a real game played by a person. HYPOTHESIS: the picture is right and smooth for one level, no device loss, no reset. WHY THIS HYPOTHESIS: Portal 2 ran on 3122 and 3123 in earlier short runs without a reset; the GPU wait is on by default in 3123.
+WHAT IS STILL UNKNOWN: a level played by hand in full screen. Bench only records (EXP3286-games/owner.sh, tag o3303, 900 s); it starts and closes no game and touches no saved game. STOP: reset, frozen desktop, bugcheck. RECOVERY: ordered restart, standing pair with 3123.
