@@ -458,8 +458,13 @@ static VOID AdmissionPagingWorker(_In_ PDEVICE_OBJECT DeviceObject,
         context->PresentCopyCommand, context->PresentCopyBytes, &copiedBytes);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   /* It has no status: an error here would end the display driver's device. */
-  if (context->GdiCpuBytes != 0u)
+  if (context->GdiCpuBytes != 0u) {
     AdmissionGpuvaG3DrawGdi(context, &context->GdiCpuJob);
+    /* Before its fence ends: Windows may destroy the context after that. */
+    KeAcquireSpinLock(&context->SchedulerLock, &oldIrql);
+    context->GdiCpuBytes = 0u;
+    KeReleaseSpinLock(&context->SchedulerLock, oldIrql);
+  }
   if (NT_SUCCESS(status)) status = AdmissionPagingAcquireMutation(context, &mutationHeld);
 #endif
   for (index = 0u; NT_SUCCESS(status) && index < context->PagingRecordCount; ++index) {
@@ -584,6 +589,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionPagingStart(
   Context->PagingNodeHead = Context->PagingNodeCount = Context->PagingNodeDispatchedFence = 0u;
   Context->PagingActiveNode = 0u;
   Context->GdiLostFence = 0u;
+  InterlockedExchange(&Context->GdiLostReporting, 0);
   Context->PagingFence = 0u;
   Context->PagingLastSubmittedFence = 0u;
   Context->PagingLastCompletedFence = 0u;

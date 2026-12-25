@@ -631,13 +631,15 @@ static U64 draw_cpu(const APPLE_AGX_GDI_JOB *j) {
 static U32 flat[1024];
 static int flat_gone;
 static U32 flat_maps, flat_low, flat_high;
-static U64 flat_last;
+static U64 flat_last, flat_gone_page;
 static unsigned char *flat_map(void *o, U64 va, U32 role) {
   static U32 target[1024];
   U32 i;
   (void)o;
   ++flat_maps;
   if (flat_gone) return NULL;
+  if (role == APPLE_AGX_GDI_CPU_DESTINATION && flat_gone_page &&
+      va / 4096u == flat_gone_page) return NULL;
   if (role == APPLE_AGX_GDI_CPU_DESTINATION)
     return (unsigned char *)target + (va & 0xfffu);
   /* The first and the last row of the source differ from all the others. */
@@ -710,6 +712,33 @@ static void bounded(void) {
   assert(at.Done == 1u && !at.Lost);
   assert(get32(flat_map(NULL, 0x80000000ULL, APPLE_AGX_GDI_CPU_DESTINATION)) ==
          0xfffffffcu);
+  /* The page of a pixel goes out of reach while it is half combined: the
+   * next pixel, in the next page, takes nothing over from it. Then the same
+   * with source and destination in one surface. */
+  op->SourceRect.Right = 2048;
+  op->Source.Width = 2048u;
+  op->Source.Pitch = 8192u;
+  op->Source.Bytes = 8192ULL * 512u;
+  op->DestinationRect.Right = 2;
+  j.Rects[0] = op->DestinationRect;
+  flat_high = 0xffffffffu; /* only the first source pixels are not all ones */
+  for (calls = 0u; calls < 2u; ++calls) {
+    op->Source.Va = 0x40000ffcULL;
+    op->Destination.Va = calls ? op->Source.Va : 0x80000ffcULL;
+    assert(AppleAgxGdiJobOverlaps(&j) == (int)calls);
+    memset(&at, 0, sizeof(at));
+    stop = 1;
+    do assert(!AppleAgxGdiJobDrawCpu(&j, flat_map, flat_stop, &stop, &at));
+    while (!at.Combining);
+    assert(at.X == 0u && at.Value == 0xfffffffeu);
+    stop = 0;
+    flat_gone_page = op->Destination.Va / 4096u;
+    assert(AppleAgxGdiJobDrawCpu(&j, flat_map, flat_stop, &stop, &at));
+    flat_gone_page = 0u;
+    assert(at.Lost == 1u && at.Done == 2u);
+    assert(get32(flat_map(NULL, op->Destination.Va + 4u,
+                          APPLE_AGX_GDI_CPU_DESTINATION)) == 0xffffffffu);
+  }
 }
 static void drawn_begin(void) {
   int i;

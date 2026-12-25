@@ -1393,6 +1393,9 @@ typedef struct _ADMISSION_CONTEXT {
   /* A GDI fence that was accepted and has no packet of its own (the last
    * resort of AdmissionCpuQueueSubmit), until it is reported; 0: none. */
   ULONG GdiLostFence;
+  /* The one being reported, 0: none. Set under SchedulerLock; until its
+   * report is out nothing starts on node 0 and no preemption is claimed. */
+  volatile LONG GdiLostReporting;
   volatile LONG64 GdiJobsQpc;
   /* rc90 build-ahead: fence of the head entry bound (Prebound, or Binding/
    * Dropped while the worker binds or unbinds it) into BackendImage while
@@ -2708,6 +2711,10 @@ NTSTATUS AdmissionCpuQueueSubmit(_In_ ADMISSION_CONTEXT *Context,
     _In_ const DXGKARG_SUBMITCOMMAND *Args, ULONG Kind,
     _In_reads_bytes_(Bytes) const VOID *Data, UINT Bytes);
 void AdmissionDispatchQueuedWork(_In_ ADMISSION_CONTEXT *Context);
+/* A CPU packet not yet done draws a GDI job of this render context. Such a
+ * packet does not set the context's FenceOutstanding. */
+BOOLEAN AdmissionGdiCpuHoldsContext(_In_ ADMISSION_CONTEXT *Context,
+                                    _In_ const VOID *RenderContext);
 void AdmissionPagingQueueActive(_In_ ADMISSION_CONTEXT *Context);
 /* Caller holds PagingLock. */
 void AdmissionPagingUpdateIdleLocked(_In_ ADMISSION_CONTEXT *Context);

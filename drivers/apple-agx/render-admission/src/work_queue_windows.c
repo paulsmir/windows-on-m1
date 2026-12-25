@@ -188,6 +188,7 @@ Retry:
           : ADMISSION_PREEMPT_DISPATCH_HEAD;
 #endif
   if (fence != 0u && *dispatched == 0u &&
+      (node != 0u || Context->GdiLostReporting == 0) &&
       (InterlockedCompareExchange(&Context->PagingPending, 0, 0) == 0 ||
        Context->PagingActiveNode != node) &&
       AppleAgxSchedulerActiveFence(scheduler, 0u, 0u) == 0u &&
@@ -266,6 +267,24 @@ Retry:
       goto Retry;
     }
   }
+}
+
+_Use_decl_annotations_ BOOLEAN AdmissionGdiCpuHoldsContext(
+    ADMISSION_CONTEXT *Context, const VOID *RenderContext) {
+  const ULONGLONG token = (ULONGLONG)(ULONG_PTR)RenderContext;
+  BOOLEAN held;
+  KIRQL oldIrql;
+  ULONG i;
+  KeAcquireSpinLock(&Context->SchedulerLock, &oldIrql);
+  held = Context->GdiCpuBytes != 0u && Context->GdiCpuJob.ContextToken == token;
+  for (i = 0u; !held && i < Context->CpuQueueCount; ++i) {
+    const ADMISSION_CPU_PACKET *packet = &Context->CpuQueue[
+        (Context->CpuQueueHead + i) % APPLE_AGX_SCHEDULER_QUEUE_CAPACITY];
+    held = packet->Kind == ADMISSION_CPU_PACKET_GDI && packet->Bytes != 0u &&
+        packet->Data.Gdi.ContextToken == token;
+  }
+  KeReleaseSpinLock(&Context->SchedulerLock, oldIrql);
+  return held;
 }
 
 _Use_decl_annotations_ void AdmissionPagingNoteEncoded(ADMISSION_CONTEXT *Context,
