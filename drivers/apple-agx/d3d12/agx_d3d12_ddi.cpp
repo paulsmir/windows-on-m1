@@ -472,6 +472,11 @@ static HRESULT APIENTRY GetCaps(D3D12DDI_HADAPTER, const D3D12DDIARG_GETCAPS *ar
             d.OutputMergerLogicOp = TRUE; /* C57 */
             d.ResourceHeapTier = D3D12DDI_RESOURCE_HEAP_TIER_1;
         });
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+        if (SUCCEEDED(hr) && arg->DataSize >= sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0033))
+            static_cast<D3D12DDI_D3D12_OPTIONS_DATA_0033 *>(arg->pData)->WriteBufferImmediateQueueFlags =
+                D3D12DDI_COMMAND_QUEUE_FLAG_3D | D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE | D3D12DDI_COMMAND_QUEUE_FLAG_COPY;
+#endif
         break;
     /* EXP1869: an R2+ runtime failed device creation on the unanswered
      * UMD-based queue priority caps (1062) after the tables; the R2+ caps
@@ -1754,6 +1759,21 @@ static HRESULT APIENTRY MakeResident(D3D12DDI_HDEVICE, D3D12DDIARG_MAKERESIDENT_
 static HRESULT APIENTRY Evict(D3D12DDI_HDEVICE, const D3D12DDIARG_EVICT *arg) {
     if (!arg) return E_INVALIDARG;
     ResidencyReceipt("measure-d3d12-evict", arg->NumObjects, arg->pObjects);
+    return S_OK;
+}
+/* An offer permits the system to discard the memory and does not require it:
+ * heaps stay resident with their content (as in Evict), so a reclaim reports
+ * nothing discarded and no paging fence to wait on. */
+static HRESULT APIENTRY OfferResources(D3D12DDI_HDEVICE, const D3D12DDIARG_OFFERRESOURCES *arg) {
+    if (!arg) return E_INVALIDARG;
+    ResidencyReceipt("measure-d3d12-offer", arg->NumObjects, arg->pObjects);
+    return S_OK;
+}
+static HRESULT APIENTRY ReclaimResources(D3D12DDI_HDEVICE, D3D12DDIARG_RECLAIMRESOURCES_0001 *arg) {
+    if (!arg) return E_INVALIDARG;
+    ResidencyReceipt("measure-d3d12-reclaim", arg->NumObjects, arg->pObjects);
+    for (UINT i = 0; arg->pDiscarded && i < arg->NumObjects; ++i) arg->pDiscarded[i] = FALSE;
+    arg->WaitMask = 0;
     return S_OK;
 }
 /* C2a (D3D12-C plan C2): committed heaps and buffers. A heap is one KMD
@@ -4107,6 +4127,7 @@ struct AgxD3d12Resolve {
     AgxD3d12Heap *dst, *src;
     UINT dst_level, dst_layer, src_layer;
     DXGI_FORMAT format;
+    UINT dst_x, dst_y, src_x, src_y, width, height; /* width 0: the whole level */
 };
 /* C31: list->indirect_states[state] holds the list state and the command
  * signature at the ExecuteIndirect call */
@@ -4425,6 +4446,120 @@ static VOID APIENTRY ResolveSubresource(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_H
     r.src_layer = src_sub / s->levels;
     r.format = format;
 }
+/* ResolveSubresourceRegion. AVERAGE is ResolveSubresource of a rectangle.
+ * DECOMPRESS is a copy between equal sample counts, and nothing in place: the
+ * AGX's own compression is not visible to a D3D reader. MIN and MAX need a
+ * shader over the samples that this driver does not have: refused, reason 6. */
+static VOID APIENTRY ResolveSubresourceRegion(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HRESOURCE dst_handle, UINT dst_sub,
+                                              UINT dst_x, UINT dst_y, D3D12DDI_HRESOURCE src_handle, UINT src_sub,
+                                              D3D12DDI_RECT *rect, DXGI_FORMAT format, D3D12DDI_RESOLVE_MODE mode) {
+    auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
+    if (!list) return;
+    auto *d = static_cast<AgxD3d12Resource *>(dst_handle.pDrvPrivate);
+    auto *s = static_cast<AgxD3d12Resource *>(src_handle.pDrvPrivate);
+    UINT refusal = !d || !s || !d->heap || !s->heap || !d->heap->native || !s->heap->native ? 1u
+                 : d->type != D3D12DDI_RT_TEXTURE2D || s->type != D3D12DDI_RT_TEXTURE2D ? 4u
+                 : dst_sub >= d->levels * d->layers || src_sub >= s->levels * s->layers ? 5u
+                 : mode != D3D12DDI_RESOLVE_MODE_AVERAGE && mode != D3D12DDI_RESOLVE_MODE_DECOMPRESS ? 6u
+                 : list->commands >= kListCommands ? 3u : 0u;
+    UINT x = 0, y = 0, width = 0, height = 0;
+    if (!refusal) {
+        const UINT src_level = src_sub % s->levels, dst_level = dst_sub % d->levels;
+        const UINT sw = s->width >> src_level ? s->width >> src_level : 1u, sh = s->height >> src_level ? s->height >> src_level : 1u;
+        const UINT dw = d->width >> dst_level ? d->width >> dst_level : 1u, dh = d->height >> dst_level ? d->height >> dst_level : 1u;
+        width = sw;
+        height = sh;
+        if (rect) {
+            if (rect->left < 0 || rect->top < 0 || rect->right < rect->left || rect->bottom < rect->top ||
+                static_cast<UINT>(rect->right) > sw || static_cast<UINT>(rect->bottom) > sh) {
+                refusal = 7u;
+            } else {
+                x = static_cast<UINT>(rect->left);
+                y = static_cast<UINT>(rect->top);
+                width = static_cast<UINT>(rect->right) - x;
+                height = static_cast<UINT>(rect->bottom) - y;
+            }
+        }
+        if (!refusal && (dst_x > dw || width > dw - dst_x || dst_y > dh || height > dh - dst_y)) refusal = 7u;
+    }
+    const UINT receipt[] = {refusal, dst_sub, src_sub, static_cast<UINT>(format), static_cast<UINT>(mode),
+                            width | (height << 16)};
+    AdmissionUmdDiagnostic("measure-d3d12-resolve-region", refusal ? E_INVALIDARG : S_OK, receipt, 6);
+    if (refusal) {
+        ListError(list, E_INVALIDARG);
+        return;
+    }
+    if (!width || !height) return;
+    if (mode == D3D12DDI_RESOLVE_MODE_DECOMPRESS && d == s && dst_sub == src_sub && dst_x == x && dst_y == y) return;
+    AgxD3d12Command *slot = AppendCommand(list);
+    if (!slot) return;
+    if (mode == D3D12DDI_RESOLVE_MODE_DECOMPRESS) {
+        slot->kind = kCommandTextureRegionCopy;
+        AgxD3d12TextureRegionCopy &rc = slot->region_copy;
+        rc.dst = d->heap;
+        rc.src = s->heap;
+        rc.dst_level = dst_sub % d->levels;
+        rc.dst_layer = dst_sub / d->levels;
+        rc.src_level = src_sub % s->levels;
+        rc.src_layer = src_sub / s->levels;
+        rc.dst_x = dst_x;
+        rc.dst_y = dst_y;
+        rc.src_x = x;
+        rc.src_y = y;
+        rc.width = width;
+        rc.height = height;
+        rc.layers = 1;
+        return;
+    }
+    slot->kind = kCommandResolve;
+    AgxD3d12Resolve &r = slot->resolve;
+    r.dst = d->heap;
+    r.src = s->heap;
+    r.dst_level = dst_sub % d->levels;
+    r.dst_layer = dst_sub / d->levels;
+    r.src_layer = src_sub / s->levels;
+    r.format = format;
+    r.dst_x = dst_x;
+    r.dst_y = dst_y;
+    r.src_x = x;
+    r.src_y = y;
+    r.width = width;
+    r.height = height;
+}
+/* WriteBufferImmediate: each value is a raw one-word UAV clear, one 32-bit
+ * store of the GPU in list order. The marker modes only relax that order. */
+static VOID APIENTRY WriteBufferImmediate(D3D12DDI_HCOMMANDLIST handle, UINT count,
+                                          const D3D12DDI_WRITEBUFFERIMMEDIATE_PARAMETER_0032 *params,
+                                          const D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_0032 *) {
+    auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
+    if (!list || !count) return;
+    UINT refusal = params ? 0u : 1u, done = 0;
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+    for (; !refusal && done < count; ++done) {
+        UINT64 offset = 0;
+        AgxD3d12Heap *heap = HeapAt(list->device, params[done].Dst, &offset);
+        refusal = !heap || !heap->native || (offset & 3u) ? 2u : list->commands >= kListCommands ? 3u : 0u;
+        if (refusal) break;
+        AgxD3d12Command *slot = AppendCommand(list);
+        if (!slot) return;
+        slot->kind = kCommandClearUav;
+        AgxD3d12ClearUav &clear = slot->clear_uav;
+        clear.view.kind = kDescriptorUavBuffer;
+        clear.view.heap = heap;
+        clear.view.offset = offset;
+        clear.view.bytes = 4;
+        clear.values[0] = clear.values[1] = clear.values[2] = clear.values[3] = params[done].Value;
+    }
+#else
+    if (!refusal) refusal = 2u;
+#endif
+    if (!refusal) return;
+    const UINT receipt[] = {refusal, count, done};
+    AdmissionUmdDiagnostic("measure-d3d12-write-immediate", E_INVALIDARG, receipt, 3);
+    ListError(list, E_INVALIDARG);
+}
+static_assert(std::is_same_v<decltype(&ResolveSubresourceRegion), PFND3D12DDI_RESOURCERESOLVESUBRESOURCEREGION_0027>);
+static_assert(std::is_same_v<decltype(&WriteBufferImmediate), PFND3D12DDI_WRITEBUFFERIMMEDIATE_0032>);
 static VOID APIENTRY ResourceCopy(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HRESOURCE dst_handle, D3D12DDI_HRESOURCE src_handle) {
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
     if (!list) return;
@@ -7511,7 +7646,9 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
             } else if (command.kind == kCommandResolve) {
                 const AgxD3d12Resolve &r = command.resolve;
                 AGX_D3D12_BUFFER dst = HeapBuffer(r.dst), src = HeapBuffer(r.src);
-                hr = AgxD3d12OwnerResolve(owner, &dst, r.dst_level, r.dst_layer, &src, r.src_layer, r.format);
+                const AGX_D3D12_RESOLVE_REGION region = {r.dst_x, r.dst_y, r.src_x, r.src_y, r.width, r.height};
+                hr = AgxD3d12OwnerResolve(owner, &dst, r.dst_level, r.dst_layer, &src, r.src_layer, r.format,
+                                          r.width ? &region : nullptr);
             } else if (TakeOptionalBind(command, &pending)) { /* C27/C37: consumed by the next draw */
             } else if (command.kind == kCommandDraw) {
                 if (!draw_scratch) draw_scratch = NewDrawScratch();
@@ -7818,8 +7955,8 @@ static void FillD3D12DDI_DEVICE_FUNCS_CORE_0003(D3D12DDI_DEVICE_FUNCS_CORE_0003 
     AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0003, pfnCheckResourceAllocationInfo, CheckResourceAllocationInfo);
     AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0003, pfnCheckSubresourceInfo, CheckSubresourceInfo);
     AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0003, pfnCheckExistingResourceAllocationInfo, CheckExistingResourceAllocationInfo);
-    AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0003, pfnOfferResources, AGX_REJECT(D3D12DDI_DEVICE_FUNCS_CORE_0003, pfnOfferResources));
-    AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0003, pfnReclaimResources, AGX_REJECT(D3D12DDI_DEVICE_FUNCS_CORE_0003, pfnReclaimResources));
+    AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0003, pfnOfferResources, OfferResources);
+    AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0003, pfnReclaimResources, ReclaimResources);
     AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0003, pfnGetImplicitPhysicalAdapterMask, AGX_REJECT(D3D12DDI_DEVICE_FUNCS_CORE_0003, pfnGetImplicitPhysicalAdapterMask));
     AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0003, pfnGetPresentPrivateDriverDataSize, GetPresentPrivateDriverDataSize);
     AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0003, pfnQueryNodeMap, QueryNodeMap);
@@ -8358,8 +8495,8 @@ static void FillD3D12DDI_DEVICE_FUNCS_CORE_0010(D3D12DDI_DEVICE_FUNCS_CORE_0010 
     AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0010, pfnCheckResourceAllocationInfo, CheckResourceAllocationInfo);
     AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0010, pfnCheckSubresourceInfo, CheckSubresourceInfo);
     AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0010, pfnCheckExistingResourceAllocationInfo, CheckExistingResourceAllocationInfo);
-    AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0010, pfnOfferResources, AGX_REJECT(D3D12DDI_DEVICE_FUNCS_CORE_0010, pfnOfferResources));
-    AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0010, pfnReclaimResources, AGX_REJECT(D3D12DDI_DEVICE_FUNCS_CORE_0010, pfnReclaimResources));
+    AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0010, pfnOfferResources, OfferResources);
+    AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0010, pfnReclaimResources, ReclaimResources);
     AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0010, pfnGetImplicitPhysicalAdapterMask, AGX_REJECT(D3D12DDI_DEVICE_FUNCS_CORE_0010, pfnGetImplicitPhysicalAdapterMask));
     AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0010, pfnGetPresentPrivateDriverDataSize, GetPresentPrivateDriverDataSize);
     AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0010, pfnQueryNodeMap, QueryNodeMap);
@@ -8808,12 +8945,16 @@ static void FillD3D12DDI_COMMAND_LIST_FUNCS_3D_0033(D3D12DDI_COMMAND_LIST_FUNCS_
     FillD3D12DDI_COMMAND_LIST_FUNCS_3D_0003(reinterpret_cast<D3D12DDI_COMMAND_LIST_FUNCS_3D_0003 &>(f));
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnResourceBarrier, ResourceBarrier0022);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnPresent, Present0028);
-    AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnAtomicCopyBufferRegion, AGX_REJECT(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnAtomicCopyBufferRegion));
+    /* AtomicCopyBufferUINT(64): the device's queues share one native owner, so
+     * no other GPU work runs into the middle of the copy, and list order puts
+     * the dependent copies before it. A CPU that polls a mapped destination
+     * can see the bytes of the value arrive separately. */
+    AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnAtomicCopyBufferRegion, CopyBufferRegion);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnOMSetDepthBounds, OMSetDepthBounds);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnSetSamplePositions, SetSamplePositions);
-    AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnResourceResolveSubresourceRegion, AGX_REJECT(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnResourceResolveSubresourceRegion));
+    AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnResourceResolveSubresourceRegion, ResolveSubresourceRegion);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnSetProtectedResourceSession, SetProtectedResourceSession);
-    AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnWriteBufferImmediate, AGX_REJECT(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnWriteBufferImmediate));
+    AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnWriteBufferImmediate, WriteBufferImmediate);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnSetViewInstanceMask, SetViewInstanceMask);
 }
 /* C51: 3D_0040 = 3D_0033 with the recorder reset */
