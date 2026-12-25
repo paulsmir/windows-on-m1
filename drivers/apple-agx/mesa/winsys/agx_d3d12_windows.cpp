@@ -348,6 +348,15 @@ static HRESULT owner_failure(AGX_D3D12_OWNER *owner, HRESULT fallback) {
 
 extern "C" void AgxD3d12OwnerRecordError(AGX_D3D12_OWNER *owner, HRESULT error) {
   OwnerLock lock(owner);
+  /* {no more work is accepted, the kernel's refusal, the buffer table's, the batch context is faulted}: what an
+   * error rests on, the first 16 of a process */
+  static volatile LONG records;
+  if (owner && InterlockedIncrement(&records) <= 16) {
+    const UINT state[] = {owner->Runtime.DrawTerminal ? 1u : 0u, static_cast<UINT>(owner->Runtime.GpuvaFailure),
+                          static_cast<UINT>(owner->Runtime.LastScreenError),
+                          owner->Context && AgxWin32AsahiContextFaulted(owner->Context) ? 1u : 0u};
+    AdmissionUmdDiagnostic("reject-d3d12-owner-state", error, state, 4u);
+  }
   if (owner && (error == DXGI_ERROR_DEVICE_REMOVED || error == DXGI_ERROR_DEVICE_HUNG ||
                 owner->Runtime.DrawTerminal))
     AdmissionUmdScreenCpuAccessSnapshot(&owner->Runtime, error, 2u);

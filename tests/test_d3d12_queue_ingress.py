@@ -145,6 +145,7 @@ static const D3DDDI_DEVICECALLBACKS kernel={k_context,k_context_gone,k_fence,k_f
 struct AGX_D3D12_OWNER{std::recursive_mutex lock;HANDLE context=context_new();D3DKMT_HANDLE fence=fence_new();UINT64 value=0;HRESULT result=S_OK;};
 struct D3D12DDI_HCOMMANDLIST{void*pDrvPrivate;}; struct D3D12DDI_HCOMMANDQUEUE{void*pDrvPrivate;};
 using LONG_=int; static LONG InterlockedExchange(volatile LONG*p,LONG v){return __atomic_exchange_n(p,v,__ATOMIC_SEQ_CST);}
+static LONG InterlockedIncrement(volatile LONG*p){return __atomic_add_fetch(p,1,__ATOMIC_SEQ_CST);}
 static LONG InterlockedCompareExchange(volatile LONG*p,LONG v,LONG c){__atomic_compare_exchange_n(p,&c,v,false,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST);return c;}
 struct Runtime{HANDLE handle;}; struct Callbacks{void(*pfnSetErrorCb)(Runtime,HRESULT);HRESULT(*pfnDestroyContextCb)(HANDLE,const D3DDDICB_DESTROYCONTEXT*);};
 struct AgxD3d12Device{const D3DDDI_DEVICECALLBACKS*kernel;Runtime runtime;UINT generation;void*owner;const Callbacks*callbacks;volatile LONG worker_error;};
@@ -337,7 +338,8 @@ def bridge():
 def device_error():
     text = DDI.read_text()
     start = text.index('static thread_local bool t_ingress_worker;')
-    return text[start:text.index('\n}\n', start) + 3]
+    setter = text.index('static void SetDeviceError(', start)
+    return text[start:text.index('\n}\n', setter) + 3]
 
 
 class QueueIngress(unittest.TestCase):

@@ -108,10 +108,10 @@ template<> struct TableOf<D3D12DDI_COMMAND_LIST_FUNCS_3D_0062> { static constexp
 template<> struct TableOf<D3D12DDI_COMMAND_LIST_FUNCS_3D_0074> { static constexpr UINT value = D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D; };
 template<> struct TableOf<D3D12DDI_COMMAND_LIST_FUNCS_3D_0094> { static constexpr UINT value = D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D; };
 template<> struct TableOf<D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001> { static constexpr UINT value = D3D12DDI_TABLE_TYPE_COMMAND_QUEUE_3D; };
-static void ReportRejectedDeviceError(D3D12DDI_HDEVICE handle, HRESULT error);
-static void ReportRejectedListError(D3D12DDI_HCOMMANDLIST handle, HRESULT error);
+static void ReportRejectedDeviceError(D3D12DDI_HDEVICE handle, HRESULT error, UINT line = __builtin_LINE());
+static void ReportRejectedListError(D3D12DDI_HCOMMANDLIST handle, HRESULT error, UINT line = __builtin_LINE());
 
-static void ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE handle, HRESULT error);
+static void ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE handle, HRESULT error, UINT line = __builtin_LINE());
 template<class T, UINT Table, UINT Offset> struct Rejected;
 template<class R, class... A, UINT Table, UINT Offset> struct Rejected<R (APIENTRY *)(A...), Table, Offset> {
     static R APIENTRY call(A... args) {
@@ -903,20 +903,31 @@ extern "C" const void *AgxD3d12ZeroCacheResolveDevice(D3D12DDI_HDEVICE handle) {
  * while it destroys the queue and with that waits for the worker. The first error waits in the device for the
  * application's next Execute, Present, tile mapping or queue destruction (IngressReportError). */
 static thread_local bool t_ingress_worker;
-static void SetDeviceError(AgxD3d12Device *device, HRESULT error) {
+/* Every error handed to the runtime takes the device from the application, which often ends without another word:
+ * reject-d3d12-error {1 device, 2 command list; source line of the report; 1 from a queue's worker; count}, the first
+ * 32 of a process. */
+static void ErrorReceipt(UINT kind, HRESULT error, UINT line) {
+    static volatile LONG errors;
+    const LONG count = InterlockedIncrement(&errors);
+    if (count > 32) return;
+    const UINT receipt[] = {kind, line, t_ingress_worker ? 1u : 0u, static_cast<UINT>(count)};
+    AdmissionUmdDiagnostic("reject-d3d12-error", error, receipt, 4);
+}
+static void SetDeviceError(AgxD3d12Device *device, HRESULT error, UINT line = __builtin_LINE()) {
     if (!device) return;
+    ErrorReceipt(1u, error, line);
     if (t_ingress_worker) {
         (void)InterlockedCompareExchange(&device->worker_error, error, S_OK);
         return;
     }
     if (device->callbacks && device->callbacks->pfnSetErrorCb) device->callbacks->pfnSetErrorCb(device->runtime, error);
 }
-static void ReportRejectedDeviceError(D3D12DDI_HDEVICE handle, HRESULT error) {
+static void ReportRejectedDeviceError(D3D12DDI_HDEVICE handle, HRESULT error, UINT line) {
     auto *device = static_cast<AgxD3d12Device *>(handle.pDrvPrivate);
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
     if (device) AgxD3d12OwnerRecordError(static_cast<AGX_D3D12_OWNER *>(device->owner), error);
 #endif
-    SetDeviceError(device, error);
+    SetDeviceError(device, error, line);
 }
 static SIZE_T APIENTRY CalcPrivateDeviceSize(D3D12DDI_HADAPTER,
                                              const D3D12DDIARG_CALCPRIVATEDEVICESIZE *arg) {
@@ -4112,12 +4123,12 @@ static HRESULT IngressGate(AgxD3d12CommandQueue *queue, UINT kind, UINT count, c
 static void IngressStop(AgxD3d12CommandQueue *queue);
 static void IngressFree(AgxD3d12Device *device, struct AgxD3d12Ingress *in);
 #endif
-static void ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE handle, HRESULT error) {
+static void ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE handle, HRESULT error, UINT line) {
     auto *queue = static_cast<AgxD3d12CommandQueue *>(handle.pDrvPrivate);
     if (!queue) return;
     D3D12DDI_HDEVICE device = {};
     device.pDrvPrivate = queue->device;
-    ReportRejectedDeviceError(device, error);
+    ReportRejectedDeviceError(device, error, line);
 }
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
 /* C53 B3 (D3D12-C53-tiled-buffers-plan.md): tile mappings of reserved
@@ -4375,8 +4386,15 @@ static HRESULT APIENTRY CreateCommandQueue(D3D12DDI_HDEVICE handle, const D3D12D
     context.EngineAffinity = 1;
     context.pPrivateDriverData = &contract;
     context.PrivateDriverDataSize = sizeof(contract);
+    LARGE_INTEGER hz = {}, entered = {}, made = {};
+    QueryPerformanceFrequency(&hz);
+    QueryPerformanceCounter(&entered);
     HRESULT hr = device->callbacks->pfnCreateContextVirtualCb(arg->hRTCommandQueue, &context);
+    QueryPerformanceCounter(&made);
     if (SUCCEEDED(hr) && !context.hContext) hr = E_FAIL;
+    /* {us}: 0.7 to 2.5 s without a line before a game's second queue (EXP3286) are either this call or the caller's */
+    const UINT context_us[] = {hz.QuadPart ? static_cast<UINT>((made.QuadPart - entered.QuadPart) * 1000000 / hz.QuadPart) : 0u};
+    AdmissionUmdDiagnostic("measure-d3d12-queue-context", hr, context_us, 1);
     queue->context = SUCCEEDED(hr) ? context.hContext : nullptr;
 #if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS)
     if (SUCCEEDED(hr)) {
@@ -4886,12 +4904,14 @@ static VOID APIENTRY ResetCommandList(D3D12DDI_HCOMMANDLIST handle, const D3D12D
  * list records heap-relative ranges; ExecuteCommandLists replays them on the
  * device's native owner (libagx copy kernels) and waits for completion, so
  * the runtime's later queue signal follows finished work. */
-static void ListError(AgxD3d12CommandList *list, HRESULT error) {
-    if (list && !list->replay && list->device && list->device->callbacks && list->device->callbacks->pfnSetCommandListErrorCb)
+static void ListError(AgxD3d12CommandList *list, HRESULT error, UINT line = __builtin_LINE()) {
+    if (list && !list->replay && list->device && list->device->callbacks && list->device->callbacks->pfnSetCommandListErrorCb) {
+        ErrorReceipt(2u, error, line);
         list->device->callbacks->pfnSetCommandListErrorCb(list->runtime, error);
+    }
 }
-static void ReportRejectedListError(D3D12DDI_HCOMMANDLIST handle, HRESULT error) {
-    ListError(static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate), error);
+static void ReportRejectedListError(D3D12DDI_HCOMMANDLIST handle, HRESULT error, UINT line) {
+    ListError(static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate), error, line);
 }
 /* C8a: the next command slot, growing the array by doubling; NULL (and a
  * list error) when the heap refuses. */
