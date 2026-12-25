@@ -204,7 +204,7 @@ class ShaderStatsReceipt(unittest.TestCase):
         dispatch = function(text, 'static void RecordDispatch(')
         self.assertIn('const UINT receipt[] = {refusal, x, y, z, root ? root->parameters : 0u, pso ? pso->cs_tag : 0u};',
                       dispatch)
-        self.assertIn('AdmissionUmdDiagnostic("measure-d3d12-dispatch", refusal ? E_NOTIMPL : S_OK, receipt, 6);', dispatch)
+        self.assertIn('AdmissionUmdDiagnostic("measure-d3d12-dispatch", refusal && refusal != kUnboundTable ? E_NOTIMPL : S_OK, receipt, 6);', dispatch)
         tag = function(OWNER.read_text(), 'static ShaderStatsTag shader_stats_tag(')
         self.assertIn('tag.Bytes = tokens[1] * 4u;', tag)
         self.assertIn('tag.Hash = agx_win32_shader_hash(tokens, tag.Bytes);', tag)

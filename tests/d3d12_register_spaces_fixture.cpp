@@ -192,9 +192,17 @@ static void extended(const char *mode) {
   root.parameters=3;
   root.parameter[2]={D3D12DDI_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,0,0,0,0,D3D12DDI_SHADER_VISIBILITY_PIXEL,1,1};
   RangesOf(&root)[1].space=2;
-  assert(ResolveRoot(&list,&root,va,words,D3D12DDI_SHADER_VISIBILITY_PIXEL,&out)); /* t0/space0 lost its table */
+  assert(ResolveRoot(&list,&root,va,words,D3D12DDI_SHADER_VISIBILITY_PIXEL,&out)==6); /* t0/space0 lost its table */
   RangesOf(&root)[1].space=0; map.count=2;
-  root.parameters=2; RangesOf(&root)[0].space=4;
+  root.parameters=2;
+  /* a bindless table never set, released or starting past its heap has its own
+   * reason (the call is dropped, the device stays); a misplaced one is an error */
+  const auto range=[&](UINT64 at,UINT offset) { UINT64 set[64]={at,2}; RangesOf(&root)[0].offset=offset; out=AgxD3d12Dispatch{};
+   const UINT reason=ResolveRoot(&list,&root,set,words,D3D12DDI_SHADER_VISIBILITY_PIXEL,&out); RangesOf(&root)[0].offset=5; return reason; };
+  assert(range(1,5)==0 && range(0,5)==kUnboundTable && range(9,5)==kUnboundTable);
+  assert(range(1,12)==0 && out.heap_first[0]==15 && range(1,13)==kUnboundTable && range(1,4000)==kUnboundTable);
+  heaps[0].cpu=nullptr; assert(range(1,5)==kUnboundTable); heaps[0].cpu=big;
+  RangesOf(&root)[0].space=4;
   assert(ResolveRoot(&list,&root,va,words,D3D12DDI_SHADER_VISIBILITY_PIXEL,&out)); /* no table covers the range */
  } else if(!std::strcmp(mode,"direct")) {
   /* binding tier 3 and SM 6.6: a direct range is the whole current heap,

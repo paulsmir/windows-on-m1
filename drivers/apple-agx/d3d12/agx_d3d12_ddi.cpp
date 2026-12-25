@@ -6685,6 +6685,10 @@ static UINT MappedRangeKind(UINT type) {
     default: return DXBC_BINDING_KIND_COUNT;
     }
 }
+/* A bindless range whose table was never set, was released or starts past its
+ * heap: nothing bounds the shader's index into such a range, so the call is
+ * dropped (receipt reason 12) and the device stays. */
+static constexpr UINT kUnboundTable = 12u;
 static UINT ResolveMappedRoot(AgxD3d12CommandList *list, const AgxD3d12RootSignature *root,
                               const UINT64 *va, const UINT *dwords, UINT stage,
                               const struct dxbc_binding_map &map, AgxD3d12Dispatch *out) {
@@ -6735,12 +6739,13 @@ static UINT ResolveMappedRoot(AgxD3d12CommandList *list, const AgxD3d12RootSigna
                     UINT64 offset = 0;
                     AgxD3d12Heap *heap = HeapAt(list->device, va[i], &offset);
                     AgxD3d12Heap *&bound = sampler ? out->sampler_descriptors : out->descriptors;
-                    if (!heap || !heap->cpu || offset % stride || (bound && bound != heap)) return 6u;
+                    if (!heap || !heap->cpu) return kUnboundTable;
+                    if (offset % stride || (bound && bound != heap)) return 6u;
                     bound = heap;
                     if (sampler) out->heap_sampler_mask |= 1ull << slot;
                     const UINT64 first = offset / stride + range.offset + static_cast<UINT64>(delta);
                     const UINT64 entries = DescriptorHeapBytes(heap) / stride;
-                    if (first >= entries || first > UINT_MAX) return 6u;
+                    if (first >= entries || first > UINT_MAX) return kUnboundTable;
                     const UINT64 available = entries - first;
                     const UINT64 declared = range.count == UINT_MAX ? available : range.count - delta;
                     out->heap_first[slot] = static_cast<UINT>(first);
@@ -6942,7 +6947,8 @@ static void RecordDispatch(AgxD3d12CommandList *list, UINT x, UINT y, UINT z, co
     if (!refusal) refusal = ResolveRoot(list, root, list->compute_root_va, list->compute_root_dwords, kAnyStage, &dispatch);
     /* RC74: the 6th value names the compute shader (cs_tag) for a per-shader ranking */
     const UINT receipt[] = {refusal, x, y, z, root ? root->parameters : 0u, pso ? pso->cs_tag : 0u};
-    AdmissionUmdDiagnostic("measure-d3d12-dispatch", refusal ? E_NOTIMPL : S_OK, receipt, 6);
+    AdmissionUmdDiagnostic("measure-d3d12-dispatch", refusal && refusal != kUnboundTable ? E_NOTIMPL : S_OK, receipt, 6);
+    if (refusal == kUnboundTable) return;
     if (refusal) {
         ListError(list, refusal == 3u || refusal == 6u ? E_INVALIDARG : E_NOTIMPL);
         return;
@@ -7039,9 +7045,10 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
     const bool nothing = !refusal && no_indices && (DegenerateDraw(pso, list->topology) || vertices > AGX_D3D12_ZERO_INDICES_MAX);
     const UINT receipt[] = {nothing ? 6u : refusal, vertices, instances, list->rtvs, list->topology, indexed ? list->index_size : 0u,
                             pso ? pso->ps_tag : 0u};
-    AdmissionUmdDiagnostic("measure-d3d12-draw", refusal ? E_NOTIMPL : S_OK, receipt, 7);
+    AdmissionUmdDiagnostic("measure-d3d12-draw", refusal && refusal != kUnboundTable ? E_NOTIMPL : S_OK, receipt, 7);
     if (refusal) {
         list->commands = first_slot;
+        if (refusal == kUnboundTable) return;
         ListError(list, refusal == 3u ? E_INVALIDARG : E_NOTIMPL);
         return;
     }

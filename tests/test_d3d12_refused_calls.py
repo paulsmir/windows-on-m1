@@ -98,15 +98,16 @@ static AgxD3d12Heap *HeapAt(AgxD3d12Device *d, UINT64 va, UINT64 *offset) {
   *offset = va - d->heap->gpuva; return d->heap; }
 static bool CaptureViewportSet(AgxD3d12CommandList *) { return true; }
 static HRESULT CompileForRecord(AgxD3d12Device *, AgxD3d12PipelineState *, const void *, bool) { ++compiled; return S_OK; }
+static UINT table[6]; enum { kUnboundTable = 12 };
 static AgxD3d12Dispatch bound[6]; /* by shader visibility, 0 compute */
 static UINT ResolveRoot(AgxD3d12CommandList *, const void *, UINT64 *, UINT *, UINT stage, AgxD3d12Dispatch *out) {
-  const UINT s = stage == kAnyStage ? 0 : stage; memcpy(out->uav_heap, bound[s].uav_heap, sizeof(out->uav_heap)); memcpy(out->srv_heap, bound[s].srv_heap, sizeof(out->srv_heap)); return 0; }
+  const UINT s = stage == kAnyStage ? 0 : stage; memcpy(out->uav_heap, bound[s].uav_heap, sizeof(out->uav_heap)); memcpy(out->srv_heap, bound[s].srv_heap, sizeof(out->srv_heap)); return table[s]; }
 FUNCTIONS
 static AgxD3d12Heap heap = {0x10000, 0x1000, true};
 static AgxD3d12Device device = {&heap};
 static AgxD3d12CommandList list;
 static const D3D12DDI_HCOMMANDLIST h = {&list};
-static void reset() { memset(&list, 0, sizeof(list)); list.device = &device; errors = compiled = unbounds = 0; memset(bound, 0, sizeof(bound)); }
+static void reset() { memset(&list, 0, sizeof(list)); list.device = &device; errors = compiled = unbounds = 0; memset(bound, 0, sizeof(bound)); memset(table, 0, sizeof(table)); }
 /* every rectangle once and in order, no command over 8, state repeated */
 template <class F> static void pieces(UINT rects, UINT kind, F clear) {
   UINT seen = 0;
@@ -225,6 +226,12 @@ int main() {
     assert(!dispatch(s & 7u, &heap, ~0u, nullptr) && unbound[1] == 1u << (16 + s) && !dispatch(~0u, nullptr, s, &released));
     assert(dispatch(~0u, nullptr, s, &heap) == 1 && !unbounds);
   }
+  /* a bindless table that is not there drops the call; every other reason stays an error */
+  cs.compute.Unchecked = {};
+  for (UINT reason : {5u, 6u, 12u}) {
+    reset(); list.pso = &cs; list.compute_root = &root; table[0] = reason; RecordDispatch(&list, 1, 1, 1, nullptr);
+    assert(!list.commands && errors == (reason == kUnboundTable ? 0u : 1u));
+  }
   cs.compute.Unchecked = {0xffffffffu, 0}; assert(dispatch(~0u, nullptr, ~0u, nullptr) == 1); /* constant buffers read zeros */
   AgxD3d12PipelineState full = {}; full.vs_dwords = full.gs_dwords = full.hs_dwords = full.ds_dwords = 1;
   const UINT visibility[5] = {D3D12DDI_SHADER_VISIBILITY_VERTEX, D3D12DDI_SHADER_VISIBILITY_PIXEL, D3D12DDI_SHADER_VISIBILITY_GEOMETRY,
@@ -235,6 +242,10 @@ int main() {
     memset(&full.graphics, 0, sizeof(full.graphics)); full.graphics.Unchecked[s].Buffers = 2;
     reset(); assert(!patches() && unbounds == 1 && unbound[0] == s && unbound[1] == 2); /* no stage of the draw stays behind */
     reset(); bound[visibility[s]].uav_heap[1] = &heap; assert(patches() == 4 && !unbounds);
+    for (UINT reason : {5u, 6u, 12u}) {
+      reset(); table[visibility[s]] = reason; list.pso = &full; list.topology = 35; draw(false);
+      assert(!list.commands && errors == (reason == kUnboundTable ? 0u : 1u));
+    }
   }
 }
 '''
@@ -341,7 +352,9 @@ class RefusedCalls(unittest.TestCase):
         base = (ROOT / 'tests/d3d12_register_spaces_fixture.cpp').read_text().split('static void root_descriptors(')[0]
         self.assertIn(BIND_STUB, base)
         extent = block(DDI, 'static UINT64 DescriptorHeapBytes(')
-        resolve = '\n'.join(block(DDI, m) for m in ('static UINT MappedSlotLimit(', 'static UINT MappedRangeKind(',
+        resolve = 'static constexpr UINT kUnboundTable = 12u;\n'
+        self.assertIn(resolve, DDI)
+        resolve += '\n'.join(block(DDI, m) for m in ('static UINT MappedSlotLimit(', 'static UINT MappedRangeKind(',
                                                     'static UINT ResolveMappedRoot(', 'static UINT ResolveRoot('))
         base = base.replace(BIND_STUB, extent + '\n' + block(DDI, 'static UINT BindTable('))
         self.run_program(base.replace('/* PRODUCTION_ROOT_RESOLUTION */', resolve) + IDENTITY_MAIN)
