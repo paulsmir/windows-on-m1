@@ -2498,7 +2498,8 @@ NTSTATUS AdmissionGpuvaG3CopyEscape(ADMISSION_CONTEXT *adapter,
    * predicates 42-44 still refuse if the job does not finish. */
   wait_ms=0u;
   /* EXP1138: the 3 s bound is wall-clock; event wakes make iterations short. */
-  deadline=KeQueryInterruptTime()+3000ULL*10000ULL;
+  deadline=KeQueryInterruptTime()+
+      ((q->Reserved&APPLE_AGX_G3_COPY_FLAG_NOWAIT) ? 0ULL : 3000ULL*10000ULL);
 RetryPagingQuiescence:
   for(;;++wait_ms) {
     KeClearEvent(&state->JobEvent);

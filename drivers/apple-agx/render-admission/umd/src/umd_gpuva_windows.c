@@ -1151,10 +1151,14 @@ static void copy_escape_gate_account(ADMISSION_UMD_DEVICE *device, UINT operatio
   }
 }
 
-/* Each busy answer already waited 3 s in the kernel. One budget covers a whole
- * transfer call, however many slots and escapes it has: once this much time
- * went into busy answers, the next one ends the call. */
+/* An escape may wait 3 s in the kernel, whether it then copies or answers
+ * busy. One budget covers a whole transfer call, however many slots and
+ * escapes it has: once this much time went into waiting, the rest of the call
+ * asks without waiting and the first busy answer ends it. So a call waits at
+ * most the budget and one kernel wait. */
 #define ADMISSION_UMD_COPY_BUSY_BUDGET_MS 4000u
+/* An escape that took this long waited; a shorter one is work, not counted. */
+#define ADMISSION_UMD_COPY_BUSY_WAITED_MS 100u
 /* A kernel that answers busy without waiting must not be polled forever. */
 #define ADMISSION_UMD_COPY_BUSY_ATTEMPTS 4u
 
@@ -1205,7 +1209,10 @@ static int copy_escape(ADMISSION_UMD_DEVICE *device,
    * outcome out (success only); restore the proof for the next escape of
    * this transfer, which reuses the request. */
   const UINT proof = payload->Reserved & APPLE_AGX_G3_COPY_FLAG_UNREFERENCED;
-  const UINT ask = proof | copy_busy_request();
+  UINT ask = proof | copy_busy_request();
+  if (ask != proof && (device->CopyNoWait ||
+      device->CopyBusySpent >= ADMISSION_UMD_COPY_BUSY_BUDGET_MS))
+    ask |= APPLE_AGX_G3_COPY_FLAG_NOWAIT;
   device->CopyBusy = FALSE;
   payload->Reserved = ask;
   EXP1016_START(escape_start);
@@ -1215,12 +1222,19 @@ static int copy_escape(ADMISSION_UMD_DEVICE *device,
   unsigned wait_pfnEscapeCb_2=AdmissionUmdWaitBegin(AgxWaitCopyEscape);
   HRESULT status = device->KernelCallbacks->pfnEscapeCb(
       device->Adapter->RuntimeAdapter.handle,&request);
+  if (FAILED(status) && (ask & APPLE_AGX_G3_COPY_FLAG_NOWAIT)) {
+    ask &= ~APPLE_AGX_G3_COPY_FLAG_NOWAIT; /* an older kernel */
+    payload->Reserved = ask;
+    status = device->KernelCallbacks->pfnEscapeCb(
+        device->Adapter->RuntimeAdapter.handle,&request);
+  }
   UINT attempts = 1u;
   while (SUCCEEDED(status) && (payload->Reserved & APPLE_AGX_G3_COPY_RESULT_BUSY)) {
     const ULONGLONG answered = GetTickCount64();
     device->CopyBusySpent += answered - asked;
     asked = answered;
-    if (attempts == ADMISSION_UMD_COPY_BUSY_ATTEMPTS ||
+    if (attempts == ADMISSION_UMD_COPY_BUSY_ATTEMPTS || device->CopyNoWait ||
+        (ask & APPLE_AGX_G3_COPY_FLAG_NOWAIT) ||
         device->CopyBusySpent >= ADMISSION_UMD_COPY_BUSY_BUDGET_MS) {
       device->CopyBusy = TRUE;
       status = DXGI_ERROR_DEVICE_HUNG;
@@ -1231,8 +1245,10 @@ static int copy_escape(ADMISSION_UMD_DEVICE *device,
     status = device->KernelCallbacks->pfnEscapeCb(
         device->Adapter->RuntimeAdapter.handle,&request);
   }
+  const ULONGLONG last = GetTickCount64() - asked;
+  if (last >= ADMISSION_UMD_COPY_BUSY_WAITED_MS) device->CopyBusySpent += last;
   AdmissionUmdWaitEnd(wait_pfnEscapeCb_2);
-  if (attempts > 1u || device->CopyBusy)
+  if (!device->CopyNoWait && (attempts > 1u || device->CopyBusy))
     copy_busy_receipt(device, device->CopyBusy ? 2u : 1u, status,
                       payload->Operation, payload->GpuVa, attempts);
   (void)QueryPerformanceCounter(&class_end);
@@ -1976,7 +1992,11 @@ static int transfer_slot(ADMISSION_UMD_DEVICE *device,
     offset+=count;
   }
   if(success && chunked) AdmissionUmdStagingChunksValidate(&slot->Chunks);
-  else AdmissionUmdStagingChunksInvalidate(&slot->Chunks);
+  /* A busy kernel copied nothing of the refused chunk: the hashes still name
+   * the canonical content, so the later upload of a presentation surface sends
+   * only the chunks that the CPU changed. */
+  else if(download || !slot->Direct || !device->CopyBusy)
+    AdmissionUmdStagingChunksInvalidate(&slot->Chunks);
   /* Staging now equals the canonical allocation in both directions. */
   if(success) {
     AdmissionUmdStagingRecord(&slot->Sync,
@@ -2058,7 +2078,7 @@ static int download_slot(ADMISSION_UMD_DEVICE *device,
     return 1;
   }
   slot->DownloadMissed=TRUE;
-  if(device->CopyBusy) {
+  if(device->CopyBusy && !device->CopyNoWait) { /* a poll is no miss */
     ++device->CopyBusyMissed;
     copy_busy_receipt(device,3u,device->GpuvaFailure,APPLE_AGX_G3_COPY_DOWNLOAD,
                       slot->CanonicalGpuVa,0u);
@@ -2075,6 +2095,7 @@ static int upload_slot(ADMISSION_UMD_DEVICE *device,
   if(!transfer_slot(device,slot,false,transfer_count,transfer_bytes)) return 0;
   if(slot->UploadMissed) {
     slot->UploadMissed=FALSE;
+    --device->UploadsPending;
     copy_busy_receipt(device,5u,S_OK,APPLE_AGX_G3_COPY_UPLOAD,slot->CanonicalGpuVa,0u);
   }
   return 1;
@@ -2083,17 +2104,57 @@ static int upload_slot(ADMISSION_UMD_DEVICE *device,
 /* The CPU writes of a presentation surface, at unmap or before its present: a
  * busy kernel delays the picture and does not fail the device. The shadow then
  * holds the newest content (UploadMissed): the next map, the next present or
- * the next submission that uses the surface sends the whole of it first. */
+ * the next submission that uses the surface sends it first, and any flush or
+ * submission of the device sends it when nobody uses the surface.
+ * Limit: the surface may be shared and no write sequence of the other devices
+ * reaches user mode. What another device wrote between the missed upload and
+ * the late one is overwritten where the CPU changed the same 64-KiB chunk; the
+ * other chunks are not sent. A surface too large for chunk hashes is sent
+ * whole. */
 static int upload_presentation_slot(ADMISSION_UMD_DEVICE *device,
                                     ADMISSION_UMD_SCREEN_BUFFER *slot) {
   if(upload_slot(device,slot,NULL,NULL)) return 1;
   if(!device->CopyBusy || device->DrawTerminal) return 0;
   device->CopyBusy=FALSE;
   device->GpuvaFailure=S_OK;
+  if(slot->UploadMissed) return 1;
   slot->UploadMissed=TRUE;
+  ++device->UploadsPending;
   ++device->CopyBusyDelayed;
   copy_busy_receipt(device,4u,S_OK,APPLE_AGX_G3_COPY_UPLOAD,slot->CanonicalGpuVa,0u);
   return 1;
+}
+
+/* One question per surface, no wait. A lasting refusal ends the attempts: the
+ * picture is lost, the device is not. Costs one read while none is pending. */
+void AdmissionUmdGpuvaRetryUploads(ADMISSION_UMD_DEVICE *device) {
+  if(!device || !device->UploadsPending || device->DrawTerminal) return;
+  const HRESULT failure=device->GpuvaFailure;
+  const BOOL nowait=device->CopyNoWait;
+  device->CopyNoWait=TRUE;
+  for(UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(device) &&
+                device->UploadsPending && !device->DrawTerminal;++i) {
+    auto *slot=&device->ScreenBuffers[i];
+    if(!slot->UploadMissed || slot->Mapped || slot->Transition ||
+       slot->SubmissionHolds || slot->SourceHolds || slot->CopyHeld) continue;
+    device->CopyBusySpent=0ULL;
+    if(!upload_presentation_slot(device,slot)) {
+      slot->UploadMissed=FALSE;
+      --device->UploadsPending;++device->CopyBusyLost;
+    }
+  }
+  device->CopyNoWait=nowait;
+  device->GpuvaFailure=failure;
+}
+
+/* The content is gone after this: one attempt that may wait once. */
+void AdmissionUmdGpuvaLastUpload(ADMISSION_UMD_DEVICE *device,
+                                 ADMISSION_UMD_SCREEN_BUFFER *slot) {
+  if(!slot->UploadMissed) return;
+  const HRESULT failure=device->GpuvaFailure;
+  device->CopyBusySpent=ADMISSION_UMD_COPY_BUSY_BUDGET_MS-1u;
+  (void)upload_presentation_slot(device,slot);
+  device->GpuvaFailure=failure;
 }
 
 void AdmissionUmdGpuvaCopyBusyTotals(ADMISSION_UMD_DEVICE *device) {
@@ -2217,6 +2278,7 @@ static int transfer_held(ADMISSION_UMD_DEVICE *device,bool download) {
   measure_g4_phase(download ? 6u : 3u,phase_start,measured_count,
       measured_bytes,S_OK);
 #endif
+  if(!download) AdmissionUmdGpuvaRetryUploads(device);
   return 1;
 }
 
@@ -2244,8 +2306,12 @@ int AdmissionUmdGpuvaPrepareDirectMap(ADMISSION_UMD_DEVICE *device,
   }
   device->CopyBusySpent=0ULL;
   /* No submission used the surface since (it would have uploaded first): the
-   * shadow is the whole newest content, whether or not this upload works. */
-  if(slot->UploadMissed) return upload_presentation_slot(device,slot);
+   * shadow is the newest content. Once it is out, the download below adds what
+   * other devices wrote to the chunks that the CPU did not change. */
+  if(slot->UploadMissed) {
+    if(!upload_presentation_slot(device,slot)) return 0;
+    if(slot->UploadMissed) return 1;
+  }
   return download_slot(device,slot,NULL,NULL);
 }
 

@@ -97,7 +97,7 @@ static void gate_table(void) {
   assert(AppleAgxG3CopyJobGate(3u, F, 1, 1, 0) == WAIT);     /* unknown operation */
   assert(AppleAgxG3CopyJobGate(U, APPLE_AGX_G3_COPY_RESULT_OVERLAPPED | APPLE_AGX_G3_COPY_RESULT_WAITED,
                                1, 1, 0) == WAIT);           /* an echoed outcome is no proof */
-  assert(!(APPLE_AGX_G3_COPY_RESERVED_MASK & ~0x301u) && (APPLE_AGX_G3_COPY_RESERVED_MASK & F));
+  assert(!(APPLE_AGX_G3_COPY_RESERVED_MASK & ~0x701u) && (APPLE_AGX_G3_COPY_RESERVED_MASK & F));
 }
 
 static void proof_table(void) {

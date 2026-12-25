@@ -66,6 +66,7 @@ struct SLOT { uint64_t Token; uint64_t Bytes; BOOL SystemDirect,Active,Transitio
 typedef SLOT ADMISSION_UMD_SCREEN_BUFFER;
 struct CB { void *pfnLockCb, *pfnUnlockCb; };
 struct ADMISSION_UMD_DEVICE { ULONGLONG CopyBusySpent; SLOT ScreenBuffers[8]; SRWLOCK ScreenBufferLock; CB *KernelCallbacks; };
+static void AdmissionUmdGpuvaRetryUploads(ADMISSION_UMD_DEVICE *) {}
 static unsigned downloads[8], uploads[8];
 static int touch_device(ADMISSION_UMD_DEVICE*, uint64_t){ return 1; }
 static int release(const void*,const void*,int){ return 1; }

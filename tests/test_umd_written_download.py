@@ -54,6 +54,7 @@ static int touches;
 typedef SLOT ADMISSION_UMD_SCREEN_BUFFER;
 struct CB { void *pfnLockCb, *pfnUnlockCb; };
 struct ADMISSION_UMD_DEVICE { ULONGLONG CopyBusySpent; UINT Magic; SLOT ScreenBuffers[16]; SRWLOCK ScreenBufferLock; CB *KernelCallbacks; };
+static void AdmissionUmdGpuvaRetryUploads(ADMISSION_UMD_DEVICE *) {}
 static unsigned downloads[16], uploads[16];
 static int touch_device(ADMISSION_UMD_DEVICE*, uint64_t){ ++touches; return 1; }
 static int transfer_slot(ADMISSION_UMD_DEVICE *d, SLOT *s, bool download, UINT *, ULONGLONG *) {

@@ -127,7 +127,8 @@ struct CB { HRESULT (*pfnMakeResidentCb)(void *, D3DDDI_MAKERESIDENT *); HRESULT
   HRESULT (*pfnEvictCb)(void *, D3DDDICB_EVICT *); HRESULT (*pfnDeallocateCb)(void *, D3DDDICB_DEALLOCATE *); HRESULT (*pfnDestroyPagingQueueCb)(void *, D3DDDI_DESTROYPAGINGQUEUE *);
   HRESULT (*pfnDestroySynchronizationObjectCb)(void *, D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT *); HRESULT (*pfnDestroyContextCb)(void *, D3DDDICB_DESTROYCONTEXT *); void *pfnEscapeCb; };
 struct ADMISSION_UMD_SCREEN_FENCE { BOOL Active; UINT Token; };
-struct ADMISSION_UMD_DEVICE { UINT CopyBusyLost; UINT Magic; uint64_t NextRenderFence; ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[4]; SRWLOCK ScreenBufferLock; CB *KernelCallbacks;
+#define AdmissionUmdGpuvaLastUpload(d, s) ((void)0)
+struct ADMISSION_UMD_DEVICE { UINT CopyBusyLost, UploadsPending; UINT Magic; uint64_t NextRenderFence; ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[4]; SRWLOCK ScreenBufferLock; CB *KernelCallbacks;
   struct { void *handle; } RuntimeDevice; D3DKMT_HANDLE PagingQueue, PagingSyncObject, RenderSyncObject; volatile UINT64 *PagingFenceAddress, *RenderFenceAddress; HANDLE KernelContext;
   volatile LONG RenderCbSequence; BOOL DrawTerminal, ScreenClosing; HRESULT GpuvaFailure; uint64_t PagingWaitToken, PagingDeferToken;
   UINT PagingDefer; volatile LONG ResidencyDeferOpen, ResidencyDeferTotal; volatile LONG64 PagingDeferPending, PagingDeferDone; volatile LONG PagingDeferOpen, PagingDeferTotal, PagingDeferWaits; volatile LONG64 PagingDeferWaitMicros;
