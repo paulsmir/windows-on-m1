@@ -33,6 +33,8 @@ static LONG InterlockedExchange(LONG *v,LONG n){LONG old=*v;*v=n;return old;}
 static LONG InterlockedCompareExchange(LONG *v,LONG n,LONG cmp){LONG old=*v;if(old==cmp)*v=n;return old;}
 static void KeAcquireSpinLock(int *l,KIRQL *i){assert(!*l);*l=1;*i=0;}static void KeReleaseSpinLock(int *l,KIRQL i){assert(*l&&i==0);*l=0;}
 static NTSTATUS AdmissionDdiSubmitCommandVirtualInner(HANDLE a,const DXGKARG_SUBMITCOMMANDVIRTUAL *v){(void)a;(void)v;return inner_status;}
+/* No GDI context here (tests/gdi_submit_cases.inc): the refusal stands. */
+static NTSTATUS AdmissionG3AcceptGdiContext(ADMISSION_CONTEXT *a,const DXGKARG_SUBMITCOMMANDVIRTUAL *v,NTSTATUS s){(void)a;(void)v;return s;}
 static NTSTATUS AdmissionG4SubmitReject(ADMISSION_CONTEXT *a,const void *c,const DXGKARG_SUBMITCOMMANDVIRTUAL *v,ULONG b,NTSTATUS s,ULONG d,int valid){(void)a;(void)c;(void)v;assert(b==16&&!valid);++diagnostics;downstream=d;return s;}
 '''
 CASES = r'''

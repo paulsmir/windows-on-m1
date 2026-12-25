@@ -37,7 +37,7 @@ FUNCTIONS = {
         "AdmissionGpuvaG3ResolveTable", "AdmissionG3RecordSetRootSeen", "AdmissionDdiSetRootPageTable",
         "AdmissionGpuvaG3SubmitVirtualPaging",
         "AdmissionG4GraphAccess", "AdmissionG4LogicalEnvelopeAccess",
-        "AdmissionG4GraphAccessTyped", "AdmissionG3PresentSurfaceBytes", "AdmissionG3GdiSurfaceAccessible", "AdmissionG3GdiProve",
+        "AdmissionG4GraphAccessTyped", "AdmissionG3PresentSurfaceBytes", "AdmissionG3GdiSurfaceAccessible", "AdmissionG3GdiArenaProven", "AdmissionG3GdiProve",
         "AdmissionG3PresentAccessible", "AdmissionG4FindPrivateScene", "AdmissionG4FindPrivateResubmission", "AdmissionG4PrivateGraphAccess",
         "AdmissionG4PrivateGeometry", "AdmissionG4PrivateUnqueue", "AdmissionGpuvaG3PrivateContextBusy", "AdmissionGpuvaG3BeginJobAs",
         "AdmissionGpuvaG3BeginJob",
@@ -117,6 +117,10 @@ def generate(revision=None, function_revisions=None):
                 marker = current.index("typedef struct _ADMISSION_G3_COPY_PAGING_QUIESCENCE")
                 parts.append(current[marker:
                                      current.index("NTSTATUS AdmissionGpuvaG3CopyEscape", marker)])
+            if name == "AdmissionG3GdiArenaProven":
+                # Real in test_gdi_cpu_draw.py; no GDI job runs here.
+                parts.append("static void AdmissionG3DrawGdiLocked(ADMISSION_G3_PROCESS *p, "
+                             "APPLE_AGX_GDI_JOB *j) { (void)p; (void)j; assert(0); }\n")
             parts.append(f'#line 1 "{filename}:{name}"\n')
             function_source = source
             if revision is not None and name in (
