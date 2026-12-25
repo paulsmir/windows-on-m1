@@ -113169,3 +113169,16 @@ ORDER: architect, start approved. Record check lastknown_fresh7 (unchanged tool)
 Architect exception, EXP3323 only: the record was read inside the session (after the launch at 21:29:57Z, before BUGCHECK and PSCI RESET at the end of the m1n1 log, 22:45:10Z), no package was staged or removed since, the record names 30.0.3131.0 with one staged package and problem 0, and the launcher guard checks the record before and the live state after the boot. If the live guard shows anything but 3131: stop.
 Script: bench-tools/v2/std-3131-atproxy.sh (std-l1prod.sh with m1n1 750619fa, the 3131 record, no camera removal). Evidence .local/experiments/EXP3323-std/.
 - Launcher launch-kbd3323.sh sha256 32117c69e3b9f135 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 5fa8b8931.
+
+EXP3322 NOTE 2026-12-25T22:56:57Z: stop code and cause boundary, read from the dump and the receipts in EXP3323.
+- Bugcheck 0x116 (P1 0xffffc80b52bf3010, P2 AdmissionDdiResetFromTimeoutStatus, P3 0xffffffffc0000483, P4 3). Dump header time 22:45:01Z. The end of the m1n1 log, 22:45:10Z, is the reset, not the crash.
+- Draw 1 was sent. Its check and the compute job before it passed (683 us). Then the program reported a GPU reset: submit result -4, FAIL lines 304, 660 and 469.
+- KMD receipts: GPU_FAULT_EVENT timeout, fence 0x63944, pid 8036, fault info not valid. Wom1GpuReset: 3 resets, 0 ok, last entry ADAPTER, status 0xc0000483, scheduler fault tag 1 line 768, completed fence 0x63943. No receipt of these existed before draw 1.
+- Meaning: the render did not finish on the GPU, and the KMD could not reset the adapter, so Windows stopped. Why the render hung and which step of the reset failed are open. That pid 8036 is the Vulkan program is likely, not read.
+- Kernel dump sha256 06bb5c7a3e6986e4d25eab01bfb0b8ae0a47878178629883dee13dc7b062fc3a.
+
+EXP3323 HARDWARE ACTUAL 2026-12-25T22:56:57Z: start on the standing pair 750619fa + 170a91b4 with 30.0.3131.0 after the EXP3322 bugcheck: PASS.
+- SSH 22:53:07Z, launcher ready, live guard ACCEPT for 3131, contract 61/61 maps and 13/13 routes, GPU device OK, Wi-Fi up, no new bugcheck. The installation was not damaged.
+- The time stamps of the first events after the start (21:30Z) come from the guest clock before its time sync.
+- Saved: kernel dump (compressed, checked against the original), minidump, receipts, output of draw 1. No measurement on this boot so far.
+- Evidence: experiments/EXP3323-std/evidence, experiments/EXP3322-vk4/evidence/d1/guest.
