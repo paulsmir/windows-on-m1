@@ -904,7 +904,7 @@ extern "C" const void *AgxD3d12ZeroCacheResolveDevice(D3D12DDI_HDEVICE handle) {
 /* C84: a queue's worker never enters the runtime's error callback. The runtime may hold a lock the callback wants
  * while it destroys the queue and with that waits for the worker. The first error waits in the device for the
  * application's next Execute, Present, tile mapping or queue destruction (IngressReportError). */
-static thread_local bool t_ingress_worker;
+static thread_local bool t_ingress_worker; /* a compile worker as well: a destruction waits for it the same way */
 /* Every error handed to the runtime takes the device from the application, which often ends without another word:
  * reject-d3d12-error {1 device, 2 command list; source line of the report; 1 from a queue's worker; count}, the first
  * 32 of a process. */
@@ -1691,8 +1691,11 @@ struct AgxD3d12PipelineMaps {
     SRWLOCK lock;
     volatile LONG done;
     HRESULT result; /* valid once done */
-    AGX_D3D12_COMPUTE compute;
-    AGX_D3D12_GRAPHICS graphics;
+    /* last: allocated only as long as the pipeline's own kind (AsyncPsoSubmit) */
+    union {
+        AGX_D3D12_COMPUTE compute;
+        AGX_D3D12_GRAPHICS graphics;
+    };
 };
 #endif
 struct AgxD3d12PipelineState {
@@ -6589,6 +6592,7 @@ static void AsyncPsoCompile(AgxD3d12Device *device, AgxD3d12PipelineState *pso, 
 }
 static void AsyncPsoRun(void *context, AgxD3d12PipelineState *pso, AgxPsoStep step, UINT64 queued_at) {
     auto *device = static_cast<AgxD3d12Device *>(context);
+    t_ingress_worker = true; /* SetDeviceError; the thread is the private pool's */
     if (step == kAgxPsoMap) (void)MapPipeline(device, pso);
     else AsyncPsoCompile(device, pso, queued_at, true);
 }
@@ -6603,7 +6607,9 @@ static bool AsyncPsoSubmit(AgxD3d12Device *device, AgxD3d12PipelineState *pso, c
     else pso->prepare_result = PrepareGraphics(pso, root);
     pso->prepared = 1u;
     if (FAILED(pso->prepare_result)) return false;
-    auto *maps = static_cast<AgxD3d12PipelineMaps *>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(AgxD3d12PipelineMaps)));
+    auto *maps = static_cast<AgxD3d12PipelineMaps *>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+        pso->cs_dwords ? offsetof(AgxD3d12PipelineMaps, compute) + sizeof(AGX_D3D12_COMPUTE)
+                       : offsetof(AgxD3d12PipelineMaps, graphics) + sizeof(AGX_D3D12_GRAPHICS)));
     if (!maps) return false;
     InitializeSRWLock(&maps->lock);
     pso->maps = maps;
@@ -6637,16 +6643,17 @@ static HRESULT CompileForRecord(AgxD3d12Device *device, AgxD3d12PipelineState *p
     if (InterlockedCompareExchange(&pso->async_state, 0, 0) == 2) return pso->async_result;
     if (InterlockedCompareExchange(&pso->maps->done, 0, 0)) return pso->maps->result;
     const UINT64 start = PsoClock();
+    device->async_pso.Hurry(pso);
     const HRESULT hr = MapPipeline(device, pso);
     const UINT receipt[] = {compute ? 1u : 0u, PsoMicroseconds(start, PsoClock()), compute ? pso->cs_tag : pso->ps_tag};
     AdmissionUmdDiagnostic("measure-d3d12-pso-async-wait", hr, receipt, 3);
     return hr;
 }
 static const AGX_D3D12_COMPUTE &RecordCompute(const AgxD3d12PipelineState *pso) {
-    return pso->maps ? pso->maps->compute : pso->compute;
+    return pso->maps && pso->cs_dwords ? pso->maps->compute : pso->compute;
 }
 static const AGX_D3D12_GRAPHICS &RecordGraphics(const AgxD3d12PipelineState *pso) {
-    return pso->maps ? pso->maps->graphics : pso->graphics;
+    return pso->maps && !pso->cs_dwords ? pso->maps->graphics : pso->graphics;
 }
 #endif
 static VOID APIENTRY DestroyPipelineState(D3D12DDI_HDEVICE handle, D3D12DDI_HPIPELINESTATE pso_handle) {
@@ -8845,6 +8852,7 @@ static HRESULT PipelinesReady(AgxD3d12Device *device, UINT count, const D3D12DDI
             AsyncPsoCompile(device, pso, start, false);
         });
     }
+    if (needed) each([&](AgxD3d12PipelineState *pso) { if (waiting(pso)) device->async_pso.Hurry(pso); });
     HRESULT hr = S_OK;
     each([&](AgxD3d12PipelineState *pso) {
         const HRESULT result = waiting(pso) ? FinishPipeline(device, pso, false) : pso->async_result;

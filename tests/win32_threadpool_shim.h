@@ -46,9 +46,17 @@ struct Work {
     std::vector<std::thread> threads;
 };
 #define THREAD_PRIORITY_BELOW_NORMAL (-1)
-static thread_local int priority;
+#define THREAD_PRIORITY_NORMAL 0
+#define DUPLICATE_SAME_ACCESS 2
+using HANDLE = void *;
+static thread_local std::atomic<int> priority{0};
+static thread_local bool pool_thread;
+static std::atomic<int> handles{0};
 static void *GetCurrentThread() { return &priority; }
-static BOOL SetThreadPriority(void *, int value) { priority = value; return TRUE; }
+static void *GetCurrentProcess() { return nullptr; }
+static BOOL DuplicateHandle(HANDLE, HANDLE from, HANDLE, HANDLE *to, UINT, BOOL, UINT) { ++handles; *to = from; return TRUE; }
+static void CloseHandle(HANDLE) { --handles; }
+static BOOL SetThreadPriority(HANDLE h, int value) { *static_cast<std::atomic<int> *>(h) = value; return TRUE; }
 static std::atomic<int> pools{0}, works{0}, no_work{0}, most_concurrent{0};
 static PTP_POOL CreateThreadpool(PVOID) { ++pools; return new Pool; }
 static void CloseThreadpool(PTP_POOL p) { --pools; delete p; }
@@ -67,6 +75,7 @@ static PTP_WORK CreateThreadpoolWork(PTP_WORK_CALLBACK f, PVOID c, TP_CALLBACK_E
     w->context = c;
     // more threads than the pool may have: the bound must follow from the header
     for (int i = 0; i < 4; ++i) w->threads.emplace_back([w] {
+        pool_thread = true;
         std::unique_lock<std::mutex> guard(w->lock);
         UINT &taken = w->concurrent;
         for (;;) {

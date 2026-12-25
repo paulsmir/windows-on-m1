@@ -21,6 +21,8 @@
  *   into the pipeline before Submit();
  * - Forget() returns only when no worker uses the pipeline, so its storage can
  *   go; Shutdown() likewise for the whole device;
+ * - a worker runs below the game's threads, except a job an execution waits
+ *   for: it gets the normal priority until that job is done (Front, Hurry);
  * - when kDepth pipelines wait, Submit() refuses and the caller compiles at
  *   once, as without the switch.
  * Two workers: tests/test_compile_threads.py compiles on several threads.
@@ -46,6 +48,8 @@ struct AgxD3d12AsyncPso {
     void *context;
     Pso *running[kWorkers];
     BOOL present[kWorkers]; /* the callback that owns running[i] is inside */
+    HANDLE thread[kWorkers]; /* its thread, to raise its priority; may be null */
+    BOOL raised[kWorkers];
     UINT active;            /* callbacks submitted or inside */
     BOOL refused;           /* no worker could be made, or the device is going away */
     UINT count, urgent;     /* job[0..urgent) are needed by an execution */
@@ -54,6 +58,11 @@ struct AgxD3d12AsyncPso {
     /* lock held */
     void Remove(UINT i) {
         for (--count; i < count; ++i) job[i] = job[i + 1u];
+    }
+    void Raise(UINT slot, BOOL up) {
+        if (raised[slot] == up || !thread[slot]) return;
+        raised[slot] = up;
+        SetThreadPriority(thread[slot], up ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_BELOW_NORMAL);
     }
     UINT Find(const Pso *pso) const {
         UINT i = 0;
@@ -64,16 +73,22 @@ struct AgxD3d12AsyncPso {
         auto *self = static_cast<AgxD3d12AsyncPso *>(self_pointer);
         /* the game's threads first; the pool and its threads are ours */
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        HANDLE thread = nullptr;
+        if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &thread, 0, FALSE,
+                             DUPLICATE_SAME_ACCESS)) thread = nullptr;
         AcquireSRWLockExclusive(&self->lock);
         UINT slot = 0;
         while (self->present[slot]) ++slot; /* active <= kWorkers */
         self->present[slot] = TRUE;
+        self->thread[slot] = thread;
+        self->raised[slot] = FALSE;
         while (self->count) {
             UINT i = 0;
             if (!self->urgent)
                 while (i < self->count && self->job[i].mapped) ++i;
             const AgxPsoStep step = self->urgent || i == self->count ? kAgxPsoCompile : kAgxPsoMap;
             if (step == kAgxPsoCompile) i = 0;
+            self->Raise(slot, self->urgent != 0);
             const Job job = self->job[i];
             if (step == kAgxPsoMap) {
                 self->job[i].mapped = TRUE;
@@ -91,8 +106,10 @@ struct AgxD3d12AsyncPso {
             WakeAllConditionVariable(&self->idle);
         }
         self->present[slot] = FALSE;
+        self->thread[slot] = nullptr;
         --self->active;
         ReleaseSRWLockExclusive(&self->lock);
+        if (thread) CloseHandle(thread);
     }
     /* lock held */
     bool Start() {
@@ -147,6 +164,13 @@ struct AgxD3d12AsyncPso {
         }
         ReleaseSRWLockExclusive(&lock);
     }
+    /* The caller is about to wait for whoever works on it. */
+    void Hurry(const Pso *pso) {
+        AcquireSRWLockExclusive(&lock);
+        for (UINT i = 0; i < kWorkers; ++i)
+            if (running[i] == pso) Raise(i, TRUE);
+        ReleaseSRWLockExclusive(&lock);
+    }
     /* True when no worker had started its compile: the caller does it. Forget
      * for a pipeline that is going away. */
     bool Take(const Pso *pso) {
@@ -163,6 +187,7 @@ struct AgxD3d12AsyncPso {
     /* The pipeline is destroyed: drop its job, or wait until it is done. */
     void Forget(const Pso *pso) {
         (void)Take(pso);
+        Hurry(pso);
         AcquireSRWLockExclusive(&lock);
         for (UINT i = 0; i < kWorkers;) {
             if (running[i] != pso) {

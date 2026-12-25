@@ -2,18 +2,21 @@
 #include "win32_threadpool_shim.h"
 #include "agx_d3d12_async_pso.h"
 
-struct Pso { std::atomic<int> mapped{0}, compiled{0}; };
+struct Pso { std::atomic<int> mapped{0}, compiled{0}, level{9}; };
 struct Gate { std::mutex lock; std::condition_variable changed; bool open = true; std::atomic<int> inside{0}; };
 static Gate gate;
+static std::atomic<int> hurried{0}; // map steps at the normal priority
 static std::atomic<int> running{0};
 static std::mutex order_lock;
 static std::vector<const Pso *> maps, compiles; // in the order they ran
 static void step(void *context, Pso *pso, AgxPsoStep what, UINT64 queued_at) {
-    if (context != &gate || !queued_at || priority != THREAD_PRIORITY_BELOW_NORMAL) std::abort();
+    if (context != &gate || !queued_at || (priority != THREAD_PRIORITY_BELOW_NORMAL && priority != THREAD_PRIORITY_NORMAL)) std::abort();
     const int now = ++running;
     if (now > most_concurrent) most_concurrent = now;
     ++gate.inside;
     { std::unique_lock<std::mutex> guard(gate.lock); gate.changed.wait(guard, [] { return gate.open; }); }
+    pso->level = priority.load();
+    if (what == kAgxPsoMap && pso->level == 0) ++hurried;
     { std::lock_guard<std::mutex> guard(order_lock); (what == kAgxPsoMap ? maps : compiles).push_back(pso); }
     ++(what == kAgxPsoMap ? pso->mapped : pso->compiled);
     --running;
@@ -57,10 +60,33 @@ int main() {
         q->Shutdown();
         CHECK(p[0].compiled == compiled && !p[5].compiled && !p[7].compiled && !p[5].mapped && !p[7].mapped);
         for (int i : {1, 2, 3, 4, 6}) CHECK(p[i].compiled == 1 && p[i].mapped <= 1);
+        // what an execution or a destruction waits for runs at the normal priority, the rest below it
+        CHECK(p[4].level == 0 && p[6].level == 0 && p[2].level == -1 && p[3].level == -1);
         // the needed ones start before every other compile (two workers: either may end first)
         CHECK(compiles[0] == &p[6] || compiles[0] == &p[4]);
         CHECK(!pools && !works);
         CHECK(submit(*q, p[5]) == -1); // no worker after the device is gone
+    }
+    { // a compile that already runs is raised for the thread that waits, and only for that job
+        auto q = std::make_unique<Queue>();
+        Pso p[4];
+        CHECK(submit(*q, p[0]) == 1);
+        until(p[0].compiled, 1);
+        q->Forget(&p[0]);
+        CHECK(p[0].level == -1);
+        close_gate();
+        hurried = 0;
+        CHECK(submit(*q, p[1]) == 1 && submit(*q, p[2]) == 1);
+        until(gate.inside, 2);
+        q->Hurry(&p[1]);
+        q->Hurry(&p[3]); // nobody has it
+        set_gate(true);
+        until(p[1].mapped, 1);
+        CHECK(submit(*q, p[3]) == 1);
+        for (int i : {1, 2, 3}) until(p[i].compiled, 1);
+        q->Shutdown();
+        CHECK(p[2].level == -1 && p[3].level == -1 && !handles);
+        CHECK(hurried == 1);
     }
     { // every waiting map step comes before the first compile, unless one is needed
         auto q = std::make_unique<Queue>();
