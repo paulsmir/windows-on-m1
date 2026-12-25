@@ -114,7 +114,12 @@ static int SubRectValid(const ADMISSION_PRESENT_BLT_COMMAND *c,
 }
 
 int AdmissionPresentBltFlags(unsigned int Flags) {
-  return (Flags & ~0x40u) == 1u;
+  return (Flags & ~ADMISSION_PRESENT_FLAG_LINEAR_TO_SRGB) == 1u;
+}
+
+int AdmissionPresentColourReady(unsigned int Flags, unsigned int SrgbEncoded) {
+  return (Flags & ADMISSION_PRESENT_FLAG_LINEAR_TO_SRGB) == 0u ||
+      SrgbEncoded != 0u;
 }
 
 int AdmissionPresentLocationEncode(unsigned int Segment,

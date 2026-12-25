@@ -57,7 +57,7 @@ typedef struct {int Memory;} ADMISSION_CONTEXT;
 static int AdmissionMemoryReady(const int *m) {return *m;}
 typedef unsigned int D3DDDIFORMAT;
 typedef struct {ADMISSION_ALLOCATION_OBJECT Object;
- UINT Win32ClassId,Win32Flags,WrittenPrimary,Presentation,ScanoutCapable,NativeLayout;
+ UINT Win32ClassId,Win32Flags,WrittenPrimary,Presentation,SrgbEncoded,ScanoutCapable,NativeLayout;
  UINT PrimaryRefreshNumerator,PrimaryRefreshDenominator;} ADMISSION_ALLOCATION_HANDLE;
 static int AdmissionScanoutFormatSupported(ADMISSION_CONTEXT *c,D3DDDIFORMAT f) {(void)c;return f==21||f==22;}
 static ULONGLONG AdmissionGeneralMaximumBytes(ADMISSION_CONTEXT *c) {(void)c;return ADMISSION_WIN32_ALLOCATION_LEGACY_MAX_BYTES;}

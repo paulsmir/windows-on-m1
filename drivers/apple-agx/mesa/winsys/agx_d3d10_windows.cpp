@@ -1430,7 +1430,9 @@ HRESULT AgxD3d10WindowsPresentationCreate(
   D3D10DDI_HDEVICE deviceHandle={0};D3D10DDI_HRESOURCE resourceHandle={0};
   deviceHandle.pDrvPrivate=&Device->Runtime;resourceHandle.pDrvPrivate=&record->Resource;
   AdmissionUmdCreateResourceWithMetadata(deviceHandle,&create,resourceHandle,RuntimeResource,
-      record->Private?ADMISSION_PRESENT_RESOURCE_CONVERTED:0u,0u);
+      (record->Private?ADMISSION_PRESENT_RESOURCE_CONVERTED:0u)|
+      (record->Private && record->Private->format==PIPE_FORMAT_R16G16B16A16_FLOAT?
+          ADMISSION_PRESENT_RESOURCE_SRGB_ENCODED:0u),0u);
   if(record->Resource.Magic!=ADMISSION_UMD_RESOURCE_MAGIC ||
      !record->Resource.Retirement) {
     if(record->Private) AgxWin32AsahiResourceRelease(&record->Private);

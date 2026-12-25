@@ -1617,6 +1617,9 @@ typedef struct _ADMISSION_ALLOCATION_HANDLE {
   /* EXP1060: a classless allocation created with presentation resource data
    * (a swapchain or primary surface); the copy escape may access it. */
   ULONG Presentation;
+  /* ADMISSION_PRESENT_RESOURCE_SRGB_ENCODED: a LinearToSrgb present of this
+   * source is a plain copy. */
+  ULONG SrgbEncoded;
   /* rc110 (EXP2049): the only allocations the scanout gates accept: a plain
    * linear description (the D3D11 UMD's AIL-linear textures, the D3D12
    * presentation storage and the standard allocations the KMD describes

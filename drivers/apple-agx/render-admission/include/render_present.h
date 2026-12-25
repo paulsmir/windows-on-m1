@@ -73,6 +73,7 @@ unsigned int AdmissionPresentPair(const ADMISSION_PRESENT_BLT_COMMAND *Command);
 #define ADMISSION_PRESENT_BLT_STRETCH 5u    /* source and destination size */
 #define ADMISSION_PRESENT_BLT_BAD_SUBRECT 6u
 #define ADMISSION_PRESENT_BLT_SPLIT_OVERLAP 7u
+#define ADMISSION_PRESENT_BLT_NOT_ENCODED 8u /* LinearToSrgb, linear pixels */
 unsigned int AdmissionPresentBltRefusal(
     const ADMISSION_PRESENT_BLT_INPUT *Input);
 
@@ -90,9 +91,15 @@ typedef int (*ADMISSION_PRESENT_GPUVA_WRITE)(void *Context,
  * LinearToSrgb (d3dkmddi.h, 0x40), which Windows adds for the half-float back
  * buffer of a window (EXP3310: refused, every present came back as occluded).
  * Its allocation holds 8-bit pixels which the user-mode driver has encoded as
- * sRGB before the present (presentation_convert in agx_d3d10_windows.cpp), so
- * the copy is the same one. */
+ * sRGB before the present and marked ADMISSION_PRESENT_RESOURCE_SRGB_ENCODED:
+ * the copy is the same one.
+ * An unmarked source may hold linear 8-bit pixels. A Direct3D 9 program asks
+ * for that with D3DPRESENT_LINEAR_CONTENT, which takes effect where
+ * D3DCAPS3_LINEAR_TO_SRGB_PRESENTATION is reported; here D3D9On12 reports it,
+ * always. The copy does not encode, so that present stays refused. */
+#define ADMISSION_PRESENT_FLAG_LINEAR_TO_SRGB 0x40u
 int AdmissionPresentBltFlags(unsigned int Flags);
+int AdmissionPresentColourReady(unsigned int Flags, unsigned int SrgbEncoded);
 int AdmissionPresentLocationEncode(unsigned int Segment,
     unsigned long long Address, unsigned long long *Location);
 int AdmissionPresentLocationDecode(unsigned long long Location,

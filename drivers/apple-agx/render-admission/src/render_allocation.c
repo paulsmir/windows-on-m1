@@ -13,7 +13,10 @@ int AdmissionPresentResourceDataValid(
       (Data->Flags & ~(ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY |
                        ADMISSION_PRESENT_RESOURCE_CONVERTED |
                        ADMISSION_PRESENT_RESOURCE_POOL |
-                       ADMISSION_PRESENT_RESOURCE_GDI)) == 0u &&
+                       ADMISSION_PRESENT_RESOURCE_GDI |
+                       ADMISSION_PRESENT_RESOURCE_SRGB_ENCODED)) == 0u &&
+      ((Data->Flags & ADMISSION_PRESENT_RESOURCE_SRGB_ENCODED) == 0u ||
+       (Data->Flags & ADMISSION_PRESENT_RESOURCE_CONVERTED) != 0u) &&
       (Data->Version != 3u ||
        (Data->Flags & (ADMISSION_PRESENT_RESOURCE_CONVERTED |
                        ADMISSION_PRESENT_RESOURCE_POOL |

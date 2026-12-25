@@ -132,6 +132,14 @@ static NTSTATUS AdmissionPresentBltBuild(
     *Refusal = ADMISSION_PRESENT_STAGING_BLT_HANDLE;
     return STATUS_INVALID_HANDLE;
   }
+  /* DxgkDdiPresent: this status answers a blt whose color conversion the
+   * driver cannot do. */
+  if (!AdmissionPresentColourReady(Present->Flags.Value,
+          CONTAINING_RECORD(source->Allocation, ADMISSION_ALLOCATION_HANDLE,
+                            Object)->SrgbEncoded)) {
+    *Refusal = ADMISSION_PRESENT_BLT_NOT_ENCODED;
+    return STATUS_GRAPHICS_CANNOTCOLORCONVERT;
+  }
   /* The copy reads and writes pictures of the described pitch. Any other
    * layout would come out as noise, so it is refused, not copied. */
   if (source->NativeLayout != 0u || destination->NativeLayout != 0u) {

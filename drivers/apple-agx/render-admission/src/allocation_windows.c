@@ -657,6 +657,8 @@ static NTSTATUS AdmissionCreateAllocationImpl(
   allocation->WrittenPrimary = resourceData != NULL &&
       (resourceData->Flags & ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY) != 0u;
   allocation->Presentation = resourceData != NULL && classId == 0u;
+  allocation->SrgbEncoded = resourceData != NULL &&
+      (resourceData->Flags & ADMISSION_PRESENT_RESOURCE_SRGB_ENCODED) != 0u;
   /* rc110 (EXP2049): scanout admits only a plain linear description, never
    * an R105 native resource (its layout is the Mesa layer's), and only a
    * GPU-only 32-bpp GDI-surface texture in a broker format.  PITCH-1: that

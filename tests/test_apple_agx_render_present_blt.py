@@ -86,7 +86,7 @@ typedef struct {ADMISSION_OBJECT_CONTEXT Object;struct {int Active;} SchedulerCo
 typedef struct {ADMISSION_OBJECT_ADAPTER ObjectAdapter;int Started;
  unsigned CommittedWidth,CommittedHeight,CommittedStride;
  int PresentSkipOff;ULONGLONG PresentCopyFaultVa;} ADMISSION_CONTEXT;
-typedef struct {ADMISSION_ALLOCATION_OBJECT Object;ULONG ScanoutCapable,GdiType;} ADMISSION_ALLOCATION_HANDLE;
+typedef struct {ADMISSION_ALLOCATION_OBJECT Object;ULONG ScanoutCapable,GdiType,SrgbEncoded;} ADMISSION_ALLOCATION_HANDLE;
 typedef struct {unsigned Magic;ADMISSION_DEVICE *Device;unsigned RuntimeAllocation;
  ADMISSION_ALLOCATION_OBJECT *Allocation;int ReadOnly;unsigned NativeLayout;} ADMISSION_OPEN_ALLOCATION;
 typedef struct {void *pDmaBuffer;unsigned DmaSize;void *pDmaBufferPrivateData;
@@ -232,13 +232,21 @@ int main(void){
   * Blt asks for something the copy does not do. */
  unsigned char srgb_dma[4096];
  {DXGKARG_PRESENT q=p;unsigned bit;q.Flags.Value=0x41;
+  /* linear 8-bit pixels (D3DPRESENT_LINEAR_CONTENT) would be shown too dark */
+  assert(AdmissionDdiPresent(&context,&q)==STATUS_GRAPHICS_CANNOTCOLORCONVERT);
+  src_handle.SrgbEncoded=1;
+  /* another size of the destination: refused as for a plain blt */
+  {unsigned f;for(f=1;f<=0x41;f+=0x40){q=p;q.Flags.Value=f;++q.DstRect.right;
+   assert(AdmissionDdiPresent(&context,&q)==STATUS_INVALID_PARAMETER);}}
+  q=p;q.Flags.Value=0x41;
   assert(AdmissionDdiPresent(&context,&q)==STATUS_SUCCESS && q.MultipassOffset==2);
   memcpy(srgb_dma,dma,sizeof(dma));memset(dma,0,sizeof(dma));
   memset(private_data,0,sizeof(private_data));memset(patches,0,sizeof(patches));
   for(bit=1;bit<32;++bit){if(bit==6)continue;
    q=p;q.Flags.Value=1u|1u<<bit;assert(AdmissionDdiPresent(&context,&q)==STATUS_INVALID_PARAMETER);
    q=p;q.Flags.Value=0x41u|1u<<bit;assert(AdmissionDdiPresent(&context,&q)==STATUS_INVALID_PARAMETER);}
-  q=p;q.Flags.Value=0x40;assert(AdmissionDdiPresent(&context,&q)==STATUS_INVALID_PARAMETER);}
+  q=p;q.Flags.Value=0x40;assert(AdmissionDdiPresent(&context,&q)==STATUS_INVALID_PARAMETER);
+  src_handle.SrgbEncoded=0;}
  p.Flags.Value=1;
  assert(AdmissionDdiPresent(&context,&p)==STATUS_SUCCESS);
  assert(!memcmp(srgb_dma,dma,sizeof(dma)));
