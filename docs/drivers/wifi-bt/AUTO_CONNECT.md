@@ -11,7 +11,7 @@ connection. Without the cable it connects by itself within seconds.
 - 0 allows both at once. 1 blocks a new **automatic** connection while a preferred one is active; cable comes before Wi-Fi.
   A connect by hand still works. 3 also forbids that.
 - **Not set means 1.** Read with `WcmQueryProperty` on another Windows 11 machine (build 26300): value 1, not from a policy, no
-  registry value. On the guest the registry value is absent too; its effective value has not been read yet.
+  registry value. **The guest reads the same** (EXP3291, build 26200): value 1, not from a policy, no registry value.
 
 It was **not** changed. Setting 0 is the owner's decision and is not needed for a machine without a cable.
 

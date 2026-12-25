@@ -1,6 +1,7 @@
 # Wi-Fi speed
 
-State 2026-12-25. Measured on AppleBcmWlan 0.1.72.0 and 0.1.73.0. Package 0.1.76.0 is built and has not run on hardware.
+State 2026-12-25. Measured on AppleBcmWlan 0.1.72.0, 0.1.73.0 and 0.1.76.0 with its switches off. Package 0.1.77.0 is built and has not run
+on hardware.
 
 ## Short answer
 
@@ -42,7 +43,26 @@ a good value. Upload reached about 46 to 52 %. Upload is the weaker side.
 Not limits at these rates: the BAR trap (1.1 us per doorbell), the copy per packet, ring indices (host memory), power save.
 Write-combining BARs (0.1.73.0) bring no speed by themselves, because the trap stays.
 
-## 0.1.76.0: two switches, both off by default
+## EXP3291: 0.1.76.0 works, its switches could not be turned on
+
+`TxEarlyDone` 1 was written to Device Parameters and read back, but the driver reported it as off. Cause: `BcmClearReceipts` deletes
+every value of that key (except `Wdf*`) in PrepareHardware, and the switches were read from it later, in the D0 entry. The value was
+missing from the key after the start. `TxBellBatch` had the same fault. **0.1.77.0 reads both from the service's `Parameters` key**, where
+`BarMapWc` is read too. Other driver values in the device key are read at each use and work when written after a start.
+
+So the experiment says nothing about the switches. Speeds in Mbit/s, two rounds each, in the order they ran:
+
+| | 0.1.73.0 | 0.1.76.0, off | 0.1.76.0, off (meant as switch on) |
+|---|---|---|---|
+| up, 4 streams | 275 / 273 | 308 / 317 | 302 / 294 |
+| down, 4 streams | 315 / 316 | 323 / 332 | 328 / 320 |
+| up, 1 stream | 289 / 292 | 283 / 298 | 248 / 287 |
+| down, 1 stream | 274 / 269 | 276 / 278 | 286 / 279 |
+
+The 4-stream upload was 7 to 16 % higher on 0.1.76.0. The old driver was not measured again afterwards, so a change of the link
+during the run is not excluded.
+
+## The two switches (0.1.77.0), both off by default
 
 **`TxEarlyDone` 1.** The driver copies each frame into its own buffer anyway, so the packet can go back to Windows right after the
 copy.
@@ -58,7 +78,7 @@ copy.
 **`TxBellBatch` 32.** One doorbell per 32 packets, as brcmfmac does. Each pass ends with a doorbell for the rest, so the last packet
 of a burst never waits for the next one. EAPOL rings at once.
 
-`tests/test_wifi_bt_tx_depth_0176.py` searches every order of events for a sender that is never woken and finds none; the same
+`tests/test_wifi_bt_tx_depth_0177.py` (branch `wifi/tx-depth-0175`) searches every order of events for a sender that is never woken and finds none; the same
 search finds the fault in two weaker versions. `TxRescues` counts if a wake-up was ever missed on hardware.
 
 Receipts: `LinkRateTxMbps`, `LinkRateRxMbps`, `TxInFlightMax`, `TxWaitAvgUs`, `TxWaitMaxUs`, `TxEarlyReturned`, `TxWakes`, `TxRescues`,
