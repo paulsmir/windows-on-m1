@@ -61,15 +61,16 @@ typedef struct { unsigned Type, Format; uint64_t Size; unsigned CpuVisible, Rese
     ADMISSION_ALLOCATION_DESCRIPTION;
 typedef struct { ADMISSION_ALLOCATION_DESCRIPTION Description; } ALLOCATION_OBJECT;
 typedef struct { ALLOCATION_OBJECT Object; unsigned Win32ClassId, Win32Flags;
-                 int WrittenPrimary, Presentation, ScanoutCapable;
+                 int WrittenPrimary, Presentation, ScanoutCapable, NativeLayout;
                  unsigned PrimaryRefreshNumerator, PrimaryRefreshDenominator;
                  ULONGLONG PoolReserved; }
     ADMISSION_ALLOCATION_HANDLE;
 #define ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY 1u
 typedef struct { unsigned Magic, Version, Bytes, Flags, Reserved,
                  RefreshNumerator, RefreshDenominator; } ADMISSION_PRESENT_RESOURCE_DATA;
+static int replay_resource_valid;
 static int AdmissionPresentResourceDataValid(const ADMISSION_PRESENT_RESOURCE_DATA *data) {
-  (void)data; return 0;
+  (void)data; return replay_resource_valid;
 }
 static void AdmissionPresentResourceRefreshRate(const ADMISSION_PRESENT_RESOURCE_DATA *data,
                                                 unsigned *numerator, unsigned *denominator) {
@@ -169,14 +170,20 @@ static void AdmissionR105RecordEcho(void *device,
                                     const DXGK_ALLOCATIONINFO *info) {
   (void)device; (void)override; (void)class_id; (void)bits; (void)info;
 }
+static int replay_r105;
 static int AdmissionR105ParsePrivate(const void *data, unsigned bytes,
                                      ADMISSION_R105_OVERRIDE *override,
                                      ADMISSION_ALLOCATION_DESCRIPTION *desc,
                                      unsigned *class_id, unsigned *flags,
                                      ADMISSION_WIN32_TRANSPORT_RESULT *result,
                                      ULONGLONG maximum) {
-  (void)data; (void)bytes; (void)override; (void)desc; (void)class_id;
-  (void)flags; (void)result; (void)maximum; return 0;
+  const INPUT *input = data;
+  (void)bytes; (void)override; (void)maximum;
+  if (!replay_r105) return 0;
+  desc->Size = input->Size; desc->CpuVisible = input->CpuVisible;
+  desc->Reserved = 0; *class_id = input->ClassId; *flags = 0;
+  *result = AdmissionWin32TransportSuccess;
+  return 1;
 }
 static int AdmissionMemoryReady(int *memory) { return *memory != 0; }
 static ADMISSION_WIN32_TRANSPORT_RESULT AdmissionWin32AllocationCreateValidate(

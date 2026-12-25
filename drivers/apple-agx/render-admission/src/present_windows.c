@@ -131,6 +131,12 @@ static NTSTATUS AdmissionPresentBltBuild(
     *Refusal = ADMISSION_PRESENT_STAGING_BLT_HANDLE;
     return STATUS_INVALID_HANDLE;
   }
+  /* The copy reads and writes pictures of the described pitch. Any other
+   * layout would come out as noise, so it is refused, not copied. */
+  if (source->NativeLayout != 0u || destination->NativeLayout != 0u) {
+    *Refusal = ADMISSION_PRESENT_STAGING_BLT_LAYOUT;
+    return STATUS_INVALID_PARAMETER;
+  }
   RtlZeroMemory(&input, sizeof(input));
   input.Command.SourceDescription = source->Allocation->Description;
   input.Command.DestinationDescription = destination->Allocation->Description;
@@ -190,9 +196,21 @@ static NTSTATUS AdmissionPresentBltBuild(
                       APPLE_AGX_PRESENT_MAX_RECTS * sizeof(RECT));
   if (capacity < sizeof(ADMISSION_PRESENT_BLT_COMMAND) + sizeof(RECT))
     return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+  /* DxgkDdiPresent: STATUS_GRAPHICS_CANNOTCOLORCONVERT is the answer to a blt
+   * with a color conversion the device cannot do. The CPU converts nothing,
+   * so on a context without GPU virtual addresses only equal pixels pass. */
+  if (!virtualAddressing &&
+      AdmissionPresentFormatPair(input.Command.SourceDescription.Format,
+          input.Command.DestinationDescription.Format) !=
+          ADMISSION_PRESENT_PAIR_COPY) {
+    *Refusal = ADMISSION_PRESENT_BLT_BAD_FORMAT_PAIR;
+    return STATUS_GRAPHICS_CANNOTCOLORCONVERT;
+  }
   if (!AdmissionPresentBltEncode(&input, Present->pDmaBuffer, capacity, &bytes, &next)) {
     *Refusal = AdmissionPresentBltRefusal(&input);
-    return STATUS_INVALID_PARAMETER;
+    return *Refusal == ADMISSION_PRESENT_BLT_BAD_FORMAT_PAIR
+               ? STATUS_GRAPHICS_CANNOTCOLORCONVERT
+               : STATUS_INVALID_PARAMETER;
   }
   AppleAgxDmaShadowInitialize(&shadow, Present->pDmaBufferPrivateData,
                              Present->DmaBufferPrivateDataSize);
@@ -434,21 +452,22 @@ _Use_decl_annotations_ NTSTATUS AdmissionPresentSubmit(
   return AdmissionPresentSubmitTraced(Context, Args, FALSE);
 }
 
-_Use_decl_annotations_ void AdmissionPresentStagingCopyResult(
-    ADMISSION_CONTEXT *Adapter, const ADMISSION_PRESENT_BLT_COMMAND *Command,
-    NTSTATUS Status) {
-  ULONG detail[8];
-  if (!AdmissionAllocationPresentStaging(&Command->DestinationDescription))
-    return;
-  AdmissionPresentStagingSurfaces(&Command->SourceDescription,
-                                  &Command->DestinationDescription, detail);
-  AdmissionNotePresentStaging(Adapter,
-      NT_SUCCESS(Status) ? AdmissionPresentStagingCpuDone
-                         : AdmissionPresentStagingCopyFailed,
-      0u, Status, detail, RTL_NUMBER_OF(detail));
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+/* The submission's fence completes in scheduler order without any work. */
+static NTSTATUS AdmissionPresentSubmitEmpty(
+    ADMISSION_CONTEXT *Adapter, const DXGKARG_SUBMITCOMMANDVIRTUAL *Args) {
+  DXGKARG_SUBMITCOMMAND submit;
+  RtlZeroMemory(&submit, sizeof(submit));
+  submit.hContext = Args->hContext;
+  submit.Flags.Value = Args->Flags.Value;
+  submit.NodeOrdinal = Args->NodeOrdinal;
+  submit.EngineOrdinal = Args->EngineOrdinal;
+  submit.SubmissionFenceId = Args->SubmissionFenceId;
+  submit.DmaBufferSize = Args->DmaBufferSize;
+  return AdmissionCpuQueueSubmit(Adapter, &submit, ADMISSION_CPU_PACKET_NOP,
+                                 NULL, 0u);
 }
 
-#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
 _Use_decl_annotations_ NTSTATUS AdmissionPresentSubmitVirtual(
     ADMISSION_CONTEXT *Adapter, ADMISSION_RENDER_CONTEXT *Context,
     const DXGKARG_SUBMITCOMMANDVIRTUAL *Args) {
@@ -456,7 +475,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionPresentSubmitVirtual(
   APPLE_AGX_DMA_SHADOW_VIEW view;
   ADMISSION_PRESENT_BLT_COMMAND command;
   DXGKARG_SUBMITCOMMAND submit;
-  NTSTATUS status;
+  NTSTATUS gpu = STATUS_NOT_SUPPORTED;
+  ULONG path = 1u, detail[8];
+  BOOLEAN staging;
   if (Adapter == NULL || Context == NULL || Args == NULL ||
       (Context->Object.Flags & ADMISSION_CONTEXT_VIRTUAL_ADDRESSING) == 0u ||
       Context->GpuvaG3Process == NULL || Context->GpuvaG3Poisoned ||
@@ -469,23 +490,50 @@ _Use_decl_annotations_ NTSTATUS AdmissionPresentSubmitVirtual(
       command.Version != ADMISSION_PRESENT_BLT_GPUVA_VERSION)
     return STATUS_INVALID_PARAMETER;
   /* G2 HW2b: the GPU runs the blt in the presenting process's VM when it
-   * can; otherwise the present stays on the CPU path below. A virtual
-   * submission carries the whole DMA buffer (no submission offsets). */
-  if (AdmissionPresentBltValidate(view.Bytes, view.DmaBytes, 1, &command)) {
-    NTSTATUS gpu = AdmissionGpuvaG3SubmitPresentCompute(Adapter, Context,
+   * can. A virtual submission carries the whole DMA buffer (no submission
+   * offsets). */
+  if (AdmissionPresentBltValidate(view.Bytes, view.DmaBytes, 1, &command))
+    gpu = AdmissionGpuvaG3SubmitPresentCompute(Adapter, Context,
         Args, &command, (const APPLE_AGX_GDI_RECT *)(
             (const unsigned char *)view.Bytes + sizeof(command)),
-        command.RectCount);
-    if (gpu != STATUS_NOT_SUPPORTED) {
-      if (AdmissionAllocationPresentStaging(&command.DestinationDescription)) {
-        if (NT_SUCCESS(gpu))
-          AdmissionNotePresentStaging(Adapter,
-              AdmissionPresentStagingGpuQueued, 0u, gpu, NULL, 0u);
-        else
-          AdmissionPresentStagingCopyResult(Adapter, &command, gpu);
-      }
-      return gpu;
+        command.RectCount, &path);
+  staging = AdmissionAllocationPresentStaging(&command.DestinationDescription)
+                ? TRUE : FALSE;
+  /* No GPU job for a staging surface (it is not mapped for the GPU, the queue
+   * is full, a job is late) or for a conversion: not a case for the CPU path.
+   * That path is refused while the context has work in flight, and a refused
+   * present or a faulted copy costs the application its device. The present
+   * completes without a copy; the window shows its last frame once more. */
+  if (gpu == STATUS_NOT_SUPPORTED &&
+      (staging ||
+       AdmissionPresentFormatPair(command.SourceDescription.Format,
+           command.DestinationDescription.Format) !=
+           ADMISSION_PRESENT_PAIR_COPY)) {
+    gpu = AdmissionPresentSubmitEmpty(Adapter, Args);
+    AdmissionPresentStagingSurfaces(&command.SourceDescription,
+                                    &command.DestinationDescription, detail);
+    AdmissionNotePresentStaging(Adapter,
+        NT_SUCCESS(gpu) ? AdmissionPresentStagingSkipped
+                        : AdmissionPresentStagingCopyFailed,
+        path, gpu, detail, RTL_NUMBER_OF(detail));
+    return gpu;
+  }
+  if (gpu != STATUS_NOT_SUPPORTED) {
+    if (staging && NT_SUCCESS(gpu)) {
+      AdmissionNotePresentStaging(Adapter, AdmissionPresentStagingGpuQueued,
+                                  0u, gpu, NULL, 0u);
+      if (AdmissionPresentFormatPair(command.SourceDescription.Format,
+              command.DestinationDescription.Format) !=
+              ADMISSION_PRESENT_PAIR_COPY)
+        AdmissionNotePresentStaging(Adapter,
+            AdmissionPresentStagingGpuConverted, 0u, gpu, NULL, 0u);
+    } else if (staging) {
+      AdmissionPresentStagingSurfaces(&command.SourceDescription,
+                                      &command.DestinationDescription, detail);
+      AdmissionNotePresentStaging(Adapter, AdmissionPresentStagingCopyFailed,
+                                  path, gpu, detail, RTL_NUMBER_OF(detail));
     }
+    return gpu;
   }
   RtlZeroMemory(&submit, sizeof(submit));
   submit.hContext = Args->hContext;
@@ -498,12 +546,6 @@ _Use_decl_annotations_ NTSTATUS AdmissionPresentSubmitVirtual(
   submit.DmaBufferSize = Args->DmaBufferSize;
   submit.DmaBufferSubmissionEndOffset = view.DmaBytes;
   submit.DmaBufferPrivateDataSubmissionEndOffset = shadow.BytesUsed;
-  status = AdmissionPresentSubmit(Adapter, &submit);
-  if (!NT_SUCCESS(status))
-    AdmissionPresentStagingCopyResult(Adapter, &command, status);
-  else if (AdmissionAllocationPresentStaging(&command.DestinationDescription))
-    AdmissionNotePresentStaging(Adapter, AdmissionPresentStagingCpuQueued, 0u,
-                                status, NULL, 0u);
-  return status;
+  return AdmissionPresentSubmit(Adapter, &submit);
 }
 #endif

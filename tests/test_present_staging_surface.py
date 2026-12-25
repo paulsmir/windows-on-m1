@@ -6,8 +6,10 @@ redirected (blt-model) present, the driver refused the type, and each present
 returned STATUS_GRAPHICS_PRESENT_OCCLUDED without a copy: the game ran and
 nothing was visible. The tests run the production callbacks and require the
 whole path: the surface is described with the pitch win32k will use, placed
-where a 16 KiB AGX group can map it, written by both copy paths, and refused
-by name when a blt cannot be done.
+where a 16 KiB AGX group can map it, and a blt that cannot be done is refused
+by name. What a present without a GPU job does is in
+test_apple_agx_render_present_blt.py, the conversion kernel in
+test_apple_agx_present_job.py.
 """
 from pathlib import Path
 import os
@@ -184,8 +186,33 @@ int main(void) {
       assert(replay_reserved == (pool ? 16384000u : 0u) && replay_events == 1u);
     }
     assert(info.FlagsWddm2.CpuVisible);
+    assert(!((ADMISSION_ALLOCATION_HANDLE *)info.hAllocation)->NativeLayout);
     free(info.hAllocation);
   }
+  /* What dxgkrnl's staging surface never is keeps the old placement, whatever
+   * its description says: a runtime resource (it carries resource data), an
+   * R105 request. A class BO and an R105 resource are marked as no picture. */
+  for (unsigned kind = 0; kind < 3; ++kind) {
+    ADMISSION_CONTEXT ctx = {1, 0, 0, 0};
+    union { INPUT in; ADMISSION_WIN32_ALLOCATION_CREATE whole; } u = {{kind == 2, 1, 16384000}};
+    DXGK_ALLOCATIONINFO info = {0};
+    ADMISSION_PRESENT_RESOURCE_DATA data = {0};
+    DXGKARG_CREATEALLOCATION args = {1, &info, 0, 0, 0};
+    info.pPrivateDriverData = &u; info.PrivateDriverDataSize = sizeof(INPUT);
+    if (kind == 0) {
+      args.pPrivateDriverData = &data; args.PrivateDriverDataSize = sizeof(data);
+    }
+    replay_resource_valid = 1; replay_r105 = kind == 1;
+    replay_pool_present = 1; replay_reserved = 0; replay_staging = 1; replay_events = 0;
+    assert(AdmissionCreateAllocationImpl(&ctx, &args) == STATUS_SUCCESS);
+    assert(!replay_events);
+    if (kind != 2)
+      assert(info.SupportedWriteSegmentSet == 1u && !replay_reserved &&
+             info.FlagsWddm2.AccessedPhysically);
+    assert(((ADMISSION_ALLOCATION_HANDLE *)info.hAllocation)->NativeLayout == (kind != 0));
+    free(info.hAllocation);
+  }
+  replay_r105 = 0;
   {
     /* no memory: a clean refusal, no handle, named */
     ADMISSION_CONTEXT ctx = {1, 0, 0, 0};
@@ -198,39 +225,6 @@ int main(void) {
     assert(!info.hAllocation && replay_events == 0x100u);
   }
   return 0;
-}
-'''
-
-WRITE_SHIM = r'''
-#include <assert.h>
-#include <stdint.h>
-#include <string.h>
-typedef unsigned long long ULONGLONG;
-typedef unsigned ULONG;
-typedef size_t SIZE_T;
-typedef unsigned char *PUCHAR;
-#define RtlCopyMemory memcpy
-typedef struct {void *CpuAddress;ULONGLONG GuestIpaAddress,Bytes;} ADMISSION_SCANOUT_MEMORY_VIEW;
-typedef struct {ADMISSION_SCANOUT_MEMORY_VIEW Local,Pool;
- ULONGLONG CurrentVa,FaultVa;ULONG FaultWrite;} ADMISSION_G3_PRESENT_COPY;
-'''
-
-WRITE_CASES = r'''
-int main(void) {
- static unsigned char local[0x4000],pool[0x4000];
- ADMISSION_G3_PRESENT_COPY c={{local,0x800000000ull,0x4000},{pool,0x900000000ull,0x4000},0x11140000ull,0,0};
- const unsigned char p[4]={1,2,3,4};
- assert(AdmissionG3PresentWrite(&c,0x800000010ull,p,4,1) && !memcmp(local+0x10,p,4));
- assert(AdmissionG3PresentWrite(&c,0x900003ffcull,p,4,0) && !pool[0x3ffc]);
- assert(AdmissionG3PresentWrite(&c,0x900003ffcull,p,4,1) && !memcmp(pool+0x3ffc,p,4));
- assert(!c.FaultVa);
- /* past the pool, and system memory: refused with the address, no write */
- assert(!AdmissionG3PresentWrite(&c,0x900003ffdull,p,4,1) && c.FaultVa==0x11140000ull && c.FaultWrite);
- c.FaultVa=0;
- assert(!AdmissionG3PresentWrite(&c,0x1000ull,p,4,1) && c.FaultVa);
- c.FaultVa=0;c.Pool.CpuAddress=NULL;
- assert(!AdmissionG3PresentWrite(&c,0x900000000ull,p,4,1) && c.FaultVa);
- return 0;
 }
 '''
 
@@ -266,13 +260,18 @@ int main(void) {
   assert((AdmissionPresentFormatPair(sf,df)!=0)==allowed);
   assert(AdmissionPresentBltEncode(&in,command,sizeof(command),&used,&next)==allowed);
   if(!allowed){assert(AdmissionPresentBltRefusal(&in)==ADMISSION_PRESENT_BLT_BAD_FORMAT_PAIR);continue;}
-  /* only unchanged pixels go to the GPU copy */
-  assert((AdmissionPresentFormatPair(sf,df)==ADMISSION_PRESENT_PAIR_COPY)==
-         (sf==21||(sf==22&&df==22)));
-  assert(AdmissionPresentBltExecute(command,used,rd,wr,command,scratch,sizeof(scratch),&copied));
-  assert(copied==64*48*4);
-  assert(dst[1]==2 && dst[0]==(sf>=32?3:1) && dst[2]==(sf>=32?1:3));
-  assert(dst[3]==(df==21&&(sf==22||sf==33)?0xff:4));
+  {
+   const int unchanged=sf==21||(sf==22&&df==22);
+   const unsigned pair=AdmissionPresentFormatPair(sf,df);
+   assert((pair==ADMISSION_PRESENT_PAIR_COPY)==unchanged);
+   assert(!!(pair&ADMISSION_PRESENT_PAIR_SWAP)==(sf>=32));
+   assert(!!(pair&ADMISSION_PRESENT_PAIR_OPAQUE)==(df==21&&(sf==22||sf==33)));
+   /* the CPU copies equal pixels and never passes a wrong colour off as done */
+   assert(AdmissionPresentBltExecute(command,used,rd,wr,command,scratch,sizeof(scratch),
+                                     &copied)==unchanged);
+   if(!unchanged){assert(!dst[0]&&!dst[1]&&!dst[2]&&!dst[3]);continue;}
+   assert(copied==64*48*4 && dst[0]==1 && dst[1]==2 && dst[2]==3 && dst[3]==4);
+  }
  }
  /* a window smaller than its back buffer: the sub-rects are the clip */
  describe(21,22,40,30);
@@ -305,10 +304,6 @@ class PresentStagingSurface(unittest.TestCase):
 
     def test_staging_surface_lies_where_the_gpu_maps_it(self):
         run_c(self, SHIM + allocation_body() + PLACEMENT_CASES)
-
-    def test_cpu_copy_writes_the_pool(self):
-        source = (RENDER / 'src/gpuva_g3_windows.c').read_text()
-        run_c(self, WRITE_SHIM + function(source, 'AdmissionG3PresentWrite') + WRITE_CASES)
 
     def test_format_pairs_clip_and_named_refusals(self):
         run_c(self, BLT_CASES, 'render_present.c', 'render_allocation.c')

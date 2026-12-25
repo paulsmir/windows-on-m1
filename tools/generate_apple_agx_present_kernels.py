@@ -25,7 +25,7 @@ GENERATOR = ROOT / "drivers/apple-agx/mesa/compiler-host/agx_present_kernels.c"
 HEADER = ROOT / "drivers/apple-agx/shared/include/apple_agx_present_kernels.generated.h"
 LOCK = ROOT / "drivers/apple-agx/mesa/mesa-source.lock.json"
 BUILD_TOOL = ROOT / "tools/build_apple_agx_shader_fixture.py"
-KERNELS = (("copy", "Copy"), ("fill", "Fill"))
+KERNELS = (("copy", "Copy"), ("fill", "Fill"), ("convert", "Convert"))
 
 
 def generator_sha256():

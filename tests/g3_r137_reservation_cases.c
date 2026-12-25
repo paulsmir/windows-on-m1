@@ -60,6 +60,9 @@ static void r137_reservation_cases(void) {
                            APPLE_AGX_PRESENT_COPY_OFFSET,
                        AppleAgxPresentCopy.Binary,AppleAgxPresentCopy.BinaryBytes));
         assert(!memcmp((unsigned char *)view.CpuAddress+p->PresentArena.Offset+
+                           APPLE_AGX_PRESENT_CONVERT_OFFSET,
+                       AppleAgxPresentConvert.Binary,AppleAgxPresentConvert.BinaryBytes));
+        assert(!memcmp((unsigned char *)view.CpuAddress+p->PresentArena.Offset+
                            APPLE_AGX_PRESENT_FILL_OFFSET,
                        AppleAgxPresentFill.Binary,AppleAgxPresentFill.BinaryBytes));
         assert(AppleAgxGpuvaG3GraphContainsRangeAccess(&p->Graph,va,

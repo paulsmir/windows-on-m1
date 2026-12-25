@@ -2754,7 +2754,8 @@ _Use_decl_annotations_ void AdmissionNotePresentStaging(
     refusal = AdmissionPresentStagingLast[0];
   else if (Event == AdmissionPresentStagingBltRefused)
     refusal = AdmissionPresentStagingLast[1];
-  else if (Event == AdmissionPresentStagingCopyFailed)
+  else if (Event == AdmissionPresentStagingSkipped ||
+           Event == AdmissionPresentStagingCopyFailed)
     refusal = AdmissionPresentStagingLast[2];
   if (refusal != NULL) {
     refusal[0] = Reason;

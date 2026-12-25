@@ -20,7 +20,9 @@
  * One invocation writes one 32-bit pixel. "copy" maps the destination pixel
  * to the nearest source pixel (step = src extent / dst extent in 16.16,
  * sampled at pixel centres, clamped to the source rect); "fill" stores the
- * colour. */
+ * colour; "convert" is "copy" with the pixel converted by the colour argument:
+ * bit 0 exchanges bits 0..7 and 16..23 (the red and blue channels of an 8888
+ * format), and bits 24..31 are ORed into the pixel (0xff makes it opaque). */
 #include "asahi/compiler/agx_compile.h"
 #include "compiler/glsl_types.h"
 #include "nir_builder.h"
@@ -72,12 +74,18 @@ nearest(nir_builder *b, nir_def *dst, unsigned map, unsigned src,
    return nir_umin(b, coord, arg32(b, max));
 }
 
+enum kernel { KERNEL_COPY, KERNEL_FILL, KERNEL_CONVERT };
+
 static nir_shader *
-build(bool fill)
+build(enum kernel kernel)
 {
+   static const char *const names[] = {
+      "apple_agx_present_copy", "apple_agx_present_fill",
+      "apple_agx_present_convert",
+   };
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options,
-      fill ? "apple_agx_present_fill" : "apple_agx_present_copy");
+      "%s", names[kernel]);
    b.shader->info.workgroup_size[0] = LOCAL_X;
    b.shader->info.workgroup_size[1] = LOCAL_Y;
    b.shader->info.workgroup_size[2] = 1;
@@ -90,7 +98,7 @@ build(bool fill)
       nir_def *dx = nir_iadd(&b, arg32(&b, ARG_ORIGIN_X), x);
       nir_def *dy = nir_iadd(&b, arg32(&b, ARG_ORIGIN_Y), y);
       nir_def *value;
-      if (fill) {
+      if (kernel == KERNEL_FILL) {
          value = arg32(&b, ARG_FILL);
       } else {
          nir_def *sx = nearest(&b, dx, ARG_MAP_X, ARG_SRC_X, ARG_STEP_X,
@@ -101,6 +109,15 @@ build(bool fill)
                                  pixel_address(&b, arg64(&b, ARG_SRC),
                                                arg32(&b, ARG_SRC_PITCH), sx, sy),
                                  .align_mul = 4);
+      }
+      if (kernel == KERNEL_CONVERT) {
+         nir_def *how = arg32(&b, ARG_FILL);
+         nir_def *swapped = nir_ior(&b, nir_iand_imm(&b, value, 0xff00ff00u),
+            nir_ior(&b, nir_iand_imm(&b, nir_ushr_imm(&b, value, 16), 0xffu),
+                    nir_ishl_imm(&b, nir_iand_imm(&b, value, 0xffu), 16)));
+         value = nir_bcsel(&b, nir_ine_imm(&b, nir_iand_imm(&b, how, 1u), 0),
+                           swapped, value);
+         value = nir_ior(&b, value, nir_iand_imm(&b, how, 0xff000000u));
       }
       nir_store_global(&b, value,
                        pixel_address(&b, arg64(&b, ARG_DST),
@@ -124,10 +141,10 @@ fnv1a64(const unsigned char *data, size_t bytes)
 }
 
 static int
-emit(const char *directory, const char *name, bool fill, int first)
+emit(const char *directory, const char *name, enum kernel kernel, int first)
 {
    char path[1024];
-   nir_shader *nir = build(fill);
+   nir_shader *nir = build(kernel);
    struct agx_shader_key key = {
       .promote_constants = true,
       .promote_textures = true,
@@ -180,7 +197,9 @@ main(int argc, char **argv)
           ARG_DST_PITCH, ARG_ORIGIN_X, ARG_ORIGIN_Y, ARG_WIDTH, ARG_HEIGHT,
           ARG_MAP_X, ARG_MAP_Y, ARG_SRC_X, ARG_SRC_Y, ARG_STEP_X, ARG_STEP_Y,
           ARG_SRC_MAX_X, ARG_SRC_MAX_Y, ARG_FILL);
-   int ok = emit(argv[1], "copy", false, 1) && emit(argv[1], "fill", true, 0);
+   int ok = emit(argv[1], "copy", KERNEL_COPY, 1) &&
+            emit(argv[1], "fill", KERNEL_FILL, 0) &&
+            emit(argv[1], "convert", KERNEL_CONVERT, 0);
    printf("}}\n");
    glsl_type_singleton_decref();
    return ok ? 0 : 1;

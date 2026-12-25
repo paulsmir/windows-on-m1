@@ -4187,7 +4187,8 @@ static ULONG AdmissionG3PresentSurfaceBytes(const APPLE_AGX_PRESENT_SURFACE *s) 
 
 static BOOLEAN AdmissionG3PresentAccessible(ADMISSION_G3_PROCESS *process,
     const ADMISSION_PRESENT_COMPUTE *present) {
-  ULONG source = present->Fill ? 0u :
+  const BOOLEAN fill = present->Fill == APPLE_AGX_PRESENT_MODE_FILL;
+  ULONG source = fill ? 0u :
       AdmissionG3PresentSurfaceBytes(&present->Source);
   ULONG destination = AdmissionG3PresentSurfaceBytes(&present->Destination);
   return process->PresentArena.Generation &&
@@ -4196,7 +4197,7 @@ static BOOLEAN AdmissionG3PresentAccessible(ADMISSION_G3_PROCESS *process,
       destination != 0u &&
       AdmissionG4GraphAccessTyped(process, present->Destination.Va,
           destination, 1, AppleAgxG4AccessProcess, 0u) &&
-      (present->Fill ||
+      (fill ||
        (source != 0u &&
         AdmissionG4GraphAccessTyped(process, present->Source.Va, source, 0,
             AppleAgxG4AccessProcess, 0u))) ? TRUE : FALSE;
@@ -5357,29 +5358,22 @@ static int AdmissionG3PresentRead(void *Opaque, unsigned long long GuestIpa,
 static int AdmissionG3PresentWrite(void *Opaque, unsigned long long GuestIpa,
     const void *Bytes, unsigned int ByteCount, int Commit) {
   ADMISSION_G3_PRESENT_COPY *copy = Opaque;
-  /* A window surface lies in the local segment, a redirected present's
-   * staging surface in the pool; system pages have no writable view here. */
-  const ADMISSION_SCANOUT_MEMORY_VIEW *views[2];
   ULONGLONG offset;
-  ULONG index;
-  views[0] = &copy->Local;
-  views[1] = &copy->Pool;
-  for (index = 0u; index < 2u; ++index) {
-    if (views[index]->CpuAddress == NULL ||
-        GuestIpa < views[index]->GuestIpaAddress)
-      continue;
-    offset = GuestIpa - views[index]->GuestIpaAddress;
-    if (offset > views[index]->Bytes ||
-        ByteCount > views[index]->Bytes - offset)
-      continue;
-    if (Commit)
-      RtlCopyMemory((PUCHAR)views[index]->CpuAddress + (SIZE_T)offset,
-          Bytes, ByteCount);
-    return 1;
+  if (GuestIpa < copy->Local.GuestIpaAddress) {
+    copy->FaultVa = copy->CurrentVa;
+    copy->FaultWrite = 1u;
+    return 0;
   }
-  copy->FaultVa = copy->CurrentVa;
-  copy->FaultWrite = 1u;
-  return 0;
+  offset = GuestIpa - copy->Local.GuestIpaAddress;
+  if (offset > copy->Local.Bytes || ByteCount > copy->Local.Bytes - offset) {
+    copy->FaultVa = copy->CurrentVa;
+    copy->FaultWrite = 1u;
+    return 0;
+  }
+  if (Commit)
+    RtlCopyMemory((PUCHAR)copy->Local.CpuAddress + (SIZE_T)offset,
+        Bytes, ByteCount);
+  return 1;
 }
 
 _Use_decl_annotations_ NTSTATUS AdmissionGpuvaG3ExecutePresentVirtual(
@@ -6571,7 +6565,8 @@ Rollback:
  * is proven here (AppleAgxPresentValidate, graph access), so the worker has
  * no refusal path. A present the GPU path cannot take (no arena, other
  * format, more rects than one job, a context or process not ready) returns
- * STATUS_NOT_SUPPORTED before claiming its fence and stays on the CPU path. */
+ * STATUS_NOT_SUPPORTED before claiming its fence; AdmissionPresentSubmitVirtual
+ * decides between the CPU path and an empty completion. */
 static BOOLEAN AdmissionG3PresentRect(const APPLE_AGX_GDI_RECT *in,
     APPLE_AGX_PRESENT_RECT *out) {
   if (in->Left > 0x7fffffffu || in->Top > 0x7fffffffu ||
@@ -6581,7 +6576,7 @@ static BOOLEAN AdmissionG3PresentRect(const APPLE_AGX_GDI_RECT *in,
   return TRUE;
 }
 
-/* G2 HW2b receipt: why a present stayed on the CPU path (1 arguments,
+/* G2 HW2b receipt: why a present is no GPU job (1 arguments,
  * 2 context, format or rect count, 3 rect, 4 overlapping surfaces, 5 runtime
  * busy, 6 no present arena, 7 root, validation or graph access, 8 queue or
  * render slot full); 0 is a GPU job, 9 a GPU refusal after its fence was
@@ -6600,10 +6595,12 @@ static NTSTATUS AdmissionG3SubmitPresentComputeInner(ADMISSION_CONTEXT *adapter,
   ULONGLONG mapping_generation;
   KIRQL old_irql;
   BOOLEAN deferred, prepared = FALSE, queued = FALSE;
-  ULONG i;
+  ULONG i, pair;
   if (adapter == NULL || context == NULL || args == NULL || command == NULL ||
       rects == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
     ADMISSION_PRESENT_CPU(1u);
+  pair = AdmissionPresentFormatPair(command->SourceDescription.Format,
+      command->DestinationDescription.Format);
   state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
   process = (ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
   if (state == NULL || process == NULL || process->State != state ||
@@ -6611,11 +6608,7 @@ static NTSTATUS AdmissionG3SubmitPresentComputeInner(ADMISSION_CONTEXT *adapter,
       context->GpuvaG3RootIpa == 0ULL || !context->SchedulerContext.Active ||
       (context->Object.Flags & ADMISSION_CONTEXT_VIRTUAL_ADDRESSING) == 0u ||
       command->Version != ADMISSION_PRESENT_BLT_GPUVA_VERSION ||
-      /* The kernel copies pixels unchanged; a pair that needs a conversion
-       * takes the CPU path. */
-      AdmissionPresentFormatPair(command->SourceDescription.Format,
-          command->DestinationDescription.Format) !=
-          ADMISSION_PRESENT_PAIR_COPY ||
+      pair == ADMISSION_PRESENT_PAIR_REFUSED ||
       command->SourceDescription.BytesPerPixel != 4u ||
       command->DestinationDescription.BytesPerPixel != 4u ||
       count == 0u || count > APPLE_AGX_PRESENT_MAX_RECTS ||
@@ -6623,6 +6616,14 @@ static NTSTATUS AdmissionG3SubmitPresentComputeInner(ADMISSION_CONTEXT *adapter,
       view.CpuAddress == NULL)
     ADMISSION_PRESENT_CPU(2u);
   RtlZeroMemory(&present, sizeof(present));
+  if (pair != ADMISSION_PRESENT_PAIR_COPY) {
+    present.Fill = APPLE_AGX_PRESENT_MODE_CONVERT;
+    present.Colour =
+        ((pair & ADMISSION_PRESENT_PAIR_SWAP) != 0u
+             ? APPLE_AGX_PRESENT_CONVERT_SWAP : 0u) |
+        ((pair & ADMISSION_PRESENT_PAIR_OPAQUE) != 0u
+             ? APPLE_AGX_PRESENT_CONVERT_OPAQUE : 0u);
+  }
   present.Source.Va = command->SourceLocation;
   present.Source.Pitch = command->SourceDescription.Pitch;
   present.Source.Width = command->SourceDescription.Width;
@@ -6666,7 +6667,7 @@ static NTSTATUS AdmissionG3SubmitPresentComputeInner(ADMISSION_CONTEXT *adapter,
       context->GpuvaG3RootIpa != process->Graph.RootIpa ||
       process->Graph.Uncertain ||
       (!deferred && state->PrivateCompletionFence) ||
-      !AppleAgxPresentValidate(&present.Arena, 0, &present.Source,
+      !AppleAgxPresentValidate(&present.Arena, (int)present.Fill, &present.Source,
           &present.SourceRect, &present.Destination, &present.DestinationRect,
           present.Rects, present.RectCount) ||
       !AdmissionG3PresentAccessible(process, &present)) {
@@ -6784,7 +6785,7 @@ static VOID AdmissionG3NotePresentPath(ADMISSION_CONTEXT *adapter,
 NTSTATUS AdmissionGpuvaG3SubmitPresentCompute(ADMISSION_CONTEXT *adapter,
     ADMISSION_RENDER_CONTEXT *context, const DXGKARG_SUBMITCOMMANDVIRTUAL *args,
     const ADMISSION_PRESENT_BLT_COMMAND *command,
-    const APPLE_AGX_GDI_RECT *rects, ULONG count) {
+    const APPLE_AGX_GDI_RECT *rects, ULONG count, ULONG *path) {
   ULONG reason = 0u;
   NTSTATUS status = AdmissionG3SubmitPresentComputeInner(adapter, context,
       args, command, rects, count, &reason);
@@ -6792,6 +6793,7 @@ NTSTATUS AdmissionGpuvaG3SubmitPresentCompute(ADMISSION_CONTEXT *adapter,
       (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
   if (status == STATUS_SUCCESS) reason = 0u;
   else if (status != STATUS_NOT_SUPPORTED) reason = 9u;
+  *path = reason;
   if (state != NULL)
     AdmissionG3NotePresentPath(adapter, state, reason,
         args == NULL ? 0u : args->SubmissionFenceId);

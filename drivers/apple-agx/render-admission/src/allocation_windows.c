@@ -579,6 +579,7 @@ static NTSTATUS AdmissionCreateAllocationImpl(
                   context, (D3DDDIFORMAT)description->Format)
           ? 1u
           : 0u;
+  allocation->NativeLayout = r105Enabled || classId != 0u ? 1u : 0u;
   AdmissionPresentResourceRefreshRate(resourceData,
                                       &allocation->PrimaryRefreshNumerator,
                                       &allocation->PrimaryRefreshDenominator);
@@ -611,12 +612,37 @@ static NTSTATUS AdmissionCreateAllocationImpl(
    * such an allocation was CPU-locked inside the CPU-visible memory segment
    * (kernel dump: section at global alloc +0xE0, NULL interface at +0xF0).
    * Keep them in the aperture, where section-backed surfaces are supported.
-   * A present's staging surface is not one of them: dxgkrnl creates it
-   * neither shared nor as a primary, so VidMm backs it with no section, and
-   * it has the shape of a CPU-visible Mesa class BO (below), whose CPU lock
-   * in segment 3 works. The aperture is no place for it: its 4 KiB system
-   * pages leave 16 KiB AGX groups unmapped, so nothing could be copied in. */
-  presentStaging = classId == 0u && AdmissionAllocationPresentStaging(description);
+   * A present's staging surface is not one of them. Guest build 26100.9974,
+   * by disassembly (dxgkrnl with symbols; dxgmms2 without, so its functions
+   * go by address, image base 0x140000000):
+   *  - VIDMM_GLOBAL::Rotate (dxgmms2 0x14009b540) loads the heap interface
+   *    from global alloc +0xF0 and faults at +0x30 when it is NULL.
+   *  - The backing store is made at allocation creation by dxgmms2
+   *    0x140085fd0. It stores the heap interface at +0xF0 (0x1400860ac)
+   *    unless bit 19 of the dword at +0x1C is set (0x14008604c); then it
+   *    maps the section and +0xF0 stays NULL. Other ways to a NULL there:
+   *    Protected, HardwareProtected, ExistingSysMem and ExistingKernelSysMem
+   *    (this driver reports none of them for class0) and two bits set for a
+   *    process with bit 8 of its flags (+0x198) only.
+   *  - Bit 19 is set at one place (0x1400887cc), from bit 29 of the creation
+   *    flags without ExistingSysMem. Bit 29 is the shared allocation: dxgkrnl
+   *    CreateDriverAllocations sets it from D3DKMT CreateShared.
+   *  - DXGDEVICE::CreateStagingSurface2 (0x1402716c0) zeroes the Flags of its
+   *    D3DKM_CREATESTANDARDALLOCATION (+0x94) and passes no section; from
+   *    these CreateStandardAllocation (0x140249630, +0x674) can set only
+   *    CreateResource. ADAPTER_DISPLAY::CreateCddAllocations (0x1400fe348)
+   *    creates the CDD's shadow with Flags 0x803: shared, hence the section.
+   * This is a reading of one build's code, not a documented contract, and no
+   * hardware run has locked this surface yet. Another build that shares it
+   * would show the old bugcheck 0x7E in Rotate at the first windowed present;
+   * Wom1PresentStagingOff=1 takes the surface away again. In practice a
+   * CPU-visible Mesa class BO (below) has the same shape, and its CPU lock in
+   * segment 3 works.
+   * The aperture is no place for the surface: its 4 KiB system pages leave
+   * 16 KiB AGX groups unmapped, so nothing could be copied in. dxgkrnl's
+   * standard allocations carry no resource data (the DDI returns none). */
+  presentStaging = classId == 0u && !r105Enabled && resourceData == NULL &&
+      AdmissionAllocationPresentStaging(description);
   if (classId == 0u && description->CpuVisible != 0u && !presentStaging) {
     info->PreferredSegment.SegmentId0 = ADMISSION_MEMORY_APERTURE_SEGMENT;
     info->SupportedReadSegmentSet = ADMISSION_APERTURE_SEGMENT_SET;
@@ -1130,6 +1156,7 @@ static NTSTATUS AdmissionOpenAllocationImpl(
         &device->Win32Generation, 0, 0);
     opened->Win32ClassId = allocation->Win32ClassId;
     opened->Win32Flags = allocation->Win32Flags;
+    opened->NativeLayout = allocation->NativeLayout;
     info->hDeviceSpecificAllocation = opened;
     ++device->Object.AllocationCount;
 #if defined(APPLE_AGX_SUBMIT_QUALIFICATION)

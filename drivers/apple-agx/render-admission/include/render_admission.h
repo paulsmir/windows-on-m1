@@ -1502,6 +1502,9 @@ typedef struct _ADMISSION_ALLOCATION_HANDLE {
    * scans; never an R105 native resource, whose layout the Mesa layer owns
    * (twiddled or compressed). */
   ULONG ScanoutCapable;
+  /* The Mesa layer owns the layout (a class BO or an R105 native resource):
+   * the description is no picture, so no present blt may touch it. */
+  ULONG NativeLayout;
   /* Created-with refresh rate reported by DxgkDdiDescribeAllocation. */
   UINT PrimaryRefreshNumerator;
   UINT PrimaryRefreshDenominator;
@@ -1542,6 +1545,7 @@ typedef struct _ADMISSION_OPEN_ALLOCATION {
   ULONG Win32Generation;
   ULONG Win32ClassId;
   ULONG Win32Flags;
+  ULONG NativeLayout;
 } ADMISSION_OPEN_ALLOCATION;
 
 /* Observational only; fixed process slots preserve the standard client's result. */
@@ -1987,7 +1991,8 @@ void AdmissionRecordG2PresentPath(_In_opt_ ADMISSION_CONTEXT *Context,
 /* Receipt Wom1PresentStaging: redirected (blt-model) presents, end to end.
  * Words: 0 version 1, 1 Wom1PresentStagingOff, 2-3 QPC of the write, 4-15 a
  * count per event below, then the last refusal of each of three kinds
- * (16-31 surface description, 32-47 blt, 48-63 copy): reason, status, detail.
+ * (16-31 surface description, 32-47 blt, 48-63 copy not made): reason, status,
+ * detail. The reason of a copy is its Wom1G2PresentPath reason.
  * Description detail: standard allocation type, width, height. Blt and copy
  * detail: source type, format, width, height, destination type, format,
  * width, height, and for a blt the right and bottom of the source and
@@ -2005,9 +2010,10 @@ typedef enum _ADMISSION_PRESENT_STAGING_EVENT {
   AdmissionPresentStagingBltBuilt,
   AdmissionPresentStagingBltRefused,
   AdmissionPresentStagingGpuQueued,   /* the copy runs as a GPU job */
-  AdmissionPresentStagingCpuQueued,   /* the copy runs on the CPU */
-  AdmissionPresentStagingCpuDone,
-  AdmissionPresentStagingCopyFailed,  /* refused at submit or not copied */
+  AdmissionPresentStagingGpuConverted, /* of these, with a format change */
+  AdmissionPresentStagingSkipped,     /* fence completed, nothing copied: the
+                                       * window keeps its last frame */
+  AdmissionPresentStagingCopyFailed,  /* submission refused */
   AdmissionPresentStagingEventCount
 } ADMISSION_PRESENT_STAGING_EVENT;
 #define ADMISSION_PRESENT_STAGING_DESCRIBE_TYPE 1u /* type not supported */
@@ -2018,6 +2024,7 @@ typedef enum _ADMISSION_PRESENT_STAGING_EVENT {
 #define ADMISSION_PRESENT_STAGING_BLT_HANDLE 17u
 #define ADMISSION_PRESENT_STAGING_BLT_SEGMENT 18u
 #define ADMISSION_PRESENT_STAGING_BLT_BUFFER 19u
+#define ADMISSION_PRESENT_STAGING_BLT_LAYOUT 20u /* a native (not linear) one */
 #define ADMISSION_PRESENT_STAGING_LAST_WORDS 16u
 #define ADMISSION_PRESENT_STAGING_RECEIPT_WORDS \
   (4u + 12u + 3u * ADMISSION_PRESENT_STAGING_LAST_WORDS)
@@ -2025,9 +2032,6 @@ void AdmissionNotePresentStaging(_In_opt_ ADMISSION_CONTEXT *Context,
     _In_ ADMISSION_PRESENT_STAGING_EVENT Event, _In_ ULONG Reason,
     _In_ NTSTATUS Status, _In_reads_opt_(DetailCount) const ULONG *Detail,
     _In_ ULONG DetailCount);
-/* The outcome of a CPU copy; nothing unless Command writes a staging surface. */
-void AdmissionPresentStagingCopyResult(_In_ ADMISSION_CONTEXT *Adapter,
-    _In_ const ADMISSION_PRESENT_BLT_COMMAND *Command, _In_ NTSTATUS Status);
 /* G2 HW3 receipt: what DxgkDdiPresent Blt receives on a virtual-addressing,
  * non-system context (an OpenGL ICD's D3DKMTPresent as dxgkrnl redirects it,
  * or a D3D process's blt). Wom1G2PresentDdi: version, calls, refusals, last
@@ -3227,11 +3231,12 @@ NTSTATUS AdmissionGpuvaG3AttachContext(ADMISSION_RENDER_CONTEXT *Context,
  * failure leaves the process without one (receipt Wom1G2PresentArena). */
 NTSTATUS AdmissionGpuvaG3EnsurePresentArena(ADMISSION_RENDER_CONTEXT *Context);
 /* G2 HW2b: queue a GPUVA present blt as a KMD compute job in the presenting
- * process's VM. STATUS_NOT_SUPPORTED leaves the present to the CPU path. */
+ * process's VM. STATUS_NOT_SUPPORTED: no job was queued and the fence is unclaimed.
+ * *Path is the Wom1G2PresentPath reason. */
 NTSTATUS AdmissionGpuvaG3SubmitPresentCompute(ADMISSION_CONTEXT *Adapter,
     ADMISSION_RENDER_CONTEXT *Context, const DXGKARG_SUBMITCOMMANDVIRTUAL *Args,
     const ADMISSION_PRESENT_BLT_COMMAND *Command,
-    const APPLE_AGX_GDI_RECT *Rects, ULONG RectCount);
+    const APPLE_AGX_GDI_RECT *Rects, ULONG RectCount, _Out_ ULONG *Path);
 VOID AdmissionGpuvaG3DetachContext(ADMISSION_RENDER_CONTEXT *Context);
 VOID AdmissionGpuvaG3NoteAllocationPaging(ADMISSION_CONTEXT *Context,
                                           HANDLE Allocation, ULONG Operation,

@@ -51,12 +51,16 @@ static int rect_inside(const APPLE_AGX_PRESENT_RECT *r, int left, int top,
 int AppleAgxPresentArenaInstall(const APPLE_AGX_PRESENT_ARENA *Arena) {
   if (!arena_valid(Arena) ||
       AppleAgxPresentCopy.BinaryBytes >
-          APPLE_AGX_PRESENT_FILL_OFFSET - APPLE_AGX_PRESENT_COPY_OFFSET ||
+          APPLE_AGX_PRESENT_CONVERT_OFFSET - APPLE_AGX_PRESENT_COPY_OFFSET ||
+      AppleAgxPresentConvert.BinaryBytes >
+          APPLE_AGX_PRESENT_FILL_OFFSET - APPLE_AGX_PRESENT_CONVERT_OFFSET ||
       AppleAgxPresentFill.BinaryBytes >
           APPLE_AGX_PRESENT_JOB_OFFSET - APPLE_AGX_PRESENT_FILL_OFFSET)
     return 0;
   copy_bytes(Arena->Cpu + APPLE_AGX_PRESENT_COPY_OFFSET,
              AppleAgxPresentCopy.Binary, AppleAgxPresentCopy.BinaryBytes);
+  copy_bytes(Arena->Cpu + APPLE_AGX_PRESENT_CONVERT_OFFSET,
+             AppleAgxPresentConvert.Binary, AppleAgxPresentConvert.BinaryBytes);
   copy_bytes(Arena->Cpu + APPLE_AGX_PRESENT_FILL_OFFSET,
              AppleAgxPresentFill.Binary, AppleAgxPresentFill.BinaryBytes);
   return 1;
@@ -103,12 +107,13 @@ static int present_check(const APPLE_AGX_PRESENT_ARENA *Arena, int Fill,
                          unsigned int *StepX, unsigned int *StepY) {
   unsigned int i;
   *StepX = *StepY = 0u;
-  if (!arena_valid(Arena) || !surface_valid(Destination) ||
+  if (Fill < APPLE_AGX_PRESENT_MODE_COPY || Fill > APPLE_AGX_PRESENT_MODE_CONVERT ||
+      !arena_valid(Arena) || !surface_valid(Destination) ||
       !SubRects || !SubRectCount || SubRectCount > APPLE_AGX_PRESENT_MAX_RECTS ||
       !rect_inside(DestinationRect, -(int)MAX_EXTENT, -(int)MAX_EXTENT,
                    2 * (int)MAX_EXTENT, 2 * (int)MAX_EXTENT))
     return 0;
-  if (!Fill) {
+  if (Fill != APPLE_AGX_PRESENT_MODE_FILL) {
     unsigned int sw, sh, dw, dh;
     if (!surface_valid(Source) ||
         !rect_inside(SourceRect, 0, 0, (int)Source->Width, (int)Source->Height))
@@ -150,9 +155,14 @@ int AppleAgxPresentBuild(const APPLE_AGX_PRESENT_ARENA *Arena, int Fill,
                          const APPLE_AGX_PRESENT_RECT *DestinationRect,
                          const APPLE_AGX_PRESENT_RECT *SubRects,
                          unsigned int SubRectCount, APPLE_AGX_PRESENT_JOB *Job) {
-  const APPLE_AGX_PRESENT_KERNEL *k = Fill ? &AppleAgxPresentFill : &AppleAgxPresentCopy;
+  const int fill = Fill == APPLE_AGX_PRESENT_MODE_FILL;
+  const int convert = Fill == APPLE_AGX_PRESENT_MODE_CONVERT;
+  const APPLE_AGX_PRESENT_KERNEL *k = fill ? &AppleAgxPresentFill :
+      convert ? &AppleAgxPresentConvert : &AppleAgxPresentCopy;
   const unsigned long long kernel_va = Arena ? Arena->Va +
-      (Fill ? APPLE_AGX_PRESENT_FILL_OFFSET : APPLE_AGX_PRESENT_COPY_OFFSET) : 0ULL;
+      (fill ? APPLE_AGX_PRESENT_FILL_OFFSET :
+       convert ? APPLE_AGX_PRESENT_CONVERT_OFFSET :
+                 APPLE_AGX_PRESENT_COPY_OFFSET) : 0ULL;
   unsigned int stream[APPLE_AGX_PRESENT_MAX_RECTS *
                       (APPLE_AGX_CDM_LAUNCH_WORDS + APPLE_AGX_CDM_BARRIER_WORDS) +
                       APPLE_AGX_CDM_TERMINATE_WORDS];
@@ -171,13 +181,13 @@ int AppleAgxPresentBuild(const APPLE_AGX_PRESENT_ARENA *Arena, int Fill,
     APPLE_AGX_CDM_DISPATCH dispatch;
     unsigned int j;
     for (j = 0u; j < BLOCK_BYTES; ++j) args[j] = 0u;
-    put32(args + 2u * APPLE_AGX_PRESENT_ARG_SRC, Fill ? 0u : (unsigned int)Source->Va);
+    put32(args + 2u * APPLE_AGX_PRESENT_ARG_SRC, fill ? 0u : (unsigned int)Source->Va);
     put32(args + 2u * APPLE_AGX_PRESENT_ARG_SRC + 4u,
-          Fill ? 0u : (unsigned int)(Source->Va >> 32));
+          fill ? 0u : (unsigned int)(Source->Va >> 32));
     put32(args + 2u * APPLE_AGX_PRESENT_ARG_DST, (unsigned int)Destination->Va);
     put32(args + 2u * APPLE_AGX_PRESENT_ARG_DST + 4u,
           (unsigned int)(Destination->Va >> 32));
-    put32(args + 2u * APPLE_AGX_PRESENT_ARG_SRC_PITCH, Fill ? 0u : Source->Pitch);
+    put32(args + 2u * APPLE_AGX_PRESENT_ARG_SRC_PITCH, fill ? 0u : Source->Pitch);
     put32(args + 2u * APPLE_AGX_PRESENT_ARG_DST_PITCH, Destination->Pitch);
     put32(args + 2u * APPLE_AGX_PRESENT_ARG_ORIGIN_X, (unsigned int)r->Left);
     put32(args + 2u * APPLE_AGX_PRESENT_ARG_ORIGIN_Y, (unsigned int)r->Top);
@@ -185,14 +195,14 @@ int AppleAgxPresentBuild(const APPLE_AGX_PRESENT_ARENA *Arena, int Fill,
     put32(args + 2u * APPLE_AGX_PRESENT_ARG_HEIGHT, height);
     put32(args + 2u * APPLE_AGX_PRESENT_ARG_MAP_X, (unsigned int)DestinationRect->Left);
     put32(args + 2u * APPLE_AGX_PRESENT_ARG_MAP_Y, (unsigned int)DestinationRect->Top);
-    put32(args + 2u * APPLE_AGX_PRESENT_ARG_SRC_X, Fill ? 0u : (unsigned int)SourceRect->Left);
-    put32(args + 2u * APPLE_AGX_PRESENT_ARG_SRC_Y, Fill ? 0u : (unsigned int)SourceRect->Top);
+    put32(args + 2u * APPLE_AGX_PRESENT_ARG_SRC_X, fill ? 0u : (unsigned int)SourceRect->Left);
+    put32(args + 2u * APPLE_AGX_PRESENT_ARG_SRC_Y, fill ? 0u : (unsigned int)SourceRect->Top);
     put32(args + 2u * APPLE_AGX_PRESENT_ARG_STEP_X, step_x);
     put32(args + 2u * APPLE_AGX_PRESENT_ARG_STEP_Y, step_y);
     put32(args + 2u * APPLE_AGX_PRESENT_ARG_SRC_MAX_X,
-          Fill ? 0u : (unsigned int)(SourceRect->Right - 1));
+          fill ? 0u : (unsigned int)(SourceRect->Right - 1));
     put32(args + 2u * APPLE_AGX_PRESENT_ARG_SRC_MAX_Y,
-          Fill ? 0u : (unsigned int)(SourceRect->Bottom - 1));
+          fill ? 0u : (unsigned int)(SourceRect->Bottom - 1));
     put32(args + 2u * APPLE_AGX_PRESENT_ARG_FILL, Colour);
     if (!usc_words(Arena, k, kernel_va, args_va, args + USC_IN_BLOCK))
       return 0;

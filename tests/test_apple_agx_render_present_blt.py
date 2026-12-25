@@ -35,6 +35,7 @@ class PresentBltTests(unittest.TestCase):
 #include "render_submission.h"
 #include "render_submit_trace.h"
 #include "apple_agx_dma_shadow.h"
+#include "mpo_contract.h"
 #define _Use_decl_annotations_
 #define APPLE_AGX_GPUVA_G3_QUALIFICATION
 #define C_ASSERT(x) _Static_assert(x,#x)
@@ -52,6 +53,8 @@ class PresentBltTests(unittest.TestCase):
 #define STATUS_INVALID_USER_BUFFER (-5)
 #define STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER (-6)
 #define STATUS_NOT_SUPPORTED (-7)
+#define STATUS_GRAPHICS_CANNOTCOLORCONVERT (-8)
+#define STATUS_DEVICE_BUSY (-9)
 #define APPLE_AGX_PRESENT_MAX_RECTS 64u
 #define D3DDDIFMT_A8R8G8B8 21
 #define APPLE_AGX_SCANOUT_J313_SURFACE_SIZE 0xfa0000ULL
@@ -79,9 +82,11 @@ typedef struct {unsigned AllocationIndex,SlotId,DriverId,AllocationOffset,PatchO
 typedef struct {ADMISSION_OBJECT_DEVICE Object;} ADMISSION_DEVICE;
 typedef struct {ADMISSION_OBJECT_CONTEXT Object;struct {int Active;} SchedulerContext;
  void *GpuvaG3Process;int GpuvaG3Poisoned;} ADMISSION_RENDER_CONTEXT;
-typedef struct {ADMISSION_OBJECT_ADAPTER ObjectAdapter;int Started;} ADMISSION_CONTEXT;
+typedef struct {ADMISSION_OBJECT_ADAPTER ObjectAdapter;int Started;
+ unsigned CommittedWidth,CommittedHeight,CommittedStride;} ADMISSION_CONTEXT;
+typedef struct {ADMISSION_ALLOCATION_OBJECT Object;ULONG ScanoutCapable;} ADMISSION_ALLOCATION_HANDLE;
 typedef struct {unsigned Magic;ADMISSION_DEVICE *Device;unsigned RuntimeAllocation;
- ADMISSION_ALLOCATION_OBJECT *Allocation;int ReadOnly;} ADMISSION_OPEN_ALLOCATION;
+ ADMISSION_ALLOCATION_OBJECT *Allocation;int ReadOnly;unsigned NativeLayout;} ADMISSION_OPEN_ALLOCATION;
 typedef struct {void *pDmaBuffer;unsigned DmaSize;void *pDmaBufferPrivateData;
  unsigned DmaBufferPrivateDataSize;
  union {DXGK_ALLOCATIONLIST *pAllocationList;DXGK_PRESENTALLOCATIONINFO *pAllocationInfo;};
@@ -118,10 +123,11 @@ static void AdmissionSubmitTraceValueWindows(ADMISSION_CONTEXT *c,BOOLEAN enable
 /* G2 HW2b: the GPU present path; NOT_SUPPORTED keeps the CPU path. */
 static unsigned gpu_present_calls,gpu_present_rects;
 static NTSTATUS gpu_present_status=STATUS_NOT_SUPPORTED;
+static unsigned gpu_present_path=7u;
 static NTSTATUS AdmissionGpuvaG3SubmitPresentCompute(ADMISSION_CONTEXT *a,
  ADMISSION_RENDER_CONTEXT *c,const DXGKARG_SUBMITCOMMANDVIRTUAL *s,
- const ADMISSION_PRESENT_BLT_COMMAND *command,const APPLE_AGX_GDI_RECT *rects,unsigned n){
- (void)a;(void)c;(void)s;assert(command->Version==ADMISSION_PRESENT_BLT_GPUVA_VERSION &&
+ const ADMISSION_PRESENT_BLT_COMMAND *command,const APPLE_AGX_GDI_RECT *rects,unsigned n,
+ ULONG *path){(void)a;(void)c;(void)s;*path=gpu_present_status==0?0u:gpu_present_path;assert(command->Version==ADMISSION_PRESENT_BLT_GPUVA_VERSION &&
  rects!=NULL && n==command->RectCount);++gpu_present_calls;gpu_present_rects=n;
  return gpu_present_status;}
 static unsigned queue_calls,queued_fence,queued_bytes;
@@ -129,6 +135,34 @@ static unsigned char queued_copy[4096];
 static NTSTATUS AdmissionPagingSubmitPresent(ADMISSION_CONTEXT *c,const DXGKARG_SUBMITCOMMAND *a,
  const VOID *data,UINT bytes){assert(c->Started);assert(bytes<=4096);++queue_calls;
  queued_fence=a->SubmissionFenceId;queued_bytes=bytes;memcpy(queued_copy,data,bytes);return 0;}
+/* The empty packet: a fence completed in order, no data, nothing copied. */
+#define ADMISSION_CPU_PACKET_NOP 3u
+static unsigned empty_calls,empty_fence;
+static NTSTATUS empty_status=STATUS_SUCCESS;
+static NTSTATUS AdmissionCpuQueueSubmit(ADMISSION_CONTEXT *c,const DXGKARG_SUBMITCOMMAND *a,
+ ULONG kind,const VOID *data,UINT bytes){assert(c->Started && a->hContext!=NULL);
+ assert(kind==ADMISSION_CPU_PACKET_NOP && data==NULL && bytes==0u && a->NodeOrdinal==0u);
+ ++empty_calls;empty_fence=a->SubmissionFenceId;return empty_status;}
+#define RTL_NUMBER_OF(x) (sizeof(x)/sizeof((x)[0]))
+#define ADMISSION_PRESENT_STAGING_BLT_ARGUMENTS 16u
+#define ADMISSION_PRESENT_STAGING_BLT_HANDLE 17u
+#define ADMISSION_PRESENT_STAGING_BLT_SEGMENT 18u
+#define ADMISSION_PRESENT_STAGING_BLT_BUFFER 19u
+#define ADMISSION_PRESENT_STAGING_BLT_LAYOUT 20u
+#define ADMISSION_PRESENT_STAGING_LAST_WORDS 16u
+typedef enum {AdmissionPresentStagingBltBuilt,AdmissionPresentStagingBltRefused,
+ AdmissionPresentStagingGpuQueued,AdmissionPresentStagingGpuConverted,
+ AdmissionPresentStagingSkipped,AdmissionPresentStagingCopyFailed,STAGING_EVENTS} STAGING_EVENT;
+static unsigned staging_events[STAGING_EVENTS],staging_reason;static NTSTATUS staging_status;
+static void AdmissionNotePresentStaging(ADMISSION_CONTEXT *c,STAGING_EVENT e,ULONG reason,
+ NTSTATUS s,const ULONG *d,ULONG n){(void)d;(void)n;assert(c!=NULL);++staging_events[e];
+ staging_reason=reason;staging_status=s;}
+static void AdmissionQueueMpoPublish(ADMISSION_CONTEXT *c){(void)c;}
+typedef unsigned D3DDDIFORMAT;
+static int AdmissionScanoutMpoEffective(ADMISSION_CONTEXT *c){(void)c;return 0;}
+static int AdmissionScanoutFormatSupported(ADMISSION_CONTEXT *c,D3DDDIFORMAT f){(void)c;return f==21;}
+static int AdmissionScanoutSourceModeSupported(ADMISSION_CONTEXT *c,UINT w,UINT h,UINT s){
+ (void)c;return w==2560 && h==1600 && s==10240;}
 static size_t RtlCompareMemory(const void *a,const void *b,size_t n){return memcmp(a,b,n)==0?n:0;}
 static void AdmissionRecordPresent(ADMISSION_DEVICE *d,const DXGKARG_PRESENT *p,unsigned b,NTSTATUS s){(void)d;(void)p;(void)b;(void)s;}
 /* G2 HW3: the DDI receipt sees only virtual, non-system/GDI contexts. */
@@ -154,15 +188,16 @@ int main(void){
  assert(sizeof(ADMISSION_PRESENT_OPEN_ENDPOINT)==64);
  assert(sizeof(DXGK_ALLOCATIONLIST)==24 && sizeof(DXGK_PRESENTALLOCATIONINFO)==32);
  assert(offsetof(DXGK_PRESENTALLOCATIONINFO,AllocationVirtualAddress)==8);
- ADMISSION_CONTEXT adapter={{ADMISSION_OBJECT_ADAPTER_MAGIC,1,1},1};
+ ADMISSION_CONTEXT adapter={{ADMISSION_OBJECT_ADAPTER_MAGIC,1,1},1,2560,1600,10240};
  ADMISSION_DEVICE device={{ADMISSION_OBJECT_DEVICE_MAGIC,2,&adapter.ObjectAdapter,0,1,2}};
  ADMISSION_RENDER_CONTEXT context={{ADMISSION_OBJECT_CONTEXT_MAGIC,2,&device.Object,0,0,1,0},{1},NULL,0};
- ADMISSION_ALLOCATION_OBJECT src={0},dst={0};
+ ADMISSION_ALLOCATION_HANDLE src_handle={.ScanoutCapable=1};ADMISSION_ALLOCATION_OBJECT dst={0};
+#define src src_handle.Object
  assert(AdmissionAllocationDescribe(2560,1600,4,1,21,1,&src.Description));
  assert(AdmissionAllocationDescribe(2560,1600,4,1,21,0,&dst.Description));
  src.Magic=dst.Magic=ADMISSION_ALLOCATION_OBJECT_MAGIC;
- ADMISSION_OPEN_ALLOCATION os={ADMISSION_OPEN_ALLOCATION_MAGIC,&device,1,&src,1};
- ADMISSION_OPEN_ALLOCATION od={ADMISSION_OPEN_ALLOCATION_MAGIC,&device,2,&dst,0};
+ ADMISSION_OPEN_ALLOCATION os={ADMISSION_OPEN_ALLOCATION_MAGIC,&device,1,&src,1,0};
+ ADMISSION_OPEN_ALLOCATION od={ADMISSION_OPEN_ALLOCATION_MAGIC,&device,2,&dst,0,0};
  DXGK_ALLOCATIONLIST a[3]={0};a[1].hDeviceSpecificAllocation=&os;a[1].SegmentId=2;
  a[1].PhysicalAddress.QuadPart=0x1501000000LL;a[2].hDeviceSpecificAllocation=&od;
  a[2].SegmentId=2;a[2].WriteOperation=1;a[2].PhysicalAddress.QuadPart=0x1500000000LL;
@@ -313,6 +348,78 @@ int main(void){
  assert(AdmissionDdiPresent(&context,&p)==STATUS_INVALID_HANDLE);
  assert(recorded_source.Reason==ADMISSION_PRESENT_OPEN_BAD_DESCRIPTION);
  assert(recorded_destination.Reason==ADMISSION_PRESENT_OPEN_OK);
+ /* A redirected present's staging surface. Everything that is not a GPU job
+  * completes its fence and copies nothing: a refused submission or a faulted
+  * copy would put the application's device in error. */
+ {
+  ADMISSION_ALLOCATION_OBJECT staging={0};
+  ADMISSION_OPEN_ALLOCATION ot={ADMISSION_OPEN_ALLOCATION_MAGIC,&device,3,&staging,0,0};
+  static const unsigned formats[]={21,22,32,33,23,28,36,113};
+  unsigned i,j;
+  staging.Magic=ADMISSION_ALLOCATION_OBJECT_MAGIC;
+  assert(AdmissionAllocationDescribe(2560,1600,4,ADMISSION_ALLOCATION_TYPE_PRESENT_STAGING,
+                                     22,1,&staging.Description));
+  virtual_allocations[2].hDeviceSpecificAllocation=&ot;
+  for(i=0;i<8;++i) for(j=0;j<2;++j){ /* staging, then a window surface */
+   const BOOLEAN convert=i==1||i==2||i==3;
+   unsigned queued=queue_calls;NTSTATUS built;
+   assert(AdmissionAllocationDescribe(2560,1600,4,1,formats[i],0,&src.Description));
+   virtual_allocations[2].hDeviceSpecificAllocation=j?&od:&ot;
+#define BUILD() (memset(dma,0,sizeof(dma)),memset(private_data,0,sizeof(private_data)),\
+    p.pDmaBuffer=dma,p.DmaSize=4096,p.pDmaBufferPrivateData=private_data,\
+    p.DmaBufferPrivateDataSize=8192,p.MultipassOffset=0,AdmissionDdiPresent(&context,&p))
+   memset(staging_events,0,sizeof(staging_events));
+   built=BUILD();
+   if(i>=4){
+    assert(built==STATUS_GRAPHICS_CANNOTCOLORCONVERT);
+    assert(staging_events[AdmissionPresentStagingBltRefused]==1);
+    assert(staging_reason==ADMISSION_PRESENT_BLT_BAD_FORMAT_PAIR && staging_status==built);
+    continue;
+   }
+   assert(built==STATUS_SUCCESS);
+   virtual_submit.SubmissionFenceId=100+i;
+   /* no GPU job: unreachable (7), context busy (5), queue full (8) */
+   for(gpu_present_path=5;gpu_present_path<9;++gpu_present_path){
+    unsigned empty=empty_calls,skipped=staging_events[AdmissionPresentStagingSkipped];
+    gpu_present_status=STATUS_NOT_SUPPORTED;
+    assert(AdmissionPresentSubmitVirtual(&adapter,&context,&virtual_submit)==STATUS_SUCCESS);
+    if(j&&!convert){assert(queue_calls==++queued && empty_calls==empty);continue;}
+    assert(queue_calls==queued && empty_calls==empty+1 && empty_fence==100+i);
+    assert(staging_events[AdmissionPresentStagingSkipped]==skipped+1);
+    assert(staging_reason==gpu_present_path);
+   }
+   gpu_present_status=STATUS_SUCCESS;
+   assert(AdmissionPresentSubmitVirtual(&adapter,&context,&virtual_submit)==STATUS_SUCCESS);
+   assert(queue_calls==queued);
+   if(!j){
+    assert(staging_events[AdmissionPresentStagingGpuQueued]==1);
+    assert(staging_events[AdmissionPresentStagingGpuConverted]==(i>=2));
+   }
+   assert(!staging_events[AdmissionPresentStagingCopyFailed]);
+  }
+  /* a stopped queue is a refusal, and is named */
+  virtual_allocations[2].hDeviceSpecificAllocation=&ot;
+  assert(AdmissionAllocationDescribe(2560,1600,4,1,21,0,&src.Description));
+  assert(BUILD()==STATUS_SUCCESS);
+  gpu_present_status=STATUS_NOT_SUPPORTED;gpu_present_path=7u;empty_status=STATUS_DEVICE_BUSY;
+  assert(AdmissionPresentSubmitVirtual(&adapter,&context,&virtual_submit)==STATUS_DEVICE_BUSY);
+  assert(staging_events[AdmissionPresentStagingCopyFailed]==1 && staging_reason==7);
+  empty_status=STATUS_SUCCESS;
+  /* a layout the Mesa layer owns is no picture, at either end */
+  os.NativeLayout=1;assert(BUILD()==STATUS_INVALID_PARAMETER);
+  assert(staging_reason==ADMISSION_PRESENT_STAGING_BLT_LAYOUT);os.NativeLayout=0;
+  ot.NativeLayout=1;assert(BUILD()==STATUS_INVALID_PARAMETER);ot.NativeLayout=0;
+  assert(BUILD()==STATUS_SUCCESS);
+  /* a context without GPU addresses copies on the CPU, which converts nothing */
+  context.Object.Flags=0;
+  p.pAllocationList=a;a[2].hDeviceSpecificAllocation=&od;
+  p.pPatchLocationListOut=patches;p.PatchLocationListOutSize=256;
+  assert(AdmissionAllocationDescribe(2560,1600,4,1,32,0,&src.Description));
+  assert(BUILD()==STATUS_GRAPHICS_CANNOTCOLORCONVERT);
+  assert(AdmissionAllocationDescribe(2560,1600,4,1,21,0,&src.Description));
+  assert(BUILD()==STATUS_SUCCESS);
+  context.Object.Flags=ADMISSION_CONTEXT_VIRTUAL_ADDRESSING;
+ }
  /* EXP955: dxgkrnl issues the legacy DWM MMIO flip (no DMA buffer) with
   * Flip|FlipWithNoWait (0xC); FlipOnVSyncMmIo flips never stall the pipeline,
   * so both forms describe the same SetVidPnSourceAddress flip. */
@@ -345,8 +452,9 @@ int main(void){
             program=Path(tmp)/'present.c'; program.write_text(shim+frontend+callback+cases)
             binary=Path(tmp)/'present'
             subprocess.run([os.environ.get('CC','clang'),'-std=c11','-Wall','-Wextra','-Werror',
+                            '-Wno-missing-field-initializers',
                             '-fsanitize=address,undefined','-I',str(RENDER/'include'),'-I',str(SHARED/'include'),str(program),
                             str(RENDER/'src/render_allocation.c'),str(RENDER/'src/render_present.c'),
-                            str(RENDER/'src/render_submission.c'),
+                            str(RENDER/'src/render_submission.c'),str(RENDER/'src/mpo_contract.c'),
                             str(SHARED/'src/apple_agx_dma_shadow.c'),'-o',str(binary)],check=True)
             subprocess.run([str(binary)],check=True)

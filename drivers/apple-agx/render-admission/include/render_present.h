@@ -41,10 +41,11 @@ typedef struct _ADMISSION_PRESENT_BLT_INPUT {
 } ADMISSION_PRESENT_BLT_INPUT;
 
 /* What a blt between two D3DDDIFORMATs does to each 32-bit pixel. Allowed:
- * A8R8G8B8 -> A8R8G8B8, A8R8G8B8 -> X8R8G8B8, X8R8G8B8 -> X8R8G8B8 unchanged
- * (the GPU copy); X8R8G8B8 -> A8R8G8B8 with alpha 0xff; A8B8G8R8 or X8B8G8R8
- * -> either BGRA format with red and blue exchanged (alpha 0xff when an X8
- * source meets an A8 destination). Every other pair is refused. */
+ * A8R8G8B8 -> A8R8G8B8, A8R8G8B8 -> X8R8G8B8, X8R8G8B8 -> X8R8G8B8 unchanged;
+ * X8R8G8B8 -> A8R8G8B8 with alpha 0xff; A8B8G8R8 or X8B8G8R8 -> either BGRA
+ * format with red and blue exchanged (alpha 0xff when an X8 source meets an A8
+ * destination). Every other pair is refused. The GPU job does all of them; the
+ * CPU copy does only the unchanged ones. */
 #define ADMISSION_PRESENT_PAIR_REFUSED 0u
 #define ADMISSION_PRESENT_PAIR_COPY 1u
 #define ADMISSION_PRESENT_PAIR_SWAP 2u   /* bit: exchange red and blue */

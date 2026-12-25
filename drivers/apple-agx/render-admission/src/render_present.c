@@ -152,25 +152,6 @@ unsigned int AdmissionPresentBltRefusal(
                                : ADMISSION_PRESENT_BLT_ACCEPTED;
 }
 
-/* The scratch copy of one source row, in the destination's format. */
-static void ConvertRow(unsigned char *Row, unsigned int Pixels,
-                       unsigned int Pair) {
-  unsigned int index;
-  unsigned char red;
-  if ((Pair & (ADMISSION_PRESENT_PAIR_SWAP | ADMISSION_PRESENT_PAIR_OPAQUE)) ==
-      0u)
-    return;
-  for (index = 0u; index < Pixels; ++index, Row += 4) {
-    if ((Pair & ADMISSION_PRESENT_PAIR_SWAP) != 0u) {
-      red = Row[0];
-      Row[0] = Row[2];
-      Row[2] = red;
-    }
-    if ((Pair & ADMISSION_PRESENT_PAIR_OPAQUE) != 0u)
-      Row[3] = 0xffu;
-  }
-}
-
 int AdmissionPresentBltValidate(const void *Buffer, unsigned int Bytes,
     int RequireResidency, ADMISSION_PRESENT_BLT_COMMAND *Command) {
   ADMISSION_PRESENT_BLT_COMMAND c;
@@ -231,17 +212,18 @@ int AdmissionPresentBltExecute(const void *Buffer, unsigned int Bytes,
     unsigned long long *BytesCopied) {
   ADMISSION_PRESENT_BLT_COMMAND c;
   APPLE_AGX_GDI_RECT rect;
-  unsigned int needed, row, width, index, row_bytes, pair;
+  unsigned int needed, row, width, index, row_bytes;
   unsigned long long source_offset, destination_offset, scratch_offset;
   if (!ReadSource || !WriteDestination || !Scratch || !BytesCopied ||
       !AdmissionPresentBltValidate(Buffer, Bytes, 1, &c) ||
-      !AdmissionPresentBltScratchBytes(&c, &needed) || ScratchBytes < needed)
+      !AdmissionPresentBltScratchBytes(&c, &needed) || ScratchBytes < needed ||
+      /* The CPU copies pixels unchanged; only the GPU job converts. */
+      AdmissionPresentFormatPair(c.SourceDescription.Format,
+          c.DestinationDescription.Format) != ADMISSION_PRESENT_PAIR_COPY)
     return 0;
   *BytesCopied = 0;
   width = c.SourceRect.Right - c.SourceRect.Left;
   row_bytes = width * 4u;
-  pair = AdmissionPresentFormatPair(c.SourceDescription.Format,
-                                    c.DestinationDescription.Format);
   /* Snapshot before writing: screen-to-screen overlap and multiple clipped
    * rectangles cannot overwrite source pixels still required later. */
   for (row = 0; row < c.SourceRect.Bottom - c.SourceRect.Top; ++row) {
@@ -250,8 +232,6 @@ int AdmissionPresentBltExecute(const void *Buffer, unsigned int Bytes,
     if (!ReadSource(IoContext, source_offset,
           (unsigned char *)Scratch + (unsigned long long)row * row_bytes, row_bytes))
       return 0;
-    ConvertRow((unsigned char *)Scratch + (unsigned long long)row * row_bytes,
-               width, pair);
   }
   for (index = 0; index < c.RectCount; ++index) {
     memcpy(&rect, (const unsigned char *)Buffer + sizeof(c) + index * sizeof(rect), sizeof(rect));
