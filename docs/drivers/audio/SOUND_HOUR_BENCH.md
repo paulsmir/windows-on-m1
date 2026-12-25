@@ -26,7 +26,7 @@ to show, whatever driver is installed.
 4. **Pavel's yes**, then the pair and driver 0.1.12.12 replace the standing ones. Before that, the guard of section 6.
 
 Who does what now: steps 1 and 3 need the architect's order, steps 2 and 4 need Pavel. Nothing is left to build for
-steps 1 to 3. The guard of section 6 is a small Mu change that does not exist yet.
+steps 1 to 3. The guard of section 6 is built as its own image, MUAUDHP003 (not booted yet).
 
 ## 2. Artifacts
 
@@ -38,6 +38,7 @@ steps 1 to 3. The guard of section 6 is a small Mu change that does not exist ye
 | Headset | m1n1 | `X/m1n1-audio-hp-c8caa0c4/artifact/m1n1-5b221e88-l1prod-audio.macho` | a41c5572451b7d3885b07cc774b059bf7572e09cf6b87d436046614cf0e2a64c |
 | Headset | Mu MUAUDHP002 | `X/MUCOMBO001/artifact/J313_EFI-muaudhp002.fd` | 9f3c60cacdc1c8d3d8526f69526d20a13aa9d98c3e2ff6b85ccbe42ce8dfdd78 |
 | Headset | driver 0.1.12.12 | `A/handoff/night-20261117/drv-audio-pkg-a5bcd24f` | sys 524bcb3cc055f10f78c4e5bafe6ce237ae6f0fed55d03231377349f359a215ba |
+| Headset, for good | Mu MUAUDHP003 = MUAUDHP002 + power guard (section 6) | `X/MUCOMBO001/artifact/J313_EFI-muaudhp003.fd` | c863f78fa0fce5ef4fc3bf6a4c9220d030f80d892f4b55410413c5047beeb988 |
 | Later | Mu MUCOMBO001 (audio + Wi-Fi address) | `X/MUCOMBO001/artifact/J313_EFI-mucombo001.fd` | 82947f8205e6ce7f5e461acd542c9b58aff96d34323b1ea74063c627d5f8597b |
 | Speakers, silent first | m1n1 guard level (cannot release the amplifiers) | `X/m1n1-audio-guard-c8caa0c4/artifact/m1n1-4e261f5a-guard.macho` | 876f85290123c32936404876c8cbbc26839c74fb24cac88f3b74bcfb426888b6 |
 | Speakers | m1n1 release level | `X/m1n1-audio-guard-c8caa0c4/artifact/m1n1-4e261f5a-release.macho` | 90d06dc0548815cc8df5f064d0915115a8bfdd1ae06d343ac9a88255d2b20ce4 |
@@ -160,16 +161,24 @@ touch a block without power: SError, bugcheck, and again after every reboot. Whe
 so whether it gets that far, was never measured.
 
 - **For the hour:** the table in section 3, checked by hash before each launch. On trouble change the Mu first, or both.
-- **Before audio becomes standing:** let the firmware table hide the device (`_STA` = 0) unless the power registers of MCA0,
-  ADMAC and I2C3 read active. The addresses are known from the live read (0x23b7002b8, 0x23b700230, 0x23b700208). Not done
-  now: it would change the table bytes proven in EXP2743 to EXP2754.
+- **Before audio becomes standing:** use MUAUDHP003 instead of MUAUDHP002. Same source, one more flag
+  (`J313_AUDIO_STA_GUARD`): the firmware table reads the power words of I2C3, ADMAC, MCA0 and MCA2 (0x23b700208, 0x23b700230,
+  0x23b7002b8, 0x23b7002c8) and hides the device (`_STA` = 0) unless all four are on, not disabled and out of reset.
+  File `X/MUCOMBO001/artifact/J313_EFI-muaudhp003.fd`, sha256 c863f78fa0fce5ef4fc3bf6a4c9220d030f80d892f4b55410413c5047beeb988.
+  - **Checked offline:** only `_STA` of the device differs from MUAUDHP002; the method gives the right answer for 14 sets of
+    register values, among them the live values of EXP2691 and an all-ones read.
+  - **Not checked:** Windows has never run this method. Reading a power word of the same register page from ACPI did work
+    (keyboard light, EXP2432).
+  - **Two silent boots prove it,** after MUAUDHP002 has passed: with a41c5572 APPL0006 must be present; with the standing
+    750619fa it must be **absent** and everything else unchanged. No audio driver is needed for either.
+  - **Limit:** it only proves power. It does not check the speaker guard page, so it is not a guard for the speaker images.
 
 ## 7. When something fails
 
 | Seen | Meaning | Do |
 |---|---|---|
 | `failed_mask` not 0, or budget different | m1n1 did not finish the audio setup | stop, boot the standing pair |
-| APPL0006 missing | wrong Mu image | check the hash |
+| APPL0006 missing | wrong Mu image; with MUAUDHP003 also: m1n1 did not power the audio blocks | check both hashes and `failed_mask` |
 | Code 10, D0Step 410 to 412 | codec does not answer on I2C | decoder, no retry, remove the package |
 | Code 10, D0Step 413 | an unexpected codec identity | the same |
 | Code 31, AddStep below 301 | a Windows audio object was refused | the same; AddStep names it |
