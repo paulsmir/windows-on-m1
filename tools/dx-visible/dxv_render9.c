@@ -34,7 +34,7 @@ static HRESULT on_twelve(dxv_context *x, HMODULE dll, BOOL warp, IDirect3D9 **d3
         char name[128];
         CHECK(IDXGIFactory4_EnumAdapters1(factory, 0, &adapter));
         CHECK(IDXGIAdapter1_GetDesc1(adapter, &desc));
-        snprintf(name, sizeof(name), "%ls (9on12, no display)", desc.Description);
+        snprintf(name, sizeof(name), "%ls (9on12, no display: run the case in the desktop session)", desc.Description);
         dxv_adapter(x, name, desc.VendorId, desc.DeviceId, (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0);
     }
     CHECK(device_of((IUnknown *)adapter, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&device));
@@ -42,6 +42,9 @@ static HRESULT on_twelve(dxv_context *x, HMODULE dll, BOOL warp, IDirect3D9 **d3
     args.pD3D12Device = (IUnknown *)device;
     *d3d = create(D3D_SDK_VERSION, &args, 1);
     hr = *d3d ? S_OK : E_NOINTERFACE;
+    /* Direct3D 9 counts displays, not adapters: without one CreateDevice has no
+     * adapter 0 and says INVALIDCALL (EXP3302), which looks like a refusal of the driver */
+    if (*d3d && !IDirect3D9_GetAdapterCount(*d3d)) hr = HRESULT_FROM_WIN32(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION);
 done:
     RELEASE(device); RELEASE(adapter); RELEASE(factory);
     return hr;
