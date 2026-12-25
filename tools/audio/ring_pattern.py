@@ -107,6 +107,10 @@ def folds(r):
                 bands.append([k, k])
         d = dict(v=v, rms=math.sqrt(max(0.0, whole)), limit=math.sqrt(limit), repeats=whole > limit, period=None, share={},
                  unstable=[(lo * 48000 / f, hi * 48000 / f) for lo, hi in bands], unclear=len(bad) > f // 20, sigma=5 * whole / limit)
+        # a snapshot of the 1 kHz tone in the ring keeps at least 86 % of its power at 750..1256 Hz, also with 8 cuts; a flat
+        # block has 2 % there.  None: nothing repeats.
+        d["near_tone"] = sum(cross.get(k, 0.0) for k in range(40, 68)) / whole if d["repeats"] else None
+        d["kind"] = None if not d["repeats"] else "FROZEN TONE" if d["near_tone"] >= 0.5 else "NOT THE TONE" if d["near_tone"] < 0.2 else "MIXED"
         if d["repeats"]:
             d["period"] = f
             for n in (1280, 640, 512, 256, 128, 64, 32, 16):
@@ -162,6 +166,8 @@ def main(names):
             print("  %s: %.3f LSB rms (%.1f sigma), limit %.3f (5 sigma): %s" % (SIDES[d["v"]], d["rms"], d["sigma"], d["limit"],
                   "REPEATS every %d frames; share left: %s" % (d["period"], " ".join("%d=%.0f%%" % (n, 100 * s) for n, s in d["share"].items()))
                   if d["repeats"] else "NOTHING REPEATS"))
+            if d["repeats"]:
+                print("       %s: %.0f%% of it at 750-1256 Hz (a frozen 1 kHz tone: at least 86%%, a flat block: 2%%)" % (d["kind"], 100 * d["near_tone"]))
             if d["unstable"]:
                 print("       not the same in both halves, left out: %s" % ", ".join("%.0f-%.0f Hz" % b for b in d["unstable"][:12]))
             if d["unclear"]:
