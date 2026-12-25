@@ -1,5 +1,6 @@
 #include <vector>
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -13,14 +14,13 @@ using VOID=void;using UINT=unsigned;using UINT8=unsigned char;using UINT16=unsig
 #define TRUE 1
 struct D3D12DDI_HADAPTER {void *pDrvPrivate;};
 /* PINNED_WDK */
+// DEFINE_ENUM_FLAG_OPERATORS of the same header
+inline D3D12DDI_COMMAND_QUEUE_FLAGS operator|(D3D12DDI_COMMAND_QUEUE_FLAGS a,D3D12DDI_COMMAND_QUEUE_FLAGS b){return D3D12DDI_COMMAND_QUEUE_FLAGS(unsigned(a)|unsigned(b));}
 // Unrelated capability declarations are compile-only stubs; tested layout ABI
 // declarations above are extracted unmodified from the pinned WDK.
 using D3D12DDI_3DPIPELINELEVEL=int;
-static const int kProfileLevel=1,D3D12DDI_RESOURCE_BINDING_TIER_1=1,D3D12DDI_RESOURCE_BINDING_TIER_2=2,D3D12DDI_RESOURCE_HEAP_TIER_1=1,
- D3D12DDI_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED=0,D3D12DDI_CONSERVATIVE_RASTERIZATION_TIER_1=1,D3D12DDI_TILED_RESOURCES_TIER_NOT_SUPPORTED=0,D3D12DDI_TILED_RESOURCES_TIER_1=1,D3D12DDI_TILED_RESOURCES_TIER_2=2,
- D3D12DDI_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED=0,D3D12DDI_SHADER_MIN_PRECISION_NONE=0;
+static const int kProfileLevel=1,D3D12DDI_SHADER_MIN_PRECISION_NONE=0;
 struct D3D12DDI_3DPIPELINESUPPORT1_DATA_0081 {int HighestRuntimeSupportedFeatureLevel,MaximumDriverSupportedFeatureLevel;};
-struct D3D12DDI_D3D12_OPTIONS_DATA_0003 {int ResourceBindingTier,ConservativeRasterizationTier,TiledResourcesTier,CrossNodeSharingTier,VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation,OutputMergerLogicOp,ResourceHeapTier;};
 struct D3D12DDI_MEMORY_ARCHITECTURE_CAPS {int UMA,IOCoherent,CacheCoherent;};
 struct D3D12DDI_SHADER_CAPS_0003 {int MinPrecision,Doubles,ShaderSpecifiedStencilRef,TypedUAVLoadAdditionalFormats,ROVs;};
 struct D3D12DDI_SHADER_CAPS_0012 {int MinPrecision,Doubles,ShaderSpecifiedStencilRef,TypedUAVLoadAdditionalFormats,ROVs,WaveOps;UINT WaveLaneCountMin,WaveLaneCountMax,TotalLaneCount;};
@@ -33,7 +33,7 @@ static struct {AGX_WIN32_DEVICE_INFO info;int info_valid;} adapter_object;
 struct D3D12DDI_ARCHITECTURE_INFO_DATA {int TileBasedDeferredRenderer;};
 struct D3D12DDI_GPUVA_CAPS_0004 {int MaxGPUVirtualAddressBitsPerResource;};
 struct D3D12DDICAPS_HARDWARE_SCHEDULING_CAPS_0050 {UINT ComputeQueuesPer3DQueue;};
-enum D3D12DDI_SHADER_MODEL {D3D12DDI_SHADER_MODEL_5_1_RELEASE_0011=0x50015,D3D12DDI_SHADER_MODEL_6_0_RELEASE_0011=0x60005,D3D12DDI_SHADER_MODEL_6_1_RELEASE_0033=0x60015,D3D12DDI_SHADER_MODEL_6_2_RELEASE_0042=0x60025,D3D12DDI_SHADER_MODEL_6_3_RELEASE_0054=0x60035,D3D12DDI_SHADER_MODEL_6_4_RELEASE_0062=0x60045,D3D12DDI_SHADER_MODEL_6_5_RELEASE_0071=0x60055};
+enum D3D12DDI_SHADER_MODEL {D3D12DDI_SHADER_MODEL_5_1_RELEASE_0011=0x50015,D3D12DDI_SHADER_MODEL_6_0_RELEASE_0011=0x60005,D3D12DDI_SHADER_MODEL_6_1_RELEASE_0033=0x60015,D3D12DDI_SHADER_MODEL_6_2_RELEASE_0042=0x60025,D3D12DDI_SHADER_MODEL_6_3_RELEASE_0054=0x60035,D3D12DDI_SHADER_MODEL_6_4_RELEASE_0062=0x60045,D3D12DDI_SHADER_MODEL_6_5_RELEASE_0071=0x60055,D3D12DDI_SHADER_MODEL_6_6_RELEASE_0082=0x60065};
 struct D3D12DDI_D3D12_SHADER_MODELS_DATA_0011 {UINT *pNumShaderModelsSupported;D3D12DDI_SHADER_MODEL *pShaderModelsSupported;};
 static bool sm6=false;
 static bool ShaderModel6Enabled(){return sm6;}
@@ -49,11 +49,14 @@ static int TiledTier2(){return 0;}
 static bool Negotiated0033(){return false;}
 static bool Negotiated0042(){return false;}
 static bool Negotiated0076(){return false;}
+static bool n94=false,barriers=false,heaps=false,sm66=false;
+static bool Negotiated0094(){return n94;}
+static BOOL EnhancedBarriers(){return n94&&barriers;}
+static bool DirectHeaps(){return n94&&heaps&&sm6;}
+static bool ShaderModel66(){return DirectHeaps()&&sm66;}
 struct D3D12DDI_PROTECTED_RESOURCE_SESSION_TYPE_COUNT_DATA_0074 {UINT NodeIndex;UINT Count;};
 static bool r2=false;
 static bool NegotiatedR2(){return r2;}
-enum D3D12DDI_COMMAND_QUEUE_FLAGS {D3D12DDI_COMMAND_QUEUE_FLAG_NONE=0,D3D12DDI_COMMAND_QUEUE_FLAG_3D=1,D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE=2,D3D12DDI_COMMAND_QUEUE_FLAG_COPY=4};
-struct D3D12DDI_D3D12_OPTIONS_DATA_0033 : D3D12DDI_D3D12_OPTIONS_DATA_0003 {int DepthBoundsTestSupported,ProgrammableSamplePositionsTier,CopyQueueTimestampQueriesSupported,WriteBufferImmediateQueueFlags,ViewInstancingTier,BarycentricsSupported;};
 struct D3D12DDICAPS_UMD_BASED_COMMAND_QUEUE_PRIORITY_DATA_0023 {D3D12DDI_COMMAND_QUEUE_FLAGS SupportedQueueFlagsForGlobalRealtimeQueues;};
 enum D3D12DDI_PROTECTED_RESOURCE_SESSION_SUPPORT_FLAGS_0030 {D3D12DDI_PROTECTED_RESOURCE_SESSION_SUPPORT_FLAG_0030_NONE=0};
 struct D3D12DDI_PROTECTED_RESOURCE_SESSION_SUPPORT_DATA_0030 {UINT NodeIndex;D3D12DDI_PROTECTED_RESOURCE_SESSION_SUPPORT_FLAGS_0030 Support;};
@@ -161,5 +164,38 @@ int main(){
  assert(query(D3D12DDICAPS_TYPE_0022_TEXTURE_LAYOUT,&bad,72)==E_INVALIDARG);
  assert(query(D3D12DDICAPS_TYPE_0022_SWIZZLE_PATTERN,&bad,sizeof(D3D12DDI_SWIZZLE_PATTERN_DESC_0022))==E_INVALIDARG);
  r2=false;
+ /* interface 0094: the options records of the pinned WDK. Only the 0089 form
+  * carries EnhancedBarriersSupported, every shorter form ends before it */
+ using Options=D3D12DDI_D3D12_OPTIONS_DATA_0089;
+ static_assert(sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0003)==28);
+ auto options=[&]{assert(query(D3D12DDICAPS_TYPE_D3D12_OPTIONS,nullptr,sizeof(Options))==S_OK);Options o;memcpy(&o,out.data,sizeof(o));return o;};
+ barriers=heaps=sm6=true;
+ assert(!options().EnhancedBarriersSupported&&options().ResourceBindingTier==D3D12DDI_RESOURCE_BINDING_TIER_2);
+ for(auto type:{D3D12DDICAPS_TYPE_OPTIONS_0090,D3D12DDICAPS_TYPE_OPTIONS_0091,D3D12DDICAPS_TYPE_OPTIONS_0093})assert(query(type,nullptr,64)==E_NOTIMPL);
+ n94=true;
+ {const Options o=options();assert(o.EnhancedBarriersSupported==TRUE&&o.ResourceBindingTier==D3D12DDI_RESOURCE_BINDING_TIER_3);
+  assert(!o.RaytracingTier&&!o.MeshShaderTier&&!o.VariableShadingRateTier&&!o.SamplerFeedbackTier&&!o.ViewInstancingTier);}
+ for(unsigned size:{unsigned(sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0003)),unsigned(sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0033)),unsigned(offsetof(Options,EnhancedBarriersSupported))}){
+  assert(query(D3D12DDICAPS_TYPE_D3D12_OPTIONS,nullptr,size)==S_OK);
+  assert(reinterpret_cast<D3D12DDI_D3D12_OPTIONS_DATA_0003 *>(out.data)->ResourceBindingTier==D3D12DDI_RESOURCE_BINDING_TIER_3);}
+ barriers=false;assert(!options().EnhancedBarriersSupported);
+ heaps=false;assert(options().ResourceBindingTier==D3D12DDI_RESOURCE_BINDING_TIER_2);
+ auto none=[&](D3D12DDICAPS_TYPE type,unsigned size){assert(query(type,nullptr,size)==S_OK);for(unsigned n=0;n<size;n++)assert(!out.data[n]);
+  assert(query(type,nullptr,size-1)!=S_OK);};
+ none(D3D12DDICAPS_TYPE_OPTIONS_0090,sizeof(D3D12DDI_OPTIONS_DATA_0090));
+ none(D3D12DDICAPS_TYPE_OPTIONS_0091,sizeof(D3D12DDI_OPTIONS_DATA_0091));
+ none(D3D12DDICAPS_TYPE_OPTIONS_0093,sizeof(D3D12DDI_OPTIONS_DATA_0093));
+ /* the shader models: 6.5 is the last one unless 6.6 was asked for, and 6.6
+  * takes the 64-bit integers with it (it would promise 64-bit atomics) */
+ for(bool on:{false,true}){
+  heaps=sm66=on;UINT n=0;D3D12DDI_SHADER_MODEL models[16]={};D3D12DDI_D3D12_SHADER_MODELS_DATA_0011 m={&n,nullptr};
+  D3D12DDIARG_GETCAPS g={D3D12DDICAPS_TYPE_0011_SHADER_MODELS,nullptr,&m,sizeof(m)};
+  assert(GetCaps({},&g)==S_OK&&n==(on?8u:7u));
+  n=16;m.pShaderModelsSupported=models;assert(GetCaps({},&g)==S_OK&&n==(on?8u:7u));
+  assert(models[n-1]==(on?D3D12DDI_SHADER_MODEL_6_6_RELEASE_0082:D3D12DDI_SHADER_MODEL_6_5_RELEASE_0071)&&!models[n]);
+  assert(query(D3D12DDICAPS_TYPE_SHADER,nullptr,sizeof(D3D12DDI_SHADER_CAPS_0015))==S_OK);
+  assert(reinterpret_cast<D3D12DDI_SHADER_CAPS_0015 *>(out.data)->Int64Ops==!on);
+ }
+ n94=heaps=sm66=sm6=false;
  puts("PASS exact WDK100/104 ABI immutable C21G registry/GetCaps buffer canaries/legacy mode");
 }
