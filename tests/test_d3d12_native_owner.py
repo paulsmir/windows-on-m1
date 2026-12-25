@@ -219,6 +219,14 @@ class NativeOwner(unittest.TestCase):
         prepare = body(text, 'extern "C" HRESULT AgxD3d12OwnerPreparePresent(')
         self.assertLess(prepare.index('owner->Context->blit(owner->Context, &blit);'),
                         prepare.index('AgxWin32AsahiContextFlushForPresent('))
+        # DXGI defines half-float buffers as linear: storing them without the
+        # sRGB encoding shows a dark picture. An engine's own half-float render
+        # target must not get a presentation allocation and a blit.
+        self.assertIn('blit.dst.format = record->Converted->format == PIPE_FORMAT_R16G16B16A16_FLOAT ? '
+                      'PIPE_FORMAT_R8G8B8A8_SRGB', prepare)
+        self.assertRegex((OWNER.parents[2] / 'd3d12/agx_d3d12_ddi.cpp').read_text(),
+                         r'resource_arg->Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&\s+'
+                         r'\(heap_arg->Flags & D3D12DDI_HEAP_FLAG_PRIMARY\) != 0 && FloatBackBuffers\(\)')
         create = body(text, 'extern "C" HRESULT AgxD3d12OwnerCreatePresentationTexture(')
         self.assertLess(create.index('format = DXGI_FORMAT_R8G8B8A8_UNORM;'), create.index('create.Format = format;'))
         self.assertIn('record->Converted ? record->Converted : record->RenderResource', create)
