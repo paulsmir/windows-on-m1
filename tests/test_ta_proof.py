@@ -510,7 +510,8 @@ class Wiring(unittest.TestCase):
         d = DDI.read_text()
         for line in ('AgxD3d12OwnerJobHeapAlias(JobHeapAlias);',
                      'JobStageRanges(AgxD3d12OwnerJobDispatchRange, dispatch, 0u, 2u, no_store);',
-                     'JobStageCounters(dispatch, 1u, 0u);', 'JobStageCounters(d.vs_bind, 0u, vertex);',
+                     'JobStageCounters(AgxD3d12OwnerJobDispatchRange, dispatch, 0u);',
+                     'JobStageCounters(sink, d.vs_bind, vertex);', 'JobStageCounters(sink, d.ps_bind, 0u);',
                      '(q.type == 3u ? 88u : 8u));',
                      '(h->tiles ? AGX_D3D12_TA_HEAP_TILED : 0u) | (h->presentation ? AGX_D3D12_TA_HEAP_SHARED : 0u)',
                      '(view && view->kind == kDescriptorUavTexture ? 0u : mark)'):

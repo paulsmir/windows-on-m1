@@ -149,6 +149,14 @@ typedef struct _ADMISSION_G3_STATE {
     ULONGLONG Proofs, Pages, Ticks, TicksMax, NotReady;
   } NativeReadyStats[2];
   ULONGLONG NativeReadyFallback, NativeReadyDisagree;
+  APPLE_AGX_G3_NATIVE_CACHE_STATS NativeCacheStats; /* receipt-only, under Lock */
+  /* Wom1TvbMapRuns as last read (interlocked), and the TVB window growth steps
+   * under Lock: [0] mapped one block per broker call, [1] with the switch on. */
+  LONG TvbMapRuns;
+  struct {
+    ULONGLONG Steps, Pages, Us, UsMax, Runs, Refused;
+  } TvbGrowth[2];
+  ULONG TvbGrowthReason;
   /* G2 HW2 receipt-only: private VA reservations made and refused, present
    * arenas made and refused. */
   LONG ReserveMade, ReserveRefused, PresentArenasMade, PresentArenasRefused;

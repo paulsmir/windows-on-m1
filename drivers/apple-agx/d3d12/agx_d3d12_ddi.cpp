@@ -7140,13 +7140,12 @@ static bool JobStageHeapTable(const AgxD3d12Dispatch &b) {
         if (!(b.heap_sampler_mask & (1ull << r))) return true;
     return false;
 }
-/* R5 overlap: the 4-byte counters of the stage's directly bound UAVs, for the exact proof only (the tracker's sets
- * never held them) */
-static void JobStageCounters(const AgxD3d12Dispatch &b, unsigned dispatch, unsigned flags) {
+/* the 4-byte counters of the stage's directly bound UAVs, for the tracker's sets and the exact proof */
+static void JobStageCounters(JobRangeSink sink, const AgxD3d12Dispatch &b, unsigned flags) {
     for (UINT u = 0; u < kUavSlots; ++u) {
         UINT offset = 0;
         const AgxD3d12Heap *counter = b.uav_descriptor[u] ? UavCounter(*b.uav_descriptor[u], &offset) : nullptr;
-        if (counter) AgxD3d12OwnerJobTaRange(dispatch, counter, offset, offset + 4ull, 1u | flags | AGX_D3D12_JOB_SRC_VIEW);
+        if (counter) sink(counter, offset, offset + 4ull, 1u | flags | AGX_D3D12_JOB_SRC_VIEW);
     }
 }
 /* R5 overlap: may another heap map this one's memory? */
@@ -7226,7 +7225,7 @@ static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const
     if (job) { /* OV5 receipt: the compute batch's accesses */
         const unsigned no_store = dispatch.pso ? dispatch.pso->compute.UavNoStore : 0u;
         JobStageRanges(AgxD3d12OwnerJobDispatchRange, dispatch, 0u, 2u, no_store);
-        JobStageCounters(dispatch, 1u, 0u);
+        JobStageCounters(AgxD3d12OwnerJobDispatchRange, dispatch, 0u);
         if (no_store & DXBC_NIR_NO_TABLE_STORE) AgxD3d12OwnerJobTaTableReads(); /* before the heap walk */
         JobIndirectRanges(AgxD3d12OwnerJobDispatchRange, dispatch.indirect, 0u);
     }
@@ -7418,8 +7417,9 @@ static void JobDrawRanges(const AgxD3d12Draw &d, const AgxD3d12OptionalBinds &op
     if (d.pso && d.pso->graphics.Vs && d.pso->graphics.VsMemoryAccess < 2u) vs_uav = d.pso->graphics.VsMemoryAccess;
 #endif
     JobStageRanges(sink, d.vs_bind, vertex, vs_uav);
-    JobStageCounters(d.vs_bind, 0u, vertex);
+    JobStageCounters(sink, d.vs_bind, vertex);
     JobStageRanges(sink, d.ps_bind, 0u);
+    JobStageCounters(sink, d.ps_bind, 0u);
     /* VS/PS heap tables: placed by the heap walk or reported unplaced (ReplayDraw) */
 }
 static __declspec(noinline) HRESULT ReplayDraw(AGX_D3D12_OWNER *owner, const AgxD3d12Draw &d, const AgxD3d12OptionalBinds &optional,
