@@ -20,6 +20,7 @@ It was **not** changed. Setting 0 is the owner's decision and is not needed for 
 | Cable | Seen | Runs |
 |---|---|---|
 | in | the driver was up and had scanned, no connect request came from Windows in 45 to 180 s | EXP2728 (3 starts), 2730, 2736, 2981, 3275 |
+| in, with Internet | everything ready 83 s after an ordinary guest boot: one saved network set to automatic, country applied, 3 scans done. No connect request (`WlanConnectTasks` 0, `ConnectRefused` 0) | EXP3285 |
 | in | still disconnected 60 to 79 s after the device start, then the script's connect worked | 17 boots from EXP2856 to EXP3272 |
 | out | connected by itself 3 s after a driver reload | EXP2560 |
 | **pulled** | silent since a driver reload 3 minutes earlier, connected by itself 3 s after the plug came out | EXP2562 |
