@@ -403,7 +403,12 @@ static HRESULT APIENTRY TestAllocate(HANDLE Device,
   (void)Device;
   if (Allocate == NULL)
     return E_INVALIDARG;
-  if (Allocate->hResource == NULL) {
+  /* PL-1 (EXP2360): a primary that is not shared is allocated with hResource
+   * NULL and counts as a runtime resource below; every other allocation
+   * without hResource is an internal screen allocation. */
+  if (Allocate->hResource == NULL &&
+      !(Allocate->NumAllocations == 1u && Allocate->pAllocationInfo != NULL &&
+        Allocate->pAllocationInfo[0].Flags.Primary)) {
     const ADMISSION_WIN32_ALLOCATION_CREATE *create;
     const ADMISSION_ALLOCATION_DESCRIPTION *description;
     CHECK(Allocate->NumAllocations == 1u);
@@ -454,8 +459,9 @@ static HRESULT APIENTRY TestAllocate(HANDLE Device,
     --State.FailAllocations;
     return E_OUTOFMEMORY;
   }
-  Allocate->hKMResource =
-      State.NoKmResource ? 0u : 0x700u + State.AllocateCalls;
+  /* Without hResource the runtime creates no KM resource either. */
+  Allocate->hKMResource = State.NoKmResource || Allocate->hResource == NULL
+      ? 0u : 0x700u + State.AllocateCalls;
   if (Allocate->pAllocationInfo != NULL) {
     Allocate->pAllocationInfo[0].hAllocation = 0x800u + State.AllocateCalls;
     ++State.CreatedKernelResources;
@@ -5637,7 +5643,9 @@ int main(void) {
   primary = create_resource(&deviceFunctions, device, primaryRuntime, TRUE,
                             FALSE);
   CHECK(State.AllocateCalls == 1u);
-  CHECK(State.LastAllocateResource == primaryRuntime.handle);
+  /* PL-1: device-associated, so that its release never names the runtime
+   * resource, which is gone after DestroyResource (EXP975). */
+  CHECK(State.LastAllocateResource == NULL);
   memset(&clearRequest, 0, sizeof(clearRequest));
   clearRequest.Generation = State.ContextGeneration;
   clearRequest.AllocationIndex = 0u;
@@ -5697,7 +5705,8 @@ int main(void) {
   if (primary.pDrvPrivate != NULL)
     deviceFunctions.pfnDestroyResource(device, primary);
   CHECK(State.DeallocateCalls == 1u);
-  CHECK(State.DeallocateResources[0] == primaryRuntime.handle);
+  /* TestAllocate's first runtime allocation, named by its handle. */
+  CHECK(State.DeallocateResources[0] == (HANDLE)(UINT_PTR)0x801u);
   free(primary.pDrvPrivate);
 
   sharedRuntime.handle = (VOID *)(UINT_PTR)0x350u;
