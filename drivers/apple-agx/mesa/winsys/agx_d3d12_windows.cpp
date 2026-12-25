@@ -730,6 +730,13 @@ static void owner_perf_flush() {
  * us} of each BO creation of at least 10 ms (agx_win32_asahi_bo.c) */
 extern "C" void (*AgxWin32BoTimeHook)(unsigned mib, unsigned cls, unsigned create_us, unsigned bind_us,
                                       unsigned associate_us);
+/* measure-bo-pressure-wait {retries, own submissions waited for, us, 4 KiB pages, served}: a refused BO creation that was
+ * tried again */
+extern "C" void (*AgxWin32BoPressureHook)(unsigned attempts, unsigned waits, unsigned us, unsigned pages, unsigned served);
+static void owner_bo_pressure(unsigned attempts, unsigned waits, unsigned us, unsigned pages, unsigned served) {
+  const UINT values[] = {attempts, waits, us, pages, served};
+  AdmissionUmdDiagnostic("measure-bo-pressure-wait", S_OK, values, 5u);
+}
 extern "C" void (*AgxWin32GpuOnlyMapHook)(unsigned token, unsigned flags);
 static void owner_gpu_only_map(unsigned token, unsigned flags) {
   const UINT values[] = {token, 0u, flags};
@@ -2245,6 +2252,7 @@ extern "C" HRESULT AgxD3d12OwnerCreate(const AGX_D3D12_OWNER_ARGS *args, AGX_D3D
 #endif
     (void)InitOnceExecuteOnce(&owner_wait_once, owner_wait_init, NULL, NULL);
     AgxWin32BoTimeHook = owner_bo_time;
+    AgxWin32BoPressureHook = owner_bo_pressure;
     AgxWin32GpuOnlyMapHook = owner_gpu_only_map;
     AgxWin32TileLayoutHook = owner_tile_layout;
     AgxWin32BatchDepsHook = owner_batch_deps;
