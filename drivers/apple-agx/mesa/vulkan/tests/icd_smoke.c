@@ -1,12 +1,17 @@
 /* Loads the driver DLL the way the Vulkan loader does and walks the first
  * calls, with no loader, SDK import library or GPU.
  *
- *   icd_smoke.exe DRIVER.dll [stub|wddm]
+ *   icd_smoke.exe DRIVER.dll [stub|wddm [check|compute JOBS]]
  *
  * The second argument is the value of AGX_VK_DEVICE. Without it the driver must
  * return an empty list. With it the one device is created, memory is mapped, a
- * compute pipeline is compiled, host fences and timelines are checked and a
- * submit must fail, on the real adapter too. Exit code 0 = all passed. */
+ * compute pipeline is compiled and host fences and timelines are checked.
+ *
+ * The third is the value of AGX_VK_SUBMIT. Without it, and with check, a submit
+ * must fail. With compute the GPU runs one dispatch that writes one word; with
+ * JOBS above 1 fills, copies and timestamps follow, JOBS rounds of them. Every
+ * byte of every buffer is compared. The stub runs nothing, so there only the
+ * calls are checked. Exit code 0 = all passed. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,9 +57,235 @@ static const uint32_t shader[] = {
    0x000100fd, 0x00010038,
 };
 
+#define PATTERN(i) (0xa5000000u + (uint32_t)(i))
+#define WAIT_NS    30000000000ull /* above the 2 s after which Windows resets */
+
+struct memory_buffer {
+   VkBuffer buffer;
+   VkDeviceMemory memory;
+   uint32_t *map;
+   uint32_t words;
+};
+
+/* The words outside [first, first + count) still have the pattern, the ones
+ * inside have `value`, or source[i] when there is a source. */
+static int
+compare(const char *what, const struct memory_buffer *b, uint32_t first, uint32_t count,
+        uint32_t value, const uint32_t *source)
+{
+   uint32_t wrong = 0;
+   for (uint32_t i = 0; i < b->words; ++i) {
+      const uint32_t want =
+         i - first >= count ? PATTERN(i) : source ? source[i - first] : value;
+      if (b->map[i] != want && !wrong++)
+         printf("%s: word %u is 0x%08x, not 0x%08x\n", what, i, b->map[i], want);
+   }
+   if (wrong)
+      printf("%s: %u of %u words are wrong\n", what, wrong, b->words);
+   return wrong != 0;
+}
+
+static int
+compute_test(PFN_vkGetDeviceProcAddr vkGetDeviceProcAddr, VkDevice device, VkQueue queue,
+             VkCommandPool pool, VkDescriptorSetLayout set_layout, VkPipelineLayout layout,
+             VkPipeline pipeline, unsigned jobs, int executed)
+{
+   DEVICE(vkCreateBuffer);
+   DEVICE(vkDestroyBuffer);
+   DEVICE(vkGetBufferMemoryRequirements);
+   DEVICE(vkBindBufferMemory);
+   DEVICE(vkAllocateMemory);
+   DEVICE(vkFreeMemory);
+   DEVICE(vkMapMemory);
+   DEVICE(vkCreateDescriptorPool);
+   DEVICE(vkDestroyDescriptorPool);
+   DEVICE(vkAllocateDescriptorSets);
+   DEVICE(vkUpdateDescriptorSets);
+   DEVICE(vkAllocateCommandBuffers);
+   DEVICE(vkBeginCommandBuffer);
+   DEVICE(vkEndCommandBuffer);
+   DEVICE(vkCmdBindPipeline);
+   DEVICE(vkCmdBindDescriptorSets);
+   DEVICE(vkCmdDispatch);
+   DEVICE(vkCmdPipelineBarrier);
+   DEVICE(vkCmdFillBuffer);
+   DEVICE(vkCmdCopyBuffer);
+   DEVICE(vkCmdWriteTimestamp);
+   DEVICE(vkCreateQueryPool);
+   DEVICE(vkDestroyQueryPool);
+   DEVICE(vkResetQueryPool);
+   DEVICE(vkGetQueryPoolResults);
+   DEVICE(vkCreateFence);
+   DEVICE(vkDestroyFence);
+   DEVICE(vkResetFences);
+   DEVICE(vkWaitForFences);
+   DEVICE(vkQueueSubmit);
+
+   /* 0 and 1: 64 KiB in each memory type; 2: 16 MiB */
+   struct memory_buffer buffers[3];
+   for (unsigned i = 0; i < 3; ++i) {
+      struct memory_buffer *b = &buffers[i];
+      b->words = i == 2 ? 4u << 20 : 16384;
+      VkBufferCreateInfo info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+      info.size = b->words * 4ull;
+      info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                   VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+      CHECK(!vkCreateBuffer(device, &info, NULL, &b->buffer));
+      VkMemoryRequirements needs;
+      vkGetBufferMemoryRequirements(device, b->buffer, &needs);
+      CHECK((needs.memoryTypeBits & 3) == 3);
+      VkMemoryAllocateInfo allocate = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL,
+                                       needs.size, i % 2};
+      CHECK(!vkAllocateMemory(device, &allocate, NULL, &b->memory));
+      CHECK(!vkBindBufferMemory(device, b->buffer, b->memory, 0));
+      CHECK(!vkMapMemory(device, b->memory, 0, VK_WHOLE_SIZE, 0, (void **)&b->map));
+      for (uint32_t w = 0; w < b->words; ++w)
+         b->map[w] = PATTERN(w);
+   }
+
+   VkDescriptorPoolSize pool_size = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2};
+   VkDescriptorPoolCreateInfo set_pool_info = {
+      VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 2, 1, &pool_size};
+   VkDescriptorPool set_pool;
+   CHECK(!vkCreateDescriptorPool(device, &set_pool_info, NULL, &set_pool));
+   VkDescriptorSet sets[2];
+   for (unsigned i = 0; i < 2; ++i) {
+      VkDescriptorSetAllocateInfo info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                          NULL, set_pool, 1, &set_layout};
+      CHECK(!vkAllocateDescriptorSets(device, &info, &sets[i]));
+      /* the shader writes word 64 */
+      VkDescriptorBufferInfo range = {buffers[i].buffer, 256, 256};
+      VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, sets[i], 0, 0,
+                                    1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &range};
+      vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
+   }
+
+   VkFenceCreateInfo fence_info = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+   VkFence fence;
+   CHECK(!vkCreateFence(device, &fence_info, NULL, &fence));
+   VkQueryPoolCreateInfo query_info = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0,
+                                       VK_QUERY_TYPE_TIMESTAMP, 1};
+   VkQueryPool queries;
+   CHECK(!vkCreateQueryPool(device, &query_info, NULL, &queries));
+
+   VkCommandBuffer commands[4]; /* two dispatches, a fill, a copy */
+   VkCommandBufferAllocateInfo buffer_info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                              NULL, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 4};
+   CHECK(!vkAllocateCommandBuffers(device, &buffer_info, commands));
+   VkMemoryBarrier barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+                              VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                              VK_ACCESS_HOST_READ_BIT};
+   for (unsigned i = 0; i < 4; ++i) {
+      VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+      begin.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+      CHECK(!vkBeginCommandBuffer(commands[i], &begin));
+      if (i < 2) {
+         vkCmdBindPipeline(commands[i], VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+         vkCmdBindDescriptorSets(commands[i], VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1,
+                                 &sets[i], 0, NULL);
+         vkCmdDispatch(commands[i], 1, 1, 1);
+      } else if (i == 2) {
+         vkCmdFillBuffer(commands[i], buffers[0].buffer, 1024, 4, 0x11111111);
+         vkCmdFillBuffer(commands[i], buffers[1].buffer, 0, VK_WHOLE_SIZE, 0x22222222);
+         vkCmdFillBuffer(commands[i], buffers[2].buffer, 0, 12u << 20, 0x33333333);
+         vkCmdWriteTimestamp(commands[i], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, 0);
+      } else {
+         VkBufferCopy region = {1024, 65536, 32768};
+         vkCmdCopyBuffer(commands[i], buffers[0].buffer, buffers[2].buffer, 1, &region);
+      }
+      vkCmdPipelineBarrier(commands[i],
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+      CHECK(!vkEndCommandBuffer(commands[i]));
+   }
+
+#define SUBMIT(index)                                                          \
+   do {                                                                        \
+      VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO};                   \
+      submit.commandBufferCount = 1;                                           \
+      submit.pCommandBuffers = &commands[index];                               \
+      VkResult result = vkQueueSubmit(queue, 1, &submit, fence);               \
+      if (!result)                                                             \
+         result = vkWaitForFences(device, 1, &fence, VK_TRUE, WAIT_NS);        \
+      if (result)                                                              \
+         printf("job %d: result %d\n", index, result);                         \
+      CHECK(!result);                                                          \
+      CHECK(!vkResetFences(device, 1, &fence));                                \
+   } while (0)
+
+   LARGE_INTEGER start, end, frequency;
+   QueryPerformanceFrequency(&frequency);
+   QueryPerformanceCounter(&start);
+   SUBMIT(0);
+   QueryPerformanceCounter(&end);
+   printf("first job: finished after %lld us\n",
+          (end.QuadPart - start.QuadPart) * 1000000 / frequency.QuadPart);
+   if (executed) {
+      CHECK(!compare("one dispatch", &buffers[0], 64, 1, 0x12345678, NULL));
+      CHECK(!compare("untouched", &buffers[1], 0, 0, 0, NULL));
+      CHECK(!compare("untouched", &buffers[2], 0, 0, 0, NULL));
+      printf("first job: one word written, all others kept\n");
+   }
+
+   uint64_t last = 0;
+   QueryPerformanceCounter(&start);
+   for (unsigned job = 1; job < jobs; ++job) {
+      for (unsigned i = 0; i < 3; ++i)
+         for (uint32_t w = 0; w < buffers[i].words; ++w)
+            buffers[i].map[w] = PATTERN(w);
+      SUBMIT(1);
+      if (executed)
+         CHECK(!compare("dispatch", &buffers[1], 64, 1, 0x12345678, NULL));
+      vkResetQueryPool(device, queries, 0, 1);
+      SUBMIT(2);
+      uint64_t time = 0;
+      if (executed) {
+         CHECK(!compare("fill of 4 bytes", &buffers[0], 256, 1, 0x11111111, NULL));
+         CHECK(!compare("fill of 64 KiB", &buffers[1], 0, 16384, 0x22222222, NULL));
+         CHECK(!compare("fill of 12 MiB", &buffers[2], 0, 3u << 20, 0x33333333, NULL));
+         const VkResult result = vkGetQueryPoolResults(device, queries, 0, 1, sizeof(time),
+                                                       &time, sizeof(time),
+                                                       VK_QUERY_RESULT_64_BIT);
+         if (result || time <= last)
+            printf("timestamp: result %d, %llu after %llu\n", result, time, last);
+         CHECK(!result && time > last);
+         last = time;
+      }
+      for (uint32_t w = 0; w < buffers[2].words; ++w)
+         buffers[2].map[w] = PATTERN(w);
+      SUBMIT(3);
+      if (executed)
+         CHECK(!compare("copy of 32 KiB", &buffers[2], 16384, 8192, 0, buffers[0].map + 256));
+   }
+   /* and without a wait between them: more than the driver has slots */
+   for (unsigned job = 1; job < jobs * 8 && jobs > 1; ++job) {
+      VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+      submit.commandBufferCount = 1;
+      submit.pCommandBuffers = &commands[job % 2];
+      CHECK(!vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
+   }
+   if (jobs > 1) {
+      buffers[0].map[64] = 0;
+      SUBMIT(0);
+      CHECK(!executed || buffers[0].map[64] == 0x12345678);
+      QueryPerformanceCounter(&end);
+      printf("%u rounds: ok, %lld ms\n", jobs - 1,
+             (end.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart);
+   }
+
+   vkDestroyQueryPool(device, queries, NULL);
+   vkDestroyFence(device, fence, NULL);
+   vkDestroyDescriptorPool(device, set_pool, NULL);
+   for (unsigned i = 0; i < 3; ++i) {
+      vkDestroyBuffer(device, buffers[i].buffer, NULL);
+      vkFreeMemory(device, buffers[i].memory, NULL);
+   }
+   return 0;
+}
+
 static int
 device_test(PFN_vk_icdGetInstanceProcAddr gipa, VkInstance instance,
-            VkPhysicalDevice physical)
+            VkPhysicalDevice physical, unsigned jobs, int executed)
 {
    INSTANCE(vkGetPhysicalDeviceProperties2);
    INSTANCE(vkGetPhysicalDeviceQueueFamilyProperties);
@@ -98,6 +329,7 @@ device_test(PFN_vk_icdGetInstanceProcAddr gipa, VkInstance instance,
    VkPhysicalDeviceVulkan12Features features = {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
    features.timelineSemaphore = VK_TRUE;
+   features.hostQueryReset = VK_TRUE;
    VkDeviceCreateInfo device_info = {
       VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &features, 0, 1, &queue_info};
    VkDevice device;
@@ -220,6 +452,11 @@ device_test(PFN_vk_icdGetInstanceProcAddr gipa, VkInstance instance,
       VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
    VkCommandPool pool;
    CHECK(!vkCreateCommandPool(device, &pool_info, NULL, &pool));
+   if (jobs) {
+      CHECK(!compute_test(vkGetDeviceProcAddr, device, queue, pool, set_layout, layout,
+                          pipeline, jobs, executed));
+      goto done;
+   }
    VkCommandBufferAllocateInfo buffer_info = {
       VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, pool,
       VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
@@ -237,6 +474,7 @@ device_test(PFN_vk_icdGetInstanceProcAddr gipa, VkInstance instance,
    printf("submit: %d (must be %d)\n", result, VK_ERROR_DEVICE_LOST);
    CHECK(result == VK_ERROR_DEVICE_LOST);
 
+done:
    vkDestroyCommandPool(device, pool, NULL);
    vkDestroySemaphore(device, semaphore, NULL);
    vkDestroyFence(device, fence, NULL);
@@ -252,10 +490,12 @@ int
 main(int argc, char **argv)
 {
    const int with_device = argc > 2;
+   const unsigned jobs = argc > 4 ? (unsigned)atoi(argv[4]) : 0;
    setvbuf(stdout, NULL, _IONBF, 0);
-   CHECK(argc > 1);
+   CHECK(argc > 1 && (argc <= 3 || !strcmp(argv[3], jobs ? "compute" : "check")));
    /* Before the DLL loads: the driver reads the process environment. */
    SetEnvironmentVariableA("AGX_VK_DEVICE", with_device ? argv[2] : NULL);
+   SetEnvironmentVariableA("AGX_VK_SUBMIT", argc > 3 ? argv[3] : NULL);
 
    HMODULE driver = LoadLibraryA(argv[1]);
    CHECK(driver);
@@ -302,7 +542,7 @@ main(int argc, char **argv)
    if (with_device) {
       VkPhysicalDevice physical;
       CHECK(!vkEnumeratePhysicalDevices(instance, &count, &physical));
-      if (device_test(gipa, instance, physical))
+      if (device_test(gipa, instance, physical, jobs, !strcmp(argv[2], "wddm")))
          return 1;
    }
    vkDestroyInstance(instance, NULL);

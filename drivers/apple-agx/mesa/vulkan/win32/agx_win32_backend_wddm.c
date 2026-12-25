@@ -8,7 +8,10 @@
  * AGX CONTRACT (render-admission): 16 KiB pages, 39 address bits, allocations
  * described by ADMISSION_WIN32_ALLOCATION_CREATE.
  *
- * No context is made here and no thunk that submits is loaded. */
+ * Submission needs the switch AGX_VK_SUBMIT. Without it no context is made and
+ * no thunk that submits is loaded. With "compute" a job goes to Windows only
+ * after the KMD has answered two read-only questions: that every mapping is in
+ * the page tables the GPU walks, and that it would accept the envelope. */
 #include "agx_win32_backend.h"
 
 #include <errno.h>
@@ -18,6 +21,9 @@
 
 #include "agx_win32_backend_wddm.h"
 
+#include "apple_agx_g3_copy_abi.h"
+#include "apple_agx_g3_copy_query_receipt.h"
+#include "apple_agx_g4_preflight.h"
 #include "render_win32_transport.h"
 
 #define STATUS_PENDING_       ((NTSTATUS)0x00000103L)
@@ -30,6 +36,9 @@ struct agx_win32_device {
    const volatile LONG64 *paging_fence;
    D3DKMT_HANDLE sync; /* the monitored fence, from the first queue */
    const volatile LONG64 *fence;
+   D3DKMT_HANDLE context; /* only with the submit switch */
+   uint64_t value;        /* the last value the GPU was told to signal */
+   enum agx_win32_submit_mode mode;
    unsigned reserved; /* how many of agx_win32_va_ranges are ours */
 };
 
@@ -40,7 +49,9 @@ struct agx_win32_alloc {
 };
 
 static struct agx_wddm_thunks kmt;
+static struct agx_wddm_submit_thunks kmt_submit;
 static INIT_ONCE kmt_once = INIT_ONCE_STATIC_INIT;
+static INIT_ONCE kmt_submit_once = INIT_ONCE_STATIC_INIT;
 
 static BOOL CALLBACK
 load_thunks(PINIT_ONCE once, PVOID parameter, PVOID *context)
@@ -57,14 +68,34 @@ load_thunks(PINIT_ONCE once, PVOID parameter, PVOID *context)
    return TRUE;
 }
 
+static BOOL CALLBACK
+load_submit_thunks(PINIT_ONCE once, PVOID parameter, PVOID *context)
+{
+   (void)once, (void)parameter, (void)context;
+   HMODULE gdi = LoadLibraryExW(L"gdi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+   if (!gdi)
+      return FALSE;
+#define LOAD(name, type)                                                       \
+   if (!(*(FARPROC *)&kmt_submit.name = GetProcAddress(gdi, "D3DKMT" #name)))  \
+      return FALSE;
+   AGX_WDDM_SUBMIT_THUNKS(LOAD)
+#undef LOAD
+   return TRUE;
+}
+
 void
-agx_wddm_set_thunks(const struct agx_wddm_thunks *thunks)
+agx_wddm_set_thunks(const struct agx_wddm_thunks *thunks,
+                    const struct agx_wddm_submit_thunks *submit)
 {
    BOOL pending;
    InitOnceBeginInitialize(&kmt_once, 0, &pending, NULL);
    if (pending)
       InitOnceComplete(&kmt_once, 0, NULL);
+   InitOnceBeginInitialize(&kmt_submit_once, 0, &pending, NULL);
+   if (pending)
+      InitOnceComplete(&kmt_submit_once, 0, NULL);
    kmt = *thunks;
+   kmt_submit = *submit;
 }
 
 static int
@@ -195,14 +226,45 @@ wddm_release(struct agx_win32_device *device)
 }
 
 static void
-destroy_fence(struct agx_win32_device *device)
+destroy_queue(struct agx_win32_device *device)
 {
+   if (device->context) {
+      D3DKMT_DESTROYCONTEXT destroy = {device->context};
+      (void)kmt_submit.DestroyContext(&destroy);
+   }
+   device->context = 0;
    if (device->sync) {
       D3DKMT_DESTROYSYNCHRONIZATIONOBJECT destroy = {device->sync};
       (void)kmt.DestroySynchronizationObject(&destroy);
    }
    device->sync = 0;
    device->fence = NULL;
+}
+
+static int
+create_context(struct agx_win32_device *device)
+{
+   ADMISSION_WIN32_CONTEXT_CREATE description = {
+      .Magic = ADMISSION_WIN32_CONTEXT_MAGIC,
+      .Version = ADMISSION_WIN32_CONTEXT_VERSION,
+      .Bytes = sizeof(description),
+      .Generation = 1, /* the same for every context of a device */
+   };
+   D3DKMT_CREATECONTEXTVIRTUAL create = {
+      .hDevice = device->device,
+      .EngineAffinity = 1,
+      .pPrivateDriverData = &description,
+      .PrivateDriverDataSize = sizeof(description),
+      .ClientHint = D3DKMT_CLIENTHINT_VULKAN,
+   };
+   NTSTATUS status = kmt_submit.CreateContextVirtual(&create);
+   if (status >= 0 && create.hContext) {
+      device->context = create.hContext;
+      return 0;
+   }
+   destroy_queue(device);
+   return status < 0 ? refused("CreateContextVirtual", status)
+                     : fail("CreateContextVirtual without a handle", status, ENODEV);
 }
 
 /* After the reservation, so that the address Windows gives the fence cannot
@@ -221,10 +283,10 @@ wddm_queue_open(struct agx_win32_device *device)
    device->sync = create.hSyncObject;
    device->fence = create.Info.MonitoredFence.FenceValueCPUVirtualAddress;
    if (!device->sync || !device->fence) {
-      destroy_fence(device);
+      destroy_queue(device);
       return fail("no fence address", status, ENODEV);
    }
-   return 0;
+   return device->mode != AGX_WIN32_SUBMIT_NONE ? create_context(device) : 0;
 }
 
 /* Windows sets the fences of a device it has reset to the largest value. */
@@ -285,11 +347,229 @@ wddm_check(struct agx_win32_device *device)
    return EIO;
 }
 
+/* A job that hangs is ended by Windows after TdrDelay (2 s by default), so a
+ * ring full of them is gone before this. */
+#define FINISH_MS 120000u
+#define CLOSE_MS  10000u
+
+static int
+finish_within(struct agx_win32_device *device, uint64_t value, unsigned limit_ms)
+{
+   uint64_t done;
+   int error = wddm_fence_done(device, &done);
+   if (error || done >= value)
+      return error;
+
+   HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
+   if (!event)
+      return fail("CreateEvent", 0, EIO);
+   error = wddm_fence_wait(device, value, event);
+   for (unsigned ms = 0; !error; ms += 1000) {
+      const DWORD result = WaitForSingleObject(event, 1000);
+      error = wddm_fence_done(device, &done);
+      if (error || done >= value)
+         break;
+      error = result != WAIT_TIMEOUT ? fail("the fence woke too soon", 0, EIO)
+              : ms >= limit_ms       ? fail("the GPU does not finish", 0, EIO)
+                                     : wddm_check(device);
+   }
+   CloseHandle(event);
+   return error;
+}
+
+static int
+wddm_fence_finish(struct agx_win32_device *device, uint64_t value)
+{
+   return finish_within(device, value, FINISH_MS);
+}
+
+static void
+wddm_queue_close(struct agx_win32_device *device)
+{
+   if (device->context)
+      (void)finish_within(device, device->value, CLOSE_MS);
+   destroy_queue(device);
+}
+
+/* From here on Windows may have the job, so every failure is EIO. */
+static int
+submit_and_signal(struct agx_win32_device *device, uint64_t va, uint32_t size,
+                  const void *private_data, uint32_t private_size)
+{
+   D3DKMT_SUBMITCOMMAND submit = {
+      .Commands = va,
+      .CommandLength = size,
+      .BroadcastContextCount = 1,
+      .BroadcastContext[0] = device->context,
+      .pPrivateDriverData = (void *)private_data,
+      .PrivateDriverDataSize = private_size,
+   };
+   NTSTATUS status = kmt_submit.SubmitCommand(&submit);
+   if (status < 0)
+      return fail("SubmitCommand", status, EIO);
+
+   const UINT64 value = device->value + 1;
+   D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 signal = {
+      .ObjectCount = 1,
+      .ObjectHandleArray = &device->sync,
+      .BroadcastContextCount = 1,
+      .BroadcastContextArray = &device->context,
+      .MonitoredFenceValueArray = &value,
+   };
+   status = kmt_submit.SignalSynchronizationObjectFromGpu2(&signal);
+   if (status < 0)
+      return fail("SignalSynchronizationObjectFromGpu2", status, EIO);
+   device->value = value;
+   return 0;
+}
+
+/* A read-only question to the KMD about this context. */
+static NTSTATUS
+ask(struct agx_win32_device *device, void *data, uint32_t size)
+{
+   D3DKMT_ESCAPE escape = {
+      .hAdapter = device->adapter,
+      .hDevice = device->device,
+      .Type = D3DKMT_ESCAPE_DRIVERPRIVATE,
+      .pPrivateDriverData = data,
+      .PrivateDriverDataSize = size,
+      .hContext = device->context,
+   };
+   return kmt_submit.Escape(&escape);
+}
+
+/* The page tables the GPU walks are the KMD's. It publishes a mapping there
+ * when the allocation is in its pool, which the paging fence does not tell.
+ * *missing: not published, and a scheduled job may change that. */
+static int
+prove(struct agx_win32_device *device, const struct agx_win32_job *job,
+      bool *missing)
+{
+   const uint32_t limit = APPLE_AGX_G3_NATIVE_QUERY_BATCH_MAX;
+   const uint32_t most = job->extent_count < limit ? job->extent_count : limit;
+   APPLE_AGX_G3_NATIVE_QUERY_BATCH *batch =
+      malloc(sizeof(*batch) + most * sizeof(APPLE_AGX_G3_NATIVE_QUERY));
+   int error = 0;
+
+   *missing = false;
+   if (!batch)
+      return ENOMEM;
+   APPLE_AGX_G3_NATIVE_QUERY *queries = (APPLE_AGX_G3_NATIVE_QUERY *)(batch + 1);
+
+   for (uint32_t first = 0; first < job->extent_count && !error; first += most) {
+      const struct agx_win32_extent *extents = &job->extents[first];
+      const uint32_t left = job->extent_count - first;
+      const uint32_t count = left < most ? left : most;
+
+      *batch = (APPLE_AGX_G3_NATIVE_QUERY_BATCH){
+         .Magic = APPLE_AGX_G3_NATIVE_QUERY_BATCH_MAGIC,
+         .Version = APPLE_AGX_G3_NATIVE_QUERY_BATCH_CACHED_VERSION,
+         .Bytes = sizeof(*batch) + count * sizeof(*queries),
+         .Count = count,
+      };
+      for (uint32_t i = 0; i < count; ++i)
+         queries[i] = (APPLE_AGX_G3_NATIVE_QUERY){
+            .Magic = APPLE_AGX_G3_NATIVE_QUERY_MAGIC,
+            .Version = APPLE_AGX_G3_NATIVE_QUERY_CACHED_VERSION,
+            .Bytes = sizeof(*queries),
+            .Allocation = extents[i].alloc->handle,
+            .GpuVa = extents[i].va,
+            .AllocationBytes = extents[i].alloc->size,
+            .Write = extents[i].write,
+            .Reserved2 = *extents[i].token,
+         };
+
+      NTSTATUS status = ask(device, batch, batch->Bytes);
+      if (status < 0) {
+         error = refused("the question about the mappings", status);
+      } else if (batch->Ready == 1) {
+         for (uint32_t i = 0; i < count; ++i)
+            *extents[i].token = queries[i].Reserved2;
+      } else {
+         const APPLE_AGX_G3_NATIVE_QUERY *q =
+            &queries[batch->FailedIndex < count ? batch->FailedIndex : 0];
+         *missing = q->Reason >= AppleAgxG3WalkNoRoot &&
+                    q->Reason <= AppleAgxG3WalkTailShort;
+         fprintf(stderr, "agx_wddm: the mapping at 0x%llx, 0x%llx bytes, is not in the "
+                         "GPU page tables: reason 0x%x at 0x%llx\n",
+                 (unsigned long long)q->GpuVa, (unsigned long long)q->AllocationBytes,
+                 (unsigned)q->Reason, (unsigned long long)q->FailedVa);
+         error = ENOMEM;
+      }
+   }
+   free(batch);
+   return error;
+}
+
+/* Would the KMD accept this envelope? It answers without a job. */
+static int
+preflight(struct agx_win32_device *device, const struct agx_win32_job *job)
+{
+   APPLE_AGX_G4_PREFLIGHT question = {
+      .Magic = APPLE_AGX_G4_PREFLIGHT_MAGIC,
+      .Version = APPLE_AGX_G4_PREFLIGHT_VERSION,
+      .Bytes = sizeof(question),
+      .PrivateBytes = job->private_size,
+      .CommandVa = job->command_va,
+      .CommandBytes = job->command_size,
+   };
+   if (job->private_size > sizeof(question.Private))
+      return EINVAL;
+   memcpy(question.Private, job->private_data, job->private_size);
+
+   NTSTATUS status = ask(device, &question, sizeof(question));
+   if (status < 0)
+      return refused("the question about the envelope", status);
+   if (question.Ready == 1 && !question.Status &&
+       question.ParseResult == AppleAgxG4ParseOk)
+      return 0;
+   fprintf(stderr, "agx_wddm: the KMD refuses the envelope: status 0x%x parse %u "
+                   "access %u.%u at 0x%llx, 0x%x bytes, write %u\n",
+           question.Status, question.ParseResult, question.Failure.Subsite,
+           question.Failure.Kind, (unsigned long long)question.Failure.Va,
+           question.Failure.Bytes, question.Failure.Write);
+   return EINVAL;
+}
+
+static int
+wddm_submit(struct agx_win32_device *device, const struct agx_win32_job *job,
+            uint64_t *value)
+{
+   bool missing;
+   int error;
+
+   if (!device->context)
+      return ENODEV;
+   error = prove(device, job, &missing);
+   if (error && missing) {
+      /* Page table updates can wait until the device is scheduled. An empty
+       * job, which the KMD completes on the CPU, schedules it. */
+      const APPLE_AGX_G4_TOUCH touch = {APPLE_AGX_G4_TOUCH_MAGIC, sizeof(touch)};
+      error = submit_and_signal(device, job->command_va, sizeof(uint32_t), &touch,
+                                sizeof(touch));
+      if (!error)
+         error = finish_within(device, device->value, FINISH_MS);
+      if (!error)
+         error = prove(device, job, &missing);
+   }
+   if (!error)
+      error = preflight(device, job);
+   if (!error && device->mode != AGX_WIN32_SUBMIT_COMPUTE)
+      error = fail("the KMD would run this job, AGX_VK_SUBMIT=check does not send it", 0,
+                   ENODEV);
+   if (!error)
+      error = submit_and_signal(device, job->command_va, job->command_size,
+                                job->private_data, job->private_size);
+   if (!error)
+      *value = device->value;
+   return error;
+}
+
 static void
 wddm_close(struct agx_win32_device *device)
 {
+   destroy_queue(device);
    (void)wddm_release(device);
-   destroy_fence(device);
    if (device->paging_queue) {
       D3DDDI_DESTROYPAGINGQUEUE queue = {device->paging_queue};
       (void)kmt.DestroyPagingQueue(&queue);
@@ -313,6 +593,12 @@ wddm_open(struct agx_win32_device **out, struct agx_win32_info *out_info)
    struct agx_win32_device *device = calloc(1, sizeof(*device));
    if (!device)
       return ENOMEM;
+   device->mode = agx_win32_backend_submit_mode();
+   if (device->mode != AGX_WIN32_SUBMIT_NONE &&
+       !InitOnceExecuteOnce(&kmt_submit_once, load_submit_thunks, NULL, NULL)) {
+      free(device);
+      return ENOSYS;
+   }
    device->adapter = find_adapter(&info);
    if (!device->adapter) {
       free(device);
@@ -355,6 +641,7 @@ wddm_open(struct agx_win32_device **out, struct agx_win32_info *out_info)
       .cores_per_cluster = info.CoresPerCluster,
       .core_mask = info.CoreMask,
       .soft_faults = info.Features & AGX_WIN32_DEVICE_FEATURE_SOFT_FAULTS,
+      .submit = device->mode != AGX_WIN32_SUBMIT_NONE,
       /* the description holds the size as a 32-bit width */
       .max_bo_size = limit < 0xffff0000u ? limit : 0xffff0000u,
    };
@@ -588,6 +875,9 @@ const struct agx_win32_backend agx_win32_backend_wddm = {
    .map = wddm_map,
    .unmap = wddm_unmap,
    .queue_open = wddm_queue_open,
+   .queue_close = wddm_queue_close,
+   .submit = wddm_submit,
+   .fence_finish = wddm_fence_finish,
    .fence_done = wddm_fence_done,
    .fence_wait = wddm_fence_wait,
    .fence_signal = wddm_fence_signal,

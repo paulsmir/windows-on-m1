@@ -13,6 +13,7 @@ struct agx_win32_binding {
    uint32_t bo;      /* handle, never 0 */
    bool write;
    bool single_page; /* one BO page repeated over the whole range */
+   uint64_t token;   /* the KMD's proof that this run is in its page tables */
 };
 
 struct agx_win32_vm {

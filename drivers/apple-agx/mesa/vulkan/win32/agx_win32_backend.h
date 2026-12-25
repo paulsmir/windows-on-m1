@@ -18,6 +18,7 @@ struct agx_win32_alloc;
 struct agx_win32_info {
    uint32_t cores_per_cluster, core_mask;
    bool soft_faults;
+   bool submit; /* submit() may be called: AGX_VK_SUBMIT */
    uint64_t max_bo_size;
 };
 
@@ -33,9 +34,27 @@ enum {
    AGX_WIN32_VA_PRINTF, /* 2^36 */
    AGX_WIN32_VA_SHADER, /* the USC window without its private top */
    AGX_WIN32_VA_USER,   /* the user heap and its read-only shadow */
+   AGX_WIN32_VA_QUEUE,  /* the commands of this layer; BOs cannot be bound here */
    AGX_WIN32_VA_COUNT,
 };
 extern const struct agx_win32_va_range agx_win32_va_ranges[AGX_WIN32_VA_COUNT];
+
+/* An allocation that the job may use, mapped whole and in order at va. */
+struct agx_win32_extent {
+   struct agx_win32_alloc *alloc;
+   uint64_t va, size; /* 64 KiB units */
+   bool write;
+   uint64_t *token; /* kept between jobs, 0 at first */
+};
+
+struct agx_win32_job {
+   uint64_t command_va;
+   uint32_t command_size;
+   const void *private_data;
+   uint32_t private_size;
+   struct agx_win32_extent *extents;
+   uint32_t extent_count;
+};
 
 struct agx_win32_backend {
    int (*open)(struct agx_win32_device **device, struct agx_win32_info *info);
@@ -58,9 +77,18 @@ struct agx_win32_backend {
               bool execute);
    int (*unmap)(struct agx_win32_device *device, uint64_t va, uint64_t size);
 
-   /* The one fence of the device, from the first queue until close. Its value
-    * only grows and starts at 0. */
+   /* The one fence of the device, from the first queue until queue_close. Its
+    * value only grows and starts at 0. With info.submit also the context. */
    int (*queue_open)(struct agx_win32_device *device);
+   /* Waits a limited time for the jobs. Before release. */
+   void (*queue_close)(struct agx_win32_device *device);
+   /* Jobs run in the order of the calls; *value is what the fence has after
+    * this one. EIO: the job may run. Every other error: it was not submitted. */
+   int (*submit)(struct agx_win32_device *device, const struct agx_win32_job *job,
+                 uint64_t *value);
+   /* Blocks until the fence has the value. EIO also when that takes longer than
+    * any job may run. */
+   int (*fence_finish)(struct agx_win32_device *device, uint64_t value);
    /* May be called at any time, on any thread; 0 without a queue. */
    int (*fence_done)(struct agx_win32_device *device, uint64_t *value);
    /* Sets the event (a HANDLE) once the fence has the value; does not block. */
@@ -79,5 +107,14 @@ int agx_win32_fence_signal(int fd, uint64_t value);
 
 /* The backend AGX_VK_DEVICE names ("stub" or "wddm"), or NULL. */
 const struct agx_win32_backend *agx_win32_backend_select(void);
+
+/* AGX_VK_SUBMIT: "compute" lets jobs leave this layer. "check" does the same
+ * except for the last call: the job is judged and then refused. */
+enum agx_win32_submit_mode {
+   AGX_WIN32_SUBMIT_NONE,
+   AGX_WIN32_SUBMIT_CHECK,
+   AGX_WIN32_SUBMIT_COMPUTE,
+};
+enum agx_win32_submit_mode agx_win32_backend_submit_mode(void);
 
 #endif

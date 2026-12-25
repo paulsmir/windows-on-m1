@@ -46,9 +46,10 @@ NO_SPARSE = ['sparseBinding', 'sparseResidencyAliased', 'sparseResidencyImage2D'
              'sparseResidencyBuffer']
 
 # The layer under win32/, and the driver's own description of an allocation.
-WIN32_SOURCES = ('agx_win32_kernel', 'agx_win32_vm', 'agx_win32_sync',
+# abi/apple_agx_g4_submit is the KMD's parser: the stub backend judges with it.
+WIN32_SOURCES = ('agx_win32_kernel', 'agx_win32_vm', 'agx_win32_sync', 'agx_win32_submit',
                  'agx_win32_backend_stub', 'agx_win32_backend_wddm',
-                 'agx_win32_module', 'abi/render_allocation')
+                 'agx_win32_module', 'abi/render_allocation', 'abi/apple_agx_g4_submit')
 # The kernel driver's own checks, for the model in tests/wddm_test.c.
 TEST_SOURCES = {'wddm_test': ['abi/render_win32_transport.c']}
 ABI = ('shared/include/j313_agx_g2.generated.h', 'shared/include/apple_agx_state.h',
@@ -57,11 +58,52 @@ ABI = ('shared/include/j313_agx_g2.generated.h', 'shared/include/apple_agx_state
        'render-admission/include/render_allocation.h',
        'render-admission/include/render_win32_transport.h',
        'render-admission/src/render_allocation.c',
-       'render-admission/src/render_win32_transport.c')
-# Written out again in the model because it is WDK code: a change stops here.
-DDI_RULE = ('render-admission/src/allocation_windows.c',
-            '      (classId != 0u &&\n'
-            '       (description->Size & (ADMISSION_ALLOCATION_ALIGNMENT - 1u)) != 0ULL) ||\n')
+       'render-admission/src/render_win32_transport.c',
+       'shared/include/apple_agx_g4_submit.h', 'shared/include/apple_agx_g4_preflight.h',
+       'shared/include/apple_agx_g3_copy_abi.h',
+       'shared/include/apple_agx_g3_copy_query_receipt.h',
+       'shared/src/apple_agx_g4_submit.c')
+# Rules that only the DDI bodies have. The model in tests/wddm_test.c repeats
+# them; if one changes in the kernel driver, the projection stops here.
+DDI_RULES = {
+    'render-admission/src/allocation_windows.c': [
+        '      (classId != 0u &&\n'
+        '       (description->Size & (ADMISSION_ALLOCATION_ALIGNMENT - 1u)) != 0ULL) ||\n'],
+    'shared/include/apple_agx_g13_compute_work.h': [
+        '#define APPLE_AGX_G13_COMPUTE_PREEMPT_BYTES 0x7fa0u\n'],
+    'render-admission/src/objects.c': [
+        '      EngineAffinity != 1u ||\n',
+        '      Device->ContextCount >= ADMISSION_OBJECT_MAX_CONTEXTS_PER_DEVICE)\n'],
+    'render-admission/src/callbacks.c': [
+        '        (ULONG)previousGeneration != win32Generation)\n'],
+    'render-admission/src/gpuva_g3_windows.c': [
+        # DxgkDdiEscape, the mappings
+        '  if (args->Flags.Value) NQ_RETURN(5u, STATUS_INVALID_PARAMETER);\n',
+        '  if (args->PrivateDriverDataSize != sizeof(q)) NQ_RETURN(7u, STATUS_INVALID_PARAMETER);\n',
+        '       q.Reserved > APPLE_AGX_G3_NATIVE_QUERY_POOL_ONLY) &&\n',
+        '  if (q.GpuVa & 0xffffULL) NQ_QUERY_RETURN(16u);\n',
+        '  if (q.GpuVa >= (1ULL << 39)) NQ_QUERY_RETURN(17u);\n',
+        '  if (q.AllocationBytes > MAXULONG) NQ_QUERY_RETURN(19u);\n',
+        '  if ((HANDLE)device != args->hDevice) NQ_UNLOCK(38u);\n',
+        '  q.AllocationBytes = allocation->Object.Description.Size;\n',
+        '        pte->AllocationOffset != page - q.GpuVa) goto Output;\n'
+        '    if ((q.Reserved',
+        '  if (batch.Bytes != args->PrivateDriverDataSize) NQB_RETURN(61u, NULL, 0x2u);\n',
+        '    if (query.Ready != 1u) {\n      batch.FailedIndex = i;\n',
+        # DxgkDdiEscape, the envelope
+        '      !args->pPrivateDriverData || args->PrivateDriverDataSize != sizeof(q))\n'
+        '    return STATUS_INVALID_PARAMETER;\n'
+        '  state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;\n',
+        '      !q.PrivateBytes || q.PrivateBytes > sizeof(q.Private) ||\n'
+        '      q.Ready || q.Status || q.ParseResult || q.Failure.Subsite ||\n',
+        # DxgkDdiSubmitCommandVirtual
+        '      AppleAgxG4IsTouch(Args->pDmaBufferPrivateData,\n'
+        '                        Args->DmaBufferUmdPrivateDataSize))\n',
+        '  if (args->DmaBufferUmdPrivateDataSize == sizeof(envelope) &&\n'
+        '      args->DmaBufferPrivateDataSize >= sizeof(envelope)) {\n',
+        '  if (kind == AppleAgxG4AccessCpuEnvelope)\n'
+        '    return !write && AdmissionG4LogicalEnvelopeAccess(process, va, bytes);\n'],
+}
 
 NO_WINDOWS_EXTENSIONS = [
     # file descriptors and dma-buf
@@ -73,6 +115,9 @@ NO_WINDOWS_EXTENSIONS = [
     # needs a GPU/CPU clock pair from the kernel layer
     'KHR_calibrated_timestamps', 'EXT_calibrated_timestamps',
 ]
+
+# Binds part of an allocation at a fixed address, which the KMD cannot prove.
+NO_REPLAY = ['bufferDeviceAddressCaptureReplay', 'bufferDeviceAddressCaptureReplayEXT']
 
 CHANGES = {
     'meson.build': {
@@ -198,6 +243,20 @@ CHANGES = {
              "   assert(dev->shader_base == AGX_WIN32_USC_BASE);\n"
              "   util_vma_heap_init(&dev->usc_heap, dev->shader_base + AGX_WIN32_USC_FIRST,\n"
              "                      shader_size - AGX_WIN32_USC_FIRST - AGX_WIN32_USC_PRIVATE_TOP);"),
+            # The KMD proves whole allocations at 64 KiB addresses. The zero page
+            # and the scratch page are neighbours, so one BO backs both.
+            ('agx_bo_create(dev, 16384, 0, 0, "Zero page")',
+             'agx_bo_create(dev, 0x10000, 0, 0, "Zero and scratch pages")'),
+            ('      void *bo = agx_bo_create(dev, AIL_PAGESIZE, 0, 0, "Scratch page");\n'
+             '      int ret = agx_bo_bind(dev, bo, AGX_SCRATCH_PAGE_ADDRESS, AIL_PAGESIZE, 0,\n',
+             '      struct agx_bo *bo = dev->zero_bo;\n'
+             '      const uint32_t rest = 0x10000 - AIL_PAGESIZE;\n'
+             '      agx_bo_reference(bo);\n'
+             '      int ret = agx_bo_bind(dev, bo, AGX_SCRATCH_PAGE_ADDRESS, rest, AIL_PAGESIZE,\n'),
+            ("      memset(agx_bo_map(dev->scratch_bo), 0xCA, AIL_PAGESIZE);",
+             "      memset((char *)agx_bo_map(bo) + AIL_PAGESIZE, 0xCA, rest);"),
+            ("                     LIBAGX_PRINTF_BUFFER_SIZE, 0,\n",
+             "                     0x10000 /* all of the BO */, 0,\n"),
             # Refused while another VkDevice has the address space of the process.
             ('      fprintf(stderr, "DRM_IOCTL_ASAHI_QUEUE_CREATE failed: %m\\n");\n      assert(0);\n',
              '      queue_create.queue_id = 0; /* the caller checks it */\n'),
@@ -311,7 +370,7 @@ CHANGES = {
         ],
         'regex': [CLOSE] + [
             (re.compile(r'(\n      \.' + name + r' = )true,'), r'\1false,')
-            for name in NO_WINDOWS_EXTENSIONS + NO_SPARSE],
+            for name in NO_WINDOWS_EXTENSIONS + NO_SPARSE + NO_REPLAY],
     },
     'src/asahi/vulkan/hk_instance.c': {
         'replace': [
@@ -435,7 +494,10 @@ def main():
     for name in EMPTY:
         (args.output / name).mkdir(parents=True)
         (args.output / name / 'empty').write_text('')
-    once(read(VULKAN.parent.parent / DDI_RULE[0]), DDI_RULE[1], DDI_RULE[0])
+    for name, rules in DDI_RULES.items():
+        text = read(VULKAN.parent.parent / name)
+        for rule in rules:
+            once(text, rule, name)
     layer = args.output / 'src/asahi/win32'
     shutil.copytree(VULKAN / 'win32', layer)
     shutil.copytree(VULKAN / 'tests', layer / 'tests')

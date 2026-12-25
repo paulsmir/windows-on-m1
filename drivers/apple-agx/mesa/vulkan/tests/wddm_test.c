@@ -9,7 +9,13 @@
  * a refusal must change nothing, or stop the device, and never leak.
  *
  * Sync objects get a second series, compared with a plain list of all points
- * ever submitted, as DRM keeps them. */
+ * ever submitted, as DRM keeps them.
+ *
+ * Submission gets a third one. The model of the kernel driver follows the DDI
+ * bodies, not only their validators; prepare-honeykrisp.py (DDI_RULES) checks
+ * that the lines it repeats are still there. Whatever reaches SubmitCommand must
+ * be a job that the driver accepts, and until the fence of the job is reached
+ * nothing it could use may be unmapped, freed or written over. */
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,7 +24,11 @@
 #include "agx_win32_backend.h"
 #include "agx_win32_backend_wddm.h"
 #include "agx_win32_kernel.h"
+#include "agx_win32_submit.h"
 #include "agx_win32_sync.h"
+#include "apple_agx_g3_copy_abi.h"
+#include "apple_agx_g3_copy_query_receipt.h"
+#include "apple_agx_g4_preflight.h"
 #include "drm-uapi/drm.h"
 #include "drm-uapi/asahi_drm.h"
 #include "render_win32_transport.h"
@@ -51,7 +61,7 @@ static struct {
    int adapters, devices, queues;
    struct { bool used, resident, locked; uint64_t size, ready; void *data; } allocs[128];
    struct { uint64_t base, size; } ranges[8];
-   struct { uint64_t va, offset; unsigned alloc; bool write, execute; } pages[4096];
+   struct { uint64_t va, offset; unsigned alloc; bool write, execute, published; } pages[4096];
    unsigned page_count;
    uint64_t issued;
    volatile LONG64 done;
@@ -62,6 +72,17 @@ static struct {
    bool finish_waits;      /* the GPU reaches every value somebody waits for */
    D3DKMT_DEVICEEXECUTION_STATE state;
    AGX_WIN32_DEVICE_INFO info;
+   /* submission */
+   int contexts;
+   bool late;              /* mappings are published when a job is scheduled */
+   bool unsignalled;       /* a job without its signal yet */
+   uint64_t signalled;     /* the last value the GPU was told to write */
+   struct job { uint64_t value; bool touch; APPLE_AGX_G4_COMPUTE_ENVELOPE envelope; } jobs[128];
+   unsigned job_count, job_total, touches;
+   APPLE_AGX_G4_COMPUTE_ENVELOPE last;
+   struct { uint64_t token, va, size; unsigned alloc; bool write; } proofs[512];
+   unsigned proof_count;
+   uint64_t next_token;
 } model;
 
 static bool
@@ -156,6 +177,8 @@ DestroyPagingQueue(D3DDDI_DESTROYPAGINGQUEUE *args)
    return 0;
 }
 
+static void model_reach(uint64_t value);
+
 static NTSTATUS APIENTRY
 WaitFromCpu(const D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU *args)
 {
@@ -164,7 +187,7 @@ WaitFromCpu(const D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU *args)
       CHECK(args->ObjectCount == 1 && args->hAsyncEvent && args->FenceValueArray[0] &&
             model.fences == 1);
       if (model.finish_waits && (uint64_t)model.fence < args->FenceValueArray[0])
-         model.fence = (LONG64)args->FenceValueArray[0];
+         model_reach(args->FenceValueArray[0]);
       if ((uint64_t)model.fence >= args->FenceValueArray[0]) {
          CHECK(SetEvent(args->hAsyncEvent));
       } else {
@@ -223,6 +246,15 @@ alloc_index(D3DKMT_HANDLE handle)
    return handle - 0x400;
 }
 
+/* Nothing may change under a running job, except when an earlier wait failed. */
+static void
+no_job_runs(void)
+{
+   for (unsigned i = 0; i < model.job_count; ++i)
+      CHECK(model.jobs[i].touch || (fail_at && calls >= fail_at) ||
+            model.state != D3DKMT_DEVICEEXECUTION_ACTIVE);
+}
+
 static NTSTATUS APIENTRY
 DestroyAllocation2(const D3DKMT_DESTROYALLOCATION2 *args)
 {
@@ -231,6 +263,7 @@ DestroyAllocation2(const D3DKMT_DESTROYALLOCATION2 *args)
    /* only a refused release of the ranges may leave it mapped */
    for (unsigned p = 0; p < model.page_count; ++p)
       CHECK(model.pages[p].alloc != i || destroy_failed);
+   no_job_runs();
    INJECT("DestroyAllocation2", true);
    free(model.allocs[i].data);
    memset(&model.allocs[i], 0, sizeof(model.allocs[i]));
@@ -294,11 +327,18 @@ ReserveGpuVirtualAddress(D3DDDI_RESERVEGPUVIRTUALADDRESS *args)
 static void
 remove_pages(uint64_t va, uint64_t size)
 {
-   for (unsigned p = 0; p < model.page_count;)
-      if (model.pages[p].va - va < size)
-         model.pages[p] = model.pages[--model.page_count];
+   for (unsigned i = 0; i < model.proof_count;)
+      if (model.proofs[i].va < va + size && va < model.proofs[i].va + model.proofs[i].size)
+         model.proofs[i] = model.proofs[--model.proof_count];
       else
+         ++i;
+   for (unsigned p = 0; p < model.page_count;)
+      if (model.pages[p].va - va < size) {
+         no_job_runs();
+         model.pages[p] = model.pages[--model.page_count];
+      } else {
          ++p;
+      }
 }
 
 static NTSTATUS APIENTRY
@@ -340,6 +380,7 @@ MapGpuVirtualAddress(D3DDDI_MAPGPUVIRTUALADDRESS *args)
          model.pages[model.page_count].offset = offset + o;
          model.pages[model.page_count].alloc = i;
          model.pages[model.page_count].write = args->Protection.Write;
+         model.pages[model.page_count].published = !model.late;
          model.pages[model.page_count++].execute = args->Protection.Execute;
       }
    }
@@ -375,10 +416,37 @@ DestroySynchronizationObject(const D3DKMT_DESTROYSYNCHRONIZATIONOBJECT *args)
    return 0;
 }
 
+static unsigned
+page_at(uint64_t va)
+{
+   for (unsigned p = 0; p < model.page_count; ++p)
+      if (va - model.pages[p].va < PAGE)
+         return p;
+   return ~0u;
+}
+
 static void
 model_reach(uint64_t value)
 {
    model.fence = (LONG64)value;
+   for (unsigned i = 0; i < model.job_count;) {
+      const struct job *job = &model.jobs[i];
+      if (value != UINT64_MAX && (!job->value || job->value > value)) {
+         ++i;
+         continue;
+      }
+      if (!job->touch && value != UINT64_MAX) {
+         /* its command is still what was submitted */
+         const uint64_t va = job->envelope.Header.Base.CommandVa;
+         const unsigned p = page_at(va);
+         CHECK(p != ~0u);
+         const uint8_t *data = model.allocs[model.pages[p].alloc].data;
+         CHECK(!memcmp(data + model.pages[p].offset + (va - model.pages[p].va),
+                       &job->envelope.Native,
+                       sizeof(job->envelope.Native) + sizeof(job->envelope.Compute)));
+      }
+      model.jobs[i] = model.jobs[--model.job_count];
+   }
    for (unsigned i = 0; i < model.wait_count;) {
       if (model.waits[i].value > value) {
          ++i;
@@ -412,6 +480,230 @@ GetDeviceState(D3DKMT_GETDEVICESTATE *args)
       memset(&args->PageFaultState, 0, sizeof(args->PageFaultState));
    return 0;
 }
+
+/* AdmissionDdiCreateContext and AdmissionObjectsCreateContext */
+static NTSTATUS APIENTRY
+CreateContextVirtual(D3DKMT_CREATECONTEXTVIRTUAL *args)
+{
+   APPLE_AGX_U32 generation;
+   APPLE_AGX_BOOL transport;
+   INJECT("CreateContextVirtual", false);
+   CHECK(args->hDevice == 0x200 && !*(const UINT *)&args->Flags && model.fences == 1);
+   if (AdmissionWin32ContextCreateValidate(args->pPrivateDriverData,
+                                           args->PrivateDriverDataSize, 0, 0, &generation,
+                                           &transport) != AdmissionWin32TransportSuccess ||
+       args->NodeOrdinal != 0 || args->EngineAffinity != 1)
+      return REFUSED;
+   CHECK(transport && !model.contexts); /* one, so one generation */
+   ++model.contexts;
+   args->hContext = 0x500;
+   return 0;
+}
+
+static NTSTATUS APIENTRY
+DestroyContext(const D3DKMT_DESTROYCONTEXT *args)
+{
+   CHECK(args->hContext == 0x500 && model.contexts == 1 && model.fences == 1);
+   no_job_runs();
+   INJECT("DestroyContext", true);
+   --model.contexts;
+   return 0;
+}
+
+/* What the page tables of the GPU show. The envelope is read by the CPU through
+ * the mapping, published or not. */
+static int
+model_access(void *unused, unsigned long long va, unsigned bytes, int write,
+             APPLE_AGX_G4_ACCESS_KIND kind, unsigned ordinal)
+{
+   (void)unused, (void)ordinal;
+   if (!bytes || (va < APPLE_AGX_G4_PRIVATE_VA_BASE + APPLE_AGX_G4_PRIVATE_VA_BYTES &&
+                  va + bytes > APPLE_AGX_G4_PRIVATE_VA_BASE))
+      return 0;
+   for (uint64_t at = va & ~(uint64_t)(PAGE - 1); at < va + bytes; at += PAGE) {
+      const unsigned p = page_at(at);
+      if (p == ~0u || (write && !model.pages[p].write) ||
+          (kind != AppleAgxG4AccessCpuEnvelope && !model.pages[p].published))
+         return 0;
+   }
+   return !write || kind != AppleAgxG4AccessCpuEnvelope;
+}
+
+static APPLE_AGX_G4_PARSE_RESULT
+model_parse(const void *data, unsigned bytes, uint64_t va, unsigned command_bytes,
+            APPLE_AGX_G4_FAILURE *failure)
+{
+   APPLE_AGX_G4_COMPUTE_VIEW view;
+   return AppleAgxG4ParseComputeFlagsEx(data, bytes, bytes, va, command_bytes,
+                                        AGX_WIN32_PREEMPT_BYTES, 0, model_access, NULL, &view,
+                                        failure);
+}
+
+/* AdmissionGpuvaG3NativeQueryEscape, version 3 */
+static NTSTATUS
+native_query(APPLE_AGX_G3_NATIVE_QUERY *q)
+{
+   if (q->Magic != APPLE_AGX_G3_NATIVE_QUERY_MAGIC ||
+       q->Version != APPLE_AGX_G3_NATIVE_QUERY_CACHED_VERSION ||
+       q->Reserved > APPLE_AGX_G3_NATIVE_QUERY_POOL_ONLY || q->Bytes != sizeof(*q) ||
+       !q->Allocation || !q->GpuVa || q->GpuVa & 0xffff || q->GpuVa >= 1ull << 39 ||
+       !q->AllocationBytes || q->AllocationBytes > UINT32_MAX ||
+       q->AllocationBytes > (1ull << 39) - q->GpuVa || q->Write > 1 || q->Ready ||
+       q->Reason || q->FailedVa)
+      return REFUSED;
+   const unsigned alloc = alloc_index((D3DKMT_HANDLE)q->Allocation);
+   if (q->AllocationBytes > model.allocs[alloc].size)
+      return REFUSED;
+   q->AllocationBytes = model.allocs[alloc].size; /* always the whole of it */
+   for (unsigned i = 0; i < model.proof_count && q->Reserved2; ++i)
+      if (model.proofs[i].token == q->Reserved2 && model.proofs[i].alloc == alloc &&
+          model.proofs[i].va == q->GpuVa && model.proofs[i].size == q->AllocationBytes &&
+          model.proofs[i].write == (q->Write != 0)) {
+         q->Ready = 1;
+         return 0;
+      }
+   q->Reserved2 = 0;
+   for (uint64_t o = 0; o < q->AllocationBytes; o += PAGE) {
+      const unsigned p = page_at(q->GpuVa + o);
+      q->FailedVa = q->GpuVa + o;
+      if (p == ~0u || !model.pages[p].published || (q->Write && !model.pages[p].write)) {
+         q->Reason = AppleAgxG3WalkLeafNotPublished;
+         return 0;
+      }
+      if (model.pages[p].alloc != alloc || model.pages[p].offset != o) {
+         q->Reason = APPLE_AGX_G3_NATIVE_QUERY_IDENTITY;
+         return 0;
+      }
+   }
+   q->Ready = 1;
+   q->FailedVa = 0;
+   q->Reserved2 = ++model.next_token;
+   if (model.proof_count == 512) /* the driver forgets proofs too */
+      model.proof_count = 0;
+   model.proofs[model.proof_count].token = q->Reserved2;
+   model.proofs[model.proof_count].va = q->GpuVa;
+   model.proofs[model.proof_count].size = q->AllocationBytes;
+   model.proofs[model.proof_count].alloc = alloc;
+   model.proofs[model.proof_count++].write = q->Write != 0;
+   return 0;
+}
+
+/* AdmissionGpuvaG3NativeQueryBatchEscape */
+static NTSTATUS
+native_query_batch(APPLE_AGX_G3_NATIVE_QUERY_BATCH *batch, unsigned size)
+{
+   if (size < sizeof(*batch) ||
+       batch->Version != APPLE_AGX_G3_NATIVE_QUERY_BATCH_CACHED_VERSION || !batch->Count ||
+       batch->Count > APPLE_AGX_G3_NATIVE_QUERY_BATCH_MAX ||
+       batch->Bytes != sizeof(*batch) + batch->Count * sizeof(APPLE_AGX_G3_NATIVE_QUERY) ||
+       batch->Bytes != size || batch->Ready || batch->FailedIndex || batch->Reserved[0] ||
+       batch->Reserved[1])
+      return REFUSED;
+   APPLE_AGX_G3_NATIVE_QUERY *entries = (APPLE_AGX_G3_NATIVE_QUERY *)(batch + 1);
+   unsigned hits = 0;
+   for (unsigned i = 0; i < batch->Count; ++i) {
+      const uint64_t token = entries[i].Reserved2;
+      const NTSTATUS status = native_query(&entries[i]);
+      if (status)
+         return status;
+      if (entries[i].Ready != 1) {
+         batch->FailedIndex = i;
+         return 0;
+      }
+      hits += token && token == entries[i].Reserved2;
+   }
+   batch->Reserved[0] = hits;
+   batch->Reserved[1] = batch->Count - hits;
+   batch->Ready = 1;
+   return 0;
+}
+
+/* AdmissionGpuvaG4PreflightEscape */
+static NTSTATUS
+preflight_query(APPLE_AGX_G4_PREFLIGHT *q, unsigned size)
+{
+   static const APPLE_AGX_G4_FAILURE none;
+   if (size != sizeof(*q) || q->Version != APPLE_AGX_G4_PREFLIGHT_VERSION ||
+       q->Bytes != sizeof(*q) || !q->PrivateBytes || q->PrivateBytes > sizeof(q->Private) ||
+       q->Ready || q->Status || q->ParseResult || memcmp(&q->Failure, &none, sizeof(none)))
+      return REFUSED;
+   q->ParseResult = model_parse(q->Private, q->PrivateBytes, q->CommandVa, q->CommandBytes,
+                                &q->Failure);
+   q->Status = q->ParseResult == AppleAgxG4ParseOk ? 0 : (unsigned)REFUSED;
+   q->Ready = !q->Status;
+   return 0;
+}
+
+static NTSTATUS APIENTRY
+KernelEscape(const D3DKMT_ESCAPE *args)
+{
+   INJECT("Escape", false);
+   CHECK(args->hAdapter == ADAPTER + 2 && args->hDevice == 0x200 && args->hContext == 0x500 &&
+         model.contexts == 1 && args->Type == D3DKMT_ESCAPE_DRIVERPRIVATE &&
+         !*(const UINT *)&args->Flags && args->PrivateDriverDataSize >= sizeof(UINT));
+   const UINT magic = *(const UINT *)args->pPrivateDriverData;
+   if (magic == APPLE_AGX_G3_NATIVE_QUERY_BATCH_MAGIC)
+      return native_query_batch(args->pPrivateDriverData, args->PrivateDriverDataSize);
+   CHECK(magic == APPLE_AGX_G4_PREFLIGHT_MAGIC); /* the other escapes are not ours */
+   return preflight_query(args->pPrivateDriverData, args->PrivateDriverDataSize);
+}
+
+/* Windows returns before AdmissionDdiSubmitCommandVirtual sees the job, so a job
+ * that the driver would refuse must never come here. */
+static NTSTATUS APIENTRY
+SubmitCommand(const D3DKMT_SUBMITCOMMAND *args)
+{
+   INJECT("SubmitCommand", false);
+   CHECK(args->BroadcastContextCount == 1 && args->BroadcastContext[0] == 0x500 &&
+         model.contexts == 1 && !*(const UINT *)&args->Flags && args->Commands &&
+         args->CommandLength && !args->NumPrimaries && !args->NumHistoryBuffers &&
+         !model.unsignalled && model.job_count < 128 &&
+         model.state == D3DKMT_DEVICEEXECUTION_ACTIVE);
+   struct job *job = &model.jobs[model.job_count];
+   memset(job, 0, sizeof(*job));
+   if (AppleAgxG4IsTouch(args->pPrivateDriverData, args->PrivateDriverDataSize)) {
+      job->touch = true;
+      ++model.touches;
+   } else {
+      APPLE_AGX_G4_FAILURE failure;
+      CHECK(args->PrivateDriverDataSize == sizeof(job->envelope));
+      CHECK(model_parse(args->pPrivateDriverData, args->PrivateDriverDataSize, args->Commands,
+                        args->CommandLength, &failure) == AppleAgxG4ParseOk);
+      /* A shader may use any address: all of it is published. */
+      for (unsigned p = 0; p < model.page_count; ++p)
+         CHECK(model.pages[p].published);
+      memcpy(&job->envelope, args->pPrivateDriverData, sizeof(job->envelope));
+      model.last = job->envelope;
+      ++model.job_total;
+      /* no two waiting jobs share a command or a preemption buffer */
+      for (unsigned i = 0; i < model.job_count; ++i)
+         CHECK(model.jobs[i].touch || (model.jobs[i].envelope.Header.Base.CommandVa !=
+                                          job->envelope.Header.Base.CommandVa &&
+                                       model.jobs[i].envelope.Header.Preemption.Va !=
+                                          job->envelope.Header.Preemption.Va));
+   }
+   for (unsigned p = 0; p < model.page_count; ++p)
+      model.pages[p].published = true;
+   ++model.job_count;
+   model.unsignalled = true;
+   return 0;
+}
+
+static NTSTATUS APIENTRY
+SignalFromGpu2(const D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 *args)
+{
+   INJECT("SignalSynchronizationObjectFromGpu2", false);
+   CHECK(args->ObjectCount == 1 && args->ObjectHandleArray[0] == 0x302 &&
+         !*(const UINT *)&args->Flags && args->BroadcastContextCount == 1 &&
+         args->BroadcastContextArray[0] == 0x500 && model.unsignalled &&
+         args->MonitoredFenceValueArray[0] == model.signalled + 1);
+   model.jobs[model.job_count - 1].value = ++model.signalled;
+   model.unsignalled = false;
+   return 0;
+}
+
+static const struct agx_wddm_submit_thunks submit_thunks = {
+   CreateContextVirtual, DestroyContext, KernelEscape, SubmitCommand, SignalFromGpu2};
 
 static const struct agx_wddm_thunks thunks = {
    EnumAdapters2, CloseAdapter, QueryAdapterInfo, CreateDevice, DestroyDevice,
@@ -487,7 +779,7 @@ end(void)
 {
    if (!destroy_failed) {
       CHECK(!model.adapters && !model.devices && !model.queues && !model.page_count &&
-            !model.fences);
+            !model.fences && !model.contexts);
       for (int i = 0; i < 8; ++i)
          CHECK(!model.ranges[i].size);
       for (int i = 0; i < 128; ++i)
@@ -865,6 +1157,319 @@ blocking_waits(void)
    end();
 }
 
+/* Submission. Every buffer is mapped whole, as libasahi does it. */
+#define BUFFERS 10u
+#define UNIT    0x10000u
+
+struct buffer {
+   uint32_t handle, object, units;
+   uint64_t va;
+};
+
+static int
+bind_buffer(int fd, const struct buffer *b, uint64_t va, uint32_t flags)
+{
+   struct drm_asahi_gem_bind_op op = {.flags = flags, .handle = b->handle,
+                                      .range = (uint64_t)b->units * UNIT, .addr = va};
+   struct drm_asahi_vm_bind bind = {
+      .vm_id = 1, .num_binds = 1, .stride = sizeof(op), .userptr = (uintptr_t)&op};
+   return agx_win32_ioctl(fd, DRM_IOCTL_ASAHI_VM_BIND, &bind);
+}
+
+/* 0, or -1 when a call failed; then the buffer is not there. */
+static int
+make_buffer(int fd, struct buffer *b, unsigned slot, bool shadow)
+{
+   struct drm_asahi_gem_create create = {.size = (uint64_t)b->units * UNIT};
+   if (agx_win32_ioctl(fd, DRM_IOCTL_ASAHI_GEM_CREATE, &create))
+      return -1;
+   b->handle = create.handle;
+   b->va = (128ull << 30) + slot * (1ull << 24);
+   void *map = mmap(NULL, create.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+                    (uint64_t)create.handle * PAGE);
+   struct drm_asahi_gem_bind_object bind = {
+      .op = DRM_ASAHI_BIND_OBJECT_OP_BIND, .handle = b->handle,
+      .flags = DRM_ASAHI_BIND_OBJECT_USAGE_TIMESTAMPS, .range = create.size};
+   if (map != MAP_FAILED &&
+       !bind_buffer(fd, b, b->va, DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE) &&
+       (!shadow || !bind_buffer(fd, b, b->va + (64ull << 30), DRM_ASAHI_BIND_READ)) &&
+       !agx_win32_ioctl(fd, DRM_IOCTL_ASAHI_GEM_BIND_OBJECT, &bind)) {
+      b->object = bind.object_handle;
+      return 0;
+   }
+   struct drm_gem_close close = {.handle = b->handle};
+   agx_win32_ioctl(fd, DRM_IOCTL_GEM_CLOSE, &close);
+   b->handle = 0;
+   return -1;
+}
+
+struct command {
+   struct drm_asahi_cmd_header header;
+   struct drm_asahi_cmd_compute compute;
+};
+
+static struct command
+make_command(const struct buffer *stream)
+{
+   return (struct command){
+      .header = {.cmd_type = DRM_ASAHI_CMD_COMPUTE, .size = sizeof(struct drm_asahi_cmd_compute),
+                 .vdm_barrier = DRM_ASAHI_BARRIER_NONE},
+      .compute = {.cdm_ctrl_stream_base = stream->va, .cdm_ctrl_stream_end = stream->va + 64}};
+}
+
+static int
+send_command(int fd, const struct command *command, const struct drm_asahi_sync *syncs,
+             uint32_t in, uint32_t out)
+{
+   struct drm_asahi_submit submit = {
+      .syncs = (uintptr_t)syncs, .cmdbuf = (uintptr_t)command, .queue_id = 1,
+      .in_sync_count = in, .out_sync_count = out, .cmdbuf_size = sizeof(*command)};
+   return agx_win32_ioctl(fd, DRM_IOCTL_ASAHI_SUBMIT, &submit);
+}
+
+static unsigned
+submit_run(unsigned new_seed, unsigned new_fail_at, NTSTATUS status)
+{
+   struct buffer buffers[BUFFERS] = {0};
+   uint32_t timeline = 0, binary = 0;
+   uint64_t point = 0;
+   bool binary_set = false;
+
+   begin(new_seed, new_fail_at, status);
+   model.late = new_seed % 3 == 0;
+   model.finish_waits = true;
+   int fd = open_queue();
+   if (fd < 0)
+      goto closed;
+   CHECK(model.contexts == 1);
+   struct util_sync_provider *provider = agx_win32_sync_provider(fd);
+   CHECK(provider && !agx_win32_syncobj_create(fd, 0, &timeline) &&
+         !agx_win32_syncobj_create(fd, 0, &binary));
+
+   for (unsigned step = 0; step < 120 && !agx_win32_lost(fd); ++step) {
+      struct buffer *b = &buffers[random_below(BUFFERS)];
+      const unsigned kind = random_below(10);
+      int result = 0;
+
+      if (!b->handle) {
+         b->units = 1 + random_below(3);
+         result = make_buffer(fd, b, (unsigned)(b - buffers), random_below(2));
+      } else if (kind == 0) {
+         struct drm_gem_close close = {.handle = b->handle};
+         result = agx_win32_ioctl(fd, DRM_IOCTL_GEM_CLOSE, &close);
+         if (!result)
+            b->handle = 0;
+      } else if (kind == 1) {
+         /* over its own mapping */
+         result = bind_buffer(fd, b, b->va, DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE);
+      } else if (kind == 2) {
+         if ((uint64_t)model.fence < model.signalled)
+            model_reach(model.fence + 1 +
+                        random_below((uint32_t)(model.signalled - model.fence)));
+      } else if (kind == 3) {
+         uint64_t wanted = point ? 1 + random_below((uint32_t)point) : 0;
+         if (point)
+            result = agx_win32_syncobj_timeline_wait(fd, &timeline, &wanted, 1, INT64_MAX, 0,
+                                                     NULL);
+      } else {
+         const struct buffer *other = &buffers[random_below(BUFFERS)];
+         struct command command = make_command(b);
+         const bool linked = random_below(3) == 0, samplers = random_below(3) == 0;
+         const bool stamp = other->handle && random_below(2);
+         struct drm_asahi_sync syncs[4];
+         uint32_t in = 0;
+         if (linked) { /* Honeykrisp does not know the length */
+            command.compute.cdm_ctrl_stream_base = b->va + 0x100;
+            command.compute.cdm_ctrl_stream_end = b->va + 0x100 + 65536;
+         }
+         if (samplers) {
+            command.compute.sampler_heap = b->va;
+            command.compute.sampler_count = 1024;
+         }
+         if (stamp) {
+            command.compute.ts.end.handle = other->object;
+            command.compute.ts.end.offset = 8 * random_below(16);
+         }
+         if (point)
+            syncs[in++] = (struct drm_asahi_sync){DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ, timeline, point};
+         if (binary_set)
+            syncs[in++] = (struct drm_asahi_sync){DRM_ASAHI_SYNC_SYNCOBJ, binary, 0};
+         syncs[in] = (struct drm_asahi_sync){DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ, timeline, point + 1};
+         syncs[in + 1] = (struct drm_asahi_sync){DRM_ASAHI_SYNC_SYNCOBJ, binary, 0};
+         const unsigned before = model.job_total;
+         result = send_command(fd, &command, syncs, in, 2);
+         if (result) {
+            CHECK(model.job_total == before || agx_win32_lost(fd));
+         } else {
+            const APPLE_AGX_G4_COMPUTE_ENVELOPE *e = &model.last;
+            const uint64_t end = b->va + (uint64_t)b->units * UNIT;
+            const uint64_t asked = command.compute.cdm_ctrl_stream_end;
+            uint64_t value;
+            CHECK(model.job_total == before + 1);
+            CHECK(!e->Native.VdmBarrier && !e->Native.CdmBarrier && !e->Header.Base.Reserved);
+            CHECK(e->Compute.CdmCtrlStreamBase == command.compute.cdm_ctrl_stream_base &&
+                  e->Compute.CdmCtrlStreamEnd == (asked < end ? asked : end));
+            CHECK(e->Compute.SamplerHeap == (samplers ? b->va : 0) &&
+                  e->Compute.SamplerCount == (samplers ? 1024u : 0u));
+            CHECK(AppleAgxG4TimestampPublishVa(&e->Compute.Timestamps) ==
+                  (stamp ? other->va + command.compute.ts.end.offset : 0));
+            CHECK(e->Header.Preemption.Bytes == UNIT);
+            ++point;
+            binary_set = true;
+            /* reached by the GPU, not by the call */
+            CHECK(!provider->query(provider, &timeline, &value, 1, 0) && value < point);
+         }
+      }
+      CHECK(!result || (fail_at && calls >= fail_at));
+   }
+   if (agx_win32_lost(fd)) {
+      const struct command command = {0};
+      const unsigned before = model.job_total;
+      CHECK(fail_at && send_command(fd, &command, NULL, 0, 0) == -1 && errno == EIO &&
+            model.job_total == before);
+   }
+   provider->finalize(provider);
+   agx_win32_close(fd);
+closed:
+   end();
+   return calls;
+}
+
+/* Jobs that must be refused before Windows sees them. */
+static void
+submit_refusals(void)
+{
+   struct buffer a = {.units = 1}, b = {.units = 2};
+   struct drm_asahi_sync sync = {DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ, 0, 5};
+   const uint64_t code = AGX_WIN32_USC_BASE + AGX_WIN32_USC_FIRST;
+   uint64_t five = 5;
+
+   begin(1, 0, 0);
+   model.finish_waits = true;
+   int fd = open_queue();
+   CHECK(fd >= 0 && !make_buffer(fd, &a, 0, true) && !make_buffer(fd, &b, 1, false));
+   CHECK(!agx_win32_syncobj_create(fd, 0, &sync.handle));
+#define REFUSE(edit, error)                                                    \
+   do {                                                                        \
+      struct command c = make_command(&a);                                     \
+      edit;                                                                    \
+      CHECK(send_command(fd, &c, NULL, 0, 0) == -1 && errno == (error) &&      \
+            !model.job_total && !agx_win32_lost(fd));                          \
+   } while (0)
+   REFUSE(c.header.cmd_type = DRM_ASAHI_CMD_RENDER, EOPNOTSUPP);
+   REFUSE(c.header.size += 8, EINVAL);
+   REFUSE(c.header.cdm_barrier = 1, EINVAL);
+   REFUSE(c.compute.flags = 1, EINVAL);
+   REFUSE(c.compute.ts.start.handle = 1, EINVAL);
+   REFUSE(c.compute.ts.end.handle = 7, EINVAL);
+   REFUSE((c.compute.ts.end.handle = a.object, c.compute.ts.end.offset = UNIT), EINVAL);
+   REFUSE((c.compute.ts.end.handle = a.object, c.compute.ts.end.offset = 4), EINVAL);
+   REFUSE(c.compute.cdm_ctrl_stream_base = 0, EINVAL);
+   REFUSE(c.compute.cdm_ctrl_stream_base = a.va + UNIT, EINVAL);
+   REFUSE(c.compute.cdm_ctrl_stream_base += 2, EINVAL);
+   REFUSE(c.compute.cdm_ctrl_stream_end = a.va, EINVAL);
+   /* only the parser of the kernel driver finds these */
+   REFUSE((c.compute.sampler_heap = a.va, c.compute.sampler_count = 1025), EINVAL);
+   REFUSE((c.compute.sampler_heap = a.va + UNIT - 16, c.compute.sampler_count = 2), EINVAL);
+   REFUSE(c.compute.helper.binary = AGX_WIN32_USC_FIRST | 1, EINVAL);
+   REFUSE((c.compute.helper.binary = AGX_WIN32_USC_FIRST | 1, c.compute.helper.data = a.va),
+          EINVAL);
+
+   const struct command good = make_command(&a);
+   struct drm_asahi_submit submit = {
+      .cmdbuf = (uintptr_t)&good, .queue_id = 2, .cmdbuf_size = sizeof(good)};
+   CHECK(agx_win32_ioctl(fd, DRM_IOCTL_ASAHI_SUBMIT, &submit) == -1 && errno == EINVAL);
+   submit.queue_id = 1;
+   submit.cmdbuf_size = 8;
+   CHECK(agx_win32_ioctl(fd, DRM_IOCTL_ASAHI_SUBMIT, &submit) == -1 && errno == EINVAL);
+   /* waits for a point nobody signals; signals a point already passed */
+   CHECK(send_command(fd, &good, &sync, 1, 0) == -1 && errno == EINVAL);
+   CHECK(!agx_win32_syncobj_timeline_signal(fd, &sync.handle, &five, 1));
+   CHECK(send_command(fd, &good, &sync, 0, 1) == -1 && errno == EINVAL && !model.job_total);
+   CHECK(!send_command(fd, &good, &sync, 1, 0) && model.job_total == 1);
+
+   /* more jobs than slots, none finished before somebody waits for it */
+   for (unsigned i = 0; i < 100; ++i)
+      CHECK(!send_command(fd, &good, NULL, 0, 0) && model.job_count <= AGX_WIN32_SLOTS);
+   CHECK(model.job_count == AGX_WIN32_SLOTS);
+   model.job_total = 1;
+
+   /* a helper program that is mapped */
+   struct command helper = good;
+   helper.compute.helper.binary = AGX_WIN32_USC_FIRST | 1;
+   helper.compute.helper.cfg = 3u << 16;
+   helper.compute.helper.data = a.va + 64;
+   CHECK(!bind_buffer(fd, &a, code, DRM_ASAHI_BIND_READ));
+   CHECK(!send_command(fd, &helper, NULL, 0, 0) && model.job_total == 2 &&
+         !memcmp(&model.last.Compute.Helper, &helper.compute.helper,
+                 sizeof(helper.compute.helper)));
+
+   /* a buffer mapped in part cannot be proven */
+   struct drm_asahi_gem_bind_op op = {
+      .flags = DRM_ASAHI_BIND_UNBIND, .range = PAGE, .addr = b.va};
+   struct drm_asahi_vm_bind bind = {
+      .vm_id = 1, .num_binds = 1, .stride = sizeof(op), .userptr = (uintptr_t)&op};
+   CHECK(!agx_win32_ioctl(fd, DRM_IOCTL_ASAHI_VM_BIND, &bind));
+   CHECK(send_command(fd, &good, NULL, 0, 0) == -1 && errno == EINVAL && model.job_total == 2);
+   CHECK(!bind_buffer(fd, &b, b.va, DRM_ASAHI_BIND_READ));
+   CHECK(!send_command(fd, &good, NULL, 0, 0) && model.job_total == 3);
+
+   /* The driver sees another owner: no empty job can help. */
+   const unsigned p = page_at(b.va), owner = model.pages[p].alloc;
+   model.pages[p].alloc = 0;
+   model.proof_count = 0;
+   CHECK(send_command(fd, &good, NULL, 0, 0) == -1 && errno == ENOMEM &&
+         model.job_total == 3 && !model.touches);
+   /* Not published yet: one empty job, then the real one. */
+   model.pages[p].alloc = owner;
+   model.pages[p].published = false;
+   CHECK(!send_command(fd, &good, NULL, 0, 0) && model.job_total == 4 && model.touches == 1);
+   agx_win32_close(fd);
+   end();
+
+   /* judged but not sent */
+   SetEnvironmentVariableA("AGX_VK_SUBMIT", "check");
+   begin(2, 0, 0);
+   fd = open_queue();
+   CHECK(fd >= 0 && !make_buffer(fd, &a, 0, true));
+   CHECK(send_command(fd, &good, NULL, 0, 0) == -1 && errno == ENODEV && !model.job_total &&
+         model.proof_count == 3 && !agx_win32_lost(fd));
+   agx_win32_close(fd);
+   end();
+
+   /* no switch, or another word: no context and no job */
+   static const char *const words[] = {NULL, "", "1", "COMPUTE", "computes", "stub"};
+   for (unsigned i = 0; i < 6; ++i) {
+      SetEnvironmentVariableA("AGX_VK_SUBMIT", words[i]);
+      begin(3, 0, 0);
+      fd = open_queue();
+      CHECK(fd >= 0 && !model.contexts && !make_buffer(fd, &a, 0, true));
+      CHECK(send_command(fd, &good, NULL, 0, 0) == -1 && errno == ENODEV && !model.job_total &&
+            !model.touches);
+      agx_win32_close(fd);
+      end();
+   }
+   SetEnvironmentVariableA("AGX_VK_SUBMIT", "compute");
+
+   /* The job hangs, or faults, and then its buffer is closed: it stays. */
+   for (unsigned i = 0; i < 2; ++i) {
+      begin(4 + i, 0, 0);
+      fd = open_queue();
+      CHECK(fd >= 0 && !make_buffer(fd, &a, 0, true) &&
+            !send_command(fd, &good, NULL, 0, 0));
+      if (i)
+         model_reach(UINT64_MAX);
+      model.state = i ? D3DKMT_DEVICEEXECUTION_ERROR_DMAPAGEFAULT
+                      : D3DKMT_DEVICEEXECUTION_HUNG;
+      const unsigned pages = model.page_count;
+      struct drm_gem_close close = {.handle = a.handle};
+      CHECK(agx_win32_ioctl(fd, DRM_IOCTL_GEM_CLOSE, &close) == -1 && errno == EIO);
+      CHECK(agx_win32_lost(fd) && pages == model.page_count);
+      agx_win32_close(fd);
+      end();
+   }
+}
+
 /* Two owners of the address space, and descriptions of a wrong device. */
 static void
 refusals(void)
@@ -907,7 +1512,8 @@ main(void)
 {
    setvbuf(stdout, NULL, _IONBF, 0);
    SetEnvironmentVariableA("AGX_VK_DEVICE", "wddm");
-   agx_wddm_set_thunks(&thunks);
+   SetEnvironmentVariableA("AGX_VK_SUBMIT", NULL);
+   agx_wddm_set_thunks(&thunks, &submit_thunks);
 
    refusals();
    printf("refusals: ok\n");
@@ -923,6 +1529,29 @@ main(void)
    printf("blocking waits: ok\n");
 
    freopen("NUL", "w", stderr); /* the refusals below are intended */
+   SetEnvironmentVariableA("AGX_VK_SUBMIT", "compute");
+   submit_refusals();
+   printf("refused jobs: none reaches Windows\n");
+   unsigned jobs = 0, touches = 0, most = 0;
+   total = 0;
+   for (unsigned s = 1; s <= 600; ++s) {
+      total += submit_run(s, 0, 0);
+      jobs += model.job_total;
+      touches += model.touches;
+      most = model.job_total > most ? model.job_total : most;
+   }
+   printf("600 series of submissions, %u calls, %u jobs (up to %u), %u empty jobs: accepted\n",
+          total, jobs, most, touches);
+   total = 0;
+   for (unsigned s = 1; s <= 9; ++s) {
+      const unsigned count = submit_run(s, 0, 0);
+      for (unsigned n = 1; n <= count; ++n, total += 2) {
+         submit_run(s, n, REFUSED);
+         submit_run(s, n, NO_MEMORY_);
+      }
+   }
+   printf("%u single failures of submissions: ok\n", total);
+   SetEnvironmentVariableA("AGX_VK_SUBMIT", NULL);
    unsigned failures = 0;
    for (unsigned s = 1; s <= 6; ++s) {
       const unsigned count = run(s, 0, 0);

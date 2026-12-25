@@ -1,12 +1,18 @@
 /* A backend without a GPU: host memory for BOs, no page tables. It exists to
  * run the parts of the driver that need no GPU, and is offered only when
- * AGX_VK_DEVICE=stub. Also holds the choice between the backends. */
+ * AGX_VK_DEVICE=stub. With AGX_VK_SUBMIT=compute it judges a job with the
+ * parser of the kernel driver and calls it finished; nothing executes it.
+ * Also holds the choice between the backends and the submit switch. */
 #include "agx_win32_backend.h"
 
 #include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+
+#include "agx_win32_submit.h"
 
 const struct agx_win32_backend *
 agx_win32_backend_select(void)
@@ -21,14 +27,36 @@ agx_win32_backend_select(void)
    return NULL;
 }
 
+enum agx_win32_submit_mode
+agx_win32_backend_submit_mode(void)
+{
+   char mode[8];
+   DWORD length = GetEnvironmentVariableA("AGX_VK_SUBMIT", mode, sizeof(mode));
+
+   if (length == 7 && !strcmp(mode, "compute"))
+      return AGX_WIN32_SUBMIT_COMPUTE;
+   if (length == 5 && !strcmp(mode, "check"))
+      return AGX_WIN32_SUBMIT_CHECK;
+   return AGX_WIN32_SUBMIT_NONE;
+}
+
+struct agx_win32_device {
+   volatile LONG64 fence;
+   enum agx_win32_submit_mode mode;
+};
+
 static int
 stub_open(struct agx_win32_device **device, struct agx_win32_info *info)
 {
-   *device = NULL;
+   *device = calloc(1, sizeof(**device));
+   if (!*device)
+      return ENOMEM;
+   (*device)->mode = agx_win32_backend_submit_mode();
    *info = (struct agx_win32_info){
       .cores_per_cluster = 8,
       .core_mask = 0xff,
       .max_bo_size = 1ull << 32,
+      .submit = (*device)->mode != AGX_WIN32_SUBMIT_NONE,
    };
    return 0;
 }
@@ -36,7 +64,7 @@ stub_open(struct agx_win32_device **device, struct agx_win32_info *info)
 static void
 stub_close(struct agx_win32_device *device)
 {
-   (void)device;
+   free(device);
 }
 
 static int
@@ -91,8 +119,6 @@ stub_map(struct agx_win32_device *device, struct agx_win32_alloc *alloc,
    return 0;
 }
 
-/* The stub has no fence: nothing is ever submitted, so no sync object waits for
- * one. */
 static int
 stub_ready(struct agx_win32_device *device)
 {
@@ -103,16 +129,15 @@ stub_ready(struct agx_win32_device *device)
 static int
 stub_fence_done(struct agx_win32_device *device, uint64_t *value)
 {
-   (void)device;
-   *value = 0;
+   *value = (uint64_t)ReadAcquire64(&device->fence);
    return 0;
 }
 
 static int
 stub_fence_wait(struct agx_win32_device *device, uint64_t value, void *event)
 {
-   (void)device, (void)value, (void)event;
-   return ENODEV;
+   /* A job is finished before its value is known, so no wait is ever open. */
+   return (uint64_t)ReadAcquire64(&device->fence) >= value && SetEvent(event) ? 0 : EIO;
 }
 
 static int
@@ -120,6 +145,59 @@ stub_fence_signal(struct agx_win32_device *device, uint64_t value)
 {
    (void)device, (void)value;
    return ENODEV;
+}
+
+static void
+stub_queue_close(struct agx_win32_device *device)
+{
+   (void)device;
+}
+
+static int
+stub_access(void *context, unsigned long long va, unsigned bytes, int write,
+            APPLE_AGX_G4_ACCESS_KIND kind, unsigned ordinal)
+{
+   const struct agx_win32_job *job = context;
+   uint64_t next = va;
+   (void)kind, (void)ordinal;
+
+   for (uint32_t i = 0; i < job->extent_count && next < va + bytes;) {
+      const struct agx_win32_extent *e = &job->extents[i++];
+      if (next >= e->va && next - e->va < e->size && (e->write || !write)) {
+         next = e->va + e->size;
+         i = 0;
+      }
+   }
+   return next >= va + bytes;
+}
+
+static int
+stub_submit(struct agx_win32_device *device, const struct agx_win32_job *job,
+            uint64_t *value)
+{
+   APPLE_AGX_G4_COMPUTE_VIEW view;
+   APPLE_AGX_G4_FAILURE failure;
+   const int result = AppleAgxG4ParseComputeFlagsEx(
+      job->private_data, job->private_size, job->private_size, job->command_va,
+      job->command_size, AGX_WIN32_PREEMPT_BYTES, 0, stub_access, (void *)job, &view,
+      &failure);
+   if (result != AppleAgxG4ParseOk) {
+      fprintf(stderr, "agx_stub: the kernel driver would refuse the job: parse %d "
+                      "access %u.%u at 0x%llx, 0x%x bytes, write %u\n",
+              result, failure.Subsite, failure.Kind, failure.Va, failure.Bytes,
+              failure.Write);
+      return EINVAL;
+   }
+   if (device->mode != AGX_WIN32_SUBMIT_COMPUTE)
+      return ENODEV;
+   *value = (uint64_t)InterlockedIncrement64(&device->fence);
+   return 0;
+}
+
+static int
+stub_fence_finish(struct agx_win32_device *device, uint64_t value)
+{
+   return (uint64_t)ReadAcquire64(&device->fence) >= value ? 0 : EIO;
 }
 
 static int
@@ -140,6 +218,9 @@ const struct agx_win32_backend agx_win32_backend_stub = {
    .map = stub_map,
    .unmap = stub_unmap,
    .queue_open = stub_ready,
+   .queue_close = stub_queue_close,
+   .submit = stub_submit,
+   .fence_finish = stub_fence_finish,
    .fence_done = stub_fence_done,
    .fence_wait = stub_fence_wait,
    .fence_signal = stub_fence_signal,

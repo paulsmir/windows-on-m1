@@ -10,10 +10,12 @@
  * device is refused while the first one lives. */
 #include "agx_win32_kernel.h"
 #include "agx_win32_backend.h"
+#include "agx_win32_submit.h"
 #include "agx_win32_sync.h"
 #include "agx_win32_vm.h"
 
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +38,7 @@ const struct agx_win32_va_range agx_win32_va_ranges[AGX_WIN32_VA_COUNT] = {
    [AGX_WIN32_VA_SHADER] = {AGX_WIN32_USC_BASE,
                             4 * GIB - AGX_WIN32_USC_PRIVATE_TOP},
    [AGX_WIN32_VA_USER] = {128 * GIB, 128 * GIB},
+   [AGX_WIN32_VA_QUEUE] = {64 * GIB + 0x100000, AGX_WIN32_SLOTS * AGX_WIN32_SLOT_SIZE},
 };
 
 struct kernel_bo {
@@ -56,7 +59,17 @@ struct kernel_file {
    bool has_vm;
    bool attached; /* the bindings are in the page tables */
    struct agx_win32_syncs *syncs; /* also knows whether the device is lost */
-   uint32_t next_queue, next_object;
+   uint32_t next_queue;
+   struct agx_win32_object *objects; /* the handle is the index + 1 */
+   uint32_t object_count;
+
+   /* Only with info.submit. A slot is free again when the fence has the value
+    * of the job that used it. */
+   struct agx_win32_alloc *slots;
+   void *slots_map;
+   uint64_t slot_values[AGX_WIN32_SLOTS], slots_token;
+   uint64_t last_value; /* of the newest job */
+   uint32_t next_slot;
 };
 
 static struct kernel_file files[MAX_FILES];
@@ -160,7 +173,18 @@ agx_win32_open(void)
    return token;
 }
 
-/* Address space first: no mapping may outlive the memory behind it. */
+/* The queue first, then the address space, then the memory behind it. */
+static void
+detach(struct kernel_file *file)
+{
+   file->attached = false;
+   file->backend->queue_close(file->device);
+   note(file, "release of the address space", file->backend->release(file->device));
+   if (file->slots)
+      note(file, "free", file->backend->free(file->device, file->slots));
+   file->slots = NULL;
+}
+
 void
 agx_win32_close(int fd)
 {
@@ -169,14 +193,14 @@ agx_win32_close(int fd)
       return;
 
    if (file->attached)
-      note(file, "release of the address space",
-           file->backend->release(file->device));
+      detach(file);
    for (uint32_t i = 0; i < file->bo_capacity; ++i)
       if (file->bos[i].size)
          note(file, "free", file->backend->free(file->device, file->bos[i].alloc));
    file->backend->close(file->device);
    agx_win32_syncs_destroy(file->syncs);
    free(file->bos);
+   free(file->objects);
    agx_win32_vm_finish(&file->vm);
    mtx_destroy(&file->lock);
 
@@ -270,15 +294,28 @@ map_binding(struct kernel_file *file, const struct agx_win32_binding *b)
    return note(file, "map", error);
 }
 
+/* Before a mapping goes away: no job may still use it. A shader can reach any
+ * address, so that is every job. */
+static int
+wait_unused(struct kernel_file *file, uint64_t va, uint64_t size)
+{
+   const uint32_t i = agx_win32_vm_find(&file->vm, va);
+   if (!file->attached || !file->last_value || i == file->vm.count ||
+       file->vm.items[i].va >= va + size)
+      return 0;
+   return note(file, "the wait before an unmap",
+               file->backend->fence_finish(file->device, file->last_value));
+}
+
 /* Removes what is bound in [va, va + size), of any BO. */
 static int
 unbind(struct kernel_file *file, uint64_t va, uint64_t size)
 {
    const uint64_t end = va + size;
-   int error = 0;
 
    if (!agx_win32_vm_reserve(&file->vm))
       return ENOMEM;
+   int error = wait_unused(file, va, size);
    for (uint32_t i = agx_win32_vm_find(&file->vm, va);
         file->attached && i < file->vm.count && file->vm.items[i].va < end && !error;
         ++i) {
@@ -313,6 +350,9 @@ gem_close(struct kernel_file *file, const struct drm_gem_close *close)
    if (error)
       return error;
 
+   for (uint32_t i = 0; i < file->object_count; ++i)
+      if (file->objects[i].bo == close->handle)
+         file->objects[i].bo = 0;
    struct agx_win32_alloc *alloc = bo->alloc;
    *bo = (struct kernel_bo){0};
    return note(file, "free", file->backend->free(file->device, alloc));
@@ -321,7 +361,7 @@ gem_close(struct kernel_file *file, const struct drm_gem_close *close)
 static bool
 range_valid(uint64_t va, uint64_t size)
 {
-   for (unsigned i = 0; i < AGX_WIN32_VA_COUNT; ++i) {
+   for (unsigned i = 0; i < AGX_WIN32_VA_QUEUE; ++i) {
       const struct agx_win32_va_range *r = &agx_win32_va_ranges[i];
       if (va >= r->base && size <= r->size && va - r->base <= r->size - size)
          return true;
@@ -361,7 +401,9 @@ bind_one(struct kernel_file *file, const struct drm_asahi_gem_bind_op *op)
       return ENOMEM;
 
    if (file->attached) {
-      int error = map_binding(file, &binding);
+      int error = wait_unused(file, binding.va, binding.size);
+      if (!error)
+         error = map_binding(file, &binding);
       if (error) {
          /* Repeated pages before the failed one are mapped but not recorded. */
          if (binding.single_page)
@@ -388,6 +430,152 @@ vm_bind(struct kernel_file *file, const struct drm_asahi_vm_bind *bind)
 }
 
 static int
+create_slots(struct kernel_file *file)
+{
+   const struct agx_win32_va_range *range = &agx_win32_va_ranges[AGX_WIN32_VA_QUEUE];
+   int error = file->backend->alloc(file->device, range->size, &file->slots);
+   if (!error)
+      error = file->backend->cpu_map(file->device, file->slots, &file->slots_map);
+   if (!error)
+      error = file->backend->map(file->device, file->slots, range->base, 0, range->size,
+                                 true, false);
+   return error;
+}
+
+/* Everything that is mapped, because a shader may use any address. The KMD
+ * proves whole allocations at 64 KiB addresses; what does not fit that is
+ * refused, not assumed. */
+static int
+list_extents(struct kernel_file *file, struct agx_win32_job *job)
+{
+   job->extents = malloc((file->vm.count + 1) * sizeof(*job->extents));
+   if (!job->extents)
+      return ENOMEM;
+   job->extents[job->extent_count++] = (struct agx_win32_extent){
+      file->slots, agx_win32_va_ranges[AGX_WIN32_VA_QUEUE].base,
+      agx_win32_va_ranges[AGX_WIN32_VA_QUEUE].size, true, &file->slots_token};
+
+   for (uint32_t i = 0; i < file->vm.count;) {
+      struct agx_win32_binding *first = &file->vm.items[i];
+      const struct kernel_bo *bo = &file->bos[first->bo];
+      bool write;
+      const uint64_t size = agx_win32_vm_run(&file->vm, &i, &write);
+      if (size != bo->size || first->va % 0x10000) {
+         fprintf(stderr, "agx_win32: the mapping at 0x%llx cannot be proven\n",
+                 (unsigned long long)first->va);
+         return EINVAL;
+      }
+      job->extents[job->extent_count++] =
+         (struct agx_win32_extent){bo->alloc, first->va, size, write, &first->token};
+   }
+   return 0;
+}
+
+/* The point of a sync operation; 0 is a binary object. */
+static int
+sync_point(const struct drm_asahi_sync *sync, uint64_t *point)
+{
+   const bool timeline = sync->sync_type == DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ;
+   *point = timeline ? sync->timeline_value : 0;
+   return timeline ? (*point ? 0 : EINVAL)
+                   : (sync->sync_type == DRM_ASAHI_SYNC_SYNCOBJ ? 0 : EINVAL);
+}
+
+/* One compute command. What it waits for is either reached or an earlier job
+ * of the same context, which Windows and the firmware run first. */
+static int
+submit(struct kernel_file *file, const struct drm_asahi_submit *submit)
+{
+   if (!file->info.submit || !file->attached)
+      return ENODEV;
+   if (submit->flags || !submit->queue_id || submit->queue_id > file->next_queue)
+      return EINVAL;
+
+   const struct drm_asahi_sync *syncs =
+      (const struct drm_asahi_sync *)(uintptr_t)submit->syncs;
+   const uint64_t sync_count = (uint64_t)submit->in_sync_count + submit->out_sync_count;
+   uint64_t point;
+   int error = 0;
+   for (uint64_t i = 0; i < sync_count && !error; ++i) {
+      error = sync_point(&syncs[i], &point);
+      if (!error)
+         error = i < submit->in_sync_count
+                    ? agx_win32_syncs_submitted(file->syncs, syncs[i].handle, point)
+                    : agx_win32_syncs_attachable(file->syncs, syncs[i].handle, point);
+   }
+   if (error)
+      return note(file, "the sync objects of a submission", error);
+
+   const uint32_t slot = file->next_slot;
+   const uint64_t offset = (uint64_t)slot * AGX_WIN32_SLOT_SIZE;
+   APPLE_AGX_G4_COMPUTE_ENVELOPE envelope;
+   struct agx_win32_job job = {
+      .command_va = agx_win32_va_ranges[AGX_WIN32_VA_QUEUE].base + offset,
+      .command_size = sizeof(envelope.Native) + sizeof(envelope.Compute),
+      .private_data = &envelope,
+      .private_size = sizeof(envelope),
+   };
+   error = note(file, "the translation of a command",
+                agx_win32_compose_compute(submit, &file->vm, file->objects,
+                                          file->object_count, job.command_va, &envelope));
+   if (error)
+      return error;
+   error = note(file, "the wait for a command slot",
+                file->backend->fence_finish(file->device, file->slot_values[slot]));
+   if (error)
+      return error;
+   memcpy((uint8_t *)file->slots_map + offset, &envelope.Native, job.command_size);
+   atomic_thread_fence(memory_order_seq_cst);
+
+   uint64_t value = 0;
+   error = list_extents(file, &job);
+   if (!error)
+      error = file->backend->submit(file->device, &job, &value);
+   free(job.extents);
+   if (error)
+      return note(file, "submission", error);
+   file->slot_values[slot] = file->last_value = value;
+   file->next_slot = (slot + 1) % AGX_WIN32_SLOTS;
+
+   /* The job runs: a point that cannot be attached would hang its waiters. */
+   for (uint64_t i = submit->in_sync_count; i < sync_count; ++i) {
+      sync_point(&syncs[i], &point);
+      if (agx_win32_syncs_attach(file->syncs, syncs[i].handle, point, value))
+         return note(file, "the signal of a submission", EIO);
+   }
+   return 0;
+}
+
+static int
+bind_object(struct kernel_file *file, struct drm_asahi_gem_bind_object *bind)
+{
+   if (bind->op == DRM_ASAHI_BIND_OBJECT_OP_UNBIND) {
+      if (!bind->object_handle || bind->object_handle > file->object_count)
+         return EINVAL;
+      file->objects[bind->object_handle - 1].bo = 0;
+      return 0;
+   }
+
+   const struct kernel_bo *bo = bo_get(file, bind->handle);
+   if (bind->op != DRM_ASAHI_BIND_OBJECT_OP_BIND || !bo || bind->range > bo->size ||
+       bind->offset > bo->size - bind->range)
+      return EINVAL;
+   uint32_t i = 0;
+   while (i < file->object_count && file->objects[i].bo)
+      ++i;
+   if (i == file->object_count) {
+      void *objects = realloc(file->objects, (i + 1) * sizeof(*file->objects));
+      if (!objects)
+         return ENOMEM;
+      file->objects = objects;
+      file->object_count = i + 1;
+   }
+   file->objects[i] = (struct agx_win32_object){bind->handle, bind->offset, bind->range};
+   bind->object_handle = i + 1;
+   return 0;
+}
+
+static int
 queue_create(struct kernel_file *file, struct drm_asahi_queue_create *create)
 {
    if (!file->has_vm || create->vm_id != 1 ||
@@ -404,11 +592,10 @@ queue_create(struct kernel_file *file, struct drm_asahi_queue_create *create)
          error = map_binding(file, &file->vm.items[i]);
       if (!error)
          error = note(file, "opening the queue", file->backend->queue_open(file->device));
+      if (!error && file->info.submit)
+         error = note(file, "the command slots", create_slots(file));
       if (error) {
-         /* Releasing the ranges removes what was mapped. */
-         file->attached = false;
-         note(file, "release of the address space",
-              file->backend->release(file->device));
+         detach(file); /* releasing the ranges removes what was mapped */
          return error;
       }
    }
@@ -442,18 +629,14 @@ dispatch(struct kernel_file *file, unsigned long cmd, void *arg)
       map->offset = (uint64_t)map->handle * AGX_WIN32_PAGE;
       return bo_get(file, map->handle) ? 0 : EINVAL;
    }
-   case DRM_IOCTL_ASAHI_GEM_BIND_OBJECT: {
-      struct drm_asahi_gem_bind_object *bind = arg;
-      if (bind->op == DRM_ASAHI_BIND_OBJECT_OP_BIND)
-         bind->object_handle = ++file->next_object;
-      return 0;
-   }
+   case DRM_IOCTL_ASAHI_GEM_BIND_OBJECT:
+      return bind_object(file, arg);
    case DRM_IOCTL_ASAHI_QUEUE_CREATE:
       return queue_create(file, arg);
    case DRM_IOCTL_ASAHI_QUEUE_DESTROY:
       return 0; /* the address space stays with the token */
    case DRM_IOCTL_ASAHI_SUBMIT:
-      return ENODEV; /* no backend can submit */
+      return submit(file, arg);
    case DRM_IOCTL_GEM_CLOSE:
       return gem_close(file, arg);
    default:

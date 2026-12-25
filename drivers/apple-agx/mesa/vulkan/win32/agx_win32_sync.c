@@ -189,6 +189,23 @@ agx_win32_syncs_submitted(struct agx_win32_syncs *syncs, uint32_t handle,
    return error;
 }
 
+static uint64_t
+last_point(const struct sync *sync)
+{
+   return sync->count ? sync->pending[sync->count - 1].point : sync->value;
+}
+
+int
+agx_win32_syncs_attachable(struct agx_win32_syncs *syncs, uint32_t handle,
+                           uint64_t point)
+{
+   mtx_lock(&syncs->lock);
+   const struct sync *sync = sync_get(syncs, handle);
+   const bool valid = sync && (!point || point > last_point(sync));
+   mtx_unlock(&syncs->lock);
+   return valid ? 0 : EINVAL;
+}
+
 int
 agx_win32_syncs_attach(struct agx_win32_syncs *syncs, uint32_t handle,
                        uint64_t point, uint64_t value)
@@ -326,8 +343,8 @@ syncobj_query(int fd, const uint32_t *handles, uint64_t *points, uint32_t count,
          continue;
       }
       settle(sync, done);
-      points[i] = (flags & DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED) && sync->count
-                     ? sync->pending[sync->count - 1].point : sync->value;
+      points[i] = (flags & DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED)
+                     ? last_point(sync) : sync->value;
    }
    mtx_unlock(&syncs->lock);
    return finish(error);

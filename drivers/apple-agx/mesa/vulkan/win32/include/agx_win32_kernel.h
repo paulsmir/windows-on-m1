@@ -6,8 +6,10 @@
  * the environment variable AGX_VK_DEVICE selects:
  *   stub   no GPU: host memory for BOs;
  *   wddm   BOs and GPU mappings of the AppleAgx adapter, over D3DKMT.
- * Without the variable there is no device. No backend can submit yet: every
- * submission fails, and there is no code that would send one to the kernel.
+ * Without the variable there is no device. AGX_VK_SUBMIT=compute lets compute
+ * commands through: with wddm to the GPU, with stub to the checks of the KMD
+ * only. AGX_VK_SUBMIT=check stops before the last step, and fails. Every other
+ * submission fails.
  * File descriptors are tokens of this layer, never CRT descriptors. */
 #ifndef AGX_WIN32_KERNEL_H
 #define AGX_WIN32_KERNEL_H
