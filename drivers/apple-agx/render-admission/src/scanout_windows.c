@@ -860,6 +860,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStart(
     Context->HiddenSource.ShowDelayMs = (LONG)delay;
   }
   Context->ScanoutRuntime = runtime;
+  AdmissionBugcheckDisplayMap(Context);
   /* Physical latch retirement is an internal runtime requirement, including
    * initial modeset before Windows subscribes to VSync notifications. */
   InterlockedExchange(&runtime->IrqEnabled, 1);
@@ -1002,9 +1003,20 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStop(
   }
   /* A1.2: RELEASE removed slot 1 itself (broker.c:328, :838-841). */
   RtlZeroMemory(Context->MpoPlanes, sizeof(Context->MpoPlanes));
+  AdmissionBugcheckDisplayUnmap(Context);
   Context->ScanoutRuntime = NULL;
   ExFreePoolWithTag(runtime, ADMISSION_SCANOUT_TAG);
   return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_ BOOLEAN AdmissionScanoutClientCopy(
+    ADMISSION_CONTEXT *Context, APPLE_AGX_SCANOUT_CLIENT *Client) {
+  const ADMISSION_SCANOUT_RUNTIME *runtime =
+      (const ADMISSION_SCANOUT_RUNTIME *)Context->ScanoutRuntime;
+  if (runtime == NULL || Context->BrokerBase == NULL)
+    return FALSE;
+  *Client = runtime->Panel.Scanout;
+  return TRUE;
 }
 
 #if defined(APPLE_AGX_VISIBLE_AGX_QUALIFICATION)

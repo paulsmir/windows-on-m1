@@ -125,6 +125,7 @@ _Use_decl_annotations_ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
   /* Mapping is optional when Windows refuses process notification setup. */
   (void)AdmissionNativeStagingInitialize();
 #endif
+  AdmissionBugcheckDisplayRegister(RegistryPath, &initialization);
   AdmissionRememberDriverObject(DriverObject);
   AdmissionRememberServicePath(RegistryPath);
   status = DxgkInitialize(DriverObject, RegistryPath, &initialization);

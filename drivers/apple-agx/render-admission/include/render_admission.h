@@ -1029,6 +1029,8 @@ typedef struct _ADMISSION_CONTEXT {
   DXGK_DEVICE_INFO DeviceInformation;
   APPLE_AGX_LOCAL_RESERVE_RECEIPT LocalReserveReceipt;
   DXGK_DISPLAY_INFORMATION PostDisplayInformation;
+  /* The POST surface while the scan-out runs (bugcheck_display_windows.c). */
+  PVOID BugcheckSurface;
   BOOLEAN InterfaceValid;
   BOOLEAN Started;
   BOOLEAN DisplayActive;
@@ -2092,6 +2094,23 @@ _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionMemoryPoolStart(_Inout_ ADMISSION_CONTEXT *Context);
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionMemoryPoolStop(_Inout_opt_ ADMISSION_CONTEXT *Context);
+/* The stop error picture (bugcheck_display_windows.c, opt-in). */
+DXGKDDI_SYSTEM_DISPLAY_ENABLE AdmissionDdiSystemDisplayEnable;
+DXGKDDI_SYSTEM_DISPLAY_WRITE AdmissionDdiSystemDisplayWrite;
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionBugcheckDisplayRegister(_In_ PUNICODE_STRING RegistryPath,
+                                      _Inout_ DRIVER_INITIALIZATION_DATA *Initialization);
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionBugcheckDisplayMap(_Inout_ ADMISSION_CONTEXT *Context);
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionBugcheckDisplayUnmap(_Inout_ ADMISSION_CONTEXT *Context);
+/* Write-combined map of the POST surface; refused inside Windows RAM. */
+_IRQL_requires_(PASSIVE_LEVEL)
+ULONG AdmissionPostSurfaceMap(_In_ ULONGLONG Pa, _In_ ULONGLONG Bytes,
+                              _Outptr_result_maybenull_ PVOID *Cpu);
+/* Any IRQL: the broker client of the running scan-out. */
+BOOLEAN AdmissionScanoutClientCopy(_In_ ADMISSION_CONTEXT *Context,
+                                   _Out_ APPLE_AGX_SCANOUT_CLIENT *Client);
 /* RQ-1 (EXP3181): no reclaim timer, DPC or work item runs after this
  * returns; state and pages stay (AdmissionMemoryPoolStop frees them).
  * FALSE: a work item still ran after the bounded wait. */
