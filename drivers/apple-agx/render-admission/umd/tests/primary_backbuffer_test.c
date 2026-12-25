@@ -51,6 +51,11 @@ int main(void) {
             assert(m.RetirementPrimary == before.RetirementPrimary);
             /* WRITTEN_PRIMARY never without scan-out storage (EXP1038). */
             assert(!m.WrittenPrimary || displayable);
+            /* EXP3302: a pPrimaryDesc primary of any format is on the screen
+             * in full screen, so every submission that writes it names it;
+             * the kernel mark above stays a matter of the storage. Without
+             * pPrimaryDesc the two are the same as before. */
+            assert(m.SubmitWritten == (desc ? 1u : m.WrittenPrimary));
           }
   /* GravityMark (EXP2361): RGBA8 back buffer, heap Flags 0x30, no
    * pPrimaryDesc, not shared, no DISPLAYABLE misc flag. */
@@ -62,7 +67,7 @@ int main(void) {
     int object = 0;
     assert(gm.AllocationPrimary == 1u && gm.VidPnSourceId == 0u &&
            gm.WrittenPrimary == 0u && gm.DeviceAssociated == 0u &&
-           gm.RetirementPrimary == 0u);
+           gm.RetirementPrimary == 0u && gm.SubmitWritten == 0u);
     /* PL-1 must not capture it, even if its allocation were the one named
      * by the last SetDisplayMode. */
     assert(AdmissionUmdRetentionSetDisplayMode(&state, 0x40u, 1) == 0);
