@@ -87,15 +87,19 @@ BOOL AgxD3d10WindowsX8ViewEnabled(VOID);
  * APPLE_AGX_D3D_MSAA_CAPS selects a multisample reporting policy by cast
  * family (agx_d3d10_windows.cpp; EXP1288 measured the runtime's rule) --
  * 0x10 BGRA8/BGRX8/D24S8/D32S8, 0x20 also RGBA8/RGBA16/R32/R16; 0x02 one
- * quality level at sample count 1 for every format. The
+ * quality level at sample count 1 for every format; 0x80 (with a family bit,
+ * e.g. A0) leaves MULTISAMPLE_LOAD to the BGRA8/BGRX8 formats only. The
  * Check* answers are receipted as (measure-msaa-check: kind 1 caps / 2 levels,
  * format, sample count, answer). MsaaFormat: the format answers 2x/4x
- * levels; MsaaRenderTarget: it answers MULTISAMPLE_RENDERTARGET. */
+ * levels; MsaaRenderTarget: it answers MULTISAMPLE_RENDERTARGET; MsaaLoad:
+ * it answers MULTISAMPLE_LOAD (Texture2DMS views). */
 #define AGX_D3D10_MSAA_DEFAULT 0x20u
+#define AGX_D3D10_MSAA_NO_LOAD 0x80u
 #define AGX_D3D10_MSAA_TRACE 0x100u
 UINT AgxD3d10WindowsMsaaProbe(VOID);
 BOOL AgxD3d10WindowsMsaaFormat(DXGI_FORMAT Format, UINT Probe);
 BOOL AgxD3d10WindowsMsaaRenderTarget(DXGI_FORMAT Format, UINT Probe);
+BOOL AgxD3d10WindowsMsaaLoad(DXGI_FORMAT Format, UINT Probe);
 /* D3D-G10a: the DXGI cast family of Format (its typeless parent; a parent
  * names itself), DXGI_FORMAT_UNKNOWN for a format without one; ReadOnly is
  * set for members that cannot be render or depth targets. */

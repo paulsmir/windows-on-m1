@@ -935,6 +935,19 @@ BOOL AgxD3d10WindowsMsaaRenderTarget(DXGI_FORMAT Format, UINT Probe) {
          AgxD3d10MsaaFamily(parent, Probe);
 }
 
+/* A colour member that answers 2x/4x can also be read per sample (ld2dms on
+ * a Texture2DMS view), so it answers MULTISAMPLE_LOAD: an engine with its own
+ * resolve shader asks for it. Not the typeless parents (BGRA8, which always
+ * had the bit on its members only, passes the runtime's walk) and not the
+ * depth and read-only members: how the runtime takes the bit there is not
+ * measured. */
+BOOL AgxD3d10WindowsMsaaLoad(DXGI_FORMAT Format, UINT Probe) {
+  enum AgxD3d10CastRole role;
+  DXGI_FORMAT parent = AgxD3d10CastParent(Format, &role);
+  return !(Probe & AGX_D3D10_MSAA_NO_LOAD) && role == AgxCastTarget &&
+         AgxD3d10MsaaFamily(parent, Probe);
+}
+
 VOID AgxD3d10WindowsMsaaReceipt(UINT Kind, UINT Format, UINT SampleCount,
                                 UINT Answer) {
   UINT values[4]={Kind,Format,SampleCount,Answer};

@@ -2262,8 +2262,7 @@ void APIENTRY
        * runtime derives resolve support, ResolveSubresource blits. */
    } else if (Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
        Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
-      /* EXP1285: MULTISAMPLE_LOAD only where the frontend admits a sampled
-       * view (the BGRA8 family); these targets are not sampled here. */
+      /* MULTISAMPLE_LOAD comes with the 2x/4x policy below. */
       *pFormatCaps = D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET |
                      D3D10_DDI_FORMAT_SUPPORT_BLENDABLE |
                      D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
@@ -2325,6 +2324,13 @@ void APIENTRY
       *pFormatCaps &= ~(UINT)D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
       if (AgxD3d10WindowsMsaaRenderTarget(Format, probe))
          *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
+      /* A 2x/4x colour format is also a Texture2DMS source (ld2dms reaches
+       * native txf_ms for any sampled format), when the screen has the view. */
+      if (AgxD3d10WindowsMsaaLoad(Format, probe) && agx_screen &&
+          FormatTranslate(Format, false) != PIPE_FORMAT_NONE &&
+          agx_screen->is_format_supported(agx_screen, FormatTranslate(Format, false),
+                                          PIPE_TEXTURE_2D, 4, 4, PIPE_BIND_SAMPLER_VIEW))
+         *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
       if (probe & AGX_D3D10_MSAA_TRACE)
          AgxD3d10WindowsMsaaReceipt(1u, (UINT)Format, 0u, *pFormatCaps);
    }'''),
