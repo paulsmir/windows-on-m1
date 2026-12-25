@@ -7163,7 +7163,7 @@ extern "C" HRESULT AgxD3d12OwnerDrawWithClears(AGX_D3D12_OWNER *owner, const AGX
   owner->DrawClearCount = count;
   owner->DrawClearsAbsorbed = 0;
   owner->DrawClearReason = AGX_D3D12_ABSORB_EARLY;
-  HRESULT hr = AgxD3d12OwnerDraw(owner, draw);
+  HRESULT hr = draw ? AgxD3d12OwnerDraw(owner, draw) : S_OK; /* no draw: the clears alone */
   if (owner->DrawClears) {
     /* The draw returned before binding its framebuffer, so it changed no
      * GPU state: its clears run now as they would have run before it. */

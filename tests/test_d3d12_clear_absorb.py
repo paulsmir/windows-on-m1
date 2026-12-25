@@ -404,9 +404,9 @@ class ClearAbsorbWiring(unittest.TestCase):
         self.assertLess(absorb_fn.index('pipe->clear(pipe, buffers'), own)
         self.assertLess(own, absorb_fn.index('owner->DrawClearsAbsorbed = count;'))
         wrapper = block(owner, 'extern "C" HRESULT AgxD3d12OwnerDrawWithClears(')
-        self.assertLess(wrapper.index('owner->DrawClears = clears;'), wrapper.index('HRESULT hr = AgxD3d12OwnerDraw(owner, draw);'))
+        self.assertLess(wrapper.index('owner->DrawClears = clears;'), wrapper.index('HRESULT hr = draw ? AgxD3d12OwnerDraw(owner, draw) : S_OK;'))
         # a draw that returned before binding its framebuffer still has its clears run
-        tail = wrapper[wrapper.index('HRESULT hr = AgxD3d12OwnerDraw(owner, draw);'):]
+        tail = wrapper[wrapper.index('HRESULT hr = draw ? AgxD3d12OwnerDraw(owner, draw) : S_OK;'):]
         self.assertIn('if (owner->DrawClears) {', tail)
         self.assertIn('run_draw_clears(owner, clears, count)', tail)
         run = block(owner, 'static HRESULT run_draw_clears(')

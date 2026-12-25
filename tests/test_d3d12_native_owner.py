@@ -364,9 +364,9 @@ int main() {
         slot = body(ddi, 'static bool SlotMinmax(')
         self.assertIn('dxbc_minmax_bits(b.samplers[s].Filter)', slot)
         draw = body(ddi, 'static __declspec(noinline) HRESULT ReplayDraw(')
-        self.assertIn('if (minmax || slots)\n        if (void *variant = MinmaxVariant(owner, d.pso, key, false))', draw)
+        self.assertIn('void *const variant = MinmaxVariant(owner, d.pso, key, false);', draw)
         dispatch = body(ddi, 'static __declspec(noinline) HRESULT ReplayDispatch(')
-        self.assertIn('const void *variant = minmax || slots ? MinmaxVariant(owner, dispatch.pso, key, true) : nullptr;', dispatch)
+        self.assertIn('const void *variant = minmax || slots || key.checked ? MinmaxVariant(owner, dispatch.pso, key, true) : nullptr;', dispatch)
         self.assertIn('wrap_slot_minmax(nir, stage);', owner)
         self.assertIn('wrap_slot_minmax(nir, MESA_SHADER_COMPUTE);', owner)
 

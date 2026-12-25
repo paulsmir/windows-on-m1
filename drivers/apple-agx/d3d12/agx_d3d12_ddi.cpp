@@ -4495,6 +4495,7 @@ struct AgxD3d12Dispatch {
     AgxD3d12Heap *uav_heap[kUavSlots];
     UINT64 uav_offset[kUavSlots];
     UINT groups[3];
+    UINT checked; /* 1: runs the variant with bounds checks (UnboundRoot); a draw's is in vs_bind */
     AgxD3d12Heap *cb_heap[kCbSlots];
     UINT64 cb_offset[kCbSlots];
     UINT cb_constants[kCbSlots]; /* root constants: DWORD offset + 1 into root_dwords (0 = none) */
@@ -6247,9 +6248,12 @@ static HRESULT CompileCompute(AgxD3d12Device *device, AgxD3d12PipelineState *pso
  * heap samplers' reduction (run-time map bits) and, per stage and slot, the
  * bound slot or static sampler's dxbc_minmax_bits (compile-time constants).
  * A variant's slots must be the plain compile's: root bindings were resolved
- * against those. NULL = draw with the plain pipeline (standard filtering). */
+ * against those. NULL = draw with the plain pipeline (standard filtering).
+ * checked: root views keep their bounds checks, for a call with an unset root
+ * UAV or SRV (UnboundRoot); such a call cannot use the plain pipeline. */
 struct AgxD3d12MinmaxKey {
     UINT heap;
+    UINT checked;
     unsigned char slot[AGX_D3D12_HEAP_STAGES][kSamplerSlots];
 };
 struct AgxD3d12MinmaxVariant {
@@ -6286,8 +6290,8 @@ static void *MinmaxVariant(AGX_D3D12_OWNER *owner, AgxD3d12PipelineState *pso, c
         bool same;
         const unsigned flags = key.heap ? AGX_D3D12_SHADER_MINMAX : 0u;
         if (compute) {
-            hr = AgxD3d12OwnerCreateComputeRoot(owner, pso->cs, flags, key.slot[AGX_D3D12_HEAP_CS], &pso->root_views,
-                                                &v->compute);
+            hr = AgxD3d12OwnerCreateComputeRoot(owner, pso->cs, flags, key.slot[AGX_D3D12_HEAP_CS],
+                                                key.checked ? nullptr : &pso->root_views, &v->compute);
             same = SUCCEEDED(hr) && SameSlots(v->compute.Bindings, pso->compute.Bindings) &&
                    SameSlots(v->compute.SrvDimensions, pso->compute.SrvDimensions) &&
                    SameSlots(v->compute.UavDimensions, pso->compute.UavDimensions);
@@ -6295,6 +6299,7 @@ static void *MinmaxVariant(AGX_D3D12_OWNER *owner, AgxD3d12PipelineState *pso, c
         } else {
             AGX_D3D12_GRAPHICS_DESC desc = pso->owner_desc;
             desc.Flags = flags;
+            if (key.checked) desc.Root = nullptr;
             static_assert(sizeof(desc.SlotMinmax) == AGX_D3D12_HEAP_CS * sizeof(key.slot[0]), "graphics stages");
             memcpy(desc.SlotMinmax, key.slot, sizeof(desc.SlotMinmax));
             hr = AgxD3d12OwnerCreateGraphics(owner, &desc, &v->graphics);
@@ -6302,8 +6307,9 @@ static void *MinmaxVariant(AGX_D3D12_OWNER *owner, AgxD3d12PipelineState *pso, c
             if (SUCCEEDED(hr) && !same) AgxD3d12OwnerDestroyGraphics(owner, &v->graphics);
         }
         v->state = same ? 1u : 2u;
-        const UINT receipt[] = {compute ? 1u : 0u, same ? 1u : 0u, key.heap, pso->minmax_count};
-        AdmissionUmdDiagnostic("measure-d3d12-minmax-variant", hr, receipt, 4);
+        const UINT receipt[] = {compute ? 1u : 0u, same ? 1u : 0u, key.heap, pso->minmax_count, key.checked,
+                                compute ? pso->cs_tag : pso->ps_tag};
+        AdmissionUmdDiagnostic("measure-d3d12-minmax-variant", hr, receipt, 6);
     } else if (!v) {
         const UINT receipt[] = {compute ? 1u : 0u, pso->minmax_count};
         AdmissionUmdDiagnostic("reject-d3d12-minmax-variants", E_OUTOFMEMORY, receipt, 2);
@@ -6916,9 +6922,11 @@ static UINT ResolveRoot(AgxD3d12CommandList *list, const AgxD3d12RootSignature *
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
 /* A root UAV or SRV the shader accesses without bounds checks and that the
  * application never set, or whose memory it released: the access would leave
- * Mesa's 16-byte sink for unbound buffers. D3D12 leaves such a call
- * undefined; it is dropped with this receipt, the device stays. (An unset
- * root CBV reads zeros: AgxD3d12OwnerDraw/Dispatch bind 64 KiB of them.) */
+ * Mesa's 16-byte sink for unbound buffers. The shader may still never reach
+ * it (EXP1835), so the call runs a variant compiled with bounds checks
+ * (AgxD3d12MinmaxKey::checked): reads give 0, stores do nothing. The receipt
+ * names the shader by its tag. (An unset root CBV reads zeros:
+ * AgxD3d12OwnerDraw/Dispatch bind 64 KiB of them.) */
 static bool UnboundRoot(UINT stage, const AGX_D3D12_UNCHECKED &unchecked, const AgxD3d12Dispatch &bound, UINT tag) {
     UINT missing = unchecked.Buffers;
     if (!missing) return false; /* one test for a stage without unchecked root buffers */
@@ -6954,7 +6962,7 @@ static void RecordDispatch(AgxD3d12CommandList *list, UINT x, UINT y, UINT z, co
         ListError(list, refusal == 3u || refusal == 6u ? E_INVALIDARG : E_NOTIMPL);
         return;
     }
-    if (UnboundRoot(AGX_D3D12_HEAP_CS, pso->compute.Unchecked, dispatch, pso->cs_tag)) return;
+    dispatch.checked = UnboundRoot(AGX_D3D12_HEAP_CS, pso->compute.Unchecked, dispatch, pso->cs_tag);
     dispatch.pso = pso;
     dispatch.groups[0] = x;
     dispatch.groups[1] = y;
@@ -7053,7 +7061,7 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
         ListError(list, refusal == 3u ? E_INVALIDARG : E_NOTIMPL);
         return;
     }
-    if (unbound || nothing) {
+    if (nothing) {
         list->commands = first_slot;
         return;
     }
@@ -7064,6 +7072,7 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
     AgxD3d12Draw &draw = command.draw;
     draw.pso = pso;
     draw.vs_bind = vs_bind;
+    draw.vs_bind.checked = unbound; /* any stage */
     draw.ps_bind = ps_bind;
     draw.rtvs = DrawTargets(list);
     memcpy(draw.rtv, list->rtv, sizeof(draw.rtv));
@@ -8031,7 +8040,12 @@ static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const
     AgxD3d12MinmaxKey key = {};
     key.heap = minmax;
     const bool slots = SlotMinmax(bind, key.slot[AGX_D3D12_HEAP_CS]);
-    const void *variant = minmax || slots ? MinmaxVariant(owner, dispatch.pso, key, true) : nullptr;
+    key.checked = dispatch.checked;
+    const void *variant = minmax || slots || key.checked ? MinmaxVariant(owner, dispatch.pso, key, true) : nullptr;
+    if (key.checked && !variant) { /* only the unchecked shader is there: nothing may run (receipt in MinmaxVariant) */
+        if (heap) HeapFree(GetProcessHeap(), 0, heap);
+        return AgxD3d12OwnerSetHeap(owner, AGX_D3D12_HEAP_CS, nullptr);
+    }
     const AGX_D3D12_COMPUTE *pipeline = variant ? static_cast<const AGX_D3D12_COMPUTE *>(variant) : &dispatch.pso->compute;
     /* AgxD3d12OwnerDispatch reads every SRV slot */
     memset(bind.srvs + bind.srv_count, 0, (kSrvSlots - bind.srv_count) * sizeof(bind.srvs[0]));
@@ -8370,8 +8384,15 @@ static __declspec(noinline) HRESULT ReplayDraw(AGX_D3D12_OWNER *owner, const Agx
     if (optional.gs) slots |= SlotMinmax(scratch->gs_bind, key.slot[AGX_D3D12_HEAP_GS]);
     if (optional.hs) slots |= SlotMinmax(scratch->hs_bind, key.slot[AGX_D3D12_HEAP_HS]);
     if (optional.ds) slots |= SlotMinmax(scratch->ds_bind, key.slot[AGX_D3D12_HEAP_DS]);
-    if (minmax || slots)
-        if (void *variant = MinmaxVariant(owner, d.pso, key, false)) draw.Pipeline = static_cast<AGX_D3D12_GRAPHICS *>(variant);
+    key.checked = d.vs_bind.checked;
+    if (minmax || slots || key.checked) {
+        void *const variant = MinmaxVariant(owner, d.pso, key, false);
+        if (variant) draw.Pipeline = static_cast<AGX_D3D12_GRAPHICS *>(variant);
+        else if (key.checked) { /* only the unchecked shaders are there: the draw is dropped, its clears run */
+            for (unsigned s = 0; s < AGX_D3D12_HEAP_CS; ++s) (void)AgxD3d12OwnerSetHeap(owner, s, nullptr);
+            return clear_count ? AgxD3d12OwnerDrawWithClears(owner, nullptr, scratch->clears, clear_count, nullptr, nullptr) : S_OK;
+        }
+    }
     if (!clear_count) return AgxD3d12OwnerDraw(owner, &draw);
     UINT absorbed = 0, reason = 0;
     const HRESULT hr = AgxD3d12OwnerDrawWithClears(owner, &draw, scratch->clears, clear_count, &absorbed, &reason);

@@ -216,7 +216,7 @@ class RootViews(unittest.TestCase):
         graphics = function(ddi, 'static HRESULT CompileGraphics(')
         self.assertLess(graphics.index('memset(&desc, 0, sizeof(desc));'), graphics.index('desc.Root = &pso->root_views;'))
         variant = function(ddi, 'static void *MinmaxVariant(')
-        self.assertIn('AgxD3d12OwnerCreateComputeRoot(owner, pso->cs, flags, key.slot[AGX_D3D12_HEAP_CS], &pso->root_views,', variant)
+        self.assertIn('AgxD3d12OwnerCreateComputeRoot(owner, pso->cs, flags, key.slot[AGX_D3D12_HEAP_CS],\n                                                key.checked ? nullptr : &pso->root_views, &v->compute);', variant)
         self.assertIn('AGX_D3D12_GRAPHICS_DESC desc = pso->owner_desc;', variant)
         self.assertIn('CompileForRecord(list->device, pso, root, true)', function(ddi, 'static void RecordDispatch('))
         self.assertIn('CompileForRecord(list->device, pso, list->graphics_root, false)', function(ddi, 'static void RecordDraw('))

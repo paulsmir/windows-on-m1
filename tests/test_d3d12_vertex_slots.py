@@ -72,18 +72,19 @@ struct AGX_D3D12_GRAPHICS {
     int VsSrvDimensions, PsSrvDimensions, GsSrvDimensions, HsSrvDimensions, DsSrvDimensions;
     int VsUavDimensions, PsUavDimensions, GsUavDimensions, HsUavDimensions, DsUavDimensions;
 };
-struct AGX_D3D12_GRAPHICS_DESC { unsigned Flags; unsigned char SlotMinmax[5][kSamplerSlots]; };
 struct AGX_D3D12_ROOT_VIEWS {};
+struct AGX_D3D12_GRAPHICS_DESC { unsigned Flags; unsigned char SlotMinmax[5][kSamplerSlots]; const AGX_D3D12_ROOT_VIEWS *Root; };
+static const AGX_D3D12_ROOT_VIEWS *root_seen;
 struct AgxD3d12PipelineState {
     SRWLOCK compile_lock; AGX_D3D12_COMPUTE compute; AGX_D3D12_GRAPHICS graphics; AGX_D3D12_GRAPHICS_DESC owner_desc;
     AGX_D3D12_ROOT_VIEWS root_views; struct AgxD3d12MinmaxVariant *minmax; UINT minmax_count; HRESULT compiled;
     UINT elements; D3D12DDIARG_INPUT_ELEMENT_DESC element[kPipelineElements]; UINT vb_packed, vb_slot[kPipelineElements];
-    UINT *cs;
+    UINT *cs, cs_tag, ps_tag;
 };
-static HRESULT AgxD3d12OwnerCreateComputeRoot(AGX_D3D12_OWNER *o, UINT *, unsigned, const unsigned char *s, AGX_D3D12_ROOT_VIEWS *,
-                                              AGX_D3D12_COMPUTE *c) { *c = {}; c->id = s[0] | s[1] << 8; ++o->live; ++o->creates; return S_OK; }
+static HRESULT AgxD3d12OwnerCreateComputeRoot(AGX_D3D12_OWNER *o, UINT *, unsigned, const unsigned char *s, const AGX_D3D12_ROOT_VIEWS *root,
+                                              AGX_D3D12_COMPUTE *c) { root_seen = root; *c = {}; c->id = s[0] | s[1] << 8; ++o->live; ++o->creates; return S_OK; }
 static HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *o, AGX_D3D12_GRAPHICS_DESC *d, AGX_D3D12_GRAPHICS *g) {
-    *g = {}; g->id = d->SlotMinmax[1][0] | d->SlotMinmax[1][1] << 8; ++o->live; ++o->creates; return S_OK; }
+    root_seen = d->Root; *g = {}; g->id = d->SlotMinmax[1][0] | d->SlotMinmax[1][1] << 8; ++o->live; ++o->creates; return S_OK; }
 static void AgxD3d12OwnerDestroyCompute(AGX_D3D12_OWNER *o, AGX_D3D12_COMPUTE *c) { if (c->id) --o->live; c->id = 0; }
 static void AgxD3d12OwnerDestroyGraphics(AGX_D3D12_OWNER *o, AGX_D3D12_GRAPHICS *g) { if (g->id) --o->live; g->id = 0; }
 /* PRODUCTION */
@@ -158,7 +159,7 @@ static void slots() {
 static void variants() {
     AGX_D3D12_OWNER owner = {}; AgxD3d12Device device = {&owner};
     for (int compute = 0; compute < 2; ++compute) {
-        AgxD3d12PipelineState p = {}; p.compiled = S_OK;
+        AgxD3d12PipelineState p = {}; p.compiled = S_OK; p.owner_desc.Root = &p.root_views;
         std::vector<void *> got; std::set<void *> seen;
         const auto key = [&](int i) { AgxD3d12MinmaxKey k = {}; k.slot[compute ? 5 : 1][0] = 2; k.slot[compute ? 5 : 1][1] = (unsigned char)i; return k; };
         const auto id = [&](void *v) { return compute ? static_cast<AGX_D3D12_COMPUTE *>(v)->id : static_cast<AGX_D3D12_GRAPHICS *>(v)->id; };
@@ -166,7 +167,11 @@ static void variants() {
         CHECK(seen.size() == 40 && owner.live == 40 && p.minmax_count == 40);
         const int creates = owner.creates;
         for (int i = 0; i < 40; ++i) CHECK(MinmaxVariant(&owner, &p, key(i), compute) == got[i] && id(got[i]) == (2 | i << 8));
-        CHECK(owner.creates == creates);
+        CHECK(owner.creates == creates && root_seen == &p.root_views);
+        /* with a root view unset: its own variant, compiled without the marks that drop bounds checks */
+        AgxD3d12MinmaxKey unset = key(3); unset.checked = 1; void *const checked = MinmaxVariant(&owner, &p, unset, compute);
+        CHECK(checked && !seen.count(checked) && !root_seen && owner.creates == creates + 1 && p.owner_desc.Root == &p.root_views);
+        CHECK(MinmaxVariant(&owner, &p, unset, compute) == checked && MinmaxVariant(&owner, &p, key(3), compute) == got[3] && owner.creates == creates + 1);
         fail_alloc = true; CHECK(!MinmaxVariant(&owner, &p, key(99), compute)); fail_alloc = false;
         CHECK(MinmaxVariant(&owner, &p, key(99), compute));
         destroy(&device, &p);
