@@ -840,7 +840,8 @@ Report left and right separately. No step after part B, whatever it shows.
 
 Order of the acting architect, 2026-12-25, after EXP3314 (S-RING, part A4). 0.1.12.29 moves the audio window to 0x400000, away
 from the SIO firmware. Part 1 is silent and needs nobody; **it passed in EXP3318.** **Part 2 is closed until Pavel's own yes, given in the chat of the bench
-session, with Pavel at the machine.** Of part 2 only step 1 (-80 dB) has run; it passed.
+session, with Pavel at the machine.** Of part 2, step 1 (-80 dB) passed and step 2 (-60 dB) did **not pass**:
+no louder step until its cause is known.
 
 | Slots | Device address |
 |---|---|
@@ -950,11 +951,32 @@ A clear tone at -80 dB, or any harsh sound: mute at once.
 - V over I gives about 4.5 ohm left and 4.2 ohm right, inside 2.45 to 7.35.
 - **The single peak on the right is no reason to stop.** Loudest ACTIVE I chunk 25.8 LSB rms, V 15.6, shadow power maximum 507 microwatt. It is in all nine
   muted runs of EXP3312, EXP3314 and EXP3318 too, with zeros as well: 24.0 to 26.8 LSB rms and 435 to 578 microwatt. So it does not come from what is
-  played. It is already in the reading 5 s after the start and does not come back: the right amplifier's start [inference]. It is one 50 ms chunk, 16
-  times below the 8.1 mW of the ceiling. It counts as new only above 30 LSB rms, on the left side, or later in a stream.
+  played. It is already in the first reading, 1.2 to 2.7 s after the start, and nothing louder came later. EXP3312 caught the stream at its second
+  50 ms chunk: 96.8 LSB rms with a DC offset, zeros playing, not yet ACTIVE. So it is the right amplifier's start; that 25.8 is the first ACTIVE chunk is
+  an inference. It is 16 times below the 8.1 mW of the ceiling. New is: above 30 LSB rms (35 at -60 dB, the tone adds to it), or on the left side.
 
 **Step 2 also judges the level.** "fundamental avg" of the L V and R V lines: about 15 LSB rms (6.3 mV) per side. **Above 29 LSB rms (12.6 mV,
 +6 dB) on either side: stop.** Read it yourself, the decoder does not judge it.
+
+**Limits used for step 2** (10 s, decoder `1a1`, level -60): V 10.5 to 20.9 LSB rms, stop above 29; I at most 15.9 LSB rms; 3, 6 and 9 kHz in V at most
+0.20 LSB peak each (1 % of the tone); right current chunk at most 35 LSB rms. The V floor limit of 10 does not apply, the tone is in that number.
+
+**Result of step 2 (EXP3318, 2026-12-25, 19:36Z, Pavel's yes in the bench chat): NOT PASSED, no stop value reached.** Pavel heard a clear, very quiet tone.
+
+| | Left | Right |
+|---|---|---|
+| V, I fundamental, LSB rms | 14.84, 12.64 | 14.64, 13.10 |
+| 2, 3, 4 kHz in V, LSB peak (noise 0.02) | **0.530, 0.240, 0.106** | 0.020, 0.010, 0.010 |
+| V from -80 to -60 dB, against exactly ten times | -2.55 % +-0.37 % | -0.64 % +-0.38 % |
+| I from -80 to -60 dB, against exactly ten times | +0.37 % +-0.44 % | +1.15 % +-0.43 % |
+
+- **Not our data:** both channels get the same samples, no jump, the right side is clean. **Hardly the speaker:** the amplifier sets this voltage [inference].
+- **Left amplifier or its voltage sense.** The left current grew as it should, the left voltage reading did not: that points to the sense. Not proven, because the
+  receipt has harmonics for the V channels only.
+- At -80 dB the same lines are below the noise, so how they grow is not known. At -40 dB: about 0.3 % for a sense error of constant size, 2.5 % if it grows
+  with the tone, 25 % if with its square.
+- **Next:** record harmonics 2 to 10 of the I channels too, then 60 s at -60 dB. The left current at 2 kHz: about 0.44 LSB peak if the amplifier makes them,
+  below 0.03 if the sense does. No louder step before that.
 
 **What makes -30 dB safe** is the calculation: 8 mW for a sine, 16 mW for a square wave, per speaker. That EXP2770 already played at
 -30 dB proves less: it probably played the wrong block, and a real full-scale tone has about 1.5 times its power.
