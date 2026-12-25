@@ -112457,3 +112457,21 @@ HYPOTHESIS: A1 is as fast as in EXP3291; B is taken and lets more than 255 packe
 WHAT IS STILL UNKNOWN: neither switch was ever on in hardware, so B and C are first runs of that code.
 STOP: device not OK, switch not taken, no connect in 3 attempts, wrong receipt, TxRescues, DataTxBadId or StallEpisodes above 0, an SError or bugcheck line, lost saved network. The script then restarts the device with both switches off.
 RECOVERY: 0.1.76.0 (BCMWLAN-W5760-d1e4076ed-signed). If the guest is lost during a device start in B or C, delete TxEarlyDone and TxBellBatch from the service key Parameters after the next boot. fMinimizeConnections stays unchanged. The speeds are compared inside the run only.
+
+EXP3295 HARDWARE ACTUAL 2026-12-25T08:13:28Z: Wi-Fi driver 0.1.77.0 installed, both transmit switches were taken for the first time and worked without an error; neither shows a gain. Script verdict PASS at 08:13:04Z, 0.1.77.0 stays with both switches off.
+- Speeds in Mbit/s, two rounds each. Upload 1 stream: A1 292/283, B 304/296, C 308/298, A2 281/304. Upload 4 streams: A1 310/312, B 310/315, C 319/312, A2 315/302. Download 1 stream: A1 275/284, B 292/280, C 287/277, A2 282/278. Download 4 streams: A1 340/335, B 346/337, C 325/331, A2 342/323.
+- B TxEarlyDone=1: taken, up to 512 packets in flight instead of 255. No better upload.
+- C TxBellBatch=32: taken, 59426 doorbells for 863341 packets instead of one per packet, same speed; the script saw no lower CPU load.
+- Five device starts, each connected at the first attempt. SError lines 0, the saved network is still there, both values are deleted, the cable stayed up. Windows was not restarted.
+- The hypothesis about the mechanism is confirmed (switches are read, deeper queue, fewer doorbells); the hope for speed is not.
+Evidence: experiments/EXP3295-wifi.
+
+EXP3296 HARDWARE BEFORE 2026-12-25T08:13:28Z: cross-frame lead on 3123, step L0, tracking only. Device value Wom1Ov2CrossLead=1, one ordered restart, GPU 30.0.3123.0 (0bc88ffac, SHA256SUMS 7a591d42), m1n1 750619fa + Mu 170a91b4. Sheet handoff/perf-next/SHEET.md.
+HYPOTHESIS: in at least 99 % of the frames the driver can prove that the first compute job of a frame touches nothing the last render of the frame before may write (word 8 of measure-d3d12-ov2-cross-lead near word 0 and word 7, words 6 and 9 near 0).
+WHY THIS HYPOTHESIS: (1) that compute job is submitted 224 us before the render ends in 5430 frames of EXP3277 s1; (2) macOS overlaps the same pair; (3) N4c-v4 removed both refusals of EXP2327, and the refusal by folded kernels is handled since 95b481320 and 278df4566.
+SINGLE VARIABLE: the device value. The process word APPLE_AGX_D3D12_OV2_CROSS_EXECUTION is absent, so submissions stay unchanged and only the counters run.
+WINDOWS CONTRACT, AGX/ASAHI CONTRACT and TRANSLATION: as in the sheet. WHAT IS STILL UNKNOWN: whether every frame passes the verdict today, and in later steps what the overlap yields.
+STEPS: value set and read back, the other lead and pair values absent; restart; suite arm64 with the word absent; one short run with the driver log; counters. The word 1 follows only when the counters allow it, with its own line in this record.
+STOP: 0x116, reset, device removed, wrong picture, suite failure. Then the value is deleted and Windows restarted.
+RECOVERY: delete Wom1Ov2CrossLead, restart; package way back 3122 with APPLE_AGX_D3D12_GPU_WAIT=1; STANDING stays 3119, 3113 only in an emergency. The display stays on, no reset is provoked.
+Run: experiments/EXP3296-lead/stage.sh, l0.sh. Evidence experiments/EXP3296-lead/evidence and EXP3296-vis.
