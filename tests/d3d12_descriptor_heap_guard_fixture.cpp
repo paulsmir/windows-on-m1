@@ -3,7 +3,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-using BOOL=bool; using VOID=void; using UINT=unsigned; using UINT64=uint64_t; using SIZE_T=size_t; using BYTE=unsigned char; using HRESULT=int;
+using BOOL=bool; using VOID=void; using UINT=unsigned; using UINT64=uint64_t; using SIZE_T=size_t; using BYTE=unsigned char; using HRESULT=int; using D3D12DDI_DESCRIPTOR_HEAP_TYPE=unsigned;
 #define APIENTRY
 #define APPLE_AGX_D3D12_NATIVE_OWNER
 #define SUCCEEDED(x) ((x)>=0)
@@ -47,7 +47,11 @@ static void ReleaseHeap(AgxD3d12Device *,AgxD3d12Heap *h){free(h->native);memset
 static void AcquireSRWLockExclusive(int *){} static void ReleaseSRWLockExclusive(int *){}
 static void AgxD3d12NullTextureDescriptor(void *p){memset(p,0x11,24);}
 static void AgxD3d12NullPbeDescriptor(void *p){memset(p,0x22,24);}
-static void AdmissionUmdDiagnostic(const char *,HRESULT,const UINT *,UINT){}
+static UINT created[7],destroyed[4];static int creations,destructions;
+static void AdmissionUmdDiagnostic(const char *stage,HRESULT,const UINT *v,UINT n){
+ if(!strcmp(stage,"measure-d3d12-descriptor-heap")){assert(n==7);memcpy(created,v,sizeof(created));++creations;}
+ if(!strcmp(stage,"measure-d3d12-descriptor-heap-destroy")){assert(n==4);memcpy(destroyed,v,sizeof(destroyed));++destructions;}}
+static UINT64 PsoClock(){return 0;} static UINT PsoMicroseconds(UINT64,UINT64){return 7;}
 /* CREATE */
 int main(){
  for(bool tier3: {false,true}) for(bool cached: {false,true}) for(UINT type: {0u,1u,2u}) for(UINT count: {1u,409u,2048u,131072u}) for(UINT flags: {0u,1u,2u,3u}) for(const char *env: {"","0","1","11"}){
@@ -69,13 +73,22 @@ int main(){
     }
    }
   }
+  if(visible && type==0 && !cached){
+   /* the shadow's pages stay untouched; the GPU reads the null texture in every slot of a recycled buffer */
+   const BYTE *cpu=static_cast<const BYTE *>(h.cpu),*gpu=h.memory.mirror;const UINT64 end=guard?logical:h.memory.bytes;
+   for(UINT64 at=0;at<end;++at){assert(!cpu[at]);const UINT64 j=at%160;assert(gpu[at]==(at<logical && j>=64 && j<88?0x11:0));}
+   /* a slot nobody wrote, published by a copy, is null for the GPU as well, never address zero */
+   memset(h.memory.mirror,0x77,160);MirrorHeapForms(&h.memory,h.cpu,1);
+   for(UINT j=64;j<160;++j)assert(gpu[j]==(j<88?0x11:0));
+  }
+  assert(created[1]==count && created[3]==UINT(visible) && created[4]==UINT(((visible?h.memory.bytes:logical)+1023)>>10) && created[5]==UINT(h.memory.mirror?h.memory.bytes>>10:0) && created[6]==7);
   if(visible && type==0) {
    auto *form=HeapFormOf(h.cpu);memset(form,0x53,sizeof(*form));
    MirrorHeapForms(&h.memory,h.cpu,1);
    const BYTE *gpu=h.memory.mirror ? h.memory.mirror : static_cast<const BYTE *>(h.cpu);
    for(UINT j=0;j<sizeof(*form);++j) assert(gpu[kHeapFormOffset+j]==0x53);
   }
-  DestroyDescriptorHeap({&d},{&h});assert(!h.cpu && !h.memory.native && !d.mirrored_count && !reaches);
+  const UINT kib=created[4],shadow=created[5];DestroyDescriptorHeap({&d},{&h});assert(destroyed[0]==type && destroyed[1]==count && destroyed[2]==kib && destroyed[3]==shadow && creations==destructions);assert(!h.cpu && !h.memory.native && !d.mirrored_count && !reaches);
  }
  private_map=false;fail_map=fail_shadow=false;
  for(bool tier3: {false,true}) for(bool cached: {false,true}) {if(cached && !tier3)continue;direct=tier3;private_map=cached;option="1";AgxD3d12Device d={};d.mirrored_count=64;AgxD3d12DescriptorHeap h={};D3D12DDIARG_CREATE_DESCRIPTOR_HEAP_0001 a={0,10,3};assert(CreateDescriptorHeap({&d},&a,{&h})==E_OUTOFMEMORY);assert(!h.cpu && !h.gpuva && !h.memory.native && !reaches);}

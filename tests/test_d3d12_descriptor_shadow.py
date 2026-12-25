@@ -43,7 +43,7 @@ class DescriptorShadow(unittest.TestCase):
         create = function(DDI.read_text(), 'static HRESULT APIENTRY CreateDescriptorHeap(')
         self.assertIn('heap->memory.mirror = static_cast<unsigned char *>(heap->cpu);', create)
         self.assertIn('heap->memory.cpu = heap->cpu = shadow;', create)
-        self.assertIn('memcpy(heap->memory.mirror, heap->cpu, static_cast<SIZE_T>(heap->memory.bytes));', create)
+        self.assertIn('NullHeapForms(heap->memory.mirror, heap->descriptors);', create)
 
 
 if __name__ == '__main__':
