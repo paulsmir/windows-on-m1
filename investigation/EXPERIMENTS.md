@@ -112490,3 +112490,9 @@ EXP3296 HARDWARE NOTE 2026-12-25T08:38:37Z: step L1 stopped at 08:37:32Z by the 
 - Picture pair, kit judge: sky 1.4 % and belt 1.1 % at capture 5800, nebula 0.4 %.
 - Offline check after the stop (pairdetail.py): 5800 is the first judged frame, the judge has no time tolerance to its earlier side, and the scene darkens fast there. With that side taken from the slope of the next frame: sky 0.86, nebula 0.18, belt 0.47. A pair without any lead from two boots (word absent now against EXP3288 s1) reaches 1.54 % with the unchanged judge.
 - This is an explanation found after the stop and not a new verdict. The architect decides whether the runs go on.
+
+EXP3296 HARDWARE NOTE 2026-12-25T08:39:18Z: the architect changed the picture rule after the stop and before the next runs, and released the paired short runs.
+- The limit of 0.9 % was missed (1.4 %). The architect calls it a bad limit, because pairs without any lead reach 0.92 to 1.54 % with the same judge.
+- New rule: 3 % stays the hard stop, and the pictures of the lever must not be worse than a control of two runs without it in the same boot.
+- Pictures would touch the timing, so the four timed runs take none. A second picture run with the word absent (qz) follows them: pz against qz is the control, po against pz and po against qz are the test.
+- Speed rule: the mean of the two runs with the word 1 against the mean of the two without. A gain of 0.1 frames per second or more leads to picture pairs at 110 and 150 s and a report before any FULL run. Less than that ends the lever: value deleted, then the first run of 3124.
