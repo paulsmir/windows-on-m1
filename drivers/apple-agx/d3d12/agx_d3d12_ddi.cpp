@@ -666,8 +666,10 @@ struct AgxD3d12Device {
     /* C5: the owner heaps by GPU VA, so a root descriptor (a VA) resolves
      * to its buffer and offset */
     SRWLOCK heap_lock;
-    UINT heap_count;
-    struct AgxD3d12Heap *heaps[4096];
+    UINT heap_count, heap_capacity;
+    UINT heap_tiled; /* registered heaps with a tile snapshot */
+    UINT64 heap_order;
+    struct AgxD3d12HeapEntry *heaps; /* sorted by gpuva; grown on demand */
     /* EXP1855: the shader-visible CBV/SRV/UAV descriptor heaps whose
      * shadows a CPU descriptor handle may point into (heap_lock) */
     UINT mirrored_count;
@@ -898,6 +900,11 @@ static void APIENTRY DestroyDevice(D3D12DDI_HDEVICE handle) {
     if (device && device->owner) {
         (void)AgxD3d12OwnerDestroy(static_cast<AGX_D3D12_OWNER *>(device->owner));
         device->owner = nullptr;
+    }
+    if (device) {
+        free(device->heaps);
+        device->heaps = nullptr;
+        device->heap_count = device->heap_capacity = 0;
     }
 #else
     (void)handle;
@@ -2177,29 +2184,88 @@ static AGX_D3D12_OWNER *EnsureOwner(AgxD3d12Device *device) {
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
 /* Metadata only: never hold this lock across native/core callbacks. Returned
  * heap pointers retain the caller's existing valid-resource lifetime contract. */
-static void RegisterHeap(AgxD3d12Device *device, AgxD3d12Heap *heap) {
-    AcquireSRWLockExclusive(&device->heap_lock);
-    if (device->heap_count < ARRAYSIZE(device->heaps)) device->heaps[device->heap_count++] = heap;
-    ReleaseSRWLockExclusive(&device->heap_lock);
+struct AgxD3d12HeapEntry {
+    UINT64 gpuva;
+    UINT64 reach; /* the largest gpuva + bytes of this entry and all before it */
+    AgxD3d12Heap *heap;
+    UINT64 order; /* registration order: the oldest of overlapping heaps wins */
+};
+/* the number of entries that start at or below va */
+static UINT HeapEntriesUpTo(const AgxD3d12HeapEntry *entries, UINT count, UINT64 va) {
+    const AgxD3d12HeapEntry *base = entries;
+    while (count > 1) {
+        const UINT half = count / 2u;
+        base += base[half - 1u].gpuva <= va ? half : 0u;
+        count -= half;
+    }
+    return static_cast<UINT>(base - entries) + (count && base->gpuva <= va ? 1u : 0u);
 }
+/* Recompute reach from entry i on; disjoint heaps stop after one step. It
+ * uses bytes, an upper bound of DescriptorHeapBytes that never changes while
+ * the heap is registered (descriptor_bytes is set after registration). */
+static void HeapUpdateReach(AgxD3d12Device *device, UINT i, bool inserted) {
+    for (UINT at = i; at < device->heap_count; ++at) {
+        AgxD3d12HeapEntry *entry = &device->heaps[at];
+        const UINT64 end = entry->heap->bytes > ~0ULL - entry->gpuva ? ~0ULL : entry->gpuva + entry->heap->bytes;
+        const UINT64 reach = at && entry[-1].reach > end ? entry[-1].reach : end;
+        if (reach == entry->reach && !(inserted && at == i)) break;
+        entry->reach = reach;
+    }
+}
+/* E_OUTOFMEMORY leaves the registry unchanged; the caller fails its create. */
+static HRESULT RegisterHeap(AgxD3d12Device *device, AgxD3d12Heap *heap) {
+    HRESULT hr = S_OK;
+    AcquireSRWLockExclusive(&device->heap_lock);
+    if (device->heap_count == device->heap_capacity) {
+        const UINT capacity = device->heap_capacity ? device->heap_capacity * 2u : 256u;
+        void *grown = capacity > device->heap_capacity
+            ? realloc(device->heaps, static_cast<size_t>(capacity) * sizeof(AgxD3d12HeapEntry)) : nullptr;
+        if (grown) {
+            device->heaps = static_cast<AgxD3d12HeapEntry *>(grown);
+            device->heap_capacity = capacity;
+        } else {
+            hr = E_OUTOFMEMORY;
+        }
+    }
+    if (SUCCEEDED(hr)) {
+        const UINT i = HeapEntriesUpTo(device->heaps, device->heap_count, heap->gpuva);
+        memmove(device->heaps + i + 1, device->heaps + i, (device->heap_count - i) * sizeof(AgxD3d12HeapEntry));
+        device->heaps[i] = {heap->gpuva, 0, heap, device->heap_order++};
+        ++device->heap_count;
+        if (heap->tiles) ++device->heap_tiled;
+        HeapUpdateReach(device, i, true);
+    }
+    ReleaseSRWLockExclusive(&device->heap_lock);
+    return hr;
+}
+/* A heap that was never registered (textures) is not found and changes nothing. */
 static void UnregisterHeap(AgxD3d12Device *device, AgxD3d12Heap *heap) {
     AcquireSRWLockExclusive(&device->heap_lock);
-    for (UINT i = 0; i < device->heap_count; ++i)
-        if (device->heaps[i] == heap) {
-            device->heaps[i] = device->heaps[--device->heap_count];
+    for (UINT i = HeapEntriesUpTo(device->heaps, device->heap_count, heap->gpuva);
+         i && device->heaps[i - 1].gpuva == heap->gpuva; --i)
+        if (device->heaps[i - 1].heap == heap) {
+            --device->heap_count;
+            memmove(device->heaps + i - 1, device->heaps + i, (device->heap_count - (i - 1)) * sizeof(AgxD3d12HeapEntry));
+            if (heap->tiles) --device->heap_tiled;
+            HeapUpdateReach(device, i - 1, false);
             break;
         }
     ReleaseSRWLockExclusive(&device->heap_lock);
 }
 static AgxD3d12Heap *HeapAt(AgxD3d12Device *device, UINT64 va, UINT64 *offset) {
     AgxD3d12Heap *result = nullptr;
+    UINT64 order = ~0ULL;
     AcquireSRWLockShared(&device->heap_lock);
-    for (UINT i = 0; va && i < device->heap_count; ++i) {
-        AgxD3d12Heap *heap = device->heaps[i];
-        if (va >= heap->gpuva && va - heap->gpuva < DescriptorHeapBytes(heap)) {
-            *offset = va - heap->gpuva;
+    /* Back from the last heap that starts at or below va while an earlier one
+     * can still reach it: one step when no heaps overlap. */
+    for (UINT i = va ? HeapEntriesUpTo(device->heaps, device->heap_count, va) : 0u;
+         i && device->heaps[i - 1].reach > va; --i) {
+        const AgxD3d12HeapEntry *entry = &device->heaps[i - 1];
+        AgxD3d12Heap *heap = entry->heap;
+        if (entry->order < order && va - entry->gpuva < DescriptorHeapBytes(heap)) {
+            *offset = va - entry->gpuva;
             result = heap;
-            break;
+            order = entry->order;
         }
     }
     ReleaseSRWLockShared(&device->heap_lock);
@@ -2247,9 +2313,11 @@ static void ReleaseHeap(AgxD3d12Device *device, AgxD3d12Heap *heap) {
         /* C53 B3: reserved buffers keep the GPU mapping (the owner holds the
          * backing BO); their snapshot forgets this heap */
         AcquireSRWLockExclusive(&device->heap_lock);
-        for (UINT i = 0; i < device->heap_count; ++i)
-            for (UINT t = 0; device->heaps[i]->tiles && t < device->heaps[i]->tile_count; ++t)
-                if (device->heaps[i]->tiles[t].heap == heap) device->heaps[i]->tiles[t] = {};
+        for (UINT i = 0; device->heap_tiled && i < device->heap_count; ++i) {
+            AgxD3d12Heap *reserved = device->heaps[i].heap;
+            for (UINT t = 0; reserved->tiles && t < reserved->tile_count; ++t)
+                if (reserved->tiles[t].heap == heap) reserved->tiles[t] = {};
+        }
         ReleaseSRWLockExclusive(&device->heap_lock);
         free(heap->tiles);
         free(heap->geometry);
@@ -2310,11 +2378,12 @@ static HRESULT CreateHeap(AgxD3d12Device *device, const D3D12DDIARG_CREATEHEAP_0
             heap->gpuva = buffer.GpuVa;
             heap->cpu = buffer.Cpu; /* NULL for a NOT_AVAILABLE heap: Map refuses it */
             heap->allocation = AgxD3d12OwnerBufferAllocation(owner, &buffer);
-            RegisterHeap(device, heap);
+            native = RegisterHeap(device, heap);
         }
         const UINT receipt[] = {2u, static_cast<UINT>(heap->bytes >> 16), heap->allocation != 0 ? 1u : 0u,
                                 static_cast<UINT>(heap->gpuva >> 16), static_cast<UINT>(heap->gpuva >> 32)};
         AdmissionUmdDiagnostic("measure-d3d12-heap", native, receipt, 5);
+        if (FAILED(native) && heap->native) ReleaseHeap(device, heap);
         return native;
     }
 #endif
@@ -2445,7 +2514,13 @@ static HRESULT EnsureHeapBacking(AgxD3d12Device *device, AgxD3d12Heap *heap) {
         if (SUCCEEDED(hr)) {
             heap->native = buffer.Resource;
             heap->gpuva = buffer.GpuVa;
-            RegisterHeap(device, heap);
+            hr = RegisterHeap(device, heap);
+            if (FAILED(hr)) {
+                /* still a deferred heap: only its stub remains */
+                AgxD3d12OwnerDestroyBuffer(owner, &buffer);
+                heap->native = nullptr;
+                heap->gpuva = 0;
+            }
         }
         const UINT receipt[] = {static_cast<UINT>(heap->bytes >> 16), static_cast<UINT>(heap->gpuva >> 16),
                                 static_cast<UINT>(heap->gpuva >> 32)};
@@ -2537,7 +2612,10 @@ static HRESULT CreateReservedBuffer(AgxD3d12Device *device, AgxD3d12Heap *heap,
         heap->allocation = AgxD3d12OwnerBufferAllocation(owner, &buffer);
         heap->tiles = tiles;
         heap->tile_count = static_cast<UINT>(bytes / tile);
-        RegisterHeap(device, heap);
+        hr = RegisterHeap(device, heap);
+        if (FAILED(hr)) ReleaseHeap(device, heap);
+    }
+    if (SUCCEEDED(hr)) {
         resource->heap = heap;
         resource->gpuva = heap->gpuva;
         resource->bytes = arg->Width;
@@ -2595,7 +2673,10 @@ static HRESULT CreateReservedTexture(AgxD3d12Device *device, AgxD3d12Heap *heap,
         heap->tiles = snapshot;
         heap->tile_count = tiles;
         heap->geometry = geometry;
-        RegisterHeap(device, heap);
+        hr = RegisterHeap(device, heap);
+        if (FAILED(hr)) ReleaseHeap(device, heap);
+    }
+    if (SUCCEEDED(hr)) {
         resource->heap = heap;
         resource->bytes = heap->bytes;
         resource->type = D3D12DDI_RT_TEXTURE2D;
