@@ -112033,3 +112033,25 @@ EXP3283 HARDWARE BEFORE 2026-12-25T02:38:17Z: Portal 2 full screen on 3121 with 
 - READ: refusal or not, delay of the page-table writes against the reservation, silence or not, frame rate.
 - STEPS: one start, 215 s, recorder as in EXP3282, closed by the engine command. Proof of the switch: no measure-paging-defer line of the game. Then the parts B and C of the order under the same number.
 - STOP: bugcheck, GPU reset, or a Steam window that asks for anything. Evidence .local/experiments/EXP3283-defer/evidence.
+
+EXP3283 ACTUAL 2026-12-25T03:01:18Z: 30.0.3121.0, same boot (02:18:03Z), nothing installed.
+- A, full screen with APPLE_AGX_DEFER_MAP_WAIT=0: died as before, about 60 frames per second for 17 to 18 s, then measure-map-publish 0x8007000E after 2000 ms, reject-native-allocation, 0x887a0005. No paging-defer line of the game, so the switch was in effect.
+- KERNEL TRACE, three runs: VidMm reports "Unrecoverable page in failure" and marks the device as failed (Reason=12) BEFORE the UMD side. EXP3279 pid 9280 01:09:56.747262, Reason=6 at 01:09:57.934686. EXP3282 full1 pid 6104 02:31:14.415333, Reason=6 at 02:31:15.526929. EXP3283 A pid 5104 02:39:22.504990, Reason=6 at 02:39:23.876241.
+- CORRECTION to the READING in the EXP3282 ACTUAL (the wait holds the page-table writes back): superseded. The device was dead 1.1 s before the refused bind; the missing entries follow from that. Cause found by the architect's agent in the raw trace of EXP3282: segment 2 is exhausted (ReserveResource of 16 MB fails from 10.40 s, two defragmentations, then the failure).
+- B dropped by the architect.
+- C, no UMD trace and no event trace, rate = growth of the GpuQueued receipt over its own time stamp: borderless 2560x1600 10.46 frames per second over 63.5 s, window 1280x720 35.17 over 62.3 s. Both closed with code 0, no skipped and no failed copy.
+- C, 10 s borderless recording (DxgKrnl, CSwitch, ReadyThread; no CPU samples on this guest), 109 presents, medians: frame 91.95 ms = 14.69 from unlock to present submit + 11.03 from submit to lock (8.71 until the copy packet starts, 2.32 copy packet) + 66.25 lock to unlock. CPU copy about 247 MB/s on the game thread, cores 4-7. dwm busiest thread 104 ms/s.
+- Segment use resident, agx_segstats index 1 (311 MiB) / index 2 (4096 MiB): borderless before 114 / 235, start 168 / 759, 30 s and end 308 / 901. Window before 119 / 255, start to end 189 / 662. The index starts at 0; that index 1 is SegmentId 2 is an inference.
+- HYPOTHESIS, not measured: the CPU reads a write-combined mapping; allocation_windows.c keeps the default mapping for CPU-visible allocations.
+- VERDICT: hypothesis REJECTED, the deferred waits are not the cause. No bugcheck, no GPU reset.
+- Evidence: .local/experiments/EXP3283-defer/evidence (nodefer, dead.txt, bl-notrace, win-notrace, rec).
+
+EXP3284 HARDWARE BEFORE 2026-12-25T03:01:18Z: desktop risk of the MSAA caps planned for 3122, checked per process on 3121 (architect order 2026-12-25). Same boot (02:18:03Z), nothing installed, no machine setting, dwm untouched.
+- State: 30.0.3121.0 (080e9a96d), Wom1PresentStagingOff=0, m1n1 750619fa + Mu 170a91b4. Base of the driver line STANDING 3119; recovery 3120, emergency 3113.
+- SINGLE VARIABLE: APPLE_AGX_D3D_MSAA_CAPS=20 and APPLE_AGX_D3D_SCREEN_MSAA=1 in the environment of the test program only.
+- ATOMIC CONTRACT: the two switches go together: the first makes the format caps answer 2x and 4x, the second gives the screen the matching backend; one without the other would advertise what is not there.
+- HYPOTHESIS: device creation at the default feature level succeeds with these caps.
+- WHY THIS HYPOTHESIS: policy 0x20 follows the rule the refusals of EXP1285 to EXP1289 agree with (read-only members answer no levels). Discard 4x windows are refused with 0x80070057 on 3120 without the caps (EXP3279 NOTE).
+- WHAT IS STILL UNKNOWN: whether the runtime of this Windows accepts the caps for D3D10 and D3D11, arm64 and x86.
+- CASES: d3d11-discard-win, d3d11-discard-4x-win, d3d10-discard-4x-win, arm64 and x86, with the UMD trace as proof of the switch (measure-msaa-check).
+- FAIL: a device cannot be created. STOP: bugcheck, GPU reset. Evidence .local/experiments/EXP3284-msaa.
