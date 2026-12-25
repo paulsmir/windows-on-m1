@@ -1,7 +1,7 @@
 # Wi-Fi speed
 
-State 2026-12-25. Measured on AppleBcmWlan 0.1.72.0, 0.1.73.0 and 0.1.76.0 with its switches off. Package 0.1.77.0 is built and has not run
-on hardware.
+State 2026-12-25, after EXP3295. AppleBcmWlan 0.1.77.0 is installed and works. Its two transmit switches were tested, brought no
+measurable gain, and stay off.
 
 ## Short answer
 
@@ -28,17 +28,20 @@ down, with the processor nearly idle. That limit is outside the Wi-Fi driver and
 | Signal | -65 dBm in EXP3163, -60 to -72 dBm on 2026-12-24 | receipt `WlanLinkQRssi` |
 
 Just after the browser test the receive rate was 720.6 and the transmit rate 576.5 to 648.5. Download reached 66 % of its rate,
-a good value. Upload reached about 46 to 52 %. Upload is the weaker side.
+a good value. Upload reached about 46 to 52 %.
+
+That upload figure is probably not the limit of the radio or the driver: EXP3295 sent 302 to 319 Mbit/s to the Mac with 4 streams,
+although those packets crossed the air twice. One hop should do better than that, not worse. The internet line, the test server or
+the browser may be the limit. Not checked, and the two tests differ: the browser ran at about -70 dBm on 0.1.72.0, EXP3295 at -60 dBm. A speed test on another machine on the same line would tell: if it also stops near 300 up, the line is
+the limit.
 
 ## Levers, best first
 
 1. **Signal.** At -70 dBm the link runs at half its highest rate. A better place for the access point or the machine is worth
    more than any driver change.
-2. **Upload depth.** The Windows packet ring has 256 entries and the driver kept each packet until the firmware reported it
-   sent, so at most 255 wait in the radio. EXP2559 shows that edge: with the queue stopped, 255 of the 512 own buffers were in
-   use. One 802.11ax aggregate can hold 256 packets. The queue does fill up in
-   use: in the 4-stream upload of EXP3275 202059 packets were posted and 201804 reported sent, exactly 255 in flight. Whether a
-   deeper queue is also faster is not measured yet.
+2. **Find what limits the upload** before changing the driver again: the speed test on another machine, as described above.
+
+Tested without gain (EXP3295): a deeper upload queue, and fewer doorbells.
 
 Not limits at these rates: the BAR trap (1.1 us per doorbell), the copy per packet, ring indices (host memory), power save.
 Write-combining BARs (0.1.73.0) bring no speed by themselves, because the trap stays.
@@ -62,7 +65,32 @@ So the experiment says nothing about the switches. Speeds in Mbit/s, two rounds 
 The 4-stream upload was 7 to 16 % higher on 0.1.76.0. The old driver was not measured again afterwards, so a change of the link
 during the run is not excluded.
 
-## The two switches (0.1.77.0), both off by default
+## EXP3295: both switches on for the first time, no gain
+
+0.1.77.0, one guest, order A1, B, C, A2, a device start before each arm. Mbit/s to the Mac over Wi-Fi, two rounds each:
+
+| | A1, off | B, `TxEarlyDone` 1 | C, `TxBellBatch` 32 | A2, off |
+|---|---|---|---|---|
+| up, 4 streams | 310 / 312 | 310 / 315 | 319 / 312 | 315 / 302 |
+| up, 1 stream | 292 / 283 | 304 / 296 | 308 / 298 | 281 / 304 |
+| down, 4 streams | 340 / 335 | 346 / 337 | 325 / 331 | 342 / 323 |
+| down, 1 stream | 275 / 284 | 292 / 280 | 287 / 277 | 282 / 278 |
+| most packets in flight | 255 | 512 | 255 | 255 |
+| doorbells / packets | 854868 / 854868 | 865636 / 865636 | 59426 / 863341 | 845599 / 845599 |
+
+- **Both did what they were built for.** B filled the whole 512-buffer pool, C sent 93 % fewer doorbells.
+- **Depth is not the limit in this test.** With twice the queue the 4-stream upload stayed the same. The queue fills because
+  something behind it is slower, not because it is short.
+- **Doorbells are not the limit either.** The processor load in C lies inside the spread of the arms without switches. That
+  spread is wide, so a small saving could be hidden.
+- **What the test cannot say:** both links share one channel, so a gain that shows only with one radio hop is not excluded.
+- **Nothing broke:** 5 device starts, each connected at the first attempt; `TxRescues`, firmware traps and dropped receive packets 0.
+
+`RxStarved` was 41028 to 67044 per arm. This is not packet loss. It counts refill calls that found the pool of 640 buffers empty,
+because Windows still held the rest. By the driver's count the firmware always had at least 320 of 575 buffers. All received packets went to
+Windows. A larger pool is therefore not justified by this data.
+
+## How the two switches work (0.1.77.0), both off by default
 
 **`TxEarlyDone` 1.** The driver copies each frame into its own buffer anyway, so the packet can go back to Windows right after the
 copy.
