@@ -7,7 +7,12 @@
 # Step 3: -Until check (default) asks the kernel driver about a job and does not
 # send it; -Until one also runs one dispatch on the GPU; -Until all adds fills,
 # copies, timestamps and 160 jobs in a row.
-param([Parameter(Mandatory)][int]$Step,[ValidateSet('check','one','all')][string]$Until='check')
+#
+# Step 4: the numbered draws of icd_smoke_draw.h (-Draws, default: those every kernel
+# driver with scenes builds). check asks about each; one also runs each on the GPU
+# with every pixel compared, one after the other; all adds 20 rounds of each.
+# Draws 7 to 9 need a kernel driver with AGX_WIN32_DEVICE_FEATURE_FREE_DEPTH.
+param([Parameter(Mandatory)][int]$Step,[ValidateSet('check','one','all')][string]$Until='check',[string]$Draws='1,2,3,4,5,6,10,11,12,13')
 $ErrorActionPreference='Stop'; Set-Location $PSScriptRoot
 $env:AGX_VK_DEVICE=''
 # What the kernel driver and Windows write down when a job goes wrong. The driver
@@ -29,7 +34,8 @@ function Changes($when){
   $now=Notes; $script:changed=$false
   foreach($n in $now.Keys){ if("$($now[$n])" -cne "$($first[$n])"){ $script:changed=$true; "CHANGED $when ${n}: $($first[$n]) -> $($now[$n])" } }
 }
-function Run($exe,$arguments,$seconds,$message){
+$asked='the KMD would run this job, AGX_VK_SUBMIT=check does not send it'
+function Run($exe,$arguments,$seconds,$message,$line){
   Changes 'before'
   if($changed){ Write-Output "STEP$Step STOP receipts before $exe $arguments"; exit 1 }
   $name=[IO.Path]::GetFileNameWithoutExtension($exe)+'-'+($arguments -replace '[^\w]+','_')
@@ -47,6 +53,8 @@ function Run($exe,$arguments,$seconds,$message){
   if($p.ExitCode){ Write-Output "STEP$Step STOP $exe $arguments"; exit 1 }
   if($message -and -not (Select-String -Path "$name.err" -SimpleMatch $message -Quiet)){
     Write-Output "STEP$Step STOP no message '$message'"; exit 1 }
+  if($line -and -not (Select-String -Path "$name.out" -Pattern $line -Quiet)){
+    Write-Output "STEP$Step STOP no line '$line'"; exit 1 }
   if($changed){ Write-Output "STEP$Step STOP receipts after $exe $arguments"; exit 1 }
 }
 foreach($line in Get-Content SHA256SUMS){
@@ -59,11 +67,22 @@ Run 'wddm_test.exe' '' 120
 Run 'icd_smoke.exe' 'vulkan_asahi.dll' 60
 if($Step -eq 3){
   Run 'icd_smoke.exe' 'vulkan_asahi.dll wddm' 120
-  Run 'icd_smoke.exe' 'vulkan_asahi.dll wddm check' 120 'the KMD would run this job, AGX_VK_SUBMIT=check does not send it'
+  Run 'icd_smoke.exe' 'vulkan_asahi.dll wddm check' 120 $asked
   if($Until -ne 'check'){ Run 'icd_smoke.exe' 'vulkan_asahi.dll wddm compute 1' 180 }
   if($Until -eq 'all'){ Run 'icd_smoke.exe' 'vulkan_asahi.dll wddm compute 20' 300 }
   Write-Output "STEP3 PASS until $Until"; exit 0
 }
+if($Step -eq 4){
+  $list=@($Draws -split ',' | ForEach-Object { [int]$_ })
+  if(-not $list.Count -or @($list | Where-Object { $_ -lt 1 -or $_ -gt 13 }).Count){ Write-Output 'STEP4 STOP draws are 1 to 13'; exit 1 }
+  # a dispatch first: without a working step 3 no render
+  if($Until -ne 'check'){ Run 'icd_smoke.exe' 'vulkan_asahi.dll wddm compute 1' 180 }
+  foreach($n in $list){ Run 'icd_smoke.exe' "vulkan_asahi.dll wddm check $n" 120 $asked }
+  if($Until -ne 'check'){ foreach($n in $list){ Run 'icd_smoke.exe' "vulkan_asahi.dll wddm render 1 $n" 180 '' "draw $n, .*: 1 times, every pixel right$" } }
+  if($Until -eq 'all'){ foreach($n in $list){ Run 'icd_smoke.exe' "vulkan_asahi.dll wddm render 20 $n" 300 '' "draw $n, .*: 20 times, every pixel right$" } }
+  Write-Output "STEP4 PASS until $Until draws $($list -join ',')"; exit 0
+}
+if($Step -ne 1 -and $Step -ne 2){ Write-Output "STEP$Step STOP unknown step"; exit 1 }
 Run 'kernel_smoke.exe' 'wddm 10' 60
 Run 'kernel_smoke.exe' 'wddm 1000' 600
 Run 'icd_smoke.exe' 'vulkan_asahi.dll wddm' 300

@@ -85,7 +85,7 @@ static const struct draw_case draw_cases[] = {
 /* Images of several layers, which the driver has to handle one by one. */
 enum layer_case { BLIT_ARRAY, BLIT_3D, RESOLVE_ARRAY, LAYER_CASES };
 static const char *const layer_names[] = {
-   "blit of three layers", "mirrored blit of four slices", "resolve of three layers"};
+   "blit of three layers", "mirrored blit of three slices", "resolve of three layers"};
 #define CASES (DRAWS + LAYER_CASES)
 
 static int
@@ -503,8 +503,9 @@ pattern(unsigned layer, unsigned x, unsigned y)
    return 0x80000000u | layer << 24 | y << 12 | x;
 }
 
-/* Source and destination have four layers or slices. The array blit and the
- * resolve bring layers 1..3 to 0..2; the last one keeps OUTSIDE. */
+/* Source and destination have four layers or slices, and three are written: the
+ * array blit brings layers 0..2 to 1..3, the 3D blit slices 0..2 mirrored to
+ * 1..3, the resolve layers 1..3 to 0..2. The other one keeps OUTSIDE. */
 static int
 layer_run(struct draw_context *t, enum layer_case which)
 {
@@ -555,20 +556,20 @@ layer_run(struct draw_context *t, enum layer_case which)
       }
    }
    draw_barrier(t, commands);
-   const VkImageSubresourceLayers source = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 3};
-   const VkImageSubresourceLayers target = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 3};
+   const VkImageSubresourceLayers low = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 3};
+   const VkImageSubresourceLayers high = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 3};
    if (which == BLIT_ARRAY) {
-      const VkImageBlit blit = {source, {{0, 0, 0}, {LAYER, LAYER, 1}},
-                                target, {{0, 0, 0}, {LAYER, LAYER, 1}}};
+      const VkImageBlit blit = {low, {{0, 0, 0}, {LAYER, LAYER, 1}},
+                                high, {{0, 0, 0}, {LAYER, LAYER, 1}}};
       vkCmdBlitImage(commands, from.image, general, to.image, general, 1, &blit,
                      VK_FILTER_NEAREST);
    } else if (which == BLIT_3D) {
-      const VkImageBlit blit = {all.imageSubresource, {{0, 0, 4}, {LAYER, LAYER, 0}},
-                                all.imageSubresource, {{0, 0, 0}, {LAYER, LAYER, 4}}};
+      const VkImageBlit blit = {all.imageSubresource, {{0, 0, 3}, {LAYER, LAYER, 0}},
+                                all.imageSubresource, {{0, 0, 1}, {LAYER, LAYER, 4}}};
       vkCmdBlitImage(commands, from.image, general, to.image, general, 1, &blit,
                      VK_FILTER_NEAREST);
    } else {
-      const VkImageResolve resolve = {source, {0, 0, 0}, target, {0, 0, 0}, size};
+      const VkImageResolve resolve = {high, {0, 0, 0}, low, {0, 0, 0}, size};
       vkCmdResolveImage(commands, from.image, general, to.image, general, 1, &resolve);
    }
    draw_barrier(t, commands);
@@ -586,10 +587,10 @@ layer_run(struct draw_context *t, enum layer_case which)
       unsigned wrong = 0;
       for (unsigned i = 0; i < 4 * LAYER * LAYER; ++i) {
          const unsigned l = i / (LAYER * LAYER), x = i % LAYER, y = i / LAYER % LAYER;
-         const uint32_t want = which == BLIT_3D         ? pattern(3 - l, x, y)
-                               : l == 3                 ? OUTSIDE
-                               : which == RESOLVE_ARRAY ? 0xff000001 + l
-                                                        : pattern(l + 1, x, y);
+         const uint32_t want = l == (which == RESOLVE_ARRAY ? 3 : 0) ? OUTSIDE
+                               : which == RESOLVE_ARRAY              ? 0xff000001 + l
+                               : which == BLIT_3D                    ? pattern(3 - l, x, y)
+                                                                     : pattern(l - 1, x, y);
          if (t->map[i] != want && !wrong++ && t->executed)
             printf("%s: layer %u, pixel %u,%u is 0x%08x, not 0x%08x\n", layer_names[which], l, x,
                    y, t->map[i], want);
