@@ -89,6 +89,8 @@ extern void (*AgxWin32FirstFaultHook)(unsigned site, uintptr_t context,
 extern void (*AgxWin32VdmTraceHook)(uint64_t va, const uint32_t *words,
                                     unsigned count, unsigned draws);
 extern void (*AgxWin32PerfHook)(const char *message);
+extern void (*AgxWin32PassStoreHook)(const uint32_t *values, unsigned count);
+void agx_win32_pass_store_last(void);
 }
 
 static void wgl_batch_refusal(unsigned kind, unsigned site, unsigned d0, unsigned d1) {
@@ -330,6 +332,7 @@ static struct pipe_screen *wgl_screen_create(HDC hdc) {
   AgxWin32BackendFailHook = wgl_backend_fail;
   AgxWin32FirstFaultHook = wgl_first_fault;
   AgxWin32VdmTraceHook = wgl_vdm_trace;
+  AgxWin32PassStoreHook = AdmissionUmdPassStoreReceipt;
   /* EXP1206: a perf hook makes the winsys format every perf note. */
   AgxWin32PerfHook = wgl_deep_diagnostics() ? wgl_perf_note : NULL;
   AgxWin32AsahiDrawPhasesOn = wgl_deep_diagnostics();
@@ -1788,6 +1791,10 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved
     stw_cleanup_thread();
     break;
   case DLL_PROCESS_DETACH:
+    /* The screen lives as long as the process: this is its last row. Neither
+     * call waits for a lock (a terminated thread may own it). */
+    agx_win32_pass_store_last();
+    AdmissionUmdDiagnosticFlush();
     if (reserved == NULL) {
       /* FreeLibrary. */
       stw_cleanup_thread();

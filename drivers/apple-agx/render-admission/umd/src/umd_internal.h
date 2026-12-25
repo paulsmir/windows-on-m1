@@ -569,6 +569,9 @@ BOOL AdmissionUmdMeasureEnabled(VOID);
 /* Write the buffered trace lines now (EXP1109). */
 VOID AdmissionUmdDiagnosticFlush(VOID);
 VOID AdmissionUmdDiagnosticDetach(VOID);
+VOID AdmissionUmdDiagnosticNoWait(PCSTR Stage, HRESULT Status,
+                                  const UINT *Values, UINT Count);
+VOID AdmissionUmdPassStoreReceipt(const UINT *Values, UINT Count);
 VOID AdmissionUmdSetError(ADMISSION_UMD_DEVICE *Device, HRESULT Error);
 /* The same for a refused CreateResource or OpenResource: the device lives on. */
 VOID AdmissionUmdSetCreateError(ADMISSION_UMD_DEVICE *Device, HRESULT Error);
