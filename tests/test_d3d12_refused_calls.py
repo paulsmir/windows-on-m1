@@ -1,0 +1,279 @@
+"""WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+A list error makes the runtime remove the application's device. These calls are
+valid D3D12, or name state no shader reads, and removed it:
+a clear with more than 8 rectangles, a copy of an empty box or of no bytes, a
+view of a released buffer, a draw whose render targets are all null, an indexed
+draw without an index buffer, and with SM 5.0 bytecode a root signature with a
+register or space the shader cannot name. The driver's own recorders run: every
+rectangle is recorded once and in order, eight or fewer stay one command (the
+render pass absorbs those), an empty copy records nothing, a released view is
+unbound, and calls that are really wrong still report their error.
+"""
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from test_d3d12_view_mapping import block, plane_formats
+
+ROOT = Path(__file__).resolve().parents[1]
+DDI = (ROOT / 'drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp').read_text()
+
+RECORD = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+#define APPLE_AGX_D3D12_NATIVE_OWNER 1
+#define APIENTRY
+#define S_OK 0
+#define E_INVALIDARG (-1)
+#define E_NOTIMPL (-2)
+#define FAILED(x) ((x) < 0)
+#define AGX_LIST_BIT(m) 1ull
+typedef void VOID; typedef unsigned UINT; typedef int INT, HRESULT, BOOL; typedef uint64_t UINT64; typedef float FLOAT; typedef unsigned char UINT8;
+typedef unsigned long SIZE_T;
+struct RECT { long left, top, right, bottom; }; typedef RECT D3D12DDI_RECT;
+struct D3D12DDI_HCOMMANDLIST { void *pDrvPrivate; };
+struct D3D12DDI_CPU_DESCRIPTOR_HANDLE { SIZE_T ptr; };
+struct D3D12DDI_VERTEX_BUFFER_VIEW { UINT64 BufferLocation; UINT SizeInBytes, StrideInBytes; };
+struct D3D12DDI_INDEX_BUFFER_VIEW { UINT64 BufferLocation; UINT SizeInBytes, Format; };
+struct D3D12DDI_STREAM_OUTPUT_BUFFER_VIEW { UINT64 BufferLocation, SizeInBytes, BufferFilledSizeLocation; };
+struct D3D12DDIARG_BUFFER_PLACEMENT {struct {struct {struct {void *pDrvPrivate;} hResource;UINT64 Offset;} UMD;} BaseAddress;};
+enum { D3D12DDI_RT_BUFFER = 1, DXGI_FORMAT_R16_UINT = 57, DXGI_FORMAT_R32_UINT = 42 };
+enum { kDescriptorRtv = 1, kDescriptorDsv = 2, kDescriptorUavBuffer = 5, kDescriptorUavTypedBuffer = 6, kDescriptorUavTexture = 7 };
+enum { kCommandCopy = 1, kCommandClear = 3, kCommandDraw = 5, kCommandClearDepth = 6, kCommandClearUav = 8,
+       kCommandGsBind = 20, kCommandHsBind, kCommandDsBind, kListCommands = 40 };
+enum { D3D12DDI_SHADER_VISIBILITY_VERTEX = 1, D3D12DDI_SHADER_VISIBILITY_HULL, D3D12DDI_SHADER_VISIBILITY_DOMAIN,
+       D3D12DDI_SHADER_VISIBILITY_GEOMETRY, D3D12DDI_SHADER_VISIBILITY_PIXEL };
+static constexpr UINT kDrawVertexBuffers = 16, kVertexBuffers = 32, kSoTargets = 4;
+struct AgxD3d12Heap { UINT64 gpuva, bytes; bool native; };
+struct AgxD3d12Resource { AgxD3d12Heap *heap; UINT type; UINT64 gpuva, bytes; };
+struct AgxD3d12Descriptor { UINT kind; AgxD3d12Heap *heap; UINT id; };
+struct AgxD3d12VertexBuffer { AgxD3d12Heap *heap; UINT64 offset; UINT stride, size; };
+struct AgxD3d12SoTarget { AgxD3d12Heap *heap, *filled; UINT64 offset, size, filled_offset; };
+struct AgxD3d12Indirect { int unused; }; struct AgxD3d12Dispatch { int unused; }; struct D3D12DDI_VIEWPORT { float f[6]; };
+struct AgxD3d12PipelineState { UINT vs_dwords, hs_dwords, ds_dwords, gs_dwords, ps_tag, vb_packed, vb_slot[16]; struct { UINT declared; } so; };
+struct AgxD3d12Draw { AgxD3d12PipelineState *pso; AgxD3d12Dispatch vs_bind, ps_bind; UINT rtvs; AgxD3d12Descriptor rtv[8], dsv;
+  D3D12DDI_VIEWPORT viewport; RECT scissor; void *viewport_set; UINT topology; AgxD3d12VertexBuffer vb[16]; FLOAT blend_factor[4];
+  UINT stencil_ref, vertices, instances, start_vertex, start_instance; AgxD3d12Heap *index_heap; UINT64 index_offset;
+  UINT index_size, index_bytes; INT base_vertex; AgxD3d12Indirect indirect; AgxD3d12SoTarget so[4]; };
+TYPES
+struct AgxD3d12Command { UINT kind; struct { AgxD3d12Heap *dst; UINT64 dst_offset; AgxD3d12Heap *src; UINT64 src_offset, bytes; } copy;
+  AgxD3d12Clear clear; AgxD3d12ClearDepth clear_depth; AgxD3d12ClearUav clear_uav; AgxD3d12Draw draw; AgxD3d12Dispatch dispatch; };
+struct AgxD3d12Device { AgxD3d12Heap *heap; };
+struct AgxD3d12CommandList { AgxD3d12Device *device; UINT64 state; UINT commands; AgxD3d12PipelineState *pso;
+  void *graphics_root; UINT64 graphics_root_va[2]; UINT graphics_root_dwords[2]; UINT rtvs; AgxD3d12Descriptor rtv[8], dsv;
+  D3D12DDI_VIEWPORT viewport; RECT scissor; void *viewport_set; UINT topology; AgxD3d12VertexBuffer vb[16]; UINT vb_high_live;
+  AgxD3d12SoTarget so[4]; FLOAT blend_factor[4]; UINT stencil_ref; AgxD3d12Heap *index_heap; UINT64 index_offset;
+  UINT index_size, index_bytes; AgxD3d12VertexBuffer vb_high[16]; AgxD3d12Command command[64]; };
+static UINT errors, compiled;
+static void ListError(AgxD3d12CommandList *, HRESULT) { ++errors; }
+static void AdmissionUmdDiagnostic(const char *, HRESULT, const UINT *, UINT) {}
+static AgxD3d12Command *AppendCommand(AgxD3d12CommandList *l) {
+  assert(l->commands < 64); AgxD3d12Command *c = &l->command[l->commands++]; memset(c, 0, sizeof(*c)); return c; }
+static AgxD3d12Heap *HeapAt(AgxD3d12Device *d, UINT64 va, UINT64 *offset) {
+  if (va < d->heap->gpuva || va >= d->heap->gpuva + d->heap->bytes) return nullptr;
+  *offset = va - d->heap->gpuva; return d->heap; }
+static bool CaptureViewportSet(AgxD3d12CommandList *) { return true; }
+static HRESULT CompileForRecord(AgxD3d12Device *, AgxD3d12PipelineState *, void *, bool) { ++compiled; return S_OK; }
+static UINT ResolveRoot(AgxD3d12CommandList *, void *, UINT64 *, UINT *, UINT, AgxD3d12Dispatch *) { return 0; }
+FUNCTIONS
+static AgxD3d12Heap heap = {0x10000, 0x1000, true};
+static AgxD3d12Device device = {&heap};
+static AgxD3d12CommandList list;
+static const D3D12DDI_HCOMMANDLIST h = {&list};
+static void reset() { memset(&list, 0, sizeof(list)); list.device = &device; errors = compiled = 0; }
+/* every rectangle once and in order, no command over 8, state repeated */
+template <class F> static void pieces(UINT rects, UINT kind, F clear) {
+  UINT seen = 0;
+  assert(!errors && list.commands == (rects ? (rects + 7) / 8 : 1));
+  for (UINT c = 0; c < list.commands; ++c) {
+    assert(list.command[c].kind == kind);
+    const auto &r = clear(list.command[c]);
+    assert(r.rects <= 8 && (r.rects == 8 || c + 1 == list.commands));
+    for (UINT i = 0; i < r.rects; ++i, ++seen)
+      assert(r.rect[i].left == long(seen) && r.rect[i].top == long(seen + 1) && r.rect[i].right == long(seen + 2) && r.rect[i].bottom == long(seen + 3));
+  }
+  assert(seen == rects);
+}
+int main() {
+  AgxD3d12Descriptor rtv = {kDescriptorRtv, &heap, 7}, dsv = {kDescriptorDsv, &heap, 8}, uav = {kDescriptorUavTexture, &heap, 9},
+                     raw = {kDescriptorUavBuffer, &heap, 10}, none = {};
+  const auto at = [](AgxD3d12Descriptor &d) { return D3D12DDI_CPU_DESCRIPTOR_HANDLE{reinterpret_cast<SIZE_T>(&d)}; };
+  std::vector<D3D12DDI_RECT> rect; for (long i = 0; i < 400; ++i) rect.push_back({i, i + 1, i + 2, i + 3});
+  const FLOAT color[4] = {1, 2, 3, 4}; const UINT words[4] = {5, 6, 7, 8};
+  for (UINT n : {0u, 1u, 8u, 9u, 16u, 17u, 320u}) {
+    reset(); ClearRenderTargetView(h, at(rtv), color, n, n ? rect.data() : nullptr);
+    pieces(n, kCommandClear, [&](AgxD3d12Command &c) -> AgxD3d12Clear & { assert(c.clear.rtv.id == 7 && c.clear.color[3] == 4); return c.clear; });
+    reset(); ClearDepthStencilView(h, at(dsv), 3, 0.5f, 9, n, n ? rect.data() : nullptr);
+    pieces(n, kCommandClearDepth, [&](AgxD3d12Command &c) -> AgxD3d12ClearDepth & {
+      assert(c.clear_depth.dsv.id == 8 && c.clear_depth.flags == 3 && c.clear_depth.depth == 0.5f && c.clear_depth.stencil == 9); return c.clear_depth; });
+    reset(); RecordClearUav(h, at(uav), words, 0, n, n ? rect.data() : nullptr);
+    pieces(n, kCommandClearUav, [&](AgxD3d12Command &c) -> AgxD3d12ClearUav & {
+      assert(c.clear_uav.view.id == 9 && c.clear_uav.values[3] == 8 && !c.clear_uav.is_float); return c.clear_uav; });
+  }
+  /* a clear that does not fit the list, or has a count without rectangles, records no part of itself */
+  reset(); ClearRenderTargetView(h, at(rtv), color, 321, rect.data()); assert(errors == 1 && !list.commands);
+  reset(); ClearDepthStencilView(h, at(dsv), 3, 0, 0, 321, rect.data()); assert(errors == 1 && !list.commands);
+  reset(); RecordClearUav(h, at(uav), words, 0, 321, rect.data()); assert(errors == 1 && !list.commands);
+  reset(); ClearRenderTargetView(h, at(rtv), color, 0xffffffffu, rect.data()); assert(errors == 1 && !list.commands);
+  reset(); ClearRenderTargetView(h, at(rtv), color, 9, nullptr); assert(errors == 1 && !list.commands);
+  reset(); RecordClearUav(h, at(raw), words, 1, 0, nullptr); assert(errors == 1 && !list.commands);
+  /* no plane named: nothing to clear */
+  reset(); ClearDepthStencilView(h, at(dsv), 0, 0, 0, 0, nullptr); assert(!errors && !list.commands);
+  /* copies: no bytes is no copy, a range outside the buffer stays an error */
+  AgxD3d12Resource buffer = {&heap, D3D12DDI_RT_BUFFER, 0x10000, 0x1000};
+  D3D12DDIARG_BUFFER_PLACEMENT place = {}; place.BaseAddress.UMD.hResource.pDrvPrivate = &buffer;
+  reset(); CopyBufferRegion(h, place, place, 0); assert(!errors && !list.commands);
+  reset(); CopyBufferRegion(h, place, place, 16); assert(!errors && list.commands == 1 && list.command[0].copy.bytes == 16);
+  reset(); CopyBufferRegion(h, place, place, 0x1001); assert(errors == 1 && !list.commands);
+  /* views of released memory are unbound; the neighbours stay */
+  reset();
+  const D3D12DDI_VERTEX_BUFFER_VIEW vb[3] = {{0x10010, 64, 16}, {0x90000, 64, 16}, {0x10020, 32, 8}};
+  IASetVertexBuffers(h, 0, 3, vb);
+  assert(!errors && list.vb[0].heap == &heap && list.vb[0].offset == 0x10 && !list.vb[1].heap && !list.vb[1].stride && !list.vb[1].size &&
+         list.vb[2].heap == &heap && list.vb[2].size == 32);
+  const D3D12DDI_INDEX_BUFFER_VIEW ib = {0x10040, 12, DXGI_FORMAT_R32_UINT}, gone = {0x90000, 12, DXGI_FORMAT_R16_UINT}, odd = {0x10040, 12, 3};
+  IASetIndexBuffer(h, &ib); assert(!errors && list.index_heap == &heap && list.index_size == 4 && list.index_bytes == 12 && list.index_offset == 0x40);
+  IASetIndexBuffer(h, &gone); assert(!errors && !list.index_heap && !list.index_size && !list.index_bytes && !list.index_offset);
+  IASetIndexBuffer(h, &odd); assert(errors == 1 && !list.index_heap);
+  reset();
+  const D3D12DDI_STREAM_OUTPUT_BUFFER_VIEW so[3] = {{0x10000, 64, 0x10100}, {0x90000, 64, 0x10100}, {0x10000, 64, 0x90000}};
+  SoSetTargets(h, 0, 3, so);
+  assert(!errors && list.so[0].heap == &heap && list.so[0].filled == &heap && !list.so[1].heap && !list.so[1].filled && !list.so[2].heap && !list.so[2].filled);
+  /* draws */
+  AgxD3d12PipelineState pso = {}; pso.vs_dwords = 1;
+  const auto draw = [&](bool indexed) { RecordDraw(&list, 3, 1, 0, 0, 0, indexed); };
+  reset(); list.pso = &pso; list.topology = 4; list.rtvs = 2; list.rtv[1] = none;
+  draw(false); assert(!errors && list.commands == 1 && !list.command[0].draw.rtvs); /* all null: like no target */
+  reset(); list.pso = &pso; list.topology = 4; list.rtvs = 2; list.rtv[1] = rtv;
+  draw(false); assert(!errors && list.commands == 1 && list.command[0].draw.rtvs == 2 && list.command[0].draw.rtv[1].id == 7 && !list.command[0].draw.rtv[0].heap);
+  reset(); list.pso = &pso; list.topology = 4; list.rtvs = 1; list.dsv = dsv;
+  draw(false); assert(!errors && list.commands == 1 && list.command[0].draw.rtvs == 1); /* as before: the depth buffer is the size */
+  reset(); list.pso = &pso; list.topology = 4; list.rtvs = 1; list.rtv[0] = rtv;
+  draw(true); assert(!errors && !list.commands && !compiled); /* no index buffer: nothing to draw */
+  IASetIndexBuffer(h, &ib); draw(true); assert(!errors && list.commands == 1 && list.command[0].draw.index_heap == &heap);
+  reset(); list.topology = 4; draw(false); assert(errors == 1 && !list.commands); /* no pipeline */
+  reset(); list.topology = 4; draw(true); assert(errors == 1 && !list.commands);
+  reset(); list.pso = &pso; list.topology = 33; draw(false); assert(errors == 1 && !list.commands); /* patches without a hull shader */
+}
+'''
+TYPES = ['static constexpr UINT kClearRects = 8;', 'struct AgxD3d12Clear {', 'struct AgxD3d12ClearDepth {', 'struct AgxD3d12ClearUav {']
+FUNCTIONS = ['static UINT ClearPieces(', 'static AgxD3d12VertexBuffer &SetVertexSlot(', 'static AgxD3d12VertexBuffer VertexSlot(',
+             'static UINT DrawTargets(', 'static VOID APIENTRY CopyBufferRegion(', 'static VOID APIENTRY ClearRenderTargetView(',
+             'static VOID APIENTRY ClearDepthStencilView(', 'static void RecordClearUav(', 'static VOID APIENTRY IASetVertexBuffers(',
+             'static VOID APIENTRY SoSetTargets(', 'static VOID APIENTRY IASetIndexBuffer(', 'static void RecordDraw(']
+
+COPY_MAIN = r'''
+int main() {
+ AgxD3d12Heap th={reinterpret_cast<void *>(1),0x10000,131072},bh={reinterpret_cast<void *>(2),0x30000,65536};
+ AgxD3d12Resource b={&bh,0x30000,65536,D3D12DDI_RT_BUFFER,0,65536,1,1,1};
+ D3D12DDIARG_PHYSICAL_SUBRESOURCE_PITCHED_LAYOUT fp={42,4,4,4,256,1024};
+ D3D12DDIARG_PLACED_RESOURCE tl={D3D12DDI_RL_SELECT_SUBRESOURCE,nullptr},bl={D3D12DDI_RL_PLACED_PHYSICAL_SUBRESOURCE_PITCHED,&fp};
+ D3D12DDIARG_BUFFER_PLACEMENT tex={},buf={};buf.BaseAddress.UMD.hResource.pDrvPrivate=&b;
+ AgxD3d12CommandList l={};D3D12DDI_HCOMMANDLIST h={&l};
+ const D3D12DDI_BOX empty[]={{2,0,0,2,1,1},{3,0,0,2,1,1},{0,1,0,1,1,1},{0,1,0,1,0,1},{0,0,1,1,1,1},{0,0,1,1,1,0}};
+ for(UINT type:{D3D12DDI_RT_TEXTURE1D,D3D12DDI_RT_TEXTURE2D,D3D12DDI_RT_TEXTURE3D}) {
+  AgxD3d12Resource t={&th,0x10000,131072,type,42,4,type==D3D12DDI_RT_TEXTURE1D?1u:4u,type==D3D12DDI_RT_TEXTURE3D?4u:1u,1};
+  tex.BaseAddress.UMD.hResource.pDrvPrivate=&t;
+  for(const auto &box:empty) {
+   l={};CopyTextureRegion(h,&tex,tl,0,0,0,&tex,tl,&box);assert(!l.error&&!l.commands);
+   l={};CopyTextureRegion(h,&tex,tl,0,0,0,&buf,bl,&box);assert(!l.error&&!l.commands);
+   l={};CopyTextureRegion(h,&buf,bl,0,0,0,&tex,tl,&box);assert(!l.error&&!l.commands);
+  }
+  const D3D12DDI_BOX one={1,0,0,2,1,1};
+  l={};CopyTextureRegion(h,&tex,tl,0,0,0,&tex,tl,&one);
+  assert(!l.error&&l.commands==1&&l.recorded.region_copy.src_x==1&&l.recorded.region_copy.width==1&&l.recorded.region_copy.height==1);
+ }
+}
+'''
+
+COPY_MAIN = '#include <initializer_list>' + COPY_MAIN
+BIND_STUB = 'static UINT BindTable(AgxD3d12CommandList *,const AgxD3d12RootSignature *,const AgxD3d12RootParameter &,UINT64,AgxD3d12Dispatch *) {return 0;}'
+IDENTITY_MAIN = r'''
+int main() {
+ /* SM 5.0 names b0..b13, t0..t127, u0..u7 and s0..s15 of space 0 and nothing else */
+ FakePso pso={}; AgxD3d12CommandList list={nullptr,&pso}; AgxD3d12RootSignature root={};
+ UINT64 va[64]={1,2,3}; UINT words[64]={}; AgxD3d12Dispatch out={};
+ BYTE memory[64*8]={}; heaps[0]={memory,sizeof(memory),0};heaps[1]=heaps[0];heaps[2]=heaps[0];
+ const auto run=[&](){out=AgxD3d12Dispatch{};return ResolveRoot(&list,&root,va,words,kAnyStage,&out);};
+ root.parameters=3; const UINT V=D3D12DDI_SHADER_VISIBILITY_ALL;
+ const struct {UINT type,limit;} views[]={{D3D12DDI_ROOT_PARAMETER_TYPE_CBV,14},{D3D12DDI_ROOT_PARAMETER_TYPE_SRV,128},{D3D12DDI_ROOT_PARAMETER_TYPE_UAV,8}};
+ for(const auto &v:views) {
+  const auto at=[&](UINT s){return v.type==D3D12DDI_ROOT_PARAMETER_TYPE_CBV?out.cb_heap[s]:v.type==D3D12DDI_ROOT_PARAMETER_TYPE_SRV?out.srv_heap[s]:out.uav_heap[s];};
+  root.parameter[0]={v.type,0,1,0,2,V,0,0};           /* another space must not land on register 0 */
+  root.parameter[1]={v.type,v.limit,0,2,2,V,0,0};
+  root.parameter[2]={v.type,v.limit-1,0,4,2,V,0,0};   /* the last nameable one still binds */
+  assert(!run() && !at(0) && at(v.limit-1)==&heaps[2]);
+  va[2]=9; assert(!run() && !at(v.limit-1)); va[2]=3; /* released memory reads as unbound */
+ }
+ root.parameter[0]={D3D12DDI_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,0,1,0,2,V,0,0};
+ root.parameter[1]={D3D12DDI_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,14,0,2,2,V,0,0};
+ root.parameter[2]={D3D12DDI_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,13,0,4,2,V,0,0}; words[5]=77;
+ assert(!run() && !out.cb_constants[0] && out.cb_constants[13]==5 && out.cb_count[13]==2 && out.root_dwords[5]==77);
+ root.parameter[2].dwords=61; assert(run()==5); /* beyond the 64 root words */
+ /* tables */
+ root.parameters=1; root.parameter[0]={D3D12DDI_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,0,0,0,0,V,0,2};
+ AgxD3d12Range *r=RangesOf(&root); const auto d=[&](UINT i){return reinterpret_cast<const AgxD3d12Descriptor*>(memory+64*i);};
+ r[0]={D3D12DDI_DESCRIPTOR_RANGE_TYPE_SRV,2,0,1,0}; r[1]={D3D12DDI_DESCRIPTOR_RANGE_TYPE_SRV,2,4,0,2};
+ assert(!run() && !out.srv_descriptor[0] && out.srv_descriptor[4]==d(2) && out.srv_descriptor[5]==d(3));
+ r[0]={D3D12DDI_DESCRIPTOR_RANGE_TYPE_UAV,1,8,0,0}; assert(!run() && out.srv_descriptor[4]==d(2));
+ r[1]={D3D12DDI_DESCRIPTOR_RANGE_TYPE_SRV,4,4,0,6};  /* its last two entries are past the heap */
+ assert(!run() && out.srv_descriptor[4]==d(6) && out.srv_descriptor[5]==d(7) && !out.srv_descriptor[6] && !out.srv_descriptor[7]);
+ r[0]={D3D12DDI_DESCRIPTOR_RANGE_TYPE_SAMPLER,1,16,0,0}; r[1]={D3D12DDI_DESCRIPTOR_RANGE_TYPE_SAMPLER,2,3,0,15};
+ assert(!run() && out.sampler[3]==reinterpret_cast<const AgxD3d12SamplerDescriptor*>(memory+480) && !out.sampler[4]);
+ va[0]=9; assert(!run() && !out.sampler[3]); va[0]=1;
+ r[0]={9,1,0,0,0}; assert(run()==4); /* no such range type */
+ root.parameters=0; root.static_samplers=1;
+ StaticSamplersOf(&root)[0]={V,1,0}; assert(!run() && !out.static_sampler[0]);
+ StaticSamplersOf(&root)[0]={V,0,16}; assert(!run());
+ StaticSamplersOf(&root)[0]={V,0,15}; assert(!run() && out.static_sampler[15]);
+}
+'''
+
+
+class RefusedCalls(unittest.TestCase):
+    def run_program(self, source, std='-std=c++17'):
+        with tempfile.TemporaryDirectory(prefix='d3d12-refused-') as t:
+            cpp, exe = Path(t) / 'a.cpp', Path(t) / 'a'
+            cpp.write_text(source)
+            built = subprocess.run(['clang++', std, '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-I', str(ROOT / 'drivers/apple-agx/mesa/dxbc'),
+                                    str(cpp), '-o', str(exe)], capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr[-4000:])
+            ran = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr[-4000:])
+
+    def test_recorders(self):
+        types = '\n'.join(m if m.endswith(';') else block(DDI, m) + ';' for m in TYPES)
+        functions = '\n'.join(block(DDI, m) for m in FUNCTIONS if m in DDI)
+        self.run_program(RECORD.replace('TYPES', types, 1).replace('FUNCTIONS', functions, 1))
+
+    def test_empty_boxes(self):
+        base = (ROOT / 'tests/d3d12_volume_record_fixture.cpp').read_text().split('int main()')[0]
+        base = base.replace('/* ACTUAL_RECORD_TYPES */', block(DDI, 'struct AgxD3d12TextureCopy {') + ';\n' +
+                            block(DDI, 'struct AgxD3d12TextureRegionCopy {') + ';')
+        code = plane_formats(DDI) + block(DDI, 'struct AgxD3d12CopySide {') + ';\n' + '\n'.join(block(DDI, m) for m in (
+            'static bool CopySide(', 'static bool LineSubresource(', 'static void CopyLineTextureRegion(',
+            'static void CopyVolumeTextureRegion(', 'static VOID APIENTRY CopyTextureRegion('))
+        self.run_program(base.replace('/* ACTUAL_RECORDING */', code) + COPY_MAIN)
+
+    def test_sm50_root_signature(self):
+        base = (ROOT / 'tests/d3d12_register_spaces_fixture.cpp').read_text().split('static void root_descriptors(')[0]
+        self.assertIn(BIND_STUB, base)
+        extent = block(DDI, 'static UINT64 DescriptorHeapBytes(')
+        resolve = '\n'.join(block(DDI, m) for m in ('static UINT MappedSlotLimit(', 'static UINT MappedRangeKind(',
+                                                    'static UINT ResolveMappedRoot(', 'static UINT ResolveRoot('))
+        base = base.replace(BIND_STUB, extent + '\n' + block(DDI, 'static UINT BindTable('))
+        self.run_program(base.replace('/* PRODUCTION_ROOT_RESOLUTION */', resolve) + IDENTITY_MAIN)
+
+    def test_a_signature_may_set_every_root_argument(self):
+        # The state copy of an ExecuteIndirect must carry only the arguments in use.
+        self.assertIn('static constexpr UINT kSignatureArguments = kRootArguments + kVertexBuffers + 2u;', DDI)
+        execute = block(DDI, 'static VOID APIENTRY ExecuteIndirect(')
+        self.assertIn('memcpy(&state.signature, signature, offsetof(AgxD3d12CommandSignature, argument) +', execute)
+        self.assertNotIn('state.signature = *signature;', execute)
+
+
+if __name__ == '__main__':
+    unittest.main()

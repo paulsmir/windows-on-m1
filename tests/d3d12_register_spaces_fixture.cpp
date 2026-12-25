@@ -3,6 +3,7 @@
 #include <climits>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include "dxbc_bindings.h"
 using UINT=uint32_t; using UINT64=uint64_t; using BYTE=unsigned char;
 static constexpr UINT kAnyStage=~0u,kRootArguments=64,kCbSlots=14,kSrvSlots=128,kUavSlots=8,kSamplerSlots=16;
@@ -60,7 +61,9 @@ static void root_descriptors(bool missing) {
 
 /* Exercise the actual extracted resolver: table delta arithmetic must not
  * alias a sparse logical register, visibility must isolate stage namespaces,
- * and ambiguous matches must refuse rather than pick the first source. */
+ * and ambiguous matches must refuse rather than pick the first source. What
+ * the application never set or released, and a table entry past its heap, is
+ * an unbound slot: D3D12 requires only what the shader reads at run time. */
 static void extended(const char *mode) {
  FakePso pso={}; AgxD3d12CommandList list={nullptr,&pso}; AgxD3d12RootSignature root={};
  UINT64 va[64]={1,2,3}; UINT words[64]={}; AgxD3d12Dispatch out={};
@@ -77,8 +80,11 @@ static void extended(const char *mode) {
   assert(ResolveRoot(&list,&root,va,words,D3D12DDI_SHADER_VISIBILITY_PIXEL,&out));
   RangesOf(&root)[0].count=4; RangesOf(&root)[0].offset=UINT_MAX;
   assert(ResolveRoot(&list,&root,va,words,D3D12DDI_SHADER_VISIBILITY_PIXEL,&out));
-  RangesOf(&root)[0].offset=2;
-  assert(ResolveRoot(&list,&root,va,words,D3D12DDI_SHADER_VISIBILITY_PIXEL,&out));
+  RangesOf(&root)[0].offset=2; out=AgxD3d12Dispatch{};
+  assert(!ResolveRoot(&list,&root,va,words,D3D12DDI_SHADER_VISIBILITY_PIXEL,&out) && !out.srv_descriptor[7]);
+  RangesOf(&root)[0].offset=1;
+  for(UINT64 gone:{0,9}) { UINT64 none[64]={gone}; out=AgxD3d12Dispatch{}; /* never set, released */
+   assert(!ResolveRoot(&list,&root,none,words,D3D12DDI_SHADER_VISIBILITY_PIXEL,&out) && !out.srv_descriptor[7]); }
   RangesOf(&root)[0].offset=1; RangesOf(&root)[0].count=UINT_MAX;
   assert(!ResolveRoot(&list,&root,va,words,D3D12DDI_SHADER_VISIBILITY_PIXEL,&out));
   RangesOf(&root)[0].space=34;
@@ -98,8 +104,8 @@ static void extended(const char *mode) {
   RangesOf(&root)[0]={D3D12DDI_DESCRIPTOR_RANGE_TYPE_SAMPLER,1,129,34,7};
   assert(!ResolveRoot(&list,&root,va,words,D3D12DDI_SHADER_VISIBILITY_PIXEL,&out));
   assert(out.sampler[4]==reinterpret_cast<AgxD3d12SamplerDescriptor*>(memory+224));
-  RangesOf(&root)[0].offset=8;
-  assert(ResolveRoot(&list,&root,va,words,D3D12DDI_SHADER_VISIBILITY_PIXEL,&out));
+  RangesOf(&root)[0].offset=8; out=AgxD3d12Dispatch{};
+  assert(!ResolveRoot(&list,&root,va,words,D3D12DDI_SHADER_VISIBILITY_PIXEL,&out) && !out.sampler[4]);
  } else if(!std::strcmp(mode,"constants")) {
   root.parameters=1; map.bindings[0]={DXBC_BINDING_CBV,55,34,129,4};
   root.parameter[0]={D3D12DDI_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,129,34,61,3,D3D12DDI_SHADER_VISIBILITY_PIXEL,0,0};
@@ -145,7 +151,7 @@ static void extended(const char *mode) {
  } else if(!std::strcmp(mode,"unset")) {
   /* SM5.0 (identity) bindings: a root CBV the application never set (VA 0)
    * is not refused -- D3D12 requires only the arguments the shader reads
-   * (EXP1835 PipelineStateCache) -- while a set VA outside every heap is */
+   * (EXP1835 PipelineStateCache) -- and neither is a released one */
   map.active=0; root.parameters=2;
   root.parameter[0]={D3D12DDI_ROOT_PARAMETER_TYPE_CBV,0,0,0,2,D3D12DDI_SHADER_VISIBILITY_ALL,0,0};
   root.parameter[1]={D3D12DDI_ROOT_PARAMETER_TYPE_CBV,1,0,2,2,D3D12DDI_SHADER_VISIBILITY_ALL,0,0};
@@ -153,7 +159,12 @@ static void extended(const char *mode) {
   assert(!ResolveRoot(&list,&root,unset,words,D3D12DDI_SHADER_VISIBILITY_PIXEL,&out));
   assert(!out.cb_heap[0] && out.cb_heap[1]==&heaps[1]);
   unset[0]=7;
-  assert(ResolveRoot(&list,&root,unset,words,D3D12DDI_SHADER_VISIBILITY_PIXEL,&out));
+  assert(!ResolveRoot(&list,&root,unset,words,D3D12DDI_SHADER_VISIBILITY_PIXEL,&out) && !out.cb_heap[0]);
+  /* the same root descriptors behind a namespace map */
+  map.active=1; map.count=2; map.bindings[0]={DXBC_BINDING_CBV,0,0,0,0}; map.bindings[1]={DXBC_BINDING_CBV,1,0,1,1};
+  for(UINT64 gone:{0,7}) { unset[0]=gone; out=AgxD3d12Dispatch{};
+   assert(!ResolveRoot(&list,&root,unset,words,D3D12DDI_SHADER_VISIBILITY_PIXEL,&out) && !out.cb_heap[0] && out.cb_heap[1]==&heaps[1]); }
+  root.parameters=1; assert(ResolveRoot(&list,&root,unset,words,D3D12DDI_SHADER_VISIBILITY_PIXEL,&out)); /* b1 has no parameter */
  } else if(!std::strcmp(mode,"heap")) {
   /* C47: a heap range resolves to the heap index of its first register's
    * table entry, shares no slot namespace with the slot SRVs, needs a table

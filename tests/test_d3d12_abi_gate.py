@@ -414,8 +414,8 @@ class D3d12AbiGate(unittest.TestCase):
         # copy of the compute program (the runtime may destroy the shader
         # object first); a new root signature resets the root arguments; a
         # root UAV argument must name a UAV parameter; Dispatch binds only
-        # root UAVs in register space 0 at slot u# and refuses (fail-closed,
-        # with a receipt) any other root parameter until C5b, and resolves
+        # root UAVs in register space 0 at slot u#, leaves out what SM 5.0
+        # cannot name (test_d3d12_refused_calls), and resolves
         # each root VA to a registered owner heap.
         source = SOURCE.read_text()
         def fn(name):
@@ -435,14 +435,14 @@ class D3d12AbiGate(unittest.TestCase):
         dispatch = fn('static void RecordDispatch(')
         self.assertIn('ResolveRoot(list, root, list->compute_root_va, list->compute_root_dwords, kAnyStage, &dispatch)', dispatch)
         resolve = fn('static UINT ResolveRoot(')
-        self.assertIn('if (p.shader_register >= kSrvSlots) return 5u;', resolve)
+        self.assertIn('if (p.shader_register >= kSrvSlots) continue;', resolve)
         self.assertIn('BindTable(list, root, p, va[i], out)', resolve)
-        self.assertIn('if (p.shader_register >= kUavSlots) return 5u;', resolve)
+        self.assertIn('if (p.shader_register >= kUavSlots) continue;', resolve)
         self.assertIn('HeapAt(list->device, va[i], &out->uav_offset[p.shader_register])', resolve)
         # C5b: root CBVs resolve like root UAVs; root constants keep their
         # parameter's DWORD range, copied into the recorded dispatch
-        self.assertIn('if (p.shader_register >= kCbSlots) return 5u;', resolve)
-        self.assertIn('p.offset + p.dwords > kRootArguments', resolve)
+        self.assertIn('if (p.shader_register >= kCbSlots) continue;', resolve)
+        self.assertIn('p.dwords > kRootArguments - p.offset', resolve)
         self.assertIn('memcpy(out->root_dwords, dwords, kRootArguments * sizeof(UINT));', resolve)
         constants = fn('static void SetRoot32BitConstants(')
         self.assertIn('count > root->parameter[index].dwords - offset', constants)
@@ -548,7 +548,7 @@ class D3d12AbiGate(unittest.TestCase):
                         p.index('create.Format = format;'))
         self.assertIn('bytes, &converted, samples);', p)
         clear = fn('static VOID APIENTRY ClearRenderTargetView(')
-        self.assertIn('command.clear.rtv = *rtv;', clear)
+        self.assertIn('clear.rtv = *rtv;', clear)
         self.assertIn('rtv->kind != kDescriptorRtv', clear)
         copy = fn('static VOID APIENTRY CopyTextureRegion(')
         self.assertIn('dst.footprint && src.footprint ? 4u /* buffer <-> buffer footprints */', copy)
@@ -700,7 +700,7 @@ class D3d12AbiGate(unittest.TestCase):
 
     def test_c6d_indexed(self):
         # C6d invariants: only R16_UINT/R32_UINT index buffers bind (VA ->
-        # owner heap); an indexed draw without one refuses; the strip cut
+        # owner heap); an indexed draw without one draws nothing; the strip cut
         # value comes from the pipeline's IBStripCutValue; the owner turns the
         # index buffer's byte offset into whole indices and refuses a
         # misaligned one.
@@ -779,9 +779,9 @@ class D3d12AbiGate(unittest.TestCase):
         rt = fn('static VOID APIENTRY OMSetRenderTargets(')
         self.assertIn('if (view->kind == kDescriptorDsv) list->dsv = *view;', rt)
         clear = fn('static VOID APIENTRY ClearDepthStencilView(')
-        self.assertIn('command.clear_depth.dsv = *dsv;', clear)
+        self.assertIn('clear.dsv = *dsv;', clear)
         self.assertIn('!(flags & 3u)', clear)
-        self.assertIn("list->dsv.kind != kDescriptorDsv ? 5u", fn('static void RecordDraw('))
+        self.assertIn('if (list->dsv.kind == kDescriptorDsv) return list->rtvs;', fn('static UINT DrawTargets('))
         owner = (ROOT / 'drivers/apple-agx/mesa/winsys/agx_d3d12_windows.cpp').read_text()
         self.assertIn('FormatTranslate(format, (bind & AGX_D3D12_BIND_DEPTH_STENCIL) ? TRUE : FALSE)', owner)
         self.assertIn('fb.zsbuf.texture = texture;', owner)
@@ -885,7 +885,7 @@ class D3d12AbiGate(unittest.TestCase):
     def test_c10_uav_clears(self):
         # C10 invariants: UAV clears read the CPU descriptor at record time
         # (it may be reused afterwards), refuse float clears of untyped views
-        # and more rects than recorded; replay converts the descriptor with
+        # and split more rects than a command holds; replay converts the descriptor with
         # the dispatch path's DescriptorUav; the owner clears untyped views
         # word-wise and typed views with one pixel of their format.
         source = SOURCE.read_text()
@@ -895,7 +895,7 @@ class D3d12AbiGate(unittest.TestCase):
         record = fn('static void RecordClearUav(')
         self.assertIn('clear.view = *view;', record)
         self.assertIn('is_float && view->kind == kDescriptorUavBuffer ? 4u', record)
-        self.assertIn('rects > kClearRects', record)
+        self.assertIn('ClearPieces(rects)', record)  # more rects: several commands (test_d3d12_refused_calls)
         self.assertIn('DescriptorUav(*view, &o->uav_buffers[u], &o->uavs[u])', fn('static void OwnerBindings('))
         self.assertIn('AgxD3d12OwnerClearUav(owner, &uav, clear.values', source)
         owner = (ROOT / 'drivers/apple-agx/mesa/winsys/agx_d3d12_windows.cpp').read_text()

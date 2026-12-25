@@ -116,7 +116,7 @@ int main(){pipe_resource resource={4096};AGX_D3D12_BUFFER ib={&resource,4096},ar
     def test_recorder_admits_nonzero_index_view(self):
         text = (ROOT / 'drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp').read_text()
         record = function(text, 'static void RecordDraw(')
-        refusal = record[record.index('    UINT refusal ='):record.index('    AgxD3d12Dispatch')]
+        refusal = record[record.index('    UINT refusal ='):record.index('    if (refusal == 6u) {')]
         code = r'''
 #include <cassert>
 using UINT=unsigned;

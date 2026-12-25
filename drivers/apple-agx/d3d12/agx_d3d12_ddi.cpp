@@ -4946,9 +4946,9 @@ static VOID APIENTRY CopyBufferRegion(D3D12DDI_HCOMMANDLIST handle, D3D12DDIARG_
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
     auto *d = static_cast<AgxD3d12Resource *>(dst.BaseAddress.UMD.hResource.pDrvPrivate);
     auto *r = static_cast<AgxD3d12Resource *>(src.BaseAddress.UMD.hResource.pDrvPrivate);
-    if (!list) return;
+    if (!list || !bytes) return; /* no bytes is no copy */
     const UINT64 dst_offset = dst.BaseAddress.UMD.Offset, src_offset = src.BaseAddress.UMD.Offset;
-    if (!d || !r || !d->heap || !r->heap || !d->heap->native || !r->heap->native || !bytes ||
+    if (!d || !r || !d->heap || !r->heap || !d->heap->native || !r->heap->native ||
         d->type != D3D12DDI_RT_BUFFER || r->type != D3D12DDI_RT_BUFFER || dst_offset > d->bytes || bytes > d->bytes - dst_offset || src_offset > r->bytes ||
         bytes > r->bytes - src_offset || list->commands >= kListCommands) {
         ListError(list, E_INVALIDARG);
@@ -4962,31 +4962,39 @@ static VOID APIENTRY CopyBufferRegion(D3D12DDI_HCOMMANDLIST handle, D3D12DDIARG_
      * heap (EXP1371 C8C: copying from the heap start read the wrong bytes) */
     command.copy = {d->heap, d->gpuva - d->heap->gpuva + dst_offset, r->heap, r->gpuva - r->heap->gpuva + src_offset, bytes};
 }
+/* A clear with more rectangles than a command holds is several clears of the
+ * same view and value; no rectangles is one, the whole view. */
+static UINT ClearPieces(UINT rects) {
+    return rects ? (rects - 1u) / kClearRects + 1u : 1u;
+}
 /* C6a (investigation/analysis/D3D12-C6-graphics.md) */
 static VOID APIENTRY ClearRenderTargetView(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_CPU_DESCRIPTOR_HANDLE view,
                                            const FLOAT color[4], UINT rects, const D3D12DDI_RECT *rect) {
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
     if (!list) return;
     const auto *rtv = reinterpret_cast<const AgxD3d12Descriptor *>(view.ptr);
-    if (!rtv || rtv->kind != kDescriptorRtv || !rtv->heap || !color || rects > kClearRects || (rects && !rect) ||
-        list->commands >= kListCommands) {
+    if (!rtv || rtv->kind != kDescriptorRtv || !rtv->heap || !color || (rects && !rect) ||
+        list->commands + ClearPieces(rects) > kListCommands) {
         const UINT receipt[] = {rtv ? rtv->kind : 0u, rects};
         AdmissionUmdDiagnostic("measure-d3d12-clear-refused", E_INVALIDARG, receipt, 2);
         ListError(list, E_INVALIDARG);
         return;
     }
-    AgxD3d12Command *slot = AppendCommand(list);
-    if (!slot) return;
-    AgxD3d12Command &command = *slot;
-    command.kind = kCommandClear;
-    command.clear.rtv = *rtv;
-    memcpy(command.clear.color, color, sizeof(command.clear.color));
-    command.clear.rects = rects;
-    for (UINT i = 0; i < rects; ++i) {
-        command.clear.rect[i].left = rect[i].left;
-        command.clear.rect[i].top = rect[i].top;
-        command.clear.rect[i].right = rect[i].right;
-        command.clear.rect[i].bottom = rect[i].bottom;
+    for (UINT piece = 0; piece < ClearPieces(rects); ++piece) {
+        const UINT first = piece * kClearRects, count = rects - first < kClearRects ? rects - first : kClearRects;
+        AgxD3d12Command *slot = AppendCommand(list);
+        if (!slot) return;
+        slot->kind = kCommandClear;
+        AgxD3d12Clear &clear = slot->clear;
+        clear.rtv = *rtv;
+        memcpy(clear.color, color, sizeof(clear.color));
+        clear.rects = count;
+        for (UINT i = 0; i < count; ++i) {
+            clear.rect[i].left = rect[first + i].left;
+            clear.rect[i].top = rect[first + i].top;
+            clear.rect[i].right = rect[first + i].right;
+            clear.rect[i].bottom = rect[first + i].bottom;
+        }
     }
 }
 /* C8b: CopyResource -- whole buffers (the smaller size) or whole 2D
@@ -5259,28 +5267,31 @@ static void RecordClearUav(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_CPU_DESCRIPTOR
     const bool uav = view && (view->kind == kDescriptorUavBuffer || view->kind == kDescriptorUavTypedBuffer ||
                               view->kind == kDescriptorUavTexture);
     const UINT refusal = !uav || !view->heap || !values ? 1u
-                       : rects > kClearRects || (rects && !rect) ? 2u
+                       : rects && !rect ? 2u
                        : is_float && view->kind == kDescriptorUavBuffer ? 4u /* float clears need a format */
-                       : list->commands >= kListCommands ? 3u : 0u;
+                       : list->commands + ClearPieces(rects) > kListCommands ? 3u : 0u;
     const UINT receipt[] = {refusal, view ? view->kind : 0u, is_float, rects};
     AdmissionUmdDiagnostic("measure-d3d12-clear-uav", refusal ? E_INVALIDARG : S_OK, receipt, 4);
     if (refusal) {
         ListError(list, E_INVALIDARG);
         return;
     }
-    AgxD3d12Command *slot = AppendCommand(list);
-    if (!slot) return;
-    slot->kind = kCommandClearUav;
-    AgxD3d12ClearUav &clear = slot->clear_uav;
-    clear.view = *view;
-    memcpy(clear.values, values, sizeof(clear.values));
-    clear.is_float = is_float;
-    clear.rects = rects;
-    for (UINT i = 0; i < rects; ++i) {
-        clear.rect[i].left = rect[i].left;
-        clear.rect[i].top = rect[i].top;
-        clear.rect[i].right = rect[i].right;
-        clear.rect[i].bottom = rect[i].bottom;
+    for (UINT piece = 0; piece < ClearPieces(rects); ++piece) {
+        const UINT first = piece * kClearRects, count = rects - first < kClearRects ? rects - first : kClearRects;
+        AgxD3d12Command *slot = AppendCommand(list);
+        if (!slot) return;
+        slot->kind = kCommandClearUav;
+        AgxD3d12ClearUav &clear = slot->clear_uav;
+        clear.view = *view;
+        memcpy(clear.values, values, sizeof(clear.values));
+        clear.is_float = is_float;
+        clear.rects = count;
+        for (UINT i = 0; i < count; ++i) {
+            clear.rect[i].left = rect[first + i].left;
+            clear.rect[i].top = rect[first + i].top;
+            clear.rect[i].right = rect[first + i].right;
+            clear.rect[i].bottom = rect[first + i].bottom;
+        }
     }
 }
 static VOID APIENTRY ClearUnorderedAccessViewUint(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_GPU_DESCRIPTOR_HANDLE,
@@ -5376,27 +5387,31 @@ static VOID APIENTRY ClearDepthStencilView(D3D12DDI_HCOMMANDLIST handle, D3D12DD
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
     if (!list) return;
     const auto *dsv = reinterpret_cast<const AgxD3d12Descriptor *>(view.ptr);
-    if (!dsv || dsv->kind != kDescriptorDsv || !dsv->heap || !(flags & 3u) || rects > kClearRects || (rects && !rect) ||
-        list->commands >= kListCommands) {
+    if (!dsv || dsv->kind != kDescriptorDsv || !dsv->heap || (rects && !rect) ||
+        list->commands + ClearPieces(rects) > kListCommands) {
         const UINT receipt[] = {dsv ? dsv->kind : 0u, flags, rects};
         AdmissionUmdDiagnostic("measure-d3d12-clear-depth-refused", E_INVALIDARG, receipt, 3);
         ListError(list, E_INVALIDARG);
         return;
     }
-    AgxD3d12Command *slot = AppendCommand(list);
-    if (!slot) return;
-    AgxD3d12Command &command = *slot;
-    command.kind = kCommandClearDepth;
-    command.clear_depth.dsv = *dsv;
-    command.clear_depth.flags = flags & 3u;
-    command.clear_depth.depth = depth;
-    command.clear_depth.stencil = stencil;
-    command.clear_depth.rects = rects;
-    for (UINT i = 0; i < rects; ++i) {
-        command.clear_depth.rect[i].left = rect[i].left;
-        command.clear_depth.rect[i].top = rect[i].top;
-        command.clear_depth.rect[i].right = rect[i].right;
-        command.clear_depth.rect[i].bottom = rect[i].bottom;
+    if (!(flags & 3u)) return; /* neither plane named */
+    for (UINT piece = 0; piece < ClearPieces(rects); ++piece) {
+        const UINT first = piece * kClearRects, count = rects - first < kClearRects ? rects - first : kClearRects;
+        AgxD3d12Command *slot = AppendCommand(list);
+        if (!slot) return;
+        slot->kind = kCommandClearDepth;
+        AgxD3d12ClearDepth &clear = slot->clear_depth;
+        clear.dsv = *dsv;
+        clear.flags = flags & 3u;
+        clear.depth = depth;
+        clear.stencil = stencil;
+        clear.rects = count;
+        for (UINT i = 0; i < count; ++i) {
+            clear.rect[i].left = rect[first + i].left;
+            clear.rect[i].top = rect[first + i].top;
+            clear.rect[i].right = rect[first + i].right;
+            clear.rect[i].bottom = rect[first + i].bottom;
+        }
     }
 }
 /* One side of CopyTextureRegion: a texture subresource
@@ -5543,6 +5558,8 @@ static VOID APIENTRY CopyTextureRegion(D3D12DDI_HCOMMANDLIST handle, const D3D12
                                        D3D12DDIARG_PLACED_RESOURCE src_layout, const D3D12DDI_BOX *box) {
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
     if (!list) return;
+    /* D3D12: a copy of an empty box does nothing */
+    if (box && (box->Right <= box->Left || box->Bottom <= box->Top || box->Back <= box->Front)) return;
     AgxD3d12CopySide dst = {}, src = {};
     UINT refusal = !CopySide(dst_placement, dst_layout, &dst) || !CopySide(src_placement, src_layout, &src) ? 1u
                  : dst.footprint && src.footprint ? 4u /* buffer <-> buffer footprints */
@@ -5884,10 +5901,11 @@ static VOID APIENTRY IASetVertexBuffers(D3D12DDI_HCOMMANDLIST handle, UINT start
         AgxD3d12VertexBuffer &vb = SetVertexSlot(list, start + i);
         vb = {};
         if (!bound) continue;
+        /* a released address is an unbound slot: only a draw that reads it is wrong */
         vb.heap = HeapAt(list->device, views[i].BufferLocation, &vb.offset);
+        if (!vb.heap) continue;
         vb.stride = views[i].StrideInBytes;
         vb.size = views[i].SizeInBytes;
-        if (!vb.heap) ListError(list, E_INVALIDARG);
     }
 }
 /* C39: stream-output views; a zero BufferLocation unbinds the slot */
@@ -5904,13 +5922,10 @@ static VOID APIENTRY SoSetTargets(D3D12DDI_HCOMMANDLIST handle, UINT start, UINT
         t.filled = views[i].BufferFilledSizeLocation
                        ? HeapAt(list->device, views[i].BufferFilledSizeLocation, &t.filled_offset) : nullptr;
         t.size = views[i].SizeInBytes;
-        if (!t.heap || !t.filled) {
-            t = {};
-            ListError(list, E_INVALIDARG);
-        }
+        if (!t.heap || !t.filled) t = {}; /* a released address is an unbound slot */
     }
 }
-/* C6d: R16_UINT/R32_UINT index buffers; a null view unbinds */
+/* C6d: R16_UINT/R32_UINT index buffers; a null view or a released address unbinds */
 static VOID APIENTRY IASetIndexBuffer(D3D12DDI_HCOMMANDLIST handle, const D3D12DDI_INDEX_BUFFER_VIEW *view) {
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
     if (!list) return;
@@ -5924,7 +5939,7 @@ static VOID APIENTRY IASetIndexBuffer(D3D12DDI_HCOMMANDLIST handle, const D3D12D
     list->index_heap = size ? HeapAt(list->device, view->BufferLocation, &list->index_offset) : nullptr;
     list->index_size = list->index_heap ? size : 0u;
     list->index_bytes = list->index_heap ? view->SizeInBytes : 0u;
-    if (!list->index_heap) ListError(list, E_INVALIDARG);
+    if (!size) ListError(list, E_INVALIDARG);
 }
 /* RC75: the root CBVs and UAVs (SRV-1: and SRVs) of a root signature, with the stages that
  * see them (compute sees every parameter, as ResolveRoot with kAnyStage).
@@ -6600,28 +6615,26 @@ static HRESULT APIENTRY CreateDeserializedObject(D3D12DDI_HDEVICE handle, D3D12D
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
 /* C5c: a table's CBV/UAV ranges become slots b#/u# pointing at their
  * descriptors in the shader-visible heap (an owner heap, resolved by the
- * table's GPU handle); the descriptors are read at execution. SRV and
- * sampler ranges refuse (reason 4); a table outside its heap refuses
- * (reason 6). */
+ * table's GPU handle); the descriptors are read at execution. Only
+ * SM 5.0 shaders come here: they name no space and no register past the
+ * slots, so such ranges are nothing they read, and what a table names
+ * outside its heap stays unbound (D3D12 requires only what is read). */
 static UINT BindTable(AgxD3d12CommandList *list, const AgxD3d12RootSignature *root, const AgxD3d12RootParameter &p,
                       UINT64 base, AgxD3d12Dispatch *dispatch) {
     UINT64 offset = 0;
     AgxD3d12Heap *heap = HeapAt(list->device, base, &offset);
-    if (!heap || !heap->cpu) return 6u;
+    if (!heap || !heap->cpu) return 0u;
     const AgxD3d12Range *ranges = RangesOf(root) + p.first_range;
     for (UINT r = 0; r < p.ranges; ++r) {
         const AgxD3d12Range &range = ranges[r];
         if (range.type == D3D12DDI_DESCRIPTOR_RANGE_TYPE_SAMPLER) {
             /* C6e: a sampler table (sampler heaps hold only samplers) */
-            if (range.space || range.base_register >= kSamplerSlots) return 5u;
+            if (range.space || range.base_register >= kSamplerSlots) continue;
             const UINT count = range.count == UINT_MAX || range.count > kSamplerSlots - range.base_register
                                    ? kSamplerSlots - range.base_register : range.count;
             for (UINT d = 0; d < count; ++d) {
                 const UINT64 at = offset + (static_cast<UINT64>(range.offset) + d) * DescriptorBytes(D3D12DDI_DESCRIPTOR_HEAP_TYPE_SAMPLER);
-                if (range.offset == UINT_MAX || at + sizeof(AgxD3d12SamplerDescriptor) > DescriptorHeapBytes(heap)) {
-                    if (range.count == UINT_MAX) break;
-                    return 6u;
-                }
+                if (range.offset == UINT_MAX || at + sizeof(AgxD3d12SamplerDescriptor) > DescriptorHeapBytes(heap)) break;
                 dispatch->sampler[range.base_register + d] =
                     reinterpret_cast<const AgxD3d12SamplerDescriptor *>(static_cast<const BYTE *>(heap->cpu) + at);
             }
@@ -6631,15 +6644,12 @@ static UINT BindTable(AgxD3d12CommandList *list, const AgxD3d12RootSignature *ro
         const bool srv = range.type == D3D12DDI_DESCRIPTOR_RANGE_TYPE_SRV;
         if (!uav && !srv && range.type != D3D12DDI_DESCRIPTOR_RANGE_TYPE_CBV) return 4u;
         const UINT slots = uav ? kUavSlots : srv ? kSrvSlots : kCbSlots;
-        if (range.space || range.base_register >= slots) return 5u;
+        if (range.space || range.base_register >= slots) continue;
         const UINT count = range.count == UINT_MAX || range.count > slots - range.base_register
                                ? slots - range.base_register : range.count;
         for (UINT d = 0; d < count; ++d) {
             const UINT64 at = offset + (static_cast<UINT64>(range.offset) + d) * DescriptorBytes(D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            if (range.offset == UINT_MAX || at + sizeof(AgxD3d12Descriptor) > DescriptorHeapBytes(heap)) {
-                if (range.count == UINT_MAX) break; /* an unbounded range ends with its heap */
-                return 6u;
-            }
+            if (range.offset == UINT_MAX || at + sizeof(AgxD3d12Descriptor) > DescriptorHeapBytes(heap)) break; /* a range ends with its heap */
             auto *descriptor = reinterpret_cast<const AgxD3d12Descriptor *>(static_cast<const BYTE *>(heap->cpu) + at);
             (uav ? dispatch->uav_descriptor : srv ? dispatch->srv_descriptor : dispatch->cb_descriptor)[range.base_register + d] =
                 descriptor;
@@ -6764,15 +6774,17 @@ static UINT ResolveMappedRoot(AgxD3d12CommandList *list, const AgxD3d12RootSigna
                     if (matched || range.offset == UINT_MAX) return 5u;
                     UINT64 offset = 0;
                     AgxD3d12Heap *heap = HeapAt(list->device, va[i], &offset);
-                    if (!heap || !heap->cpu) return 6u;
+                    if (!heap || !heap->cpu) { /* never set or released: unbound, reads zero */
+                        matched = true;
+                        continue;
+                    }
                     const bool sampler = binding.kind == DXBC_BINDING_SAMPLER;
                     const UINT stride = DescriptorBytes(sampler ? D3D12DDI_DESCRIPTOR_HEAP_TYPE_SAMPLER
                                                                 : D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                     const UINT64 at = offset + (static_cast<UINT64>(range.offset) + delta) * stride;
                     const UINT64 bytes = sampler ? sizeof(AgxD3d12SamplerDescriptor) : sizeof(AgxD3d12Descriptor);
                     if (at > DescriptorHeapBytes(heap) || bytes > DescriptorHeapBytes(heap) - at) {
-                        /* C34: an unbounded range's tail past the heap stays unbound */
-                        if (!(binding.flags & DXBC_BINDING_OPTIONAL)) return 6u;
+                        /* C34: what a table names past its heap stays unbound */
                     matched = true;
                         continue;
                     }
@@ -6806,7 +6818,10 @@ static UINT ResolveMappedRoot(AgxD3d12CommandList *list, const AgxD3d12RootSigna
             } else {
                 UINT64 *offset = uav ? &out->uav_offset[slot] : srv ? &out->srv_offset[slot] : &out->cb_offset[slot];
                 AgxD3d12Heap **heap = uav ? &out->uav_heap[slot] : srv ? &out->srv_heap[slot] : &out->cb_heap[slot];
-                if (!(*heap = HeapAt(list->device, va[i], offset))) return 6u;
+                if (!(*heap = HeapAt(list->device, va[i], offset))) { /* never set or released: unbound */
+                    matched = true;
+                    continue;
+                }
             }
 #ifdef APPLE_AGX_GPUVA_WINSYS
             if(!constants) (cbv ? out->ref_cb_root : srv ? out->ref_srv_root : out->ref_uav_root)[slot]=(uint8_t)(i+1);
@@ -6847,29 +6862,28 @@ static UINT ResolveRoot(AgxD3d12CommandList *list, const AgxD3d12RootSignature *
     for (UINT i = 0; root && i < root->parameters; ++i) {
         const AgxD3d12RootParameter &p = root->parameter[i];
         if (stage != kAnyStage && p.visibility != D3D12DDI_SHADER_VISIBILITY_ALL && p.visibility != stage) continue;
-        if (p.space || i >= kRootArguments) return 5u;
+        if (i >= kRootArguments) return 5u;
+        if (p.space && p.type != D3D12DDI_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) continue; /* SM 5.0 names no space */
         /* EXP1835: a root descriptor or table the application never set
          * leaves its slots unbound; D3D12 requires only the arguments the
          * shader reads, which identity (SM5.0) bindings cannot tell */
         if (p.type != D3D12DDI_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS && !va[i]) continue;
         if (p.type == D3D12DDI_ROOT_PARAMETER_TYPE_UAV) {
-            if (p.shader_register >= kUavSlots) return 5u;
-            if (!(out->uav_heap[p.shader_register] = HeapAt(list->device, va[i], &out->uav_offset[p.shader_register])))
-                return 6u;
+            if (p.shader_register >= kUavSlots) continue;
+            if (!(out->uav_heap[p.shader_register] = HeapAt(list->device, va[i], &out->uav_offset[p.shader_register]))) continue; /* released: unbound */
         } else if (p.type == D3D12DDI_ROOT_PARAMETER_TYPE_CBV) {
-            if (p.shader_register >= kCbSlots) return 5u;
-            if (!(out->cb_heap[p.shader_register] = HeapAt(list->device, va[i], &out->cb_offset[p.shader_register])))
-                return 6u;
+            if (p.shader_register >= kCbSlots) continue;
+            if (!(out->cb_heap[p.shader_register] = HeapAt(list->device, va[i], &out->cb_offset[p.shader_register]))) continue; /* released: unbound */
         } else if (p.type == D3D12DDI_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
-            if (p.shader_register >= kCbSlots || p.offset + p.dwords > kRootArguments) return 5u;
+            if (p.offset > kRootArguments || p.dwords > kRootArguments - p.offset) return 5u;
+            if (p.shader_register >= kCbSlots) continue;
             out->cb_constants[p.shader_register] = p.offset + 1u;
             out->cb_count[p.shader_register] = p.dwords;
         } else if (p.type == D3D12DDI_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
             if (const UINT refusal = BindTable(list, root, p, va[i], out)) return refusal;
         } else if (p.type == D3D12DDI_ROOT_PARAMETER_TYPE_SRV) {
-            if (p.shader_register >= kSrvSlots) return 5u;
-            if (!(out->srv_heap[p.shader_register] = HeapAt(list->device, va[i], &out->srv_offset[p.shader_register])))
-                return 6u;
+            if (p.shader_register >= kSrvSlots) continue;
+            if (!(out->srv_heap[p.shader_register] = HeapAt(list->device, va[i], &out->srv_offset[p.shader_register]))) continue; /* released: unbound */
         } else {
             return 4u;
         }
@@ -6886,7 +6900,7 @@ static UINT ResolveRoot(AgxD3d12CommandList *list, const AgxD3d12RootSignature *
         if (stage != kAnyStage && s.ShaderVisibility != D3D12DDI_SHADER_VISIBILITY_ALL &&
             static_cast<UINT>(s.ShaderVisibility) != stage)
             continue;
-        if (s.RegisterSpace || s.ShaderRegister >= kSamplerSlots) return 5u;
+        if (s.RegisterSpace || s.ShaderRegister >= kSamplerSlots) continue;
         out->static_sampler[s.ShaderRegister] = &s;
     }
     memcpy(out->root_dwords, dwords, kRootArguments * sizeof(UINT));
@@ -6932,6 +6946,16 @@ static void RecordDispatch(AgxD3d12CommandList *list, UINT x, UINT y, UINT z, co
 static VOID APIENTRY Dispatch(D3D12DDI_HCOMMANDLIST handle, UINT x, UINT y, UINT z) {
     RecordDispatch(ListOf(handle), x, y, z, nullptr);
 }
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+/* The render targets a draw names. Null views only and no depth buffer is a
+ * draw without targets (pixel shader UAVs); D3D12 allows it with any count. */
+static UINT DrawTargets(const AgxD3d12CommandList *list) {
+    if (list->dsv.kind == kDescriptorDsv) return list->rtvs;
+    for (UINT i = 0; i < list->rtvs; ++i)
+        if (list->rtv[i].heap) return list->rtvs;
+    return 0;
+}
+#endif
 /* C6b: DrawInstanced snapshots the graphics state; C6c resolves the
  * graphics root signature for the VS and the PS (C27: and the GS, recorded
  * as a kCommandGsBind slot just before the draw so draws without a GS keep
@@ -6946,9 +6970,16 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
                  : !pso->hs_dwords != !pso->ds_dwords ? 4u
                  : (list->topology >= 33u && list->topology <= 64u) != (pso->hs_dwords != 0) ? 9u /* C37: patches <=> HS+DS */
                  : pso->so.declared && pso->hs_dwords ? 10u /* C39: stream output after tessellation */
-                 : list->rtvs && !list->rtv[0].heap && list->dsv.kind != kDescriptorDsv ? 5u /* EXP1889: 0 RTVs = UAV-only */
                  : indexed && !list->index_heap ? 6u
                  : list->commands + (pso->gs_dwords ? 1u : 0u) + (pso->hs_dwords ? 2u : 0u) >= kListCommands ? 3u : 0u;
+    if (refusal == 6u) {
+        /* D3D12: without an index buffer every index is 0, so each triangle
+         * and line is one point and covers no sample. Dropped, not an error;
+         * points, patches and vertex shader writes of such a draw are lost. */
+        const UINT dropped[] = {6u, vertices, instances, list->rtvs, list->topology, 0u, pso->ps_tag};
+        AdmissionUmdDiagnostic("measure-d3d12-draw", S_OK, dropped, 7);
+        return;
+    }
     AgxD3d12Dispatch vs_bind = {}, ps_bind = {};
     if (!refusal && !CaptureViewportSet(list)) refusal = 11u;
     if (!refusal && FAILED(CompileForRecord(list->device, pso, list->graphics_root, false))) refusal = 7u;
@@ -6988,7 +7019,7 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
     draw.pso = pso;
     draw.vs_bind = vs_bind;
     draw.ps_bind = ps_bind;
-    draw.rtvs = list->rtvs;
+    draw.rtvs = DrawTargets(list);
     memcpy(draw.rtv, list->rtv, sizeof(draw.rtv));
     draw.dsv = list->dsv;
     draw.viewport = list->viewport;
@@ -7045,7 +7076,8 @@ static VOID APIENTRY DrawIndexedInstanced(D3D12DDI_HCOMMANDLIST handle, UINT ind
  * list executes, and each record applies its arguments to a copy of the
  * list state through the ordinary setters, then records and replays one
  * draw or dispatch. */
-static constexpr UINT kSignatureArguments = 8;
+/* every root argument, vertex buffer slot, the index buffer and the operation once */
+static constexpr UINT kSignatureArguments = kRootArguments + kVertexBuffers + 2u;
 struct AgxD3d12SignatureArgument {
     UINT type, param, dest, count, offset;
 };
@@ -7167,7 +7199,8 @@ static VOID APIENTRY ExecuteIndirect(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOM
         }
         AgxD3d12IndirectState &state = list->indirect_states[list->indirect_state_count];
         CopyListState(&state.list, list);
-        state.signature = *signature;
+        memcpy(&state.signature, signature, offsetof(AgxD3d12CommandSignature, argument) +
+                                                signature->arguments * sizeof(signature->argument[0]));
         AgxD3d12Command *slot = AppendCommand(list);
         if (!slot) return;
         slot->kind = kCommandIndirectExpand;

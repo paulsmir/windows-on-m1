@@ -289,7 +289,7 @@ int main() {
         # far corner, rounded up, within the 16384 render window.
         ddi = (ROOT / 'drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp').read_text()
         record = body(ddi, 'static void RecordDraw(')
-        self.assertIn(': list->rtvs && !list->rtv[0].heap && list->dsv.kind != kDescriptorDsv ? 5u', record)
+        self.assertIn('draw.rtvs = DrawTargets(list);', record)  # null views only: no target
         owner = OWNER.read_text()
         helper = body(owner, 'static unsigned no_attachment_extent(')
         draw = body(owner, 'extern "C" HRESULT AgxD3d12OwnerDraw(')
@@ -323,7 +323,7 @@ int main() {
                                OWNER.with_suffix('.h').read_text())
         self.assertEqual(limit.group(1), owner_limit.group(1))
         resolve = body(ddi, 'static UINT ResolveRoot(')
-        predicate = re.search(r'if \((p.shader_register >= kSrvSlots)\) return 5u;', resolve)
+        predicate = re.search(r'if \((p.shader_register >= kSrvSlots)\) continue;', resolve)
         self.assertIsNotNone(predicate)
         source = r"""
 static const unsigned kSrvSlots = LIMIT;
