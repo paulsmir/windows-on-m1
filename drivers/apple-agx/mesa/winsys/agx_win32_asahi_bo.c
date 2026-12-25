@@ -468,6 +468,44 @@ static unsigned cache_reclaim(AGX_WIN32_ASAHI_BACKEND *b) {
   }
   return released;
 }
+/* Low memory: a refused GPU VA map or CPU map may succeed a moment later, once
+ * the cache, another process or the paging queue has released memory. Return 1
+ * when trying again is worth it: at once after a real cache release, else
+ * after a short sleep (2+4+...+64 ms over the attempts). Never after a
+ * backend fault or an uncertain page table, nor once a second went by since
+ * `started`: a refusal that slow waited in the kernel already (a busy copy),
+ * and is not about memory. */
+static int pressure_retry(AGX_WIN32_ASAHI_BACKEND *b,unsigned attempt,int64_t started) {
+  if(b->Failed || b->Closing || b->Gpuva.Terminal ||
+     attempt>=AGX_WIN32_PRESSURE_ATTEMPTS ||
+     os_time_get_nano()-started>1000000000ll) return 0;
+  const unsigned released=cache_reclaim(b);
+  if(b->Failed || b->Closing) return 0;
+  if(!released) os_time_sleep((int64_t)2000<<attempt);
+  AgxWin32PerfNote("BO map pressure retry");
+  return 1;
+}
+/* The bind gives back its own VA on a clean refusal; only a Terminal space
+ * leaves the mapping uncertain. */
+static int gpuva_bind_pressure(AGX_WIN32_ASAHI_BACKEND *b,struct windows_bo *bo,
+                               uint64_t bytes,int low_va,unsigned protection) {
+  const int64_t started=os_time_get_nano();
+  for(unsigned attempt=0;;++attempt) {
+    if(AgxWin32GpuvaBind(&b->Gpuva,&bo->Gpuva,
+        bo->Backing.Buffer.Transport.Token,bytes,low_va,protection)) return 1;
+    if(!pressure_retry(b,attempt,started)) return 0;
+  }
+}
+/* A refused bind fails only this creation (NULL, as a refused allocation
+ * does) unless the page table or the Windows resource is left uncertain. */
+static void bind_refused(AGX_WIN32_ASAHI_BACKEND *b,struct windows_bo *bo) {
+  AgxWin32PerfNote("BO bind refused");
+  if(b->Gpuva.Terminal || AgxWin32NativeDeviceDestroyBo(&b->Buffers,&bo->Backing)!=
+      AgxWin32NativeDeviceSuccess) {
+    b->UnpublishedBo=bo;
+    AGX_WIN32_ASAHI_FAIL(b, 1u);
+  } else free(bo);
+}
 #endif
 
 struct agx_bo *agx_bo_create(struct agx_device *native,size_t bytes,unsigned align,
@@ -578,14 +616,11 @@ struct agx_bo *agx_bo_create(struct agx_device *native,size_t bytes,unsigned ali
   bo->Base.handle=(uint32_t)bo->Backing.Buffer.Transport.Token;
   bo->Base.align=align; bo->Base.prime_fd=-1; bo->Base.refcnt=1; bo->Base.label=label;
 #ifdef APPLE_AGX_GPUVA_WINSYS
-  if(!AgxWin32GpuvaBind(&b->Gpuva,&bo->Gpuva,
-      bo->Backing.Buffer.Transport.Token,bytes,(flags&AGX_BO_LOW_VA)!=0,
+  if(!gpuva_bind_pressure(b,bo,bytes,(flags&AGX_BO_LOW_VA)!=0,
       ((flags&AGX_BO_READONLY)?0:AGX_GPUVA_MAP_WRITE)|
       ((flags&AGX_BO_EXEC)?AGX_GPUVA_MAP_EXECUTE:0))) {
-    if(b->Gpuva.Terminal || AgxWin32NativeDeviceDestroyBo(&b->Buffers,&bo->Backing)!=
-        AgxWin32NativeDeviceSuccess) b->UnpublishedBo=bo;
-    else free(bo);
-    AGX_WIN32_ASAHI_FAIL(b, 1u);return NULL;
+    bind_refused(b,bo);
+    return NULL;
   }
   bo->Coordinate.addr=bo->Gpuva.Va;
   timed_bound=os_time_get_nano();
@@ -653,13 +688,9 @@ struct agx_bo *AgxWin32AsahiImportBo(
   bo->Base.refcnt=1;bo->Base.label=label;
 #ifdef APPLE_AGX_GPUVA_WINSYS
   if(!b->GpuvaReady ||
-     !AgxWin32GpuvaBind(&b->Gpuva,&bo->Gpuva,
-      buffer->Transport.Token,buffer->Transport.Bytes,0,
-      AGX_GPUVA_MAP_WRITE)) {
-    if(b->Gpuva.Terminal || AgxWin32NativeDeviceDestroyBo(&b->Buffers,&bo->Backing)!=
-        AgxWin32NativeDeviceSuccess) b->UnpublishedBo=bo;
-    else free(bo);
-    AGX_WIN32_ASAHI_FAIL(b, 1u);return NULL;
+     !gpuva_bind_pressure(b,bo,buffer->Transport.Bytes,0,AGX_GPUVA_MAP_WRITE)) {
+    bind_refused(b,bo);
+    return NULL;
   }
   bo->Coordinate.addr=bo->Gpuva.Va;
 #else
@@ -1050,7 +1081,9 @@ int AgxWin32AsahiMapVirtualTilePages(struct agx_bo *base,const AGX_WIN32_SPARSE_
   return 1;
 }
 #endif
-static void native_map(struct agx_device *native,struct agx_bo *base,void *fixed) {
+/* Optional: the caller has another way to go on when no CPU map is possible,
+ * so a refusal is not a backend fault. */
+static void map_native(struct agx_device *native,struct agx_bo *base,void *fixed,int optional) {
   struct windows_bo *bo=(struct windows_bo *)base;
   void *address=NULL;
   AGX_WIN32_ASAHI_BACKEND *b=native->windows_private;
@@ -1076,8 +1109,23 @@ static void native_map(struct agx_device *native,struct agx_bo *base,void *fixed
     }
   }
 #endif
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  const int64_t started=os_time_get_nano();
+  /* A shadow_alloc failure below leaves the native map in place. */
+  if(bo->Backing.CpuAddress) address=bo->Backing.CpuAddress;
+  else for(unsigned attempt=0;
+      AgxWin32NativeBoMap(b->Buffers.Screen,&bo->Backing,AppleAgxWin32BufferCpuWrite,&address)
+      !=AgxWin32NativeBoSuccess;++attempt)
+    if(!pressure_retry(b,attempt,started)) {
+      AgxWin32PerfNote("BO CPU map refused");
+      if(!optional) AGX_WIN32_ASAHI_FAIL(b, 1u);
+      return;
+    }
+#else
+  (void)optional;
   if(AgxWin32NativeBoMap(b->Buffers.Screen,&bo->Backing,AppleAgxWin32BufferCpuWrite,&address)
       !=AgxWin32NativeBoSuccess) { AGX_WIN32_ASAHI_FAIL(b, 1u); return; }
+#endif
 #ifdef APPLE_AGX_GPUVA_WINSYS
   /* EXP1207: the shadow outlives the map with the BO (BO cache reuse). */
   if((unsigned)base->flags&AGX_WIN32_BO_SHADOW) {
@@ -1088,15 +1136,28 @@ static void native_map(struct agx_device *native,struct agx_bo *base,void *fixed
       base->_map=address;
       return;
     }
-    if(!bo->Shadow && !(bo->Shadow=shadow_alloc(base->size))) {
-      AGX_WIN32_ASAHI_FAIL(b, 1u); return;
-    }
+    for(unsigned attempt=0;!bo->Shadow && !(bo->Shadow=shadow_alloc(base->size));++attempt)
+      if(!pressure_retry(b,attempt,started)) {
+        AgxWin32PerfNote("BO CPU map refused");
+        if(!optional) AGX_WIN32_ASAHI_FAIL(b, 1u);
+        return;
+      }
     base->_map=bo->Shadow;
     return;
   }
 #endif
   base->_map=address;
 }
+static void native_map(struct agx_device *native,struct agx_bo *base,void *fixed) {
+  map_native(native,base,fixed,0);
+}
+#ifdef APPLE_AGX_GPUVA_WINSYS
+void *AgxWin32AsahiTryMap(struct agx_device *native,struct agx_bo *base) {
+  if(!native || !native->windows_private || !base) return NULL;
+  if(!base->_map) map_native(native,base,NULL,1);
+  return base->_map;
+}
+#endif
 
 void agx_bo_reference(struct agx_bo *base) {
   if(!base) return;

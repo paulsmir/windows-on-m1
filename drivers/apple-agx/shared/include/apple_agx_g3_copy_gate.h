@@ -40,7 +40,10 @@
 #define APPLE_AGX_G3_COPY_RESULT_BUSY 0x400u
 /* Bits a request may carry: an older UMD that reuses a request echoes the
  * output bits back, which the KMD ignores on input. */
-#define APPLE_AGX_G3_COPY_RESERVED_MASK (APPLE_AGX_G3_COPY_FLAG_UNREFERENCED | \
+/* As an input bit, with the busy answer: do not wait, answer busy at once. An
+ * older KMD refuses the bit; the caller then asks again without it. */
+#define APPLE_AGX_G3_COPY_FLAG_NOWAIT APPLE_AGX_G3_COPY_RESULT_BUSY
+#define APPLE_AGX_G3_COPY_RESERVED_MASK (APPLE_AGX_G3_COPY_FLAG_NOWAIT | APPLE_AGX_G3_COPY_FLAG_UNREFERENCED | \
     APPLE_AGX_G3_COPY_RESULT_OVERLAPPED | APPLE_AGX_G3_COPY_RESULT_WAITED)
 
 #define APPLE_AGX_G3_COPY_GATE_IDLE 0u    /* no job of this process active */

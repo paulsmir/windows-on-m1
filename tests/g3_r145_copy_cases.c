@@ -361,6 +361,10 @@ static void r145_copy_cases(void) {
   q->Reserved=APPLE_AGX_G3_COPY_FLAG_BUSY_ANSWER; replay_delay_calls=0;
   assert(AdmissionDdiEscape(&a,&escape)==STATUS_SUCCESS && replay_delay_calls==3000u);
   assert(q->Reserved==APPLE_AGX_G3_COPY_RESULT_BUSY && q->Data[0]==0xcd && !r145_references);
+  /* and at once when the caller cannot wait. */
+  q->Reserved=APPLE_AGX_G3_COPY_FLAG_BUSY_ANSWER|APPLE_AGX_G3_COPY_FLAG_NOWAIT; replay_delay_calls=0;
+  assert(AdmissionDdiEscape(&a,&escape)==STATUS_SUCCESS && !replay_delay_calls);
+  assert(q->Reserved==APPLE_AGX_G3_COPY_RESULT_BUSY && q->Data[0]==0xcd && !r145_references);
   /* A permanent refusal stays a failure. */
   q->Reserved=APPLE_AGX_G3_COPY_FLAG_BUSY_ANSWER; ++q->ProcessGeneration; replay_paging_pending=0;
   assert(AdmissionDdiEscape(&a,&escape)==STATUS_INVALID_PARAMETER);

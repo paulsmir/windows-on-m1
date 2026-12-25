@@ -1108,6 +1108,9 @@ HRESULT AgxD3d10WindowsFlushDeferredResources(AGX_D3D10_WINDOWS_DEVICE *Device) 
    * A registered native BO still owns source/submission references: collection
    * leaves it pending, and only fully retired resources reach this queue. */
   (void)collect_presentations(Device);
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  AdmissionUmdGpuvaRetryUploads(&Device->Runtime);
+#endif
   if(!AdmissionUmdRetirementDrain(&Device->Runtime.Retirement))
     return FAILED(Device->Runtime.LastRetirementError) ?
         Device->Runtime.LastRetirementError : E_FAIL;
@@ -1165,8 +1168,10 @@ HRESULT AgxD3d10WindowsTryMapReady(AGX_D3D10_WINDOWS_DEVICE *Device,
 #ifdef APPLE_AGX_GPUVA_WINSYS
   const unsigned token=AgxWin32AsahiResourceBoHandle(Resource);
   Device->Runtime.CopyBusy=FALSE;
-  if(!token || AdmissionUmdGpuvaPrepareCpuMap(&Device->Runtime,token) ||
-     !Device->Runtime.CopyBusy || Device->Runtime.DrawTerminal) return S_OK;
+  Device->Runtime.CopyNoWait=TRUE;
+  const int ready=!token || AdmissionUmdGpuvaPrepareCpuMap(&Device->Runtime,token);
+  Device->Runtime.CopyNoWait=FALSE;
+  if(ready || !Device->Runtime.CopyBusy || Device->Runtime.DrawTerminal) return S_OK;
   /* The slot keeps its pending result; the application asks again. */
   Device->Runtime.CopyBusy=FALSE;
   Device->Runtime.GpuvaFailure=S_OK;

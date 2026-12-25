@@ -60,7 +60,8 @@ static unsigned evicts, onlyIfNecessary, notWrittenTo, deallocations;
 static HRESULT ev(HANDLE,const D3DDDICB_EVICT*e){++evicts;onlyIfNecessary+=e->Flags.EvictOnlyIfNecessary;notWrittenTo+=e->Flags.NotWrittenTo;return S_OK;}
 static HRESULT de(HANDLE,const D3DDDICB_DEALLOCATE*){++deallocations;return S_OK;}
 struct CB { HRESULT(*pfnEvictCb)(HANDLE,const D3DDDICB_EVICT*); HRESULT(*pfnDeallocateCb)(HANDLE,const D3DDDICB_DEALLOCATE*); };
-struct ADMISSION_UMD_DEVICE { UINT CopyBusyLost; ULONGLONG OwnerCookie; ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[4]; SRWLOCK ScreenBufferLock; BOOL DrawTerminal;
+#define AdmissionUmdGpuvaLastUpload(d, s) ((void)0)
+struct ADMISSION_UMD_DEVICE { UINT CopyBusyLost, UploadsPending; ULONGLONG OwnerCookie; ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[4]; SRWLOCK ScreenBufferLock; BOOL DrawTerminal;
   CB *KernelCallbacks; struct { HANDLE handle; } RuntimeDevice; HRESULT LastScreenError; };
 static void AdmissionUmdVaRecordDeallocate(const void*,ULONGLONG,D3DKMT_HANDLE,ULONGLONG,HRESULT){}
 static unsigned cpu_receipts;

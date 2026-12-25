@@ -4449,7 +4449,7 @@ extern "C" HRESULT AgxD3d12OwnerCopyTextureRegion(AGX_D3D12_OWNER *owner, const 
 /* C32: a whole-level resolve blit; Gallium averages colour samples */
 extern "C" HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *owner, const AGX_D3D12_BUFFER *dst, unsigned dst_level,
                                         unsigned dst_layer, const AGX_D3D12_BUFFER *src, unsigned src_layer,
-                                        DXGI_FORMAT format) {
+                                        DXGI_FORMAT format, const AGX_D3D12_RESOLVE_REGION *region) {
   OwnerLock lock(owner);
   if (!owner || !owner->Context || !dst || !dst->Resource || !src || !src->Resource) return E_INVALIDARG;
   struct pipe_resource *d = static_cast<struct pipe_resource *>(dst->Resource);
@@ -4457,8 +4457,14 @@ extern "C" HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *owner, const AGX_D3D12_
   const enum pipe_format view = FormatTranslate(format, FALSE);
   const struct util_format_description *desc = view != PIPE_FORMAT_NONE ? util_format_description(view) : NULL;
   if (!desc || desc->colorspace == UTIL_FORMAT_COLORSPACE_ZS || s->nr_samples <= 1 || d->nr_samples > 1 ||
-      d->target == PIPE_BUFFER || dst_level > d->last_level || dst_layer >= d->array_size || src_layer >= s->array_size ||
-      level_extent(d->width0, dst_level) != s->width0 || level_extent(d->height0, dst_level) != s->height0)
+      d->target == PIPE_BUFFER || dst_level > d->last_level || dst_layer >= d->array_size || src_layer >= s->array_size)
+    return E_INVALIDARG;
+  const unsigned dst_width = level_extent(d->width0, dst_level), dst_height = level_extent(d->height0, dst_level);
+  const AGX_D3D12_RESOLVE_REGION whole = {0u, 0u, 0u, 0u, s->width0, s->height0};
+  const AGX_D3D12_RESOLVE_REGION &r = region ? *region : whole;
+  if ((!region && (dst_width != s->width0 || dst_height != s->height0)) || !r.Width || !r.Height ||
+      r.SrcX > s->width0 || r.Width > s->width0 - r.SrcX || r.SrcY > s->height0 || r.Height > s->height0 - r.SrcY ||
+      r.DstX > dst_width || r.Width > dst_width - r.DstX || r.DstY > dst_height || r.Height > dst_height - r.DstY)
     return E_INVALIDARG;
   /* the formats u_blitter needs (is_blit_generic_supported): agx_blit
    * traps on an unsupported blit instead of failing */
@@ -4472,15 +4478,18 @@ extern "C" HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *owner, const AGX_D3D12_
   blit.dst.resource = d;
   blit.dst.level = dst_level;
   blit.dst.format = view;
-  blit.dst.box.x = blit.dst.box.y = 0;
+  blit.dst.box.x = static_cast<int>(r.DstX);
+  blit.dst.box.y = static_cast<int>(r.DstY);
   blit.dst.box.z = static_cast<int16_t>(dst_layer);
-  blit.dst.box.width = static_cast<int>(s->width0);
-  blit.dst.box.height = static_cast<int>(s->height0);
+  blit.dst.box.width = static_cast<int>(r.Width);
+  blit.dst.box.height = static_cast<int>(r.Height);
   blit.dst.box.depth = 1;
   blit.src.resource = s;
   blit.src.level = 0;
   blit.src.format = view;
   blit.src.box = blit.dst.box;
+  blit.src.box.x = static_cast<int>(r.SrcX);
+  blit.src.box.y = static_cast<int>(r.SrcY);
   blit.src.box.z = static_cast<int16_t>(src_layer);
   blit.mask = PIPE_MASK_RGBA;
   blit.filter = PIPE_TEX_FILTER_NEAREST;

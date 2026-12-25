@@ -1787,6 +1787,7 @@ static int AdmissionUmdScreenDestroyBuffer(void *Context,
     return 0;
   }
 #endif
+  AdmissionUmdGpuvaLastUpload(device, buffer);
   if (buffer->Direct && buffer->Resident && buffer->KernelAllocation &&
       device->KernelCallbacks->pfnEvictCb) {
     D3DKMT_HANDLE resident = buffer->KernelAllocation;
@@ -1836,7 +1837,10 @@ static int AdmissionUmdScreenDestroyBuffer(void *Context,
   }
 #endif
   AcquireSRWLockExclusive(&device->ScreenBufferLock);
-  if (buffer->UploadMissed) ++device->CopyBusyLost;
+  if (buffer->UploadMissed) {
+    ++device->CopyBusyLost;
+    --device->UploadsPending;
+  }
   if (buffer->HeapStagingShadow)
     (void)VirtualFree(buffer->HeapStagingShadow, 0, MEM_RELEASE);
   if (buffer->PrivateStaging)
