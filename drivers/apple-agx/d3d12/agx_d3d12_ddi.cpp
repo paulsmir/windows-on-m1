@@ -2922,6 +2922,8 @@ static HRESULT APIENTRY CreateHeapAndResource(D3D12DDI_HDEVICE handle, const D3D
                                   resource_arg->Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
                                   resource_arg->Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ||
                                   resource_arg->Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+                                  /* EXP3292: D3D9On12's R5G6B5 back buffers, the same */
+                                  resource_arg->Format == DXGI_FORMAT_B5G6R5_UNORM ||
                                   /* C40: an RGBA8 presentation allocation converted at present */
                                   resource_arg->Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
                                   /* the same for half-float, only for a swapchain's buffer (BP-1):
