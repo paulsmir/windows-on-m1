@@ -175,10 +175,12 @@ static BOOL ConservativeRasterEnabled() {
  * (PPP_MULTISAMPLECTL, one word per render pass) and every resolve mode of
  * ResolveSubresourceRegion. Off until a hardware run has shown it:
  * APPLE_AGX_D3D12_SAMPLE_POSITIONS=1 offers it for one process. */
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
 static BOOL SamplePositionsEnabled() {
     char value[2] = {};
     return GetEnvironmentVariableA("APPLE_AGX_D3D12_SAMPLE_POSITIONS", value, sizeof(value)) == 1 && value[0] == '1';
 }
+#endif
 
 static BOOL RovEnabled() {
     char value[2] = {};
@@ -10194,6 +10196,7 @@ static VOID APIENTRY SetSamplePositions(D3D12DDI_HCOMMANDLIST handle, UINT sampl
     const BOOL offered = SamplePositionsEnabled();
 #else
     const BOOL offered = FALSE;
+    (void)positions;
 #endif
     if (!samples && !pixels) {
         list->sample_count = list->sample_word = 0;
