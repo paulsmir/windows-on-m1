@@ -205,6 +205,8 @@ const dxv_case dxv_cases[] = {
     {"video-off", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64 | DXV_ARM64, 0, 1, DXV_RENDER, 0, 0, 0},
     /* one texture, two devices (dxv_share.c): a partial drawing, copy or write keeps what the other device drew */
     {"share-d3d11", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_BGRA8, 1, 255, DXV_X64, 0, 0, DXV_RENDER, 0, 0, DXV_X64},
+    /* an in-game overlay over a Direct3D 9 game (dxv_overlay9.c): textures changed in parts, drawn with alpha */
+    {"overlay-d3d9", DXV_D3D9, DXV_NO_PRESENT, WIN, DXV_A8R8G8B8, 1, 255, DXV_X86, 0, 0, DXV_RENDER, 0, 0, DXV_X86},
 };
 const unsigned dxv_case_count = sizeof(dxv_cases) / sizeof(dxv_cases[0]);
 

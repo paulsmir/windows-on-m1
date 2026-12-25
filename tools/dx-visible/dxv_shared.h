@@ -105,6 +105,7 @@ HRESULT dxv_render(dxv_context *x);
 HRESULT dxv_next(dxv_context *x); /* the cases "next-", dxv_next.c */
 HRESULT dxv_video(dxv_context *x); /* the cases "video-", dxv_video.c */
 HRESULT dxv_share(dxv_context *x); /* the cases "share-", dxv_share.c */
+HRESULT dxv_overlay9(dxv_context *x); /* the case "overlay-d3d9", dxv_overlay9.c */
 void dxv_pump(void);
 
 int dxv_child_main(int argc, wchar_t **argv);

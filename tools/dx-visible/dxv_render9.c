@@ -14,7 +14,7 @@
 typedef struct { float x, y, z, rhw; D3DCOLOR color; float u, v; } vertex9;
 static vertex9 vertices[MAX_V];
 
-static HRESULT warp_d3d(HMODULE dll, IDirect3D9 **d3d) {
+HRESULT warp_d3d(HMODULE dll, IDirect3D9 **d3d) {
     typedef HRESULT (WINAPI *create_factory)(REFIID, void **);
     HMODULE dxgi = dxv_load(L"dxgi.dll"), twelve = dxv_load(L"d3d12.dll");
     create_factory factory_of = dxgi ? (create_factory)(void *)GetProcAddress(dxgi, "CreateDXGIFactory1") : NULL;
