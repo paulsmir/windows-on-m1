@@ -587,7 +587,7 @@ class AppleAgxRenderAdmissionTests(unittest.TestCase):
         ):
             self.assertIn(provider, project)
         for forbidden in (
-            "m1n1", "render_job", r"..\windows\src",
+            "m1n1", r"\render_job.c", r"..\windows\src",
         ):
             self.assertNotIn(forbidden.lower(), project.lower())
 

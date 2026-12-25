@@ -12,6 +12,10 @@ class RetainedClassActivationTests(unittest.TestCase):
         start = source.index("static unsigned char AdmissionRetainedActivate(")
         end = source.index("static unsigned char AdmissionFirmwareCreateUat(", start)
         body = source[start:end]
+        # fa4d7cf17: the warm restart shares everything after the activation.
+        self.assertEqual(body.count("return AdmissionRetainedPublishGraph("), 1)
+        start = source.index("static unsigned char AdmissionRetainedPublishGraph(")
+        body += source[start:source.index("\n}\n", start) + 3]
         ordered = (
             "AGX_RR_ACTIVATE",
             "AGX_RR_ARENA_COMMAND",

@@ -57,6 +57,10 @@ struct AGX_D3D12_OWNER_ARGS {
  const D3DDDI_DEVICECALLBACKS *KernelCallbacks; void *RuntimeDevice;
  void (*Error)(void *,HRESULT); void *ErrorContext; ULONG Generation;
 };
+/* The compile worker (agx_d3d12_async_pso.h) has its own test. */
+struct AgxD3d12PipelineState;
+struct AGX_D3D12_ROOT_VIEWS;
+template <typename Pso, typename Views> struct AgxD3d12AsyncPso { void *work; };
 struct AgxD3d12Device;
 static AGX_D3D12_OWNER *EnsureOwner(AgxD3d12Device *);
 static struct { const void *callbacks; struct {void *handle;} runtime; } adapter_object;

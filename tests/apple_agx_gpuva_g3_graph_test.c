@@ -259,6 +259,127 @@ static void index_growth(void) {
   assert(refused > on && back > on);
 }
 
+/* Node slab. Real bugs: a slab node given to the allocator's free or a pool
+ * node kept (every pointer the allocator gets back must be one it gave), a
+ * node handed out twice, stale fields in a reused node, chunks that outlive
+ * the process or a refused creation, a refused chunk that fails the map, and
+ * any change of a broker call or a lookup result. */
+struct tracked { void *live[8192]; unsigned int count, calls, refuse, chunks; };
+static void *allocate_tracked(void *opaque, unsigned long long bytes) {
+  struct tracked *t = opaque;
+  const bool chunk = bytes == APPLE_AGX_GPUVA_G3_SLAB_BYTES;
+  void *p;
+  /* 1: every chunk, 2: every second chunk */
+  if (chunk && (t->refuse == 1u || (t->refuse == 2u && (++t->chunks & 1u))))
+    return 0;
+  p = malloc((size_t)bytes);
+  assert(p && t->count < 8192u);
+  memset(p, 0xa5, (size_t)bytes);
+  t->live[t->count++] = p;
+  ++t->calls;
+  return p;
+}
+static void release_tracked(void *opaque, void *ptr) {
+  struct tracked *t = opaque;
+  unsigned int i = t->count;
+  while (i && t->live[i - 1u] != ptr) --i;
+  assert(i); /* never the inside of a chunk, never twice */
+  t->live[i - 1u] = t->live[--t->count];
+  free(ptr);
+}
+static unsigned long long slab_page(unsigned int i) {
+  return 0x100000000ULL + (unsigned long long)i * 0x4000ULL;
+}
+static void slab_check(APPLE_AGX_GPUVA_G3_GRAPH *g, unsigned int leaves) {
+  const APPLE_AGX_GPUVA_G3_NODE *n;
+  unsigned int count = 0u;
+  for (n = g->Leaves; n; n = n->Next, ++count)
+    assert(n->FromSlab <= 1u && !n->Slots && n->AuxIpa && !n->SystemRetired);
+  assert(count == leaves);
+  for (n = g->Backings; n; n = n->Next, --count)
+    assert(n->References == 1u && !n->Slots && !n->AuxIpa);
+  assert(!count);
+}
+#define SLAB_LEAVES 2048u
+static unsigned int slab_life(bool on, unsigned int refuse,
+                              unsigned int *allocator_calls) {
+  static struct tracked memory;
+  struct fixture f = {0};
+  APPLE_AGX_GPUVA_V5_CLIENT client;
+  APPLE_AGX_GPUVA_V5_IO io = {&f, write64, read64, write32, barrier, 0};
+  static APPLE_AGX_GPUVA_G3_GRAPH graph;
+  static APPLE_AGX_GPUVA_G3_REGISTRY registry;
+  const unsigned long long table = 0x10008000ULL;
+  unsigned long long ipa, chunks;
+  unsigned int i, round;
+  f.bulk = 1u;
+  memset(&memory, 0, sizeof(memory));
+  memory.refuse = refuse;
+  memset(&registry, 0, sizeof(registry));
+  assert(AppleAgxGpuvaV5ClientInit(&client, &io));
+  assert(AppleAgxGpuvaG3GraphInit(&graph, &client, 1u, 1u,
+                                  allocate_tracked, release_tracked, &memory));
+  graph.Registry = &registry;
+  graph.NodeSlab = on;
+  assert(AppleAgxGpuvaG3GraphCreate(&graph, 0x10000000ULL, false));
+  assert(AppleAgxGpuvaG3GraphReserveNode(&graph));
+  assert(AppleAgxGpuvaG3GraphRegisterTable(&graph, 0x10004000ULL, 1u));
+  assert(AppleAgxGpuvaG3GraphUpdateParent(&graph, 0x10000000ULL, 0u, 0x10004000ULL));
+  assert(AppleAgxGpuvaG3GraphRegisterTable(&graph, table, 2u));
+  assert(AppleAgxGpuvaG3GraphUpdateParent(&graph, 0x10004000ULL, 0u, table));
+  for (i = 0u; i < SLAB_LEAVES; ++i)
+    assert(AppleAgxGpuvaG3GraphUpdateLeafBacking(&graph, table, i,
+        slab_page(i), true, AppleAgxGpuvaG3LocalBacking));
+  slab_check(&graph, SLAB_LEAVES);
+  chunks = registry.SlabChunks;
+  /* Unmapped pages feed the next ones: the same memory again and again. */
+  for (round = 1u; round < 4u; ++round) {
+    for (i = round; i < SLAB_LEAVES; i += 3u)
+      assert(AppleAgxGpuvaG3GraphUpdateLeafBacking(&graph, table, i, 0ULL,
+          false, AppleAgxGpuvaG3LocalBacking));
+    for (i = round; i < SLAB_LEAVES; i += 3u)
+      assert(AppleAgxGpuvaG3GraphUpdateLeafBacking(&graph, table, i,
+          slab_page(i + round * SLAB_LEAVES), i & 1u, AppleAgxGpuvaG3LocalBacking));
+    slab_check(&graph, SLAB_LEAVES);
+    for (i = round; i < SLAB_LEAVES; i += 3u) {
+      assert(AppleAgxGpuvaG3GraphTranslateVa(&graph, i * 0x4000ULL + 5u, &ipa));
+      assert(ipa == slab_page(i + round * SLAB_LEAVES) + 5u);
+    }
+  }
+  if (!refuse) assert(registry.SlabChunks == chunks);
+  assert(registry.SlabChunkPeak >= chunks);
+  assert((registry.SlabNodes != 0u) == (on && refuse != 1u));
+  assert((registry.SlabRefused != 0u) == (on && refuse != 0u));
+  if (on && !refuse)
+    assert(chunks == (2u * SLAB_LEAVES + 6u + APPLE_AGX_GPUVA_G3_SLAB_NODES - 1u) /
+                         APPLE_AGX_GPUVA_G3_SLAB_NODES);
+  *allocator_calls = memory.calls;
+  assert(AppleAgxGpuvaG3GraphDestroy(&graph));
+  assert(!memory.count && !registry.SlabChunks && !graph.Slabs && !graph.FreeNodes);
+  /* A creation that the broker refuses gives everything back as well. */
+  assert(AppleAgxGpuvaG3GraphInit(&graph, &client, 2u, 1u,
+                                  allocate_tracked, release_tracked, &memory));
+  graph.Registry = &registry;
+  graph.NodeSlab = on;
+  round = f.count;
+  f.bulk = 0u;
+  f.count = 32u; /* the doorbell fails */
+  assert(!AppleAgxGpuvaG3GraphCreate(&graph, 0x10000000ULL, false));
+  assert(!memory.count && !registry.SlabChunks);
+  return round;
+}
+static void node_slab(void) {
+  unsigned int off, on, refused, mixed;
+  const unsigned int calls = slab_life(false, 0u, &off);
+  assert(slab_life(true, 0u, &on) == calls);
+  assert(slab_life(true, 1u, &refused) == calls);
+  assert(slab_life(true, 2u, &mixed) == calls);
+  assert(sizeof(APPLE_AGX_GPUVA_G3_SLAB) + (APPLE_AGX_GPUVA_G3_SLAB_NODES - 1u) *
+             sizeof(APPLE_AGX_GPUVA_G3_NODE) <= APPLE_AGX_GPUVA_G3_SLAB_BYTES);
+  /* Leaves, backings: only tables' slots and chunks are left. */
+  assert(refused == off && on < 32u && mixed < off);
+}
+
 static void level_reuse(void) {
   struct fixture f = {0};
   APPLE_AGX_GPUVA_V5_CLIENT client;
@@ -446,6 +567,7 @@ int main(void) {
   level_reuse();
   lookup_scale();
   index_growth();
+  node_slab();
   private_attach_is_idempotent_while_busy();
   return 0;
 }

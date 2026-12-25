@@ -25,7 +25,12 @@ def replay_source(source=None):
     # G4-r3 (EXP1296): the TDR path no longer reinitializes the backend.
     if len(initializers) != 1:
         raise ValueError("Expected exactly one (start) runtime initializer block")
-    begin = source.index("  submission.Submission.Kind = AppleAgxSubmissionGdi;")
+    # 43cf5fb4f: the job kicked behind a running one is built first in the file.
+    kind = "  submission.Submission.Kind = AppleAgxSubmissionGdi;"
+    if source.count(kind) != 2 or source.count(
+            "submission.ContextIdentity = ADMISSION_MEMORY_UAT_CONTEXT;") != 2:
+        raise ValueError("Expected the successor and the worker construction")
+    begin = source.rindex(kind)
     end = source.index("  result = AppleAgxBackendRuntimeSubmit(", begin)
     worker = source[begin:source.index(";", end) + 1]
     begin = source.index("  if (!AppleAgxGpuvaB1PrepareSubmission(")
@@ -46,7 +51,17 @@ HARNESS = r'''
 
 typedef uintptr_t ULONG_PTR;
 typedef unsigned int ULONG;
-typedef struct { APPLE_AGX_BACKEND_RUNTIME Backend; int Rtkit, AscIo; } PLATFORM;
+typedef int LONG;
+typedef APPLE_AGX_FW_U32 APPLE_AGX_RTKIT_U32;
+typedef int APPLE_AGX_RTKIT_SESSION_RESULT;
+#define APPLE_AGX_RTKIT_RUNTIME_DRAIN_LIMIT 64u
+typedef struct {
+  APPLE_AGX_BACKEND_RUNTIME Backend;
+  struct { int Sequence; unsigned Calls, Fence, Result, RxBefore, RxAfter, LastRxEndpoint;
+           unsigned long long StartMs, EndMs, DeadlineMs, LastRxPayload; } HeartbeatReceipt;
+  struct { unsigned ReceivedCount, LastRxEndpoint; unsigned long long LastRxPayload; } Rtkit;
+  int AscIo;
+} PLATFORM;
 typedef struct { int SchedulerFaulted; } ADAPTER;
 typedef struct { void *GpuvaG3Process; } ADMISSION_RENDER_CONTEXT;
 #define NT_SUCCESS(s) ((s) >= 0)
@@ -65,6 +80,15 @@ static int InterlockedCompareExchange(volatile int *p, int value, int expected) 
 #define AdmissionRenderCorrelationWorkerWindows(...) ((void)0)
 #define AdmissionPlatformWorkerFinished(r) ((void)(r))
 #define AdmissionPrepareG4Manager(r) ((void)(r), 1)
+#define AdmissionPrepareUnmanagedInitBm(r) ((void)(r), 1)
+#define AdmissionPrepareFailureLine(r) ((void)(r), 1u)
+#define AdmissionJobTimingMarkWindows(r, f, p) ((void)(r), (void)(f))
+#define AdmissionJobTimingCpuWindows(r, f, e) ((void)(r), (void)(f))
+#define MAXULONG 0xffffffffu
+#define J313_AGX_G2_HEARTBEAT_TIMEOUT_MS 500u
+#define InterlockedIncrement(p) (++*(p))
+#define AppleAgxRtkitSessionDrainRuntime(s, io, limit, drained) \
+  ((void)(s), (void)(io), *(drained) = 0u, AppleAgxRtkitSessionResultOk)
 static unsigned int begin_count, resolve_count;
 int AdmissionGpuvaG3BeginJob(ADAPTER *a, ADMISSION_RENDER_CONTEXT *c, ULONG f) {
   assert(a && c && c->GpuvaG3Process && f == 77u);
@@ -80,7 +104,8 @@ static void Worker(PLATFORM *runtime, ADAPTER *adapter,
     APPLE_AGX_BACKEND_RUNTIME_RESULT *out) {
   APPLE_AGX_BACKEND_SUBMISSION submission = {0};
   APPLE_AGX_BACKEND_RUNTIME_RESULT result;
-  int heartbeatResult;
+  int heartbeatResult = 0;
+  (void)heartbeatResult;
 @WORKER@
   *observed = submission;
   *out = result;

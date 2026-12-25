@@ -168,6 +168,10 @@ static void m2f3_demand_pool_cases(ADMISSION_CONTEXT *a, ADMISSION_G3_STATE *sta
   expect_ok("M2-f3 unmap 64K",sys_update(a,p,leaf,0,8,1,&zero,1,0));
   memset(four,0,sizeof(four));
   expect_ok("M2-f3 unmap 4K",sys_update(a,p,leaf,0,64,4,four,0,0));
+  /* A refused granule is not retried before newer paging ran (121a83bbc). */
+  assert(AdmissionPoolDemandReclaim(&demand)==0u && demand.Stats.BusyRetries==2u &&
+         m2f3_releases==0u && granules[4].Committed && granules[5].Committed);
+  AdmissionPoolDemandExecuted(&demand,1u);
   assert(AdmissionPoolDemandReclaim(&demand)==2u && m2f3_releases==2u &&
          !granules[4].Committed && !granules[5].Committed && granules[6].Committed);
   expect_ok("M2-f3 unmap system",sys_update(a,p,leaf,0,9,1,&zero,1,0));

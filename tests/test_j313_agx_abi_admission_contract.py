@@ -13,6 +13,10 @@ from tools.generate_j313_agx_abi_admission import (
 )
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from m1n1_tree import m1n1_path
+
+
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT = ROOT / "config" / "j313-agx-abi-admission.json"
 G2 = ROOT / "config" / "j313-agx-g2.json"
@@ -24,7 +28,7 @@ WINDOWS_HEADER = (
     / "include"
     / "j313_agx_abi_admission.generated.h"
 )
-M1N1_HEADER = ROOT / "m1n1_windows" / "src" / "hv_agx_abi_admission.generated.h"
+M1N1_HEADER = m1n1_path("src/hv_agx_abi_admission.generated.h")
 ASL_INCLUDE = (
     ROOT
     / "mu"
@@ -39,7 +43,7 @@ MU_DSC = MU_PACKAGE / "MacBookAirMid2020.dsc"
 MU_FDF = MU_PACKAGE / "MacBookAirMid2020.fdf"
 MU_SSDT = MU_PACKAGE / "AcpiTables" / "J313AppleAgxAbiAdmissionSsdt.asl"
 MU_INF = MU_PACKAGE / "AcpiTables" / "DeviceAcpiTablesAgxAbiAdmission.inf"
-M1N1_POWER = ROOT / "m1n1_windows" / "src" / "hv_agx_power_mmio.c"
+M1N1_POWER = m1n1_path("src/hv_agx_power_mmio.c")
 
 
 class J313AgxAbiAdmissionContractTests(unittest.TestCase):

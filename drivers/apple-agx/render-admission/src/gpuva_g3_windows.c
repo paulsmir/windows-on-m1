@@ -493,6 +493,7 @@ static BOOLEAN AdmissionBrokerRunDisabled(ADMISSION_CONTEXT *Context) {
 #define ADMISSION_NATIVE_READY_RUNS_DEFAULT TRUE
 #define ADMISSION_PAGING_LEAF_BUFFER_DEFAULT TRUE
 #define ADMISSION_PRIVATE_SCENE_FIT_DEFAULT TRUE
+#define ADMISSION_PAGING_NODE_SLAB_DEFAULT FALSE
 
 /* A device value (REG_DWORD, 0 off, else on; Default without one). */
 static BOOLEAN AdmissionPagingSwitchOn(ADMISSION_CONTEXT *Context,
@@ -3491,7 +3492,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateProcess(
   ADMISSION_G3_PROCESS *process;
   ADMISSION_SCANOUT_MEMORY_VIEW local_view;
   NTSTATUS status;
-  BOOLEAN pagingIndexGrow, pagingLeafBuffer, sceneFit, evictGrown;
+  BOOLEAN pagingIndexGrow, pagingLeafBuffer, sceneFit, evictGrown, nodeSlab;
   KIRQL irql = KeGetCurrentIrql();
   AdmissionRecordGpuvaG3CreateInput(
       adapter == NULL ? NULL : adapter->PhysicalDeviceObject, Args,
@@ -3586,6 +3587,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateProcess(
   sceneFit = AdmissionPagingSwitchOn(adapter, L"Wom1PrivateSceneFit",
       ADMISSION_PRIVATE_SCENE_FIT_DEFAULT);
   evictGrown = AdmissionPagingSwitchOn(adapter, L"Wom1PrivateEvictGrown", 1u);
+  nodeSlab = AdmissionPagingSwitchOn(adapter, L"Wom1PagingNodeSlab",
+      ADMISSION_PAGING_NODE_SLAB_DEFAULT);
   ExAcquireFastMutex(&state->Lock);
   AdmissionG3PagingIndexApply(state, pagingIndexGrow);
   AdmissionG3LeafBufferApply(state, pagingLeafBuffer);
@@ -3608,6 +3611,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateProcess(
    * IPA base is stable for the broker epoch and common to every process. */
   process->Graph.SharedBackingGeneration = local_view.GuestIpaAddress;
   process->Graph.Registry = &state->Registry;
+  process->Graph.NodeSlab = nodeSlab ? 1u : 0u;
   process->Graph.InvalidateNative = AdmissionG3NativeInvalidate;
   process->Graph.InvalidateContext = process;
   if (!AppleAgxGpuvaG3GraphCreate(&process->Graph, process->BootstrapIpa,
@@ -5065,14 +5069,26 @@ VOID AdmissionGpuvaG3BrokerRunExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
  * Wom1PrivateEvictGrown likewise (default on; 0: requests above 246 units take
  * no scene from other processes, as before). Wom1PrivateEvictGrownReceipt,
  * QWORDs: 0 version, 1 bytes, 2 switch as in use, 3 scenes such requests took,
- * 4 times they got none (no cure, or over the allowance). */
+ * 4 times they got none (no cure, or over the allowance).
+ *
+ * Wom1PagingPhaseReceipt, QWORDs: 0 version, 1 bytes, 2 UpdatePageTable calls
+ * that got past their waits, then their us since the driver started in
+ * APPLE_AGX_GPUVA_G3_PHASE_* order: 3 new tables, 4 pool placement, 5 frame
+ * references, 6 leaves published, 7 records, 8 copy back to VidMm's page, 9
+ * all from the lock to its release (the rest of a call is its waits).
+ *
+ * Wom1PagingNodeSlab (APPLE_AGX_GPUVA_G3_SLAB) is read when a process is
+ * created and holds for that process. Wom1PagingNodeSlabReceipt, QWORDs: 0
+ * version, 1 bytes, 2 the switch for a process created now, 3 chunks held now
+ * by all processes, 4 most chunks, 5 chunks refused for want of memory, 6
+ * nodes taken from slabs. 4 to 6 since the driver started. */
 VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   ADMISSION_G3_STATE *state;
   APPLE_AGX_GPUVA_G3_REGISTRY *registry;
   UNICODE_STRING name;
   LARGE_INTEGER frequency;
-  ULONGLONG words[15], leaf[12], fit[11], evict[5];
-  BOOLEAN grow, buffer, sceneFit, evictGrown;
+  ULONGLONG words[15], leaf[12], fit[11], evict[5], phases[10], slab[7];
+  BOOLEAN grow, buffer, sceneFit, evictGrown, nodeSlab;
   UINT i;
   if (adapter == NULL || key == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
       adapter->GpuvaG3State == NULL)
@@ -5083,6 +5099,8 @@ VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   sceneFit = AdmissionPagingSwitchOn(adapter, L"Wom1PrivateSceneFit",
       ADMISSION_PRIVATE_SCENE_FIT_DEFAULT);
   evictGrown = AdmissionPagingSwitchOn(adapter, L"Wom1PrivateEvictGrown", 1u);
+  nodeSlab = AdmissionPagingSwitchOn(adapter, L"Wom1PagingNodeSlab",
+      ADMISSION_PAGING_NODE_SLAB_DEFAULT);
   (void)KeQueryPerformanceCounter(&frequency);
   state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
   if (state == NULL || !ExTryToAcquireFastMutex(&state->Lock)) return;
@@ -5113,6 +5131,17 @@ VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
     leaf[8u + 3u * i] = state->LeafWork.Ticks[i] * 1000000ULL /
         (ULONGLONG)frequency.QuadPart;
   }
+  slab[0] = 1u; slab[1] = sizeof(slab);
+  slab[2] = nodeSlab ? 1u : 0u;
+  slab[3] = registry->SlabChunks;
+  slab[4] = registry->SlabChunkPeak;
+  slab[5] = registry->SlabRefused;
+  slab[6] = registry->SlabNodes;
+  phases[0] = 1u; phases[1] = sizeof(phases);
+  phases[2] = state->LeafWork.PhaseUpdates;
+  for (i = 0u; i < 7u; ++i)
+    phases[3u + i] = state->LeafWork.Phase[i] * 1000000ULL /
+        (ULONGLONG)frequency.QuadPart;
   state->SceneFit.On = sceneFit ? 1u : 0u;
   state->SceneFit.EvictGrown = evictGrown ? 1u : 0u;
   fit[0] = 1u; fit[1] = sizeof(fit);
@@ -5144,6 +5173,10 @@ VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, fit, sizeof(fit));
   RtlInitUnicodeString(&name, L"Wom1PrivateEvictGrownReceipt");
   (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, evict, sizeof(evict));
+  RtlInitUnicodeString(&name, L"Wom1PagingPhaseReceipt");
+  (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, phases, sizeof(phases));
+  RtlInitUnicodeString(&name, L"Wom1PagingNodeSlabReceipt");
+  (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, slab, sizeof(slab));
 }
 
 VOID AdmissionGpuvaG3LockProfileExport(ADMISSION_CONTEXT *adapter, HANDLE key,

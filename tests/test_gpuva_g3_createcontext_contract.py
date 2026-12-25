@@ -20,7 +20,7 @@ class G3CreateContextContractTests(unittest.TestCase):
                 subprocess.run([
                     os.environ.get("CC", "clang"), "-std=c11", "-Wall",
                     "-Wextra", "-Werror", "-DAPPLE_AGX_GPUVA_G3_QUALIFICATION",
-                    "-I", str(RENDER / "include"), "-emit-llvm", "-c",
+                    "-I", str(RENDER / "include"), "-fno-stack-check", "-emit-llvm", "-c",
                     str(RENDER / source), "-o", str(output),
                 ], check=True, cwd=ROOT)
                 bitcode.append(output)

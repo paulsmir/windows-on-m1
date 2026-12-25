@@ -108,7 +108,10 @@ static void r145_copy_cases(void) {
   QUERY_REJECT(replay_pool_fail=TRUE,replay_pool_fail=FALSE,9,STATUS_INSUFFICIENT_RESOURCES);
   QUERY_REJECT(q->Version=2,q->Version=1,11,STATUS_INVALID_PARAMETER);
   QUERY_REJECT(q->Bytes--,q->Bytes++,12,STATUS_INVALID_PARAMETER);
-  QUERY_REJECT(q->Reserved=1,q->Reserved=0,13,STATUS_INVALID_PARAMETER);
+  /* c2453dd40: bit 0 (UMD proof) and the outcome bits are valid; no other is. */
+  QUERY_REJECT(q->Reserved=2,q->Reserved=0,13,STATUS_INVALID_PARAMETER);
+  QUERY_REJECT(q->Reserved=0x400,q->Reserved=0,13,STATUS_INVALID_PARAMETER);
+  QUERY_REJECT(q->Reserved2=1,q->Reserved2=0,13,STATUS_INVALID_PARAMETER);
   QUERY_REJECT(q->Allocation=0,q->Allocation=0x81234071u,15,STATUS_INVALID_PARAMETER);
   QUERY_REJECT(q->GpuVa=0,q->GpuVa=0x10000,16,STATUS_INVALID_PARAMETER);
   QUERY_REJECT(q->GpuVa++,q->GpuVa--,17,STATUS_INVALID_PARAMETER);
@@ -137,7 +140,16 @@ static void r145_copy_cases(void) {
   QUERY_REJECT(allocation.Object.Description.Type=0,allocation.Object.Description.Type=ADMISSION_WIN32_ALLOCATION_GPU_LOCAL,41,STATUS_INVALID_PARAMETER);
   QUERY_REJECT(state.ActiveProcess=p,state.ActiveProcess=NULL,42,STATUS_DEVICE_BUSY);
   QUERY_REJECT(p->Graph.JobInFlight=1,p->Graph.JobInFlight=0,43,STATUS_DEVICE_BUSY);
-  QUERY_REJECT(p->Graph.LeaseToken=1,p->Graph.LeaseToken=0,44,STATUS_DEVICE_BUSY);
+  if (getenv("G3_REPLAY_HISTORICAL")) {
+    QUERY_REJECT(p->Graph.LeaseToken=1,p->Graph.LeaseToken=0,44,STATUS_DEVICE_BUSY);
+  } else {
+    /* bc72e1f5f: a lease without a running job is not busy. */
+    p->Graph.LeaseToken=1; replay_delay_calls=0;
+    a.G3CopyQueryFailureClaim=0; a.G3CopyQueryFailurePredicate=0;
+    expect_ok("copy QUERY beside an idle lease",AdmissionDdiEscape(&a,&escape));
+    assert(!replay_delay_calls && !a.G3CopyQueryFailureClaim && !r145_references);
+    p->Graph.LeaseToken=0; q->ProcessGeneration=0; q->MappingGeneration=0;
+  }
   /* R157 (EXP871): copies arriving while a native job runs are waited out
    * (lock released) instead of refused with busy; the hook plays the
    * concurrent joined completion. The bounded path above still refuses. */
@@ -150,9 +162,10 @@ static void r145_copy_cases(void) {
         replay_irql==PASSIVE_LEVEL && !r145_references); }
   replay_delay_hook=NULL; r157_state=NULL; r157_process=NULL;
   /* EXP1002: canonical copies are process-private and run under the G3
-   * lock; another process's in-flight job must not delay or refuse them. */
+   * lock; another process's in-flight job must not delay or refuse them.
+   * The historical handler (before 8bb7c2943) still refuses them. */
   q->ProcessGeneration=0; q->MappingGeneration=0;
-  { ADMISSION_G3_PROCESS other; memset(&other,0,sizeof(other));
+  if (!getenv("G3_REPLAY_HISTORICAL")) { ADMISSION_G3_PROCESS other; memset(&other,0,sizeof(other));
     state.ActiveProcess=&other; replay_delay_calls=0;
     a.G3CopyQueryFailureClaim=0; a.G3CopyQueryFailurePredicate=0;
     NTSTATUS got=AdmissionDdiEscape(&a,&escape);
@@ -388,6 +401,7 @@ static void r145_copy_cases(void) {
   allocation.Win32ClassId=0;allocation.Win32Flags=0;
   opened.Win32ClassId=0;opened.Win32Flags=0;
   allocation.Object.Description.Type=ADMISSION_WIN32_ALLOCATION_GPU_LOCAL+1u;
+  if (!getenv("G3_REPLAY_HISTORICAL")) { /* Older handlers admit no presentation. */
   allocation.Presentation=1;
   q->Operation=APPLE_AGX_G3_COPY_QUERY;q->Offset=0;q->TransferBytes=0;
   q->MappingGeneration=q->ProcessGeneration=0;
@@ -404,6 +418,7 @@ static void r145_copy_cases(void) {
   allocation.Object.Description.CpuVisible=1;
   assert(AdmissionDdiEscape(&a,&escape)==STATUS_INVALID_PARAMETER);
   allocation.Object.Description.CpuVisible=0;
+  }
   allocation.Presentation=0;q->Operation=APPLE_AGX_G3_COPY_QUERY;q->Offset=0;q->TransferBytes=0;
   q->MappingGeneration=q->ProcessGeneration=0;a.G3CopyQueryFailureClaim=0;
   assert(AdmissionDdiEscape(&a,&escape)==STATUS_INVALID_PARAMETER &&

@@ -5,7 +5,7 @@
 #include "../../../../tests/agx_retained_root_test.c"
 #undef main
 #include "apple_agx_context0_broker.h"
-#include "../../../../m1n1_windows/src/hv_agx_retained_mmio.h"
+#include "hv_agx_retained_mmio.h"
 
 static FAKE_MEMORY *windows_memory;
 struct peer {

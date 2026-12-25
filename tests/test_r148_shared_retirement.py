@@ -38,6 +38,7 @@ static void AgxD3d10WindowsPresentMeasure(UINT,HRESULT,const UINT*,UINT){}
 #define FALSE 0
 #define S_OK 0
 #define E_FAIL ((HRESULT)0x80004005u)
+#define E_OUTOFMEMORY ((HRESULT)0x8007000eu)
 #define E_INVALIDARG ((HRESULT)0x80070057u)
 #define E_NOTIMPL ((HRESULT)0x80004001u)
 #define HEAP_ZERO_MEMORY 1
@@ -53,9 +54,12 @@ static void HeapFree(void*,unsigned,void*p){free(p);}
 inline void AdmissionUmdDiagnostic(const char*,HRESULT,const UINT*,UINT){}
 @@HEADER@@
 @@LIFETIME@@
+@@RETENTION@@
 struct ADMISSION_UMD_RESOURCE { ADMISSION_UMD_RETIREMENT* Retirement; unsigned KernelAllocation; };
 struct ADMISSION_UMD_ASAHI_BATCH {struct {HRESULT RenderStatus,PostStatus;} Submission;};
-struct ADMISSION_UMD_DEVICE {ADMISSION_UMD_RETIREMENT_QUEUE Retirement;void*NativeBatchTransaction;BOOL DrawTerminal;HRESULT LastScreenError,LastRetirementError;};
+struct ADMISSION_UMD_DEVICE {ADMISSION_UMD_RETIREMENT_QUEUE Retirement;void*NativeBatchTransaction;BOOL DrawTerminal;HRESULT LastScreenError,LastRetirementError,GpuvaFailure;ADMISSION_UMD_PRIMARY_RETENTION PrimaryRetention;};
+static unsigned retained;
+static void AdmissionUmdRetentionReceipt(const ADMISSION_UMD_DEVICE*,UINT,UINT path,HRESULT){assert(path==1u);++retained;}
 struct D3D10DDI_HDEVICE {void*pDrvPrivate;}; struct D3D10DDI_HRESOURCE {void*pDrvPrivate;};
 static ADMISSION_UMD_DEVICE*AdmissionUmdDeviceFromHandle(D3D10DDI_HDEVICE x){return (ADMISSION_UMD_DEVICE*)x.pDrvPrivate;}
 static ADMISSION_UMD_RESOURCE*AdmissionUmdResourceFromHandle(D3D10DDI_HRESOURCE x){return (ADMISSION_UMD_RESOURCE*)x.pDrvPrivate;}
@@ -110,10 +114,25 @@ int main(){
  // Failed/uncertain submission cannot be papered over by cleanup.
  enqueue(&d,600);d.Runtime.DrawTerminal=TRUE;FrontendFlush(&frontend);assert(closes==66&&d.PendingPresentations);
  d.Runtime.DrawTerminal=FALSE;FrontendFlush(&frontend);assert(closes==66&&!d.PendingPresentations);
+ /* PL-1 (d5f073147): no display mode was set here, so nothing is retained. */
+ assert(!retained&&!d.Runtime.PrimaryRetention.Retained);
+ /* The mode-setting, device-associated primary outlives its resource and is
+  * handed back exactly once at device destroy. */
+ (void)AdmissionUmdRetentionSetDisplayMode(&d.Runtime.PrimaryRetention,700u,1);
+ ADMISSION_UMD_RESOURCE primary={};primary.Retirement=AdmissionUmdRetirementCreate();
+ ADMISSION_UMD_RETIREMENT*kept=primary.Retirement;
+ kept->RuntimeResource=(void*)(uintptr_t)700;kept->KernelAllocation=700u;
+ kept->Primary=TRUE;kept->DeviceAssociated=TRUE;
+ D3D10DDI_HDEVICE pd={&d.Runtime};D3D10DDI_HRESOURCE pr={&primary};
+ assert(AdmissionUmdReleaseRuntimeResource(pd,pr)==S_OK);
+ assert(retained==1&&closes==66&&!primary.Retirement);
+ assert(AdmissionUmdRetentionDeviceDestroy(&d.Runtime.PrimaryRetention)==kept);
+ assert(!AdmissionUmdRetentionDeviceDestroy(&d.Runtime.PrimaryRetention));
+ AdmissionUmdRetirementFree(kept);
  puts("R148 shared retirement: PASS");
 }
 '''
-        for tag,value in [('HEADER',header),('LIFETIME',lifetime),('DESTROY',function((umd/'src/umd.c').read_text().replace('static BOOL AdmissionUmdRetirementNeedsRuntimeResource','BOOL AdmissionUmdRetirementNeedsRuntimeResource'),'AdmissionUmdRetirementNeedsRuntimeResource')+'\n'+function((umd/'src/umd.c').read_text(),'AdmissionUmdReleaseRuntimeResource')+'\n'+function((umd/'src/umd.c').read_text(),'AdmissionUmdDestroyResource')),('COLLECT',function(winsys,'collect_presentations')),('STATUS',function(winsys,'AgxD3d10WindowsFlushStatus')),('DEFERRED',function(winsys,'AgxD3d10WindowsFlushDeferredResources')),('FLUSH',flush)]:
+        for tag,value in [('HEADER',header),('RETENTION',(umd/'include/umd_primary_retention.h').read_text()),('LIFETIME',lifetime),('DESTROY',function((umd/'src/umd.c').read_text().replace('static BOOL AdmissionUmdRetirementNeedsRuntimeResource','BOOL AdmissionUmdRetirementNeedsRuntimeResource'),'AdmissionUmdRetirementNeedsRuntimeResource')+'\n'+function((umd/'src/umd.c').read_text(),'AdmissionUmdReleaseRuntimeResource')+'\n'+function((umd/'src/umd.c').read_text(),'AdmissionUmdDestroyResource')),('COLLECT',function(winsys,'collect_presentations')),('STATUS',function(winsys,'AgxD3d10WindowsFlushStatus')),('DEFERRED',function(winsys,'AgxD3d10WindowsFlushDeferredResources')),('FLUSH',flush)]:
             body=body.replace("@@"+tag+"@@",value)
         with tempfile.TemporaryDirectory() as tmp:
             src=Path(tmp)/'replay.cpp';binary=Path(tmp)/'replay';src.write_text(body)

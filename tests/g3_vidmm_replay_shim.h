@@ -22,11 +22,13 @@
 #include "apple_agx_g3_private_abi.h"
 #include "apple_agx_g3_private_failure.h"
 #include "apple_agx_g3_private_storage.h"
+#include "apple_agx_g3_tvb.h"
 #include "apple_agx_render_manager.h"
 #include "hv_agx_gpuva_v5.h"
 #include "hv_agx_gpuva_v5_mmio.h"
 #include "hv_agx_retained_backing.h"
 #include "apple_agx_g3_copy_abi.h"
+#include "apple_agx_g3_copy_gate.h"
 #include "apple_agx_win32_device_info.h"
 #include "../drivers/apple-agx/render-admission/include/render_allocation.h"
 #include "../drivers/apple-agx/render-admission/include/render_pool_demand.h"
@@ -48,7 +50,7 @@ typedef unsigned int UINT, ULONG;
 typedef unsigned short USHORT;
 typedef int LONG, NTSTATUS;
 typedef unsigned long long ULONGLONG, UINT64;
-typedef long long LONGLONG;
+typedef long long LONGLONG,LONG64;
 typedef uintptr_t ULONG_PTR;
 typedef size_t SIZE_T;
 #include "../drivers/apple-agx/render-admission/include/render_qualification.h"
@@ -57,6 +59,7 @@ typedef const void VOID_CONST;
 #define TRUE 1
 #define FALSE 0
 #define PASSIVE_LEVEL 0
+#define APC_LEVEL 1
 #define DISPATCH_LEVEL 2
 #define STATUS_SUCCESS 0
 #define STATUS_INVALID_PARAMETER ((NTSTATUS)0xC000000D)
@@ -216,19 +219,32 @@ typedef struct { HANDLE hDxgkProcess; ULONGLONG SizeInBytes; UINT Alignment;
   ULONGLONG StartVirtualAddress,BaseAddress;
   union { struct { UINT AllowUserModeMapping:1; }; UINT Flags; };
 } DXGKARGCB_RESERVEGPUVIRTUALADDRESSRANGE;
-static UINT reserve_calls;
+static UINT reserve_calls,reserve_tvb_calls;
 static NTSTATUS reserve_status;
 static HANDLE reserve_process;
 static ULONGLONG reserve_base=APPLE_AGX_G4_PRIVATE_VA_BASE;
 static NTSTATUS ReplayReserveVa(HANDLE adapter, DXGKARGCB_RESERVEGPUVIRTUALADDRESSRANGE *args) {
   assert(KeGetCurrentIrql()==PASSIVE_LEVEL && adapter==(HANDLE)0x1234);
+  if (args->SizeInBytes==APPLE_AGX_G3_TVB_VA_BYTES) {
+    /* rc80 (5d6cdd44f): the TVB window directly after the private window. */
+    assert(args->Alignment==0x02000000u && !args->Flags && args->hDxgkProcess==reserve_process);
+    assert(args->BaseAddress==APPLE_AGX_G4_PRIVATE_VA_BASE+0x02000000ULL);
+    ++reserve_tvb_calls;args->StartVirtualAddress=args->BaseAddress;
+    return STATUS_SUCCESS;
+  }
   assert(args->SizeInBytes==0x02000000ULL && args->Alignment==0x02000000u);
   assert(!args->Flags && args->BaseAddress==APPLE_AGX_G4_PRIVATE_VA_BASE);
   reserve_process=args->hDxgkProcess; ++reserve_calls;
   args->StartVirtualAddress=reserve_base;
   return reserve_status;
 }
-typedef struct { ULONG InterruptType; struct { ULONG SubmissionFenceId,NodeOrdinal,EngineOrdinal; } DmaCompleted; } DXGKARGCB_NOTIFY_INTERRUPT_DATA;
+typedef struct { ULONG InterruptType; struct { ULONG SubmissionFenceId,NodeOrdinal,EngineOrdinal; } DmaCompleted;
+#ifdef G3_REPLAY_ALL_DDI
+  struct { ULONG FaultedFenceId; ULONGLONG FaultedPrimitiveAPISequenceNumber; ULONG FaultedPipelineStage,FaultedBindTableEntry,PageFaultFlags;
+    ULONGLONG FaultedVirtualAddress; ULONG NodeOrdinal,EngineOrdinal,PageTableLevel;
+    struct { ULONG IsDeviceSpecificCode,DeviceSpecificCode; } FaultErrorCode; } DmaPageFaulted;
+#endif
+} DXGKARGCB_NOTIFY_INTERRUPT_DATA;
 typedef struct { UINT hObject,Type; struct { UINT DeviceSpecific; } Flags; } DXGKARGCB_GETHANDLEDATA;
 typedef struct { HANDLE ReleaseHandle; UINT Type; } DXGKARGCB_RELEASEHANDLEDATA;
 #define DXGK_HANDLE_ALLOCATION 1u
@@ -263,9 +279,9 @@ typedef struct _ADMISSION_CONTEXT ADMISSION_CONTEXT;
 typedef struct _ADMISSION_G3_PROCESS ADMISSION_G3_PROCESS;
 typedef struct _ADMISSION_OBJECT_DEVICE { UINT Magic; void *Adapter; } ADMISSION_OBJECT_DEVICE;
 typedef struct { UINT Magic,Flags; ADMISSION_OBJECT_DEVICE *Device;
-  UINT FenceOutstanding; } ADMISSION_OBJECT_CONTEXT;
+  UINT FenceOutstanding, NodeOrdinal; } ADMISSION_OBJECT_CONTEXT;
 typedef struct _ADMISSION_DEVICE { ADMISSION_OBJECT_DEVICE Object; LONG Win32Generation; ADMISSION_G3_PROCESS *GpuvaG3Process; } ADMISSION_DEVICE;
-typedef struct { ADMISSION_ALLOCATION_OBJECT Object; ULONG QualificationCookie,Win32ClassId,Win32Flags,WrittenPrimary,Presentation; UINT PrimaryRefreshNumerator,PrimaryRefreshDenominator; ADMISSION_POOL_PLACEMENT PoolPlacement; } ADMISSION_ALLOCATION_HANDLE;
+typedef struct { ADMISSION_ALLOCATION_OBJECT Object; ULONG QualificationCookie,Win32ClassId,Win32Flags,WrittenPrimary,Presentation; UINT PrimaryRefreshNumerator,PrimaryRefreshDenominator; ADMISSION_POOL_PLACEMENT PoolPlacement; volatile LONGLONG LocalPlacement; } ADMISSION_ALLOCATION_HANDLE;
 #define ADMISSION_G3_SYSTEM_SHAPE_COUNT 16u
 typedef struct { ULONG ClassId,Win32Flags,Traits,SizeLog2; ULONGLONG Groups[4]; ULONGLONG UnpublishedVa,UnpublishedIpa; } ADMISSION_G3_SYSTEM_SHAPE;
 #define ADMISSION_OPEN_ALLOCATION_MAGIC 0x4f504152u
@@ -365,7 +381,20 @@ typedef struct _ADMISSION_G3_LEAF_HISTORY_SNAPSHOT {
 } ADMISSION_G3_LEAF_HISTORY_SNAPSHOT;
 #define ADMISSION_G3_UPLOAD_TRACE_COUNT 64u
 typedef struct { ULONGLONG ProcessId,Va; ULONG Bytes,Hash,GpuHash,Checks; } ADMISSION_G3_UPLOAD_TRACE;
-typedef struct _ADMISSION_G3_STATE { ADMISSION_CONTEXT *Adapter; FAST_MUTEX Lock; KEVENT JobEvent; LIST_ENTRY Processes; APPLE_AGX_GPUVA_V5_CLIENT Client; APPLE_AGX_GPUVA_G3_REGISTRY Registry; APPLE_AGX_G3_PRIVATE_POOL PrivatePool; ULONGLONG NextProcessId; ULONG ProcessCount; ADMISSION_G3_PROCESS *ActiveProcess; void *ActiveContext; ULONG ActiveFence,LastCompletedFence,PrivateCompletionFence; ULONGLONG UnpublishedGroups[32]; ULONGLONG Leaf64KPtes[32]; ULONGLONG SystemGroups[8]; ADMISSION_G3_SYSTEM_SHAPE SystemShapes[ADMISSION_G3_SYSTEM_SHAPE_COUNT]; ULONG SystemShapesGeneration; ADMISSION_G3_UPLOAD_TRACE UploadTrace[ADMISSION_G3_UPLOAD_TRACE_COUNT]; ULONG UploadTraceNext,UploadVerifyChecks,UploadVerifyMismatch,UploadVerifyUnmapped; ADMISSION_G3_UPLOAD_TRACE UploadFirstMismatch; ADMISSION_G3_LEAF_HISTORY LeafHistory[ADMISSION_G3_LEAF_RING]; ULONG LeafHistoryNext; ADMISSION_G3_ALLOC_TRACK AllocTrack[ADMISSION_G3_ALLOC_TRACK_COUNT]; ULONGLONG PrivateStats[16]; struct { ULONG On; ULONGLONG Reused[2],Bytes,Misses,Waits[2],WaitTicks[2]; ULONG EvictGrown,GrownInWindow; ULONGLONG GrownWindow,GrownEvicted,GrownRefused; } SceneFit; ULONG PrivatePressure[12]; LONGLONG ProcessReceiptQpc; LONG ReserveMade,ReserveRefused,PresentArenasMade,PresentArenasRefused; } ADMISSION_G3_STATE;
+/* The all-DDI replay (g3_vidmm_replay.py) defines G3_REPLAY_ALL_DDI: fields and
+ * sinks that only its larger function set needs. The focused fixtures add
+ * their own subset to this file's text, so these stay out of their way. */
+#ifdef G3_REPLAY_ALL_DDI
+#include "render_omitted_leaves.h"
+#endif
+typedef struct _ADMISSION_G3_STATE { ADMISSION_CONTEXT *Adapter; FAST_MUTEX Lock; KEVENT JobEvent; LIST_ENTRY Processes; APPLE_AGX_GPUVA_V5_CLIENT Client; APPLE_AGX_GPUVA_G3_REGISTRY Registry; APPLE_AGX_G3_PRIVATE_POOL PrivatePool; ULONGLONG NextProcessId; ULONG ProcessCount; ADMISSION_G3_PROCESS *ActiveProcess; void *ActiveContext; ULONG ActiveFence,LastCompletedFence,PrivateCompletionFence; ULONGLONG UnpublishedGroups[32]; ULONGLONG Leaf64KPtes[32]; ULONGLONG SystemGroups[8]; ADMISSION_G3_SYSTEM_SHAPE SystemShapes[ADMISSION_G3_SYSTEM_SHAPE_COUNT]; ULONG SystemShapesGeneration; ADMISSION_G3_UPLOAD_TRACE UploadTrace[ADMISSION_G3_UPLOAD_TRACE_COUNT]; ULONG UploadTraceNext,UploadVerifyChecks,UploadVerifyMismatch,UploadVerifyUnmapped; ADMISSION_G3_UPLOAD_TRACE UploadFirstMismatch; ADMISSION_G3_LEAF_HISTORY LeafHistory[ADMISSION_G3_LEAF_RING]; ULONG LeafHistoryNext; ADMISSION_G3_ALLOC_TRACK AllocTrack[ADMISSION_G3_ALLOC_TRACK_COUNT]; ULONGLONG PrivateStats[16]; struct { ULONG On; ULONGLONG Reused[2],Bytes,Misses,Waits[2],WaitTicks[2]; ULONG EvictGrown,GrownInWindow; ULONGLONG GrownWindow,GrownEvicted,GrownRefused; } SceneFit; ULONG PrivatePressure[12]; LONGLONG ProcessReceiptQpc; LONG ReserveMade,ReserveRefused,PresentArenasMade,PresentArenasRefused;
+#ifdef G3_REPLAY_ALL_DDI
+  APPLE_AGX_GPUVA_G3_LEAF_WORK LeafWork; ADMISSION_OMITTED_LEAVES OmittedLeaves;
+  void *SuccessorContext; ULONG SuccessorFence; ADMISSION_G3_PROCESS *SuccessorProcess;
+  APPLE_AGX_GPUVA_G3_SLOTS Slots;
+  struct { APPLE_AGX_G4_PRIVATE_HEADER_V5 Header; unsigned char Command[APPLE_AGX_G4_NATIVE_MAX_BYTES]; } G4ReparseV5;
+#endif
+} ADMISSION_G3_STATE;
 enum { ADMISSION_G3_PRIVATE_STAT_HIT, ADMISSION_G3_PRIVATE_STAT_MISS, ADMISSION_G3_PRIVATE_STAT_TRIM, ADMISSION_G3_PRIVATE_STAT_PRESSURE,
   ADMISSION_G3_PRIVATE_STAT_RELEASED, ADMISSION_G3_PRIVATE_STAT_MAPPED_PAGES, ADMISSION_G3_PRIVATE_STAT_UNMAPPED_PAGES,
   ADMISSION_G3_PRIVATE_STAT_CACHED_RELEASE, ADMISSION_G3_PRIVATE_STAT_CACHED_REAP, ADMISSION_G3_PRIVATE_STAT_RELEASE_QUEUED,
@@ -449,9 +478,15 @@ typedef struct {
   APPLE_AGX_G4_PRIVATE_LEASE G4Lease;
   APPLE_AGX_RENDER_MANAGER_STATE *G4Manager;
   APPLE_AGX_RENDER_MANAGER_KEY G4ManagerKey;
+#ifdef G3_REPLAY_ALL_DDI
+  unsigned char G4Command[APPLE_AGX_G4_NATIVE_MAX_BYTES];
+  UINT G4WithCompute,JobVmSlot; APPLE_AGX_G4_NATIVE_COMPUTE G4PreludeCompute;
+  APPLE_AGX_G4_PROCESS_RANGE G4PreludePreemption;
+#endif
 } ADMISSION_BACKEND_IMAGE;
 typedef struct { int Valid; } ADMISSION_BACKEND_IMAGE_SNAPSHOT;
-typedef struct { unsigned State; struct { ULONG Fence; ULONGLONG ContextToken; } Description; } REPLAY_PACKET;
+typedef struct { ULONG Fence; ULONGLONG ContextToken; } ADMISSION_RENDER_PACKET_DESCRIPTION;
+typedef struct { unsigned State; ADMISSION_RENDER_PACKET_DESCRIPTION Description; } REPLAY_PACKET;
 struct _ADMISSION_CONTEXT { REPLAY_PACKET RenderPacket; BOOLEAN InterfaceValid; LONG RenderDpcFence,SchedulerDpcPending; DXGKRNL_INTERFACE Interface; void *GpuvaG3State; BOOLEAN Started;
   PDEVICE_OBJECT PhysicalDeviceObject; ADMISSION_CONTEXT *ObjectAdapter;
   volatile LONG G3CopyQueryFailureClaim;
@@ -481,6 +516,14 @@ struct _ADMISSION_CONTEXT { REPLAY_PACKET RenderPacket; BOOLEAN InterfaceValid; 
   void *PoolDemand;
   ULONGLONG PoolIpa;
   volatile long long PagingRecordSeq;
+#ifdef G3_REPLAY_ALL_DDI
+  int PagingScheduler;
+  volatile LONG SubmitReportedFence; ULONG SubmitRequeue;
+  ULONG LiveAdditivePaging,GpuPrivateCached,G3RetainedSlots,G3CrossProcessPairs,G3CrossProcessRenderPairs;
+  struct { volatile LONG ClipReadSwitch; } Mpo;
+  volatile LONG GcLeaves[8],Mp2Next;
+  struct { ULONG Handle,SizeMib,Segments,Groups,Runs,LargestRun,Current; ULONGLONG FirstIpa,LastIpa; ULONG Mod16[16],Bitmap1024[32]; } Mp2[4];
+#endif
 };
 static NTSTATUS AdmissionDwmDdiProbeQueryWindows(ADMISSION_CONTEXT *context,
     ADMISSION_DWM_DDI_PROBE *query) {
@@ -488,6 +531,7 @@ static NTSTATUS AdmissionDwmDdiProbeQueryWindows(ADMISSION_CONTEXT *context,
 }
 #define PLUGPLAY_REGKEY_DEVICE 1u
 #define KEY_SET_VALUE 2u
+#define KEY_QUERY_VALUE 1u
 #define REG_BINARY 3u
 typedef struct { const wchar_t *Buffer; } UNICODE_STRING;
 static void RtlInitUnicodeString(UNICODE_STRING *name,const wchar_t *value) {name->Buffer=value;}
@@ -506,7 +550,14 @@ static APPLE_AGX_G3_PRIVATE_FAILURE private_registry_receipt;
 #define HandleToULong(h) ((ULONG)(uintptr_t)(h))
 static HANDLE PsGetCurrentProcessId(void) {return (HANDLE)0x887;}
 static NTSTATUS IoOpenDeviceRegistryKey(PDEVICE_OBJECT device,ULONG kind,ULONG access,HANDLE *key) {
-  assert(device && kind==1 && access==2 && replay_irql==PASSIVE_LEVEL && !r145_references);
+  /* KEY_SET_VALUE for a receipt, never while a handle reference is held;
+   * KEY_QUERY_VALUE for a start-time switch. */
+  assert(device && kind==1 && replay_irql==PASSIVE_LEVEL && !r145_references);
+#ifdef G3_REPLAY_ALL_DDI
+  assert(access==KEY_SET_VALUE || access==KEY_QUERY_VALUE);
+#else
+  assert(access==2);
+#endif
   *key=(HANDLE)0x5588;return STATUS_SUCCESS;
 }
 static unsigned leaf_history_registry_writes;
@@ -836,3 +887,38 @@ static NTSTATUS AdmissionScanoutQueryTimeline(ADMISSION_CONTEXT *c, APPLE_AGX_VS
 static void AdmissionJobTimingNoteWindows(ADMISSION_CONTEXT *c, ULONG f, ULONG flags) { (void)c; (void)f; (void)flags; }
 
 #include "g4_live_wait_capture.h"
+#ifdef G3_REPLAY_ALL_DDI
+#include "apple_agx_gpuva_g3_caps.h"
+#include "apple_agx_g4_preflight.h"
+static bool gpuva_capacity_reported;
+static LONG64 InterlockedExchange64(volatile LONG64 *p,LONG64 n) {LONG64 old=*p;*p=n;return old;}
+/* No device value in the replay: every switch has its production default. */
+#define REG_DWORD 4u
+typedef const wchar_t *PCWSTR;
+typedef struct { ULONG TitleIndex,Type,DataLength; UCHAR Data[1]; } KEY_VALUE_PARTIAL_INFORMATION,*PKEY_VALUE_PARTIAL_INFORMATION;
+enum { KeyValuePartialInformation=2 };
+static NTSTATUS ZwQueryValueKey(HANDLE key,const UNICODE_STRING *name,int kind,void *value,ULONG bytes,ULONG *used) {
+  (void)key;(void)name;(void)kind;(void)value;(void)bytes;*used=0;return STATUS_INVALID_PARAMETER;
+}
+/* Receipt sinks. */
+static void AdmissionRecordGpuvaG3BrokerFailures(ADMISSION_CONTEXT *a,const APPLE_AGX_GPUVA_V5_CLIENT *c) {(void)a;(void)c;}
+static void AdmissionRecordG4OmittedLeaves(ADMISSION_CONTEXT *a,const ADMISSION_OMITTED_LEAVES *r) {(void)a;(void)r;}
+/* render_objects.h / objects.c rule for a G3 context. */
+static int AdmissionObjectsG3ContextAllowed(unsigned int flags) {return (flags & (4u | ADMISSION_CONTEXT_SYSTEM | 2u)) != 0u;}
+/* The rc80 slab stock is an allocation cache; without it a take allocates. */
+static BOOLEAN AdmissionMemoryPoolTvbStock(ADMISSION_CONTEXT *a,ULONGLONG n) {(void)a;(void)n;return FALSE;}
+static VOID AdmissionMemoryPoolTvbStockEnd(ADMISSION_CONTEXT *a) {(void)a;}
+/* Escapes outside the VidMm replay: reaching one is a failure. */
+#define ADMISSION_TDR_DRILL_MAGIC 0x44524454u
+#define ADMISSION_FW_RESTART_DRILL_MAGIC 0x52525746u
+#define ADMISSION_GPU_FAULT_DRILL_MAGIC 0x52444647u
+#define ADMISSION_GPU_TIMESTAMP_QUERY_MAGIC 0x53545041u
+#define REPLAY_NO_ESCAPE(name) static NTSTATUS name(ADMISSION_CONTEXT *a,const DXGKARG_ESCAPE *e) { \
+  (void)a;(void)e;fprintf(stderr,#name " is outside the replay\n");abort(); }
+REPLAY_NO_ESCAPE(AdmissionGpuvaG4PreflightEscape)
+REPLAY_NO_ESCAPE(AdmissionGpuvaG3NativeQueryBatchEscape)
+REPLAY_NO_ESCAPE(AdmissionPlatformTdrDrillEscape)
+REPLAY_NO_ESCAPE(AdmissionPlatformFwRestartDrillEscape)
+REPLAY_NO_ESCAPE(AdmissionPlatformGpuTimestampEscape)
+REPLAY_NO_ESCAPE(AdmissionGpuvaG3FaultDrillEscape)
+#endif

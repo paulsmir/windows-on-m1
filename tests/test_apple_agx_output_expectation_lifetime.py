@@ -15,9 +15,9 @@ class OutputExpectationLifetimeTests(unittest.TestCase):
         # Reverting either to zero/runtime scratch must fail this composition.
         source = (DRIVER / "src/backend_platform_windows.c").read_text()
         capture = re.search(
-            r"output.VerificationKind =\s*"
+            r"output.VerificationKind\s*=\s*"
             r"AdmissionBackendOutputVerificationTriangle;.*?"
-            r"output.ExpectedColor = .*?;", source, re.S).group(0)
+            r"output.ExpectedColor\s*=\s*.*?;", source, re.S).group(0)
         consumer = re.search(
             r"Output->RenderedBytes,\s*"
             r"AdmissionDynamicOutputLayoutAgxTiled64,\s*([^)]*)\)",
