@@ -399,6 +399,21 @@ typedef struct _ADMISSION_UMD_RESOURCE {
   UINT DxgiFormat;
 } ADMISSION_UMD_RESOURCE;
 
+/* Rotation of two neighbours: all that describes the kernel allocation moves
+ * with it.  The runtime handle and the format the application created the
+ * resource with stay.  Both must have a retirement record. */
+static inline VOID AdmissionUmdResourceExchangeIdentity(
+    ADMISSION_UMD_RESOURCE *First, ADMISSION_UMD_RESOURCE *Second) {
+  const ADMISSION_UMD_RESOURCE first = *First;
+  First->KernelAllocation = Second->KernelAllocation;
+  First->DirectFlip = Second->DirectFlip;
+  First->WrittenPrimary = Second->WrittenPrimary;
+  Second->KernelAllocation = first.KernelAllocation;
+  Second->DirectFlip = first.DirectFlip;
+  Second->WrittenPrimary = first.WrittenPrimary;
+  AdmissionUmdRetirementExchange(First->Retirement, Second->Retirement);
+}
+
 VOID APIENTRY AdmissionUmdOpenResource(
     D3D10DDI_HDEVICE DeviceHandle,
     const D3D10DDIARG_OPENRESOURCE *OpenResource,

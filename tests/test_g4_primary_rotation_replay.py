@@ -43,6 +43,7 @@ SHIM = r"""
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <utility>
 using UINT = unsigned;
 using SIZE_T = size_t;
 using HRESULT = long;
@@ -95,6 +96,17 @@ struct AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE {
 inline HRESULT AgxD3d10WindowsFlushRetire(AGX_D3D10_WINDOWS_DEVICE *) {
   return S_OK;
 }
+constexpr BOOL FALSE = 0, TRUE = 1;
+/* The real helpers and the receipt: test_d3d11_rotation_release.py. */
+inline unsigned AdmissionUmdRetirementClass(const Retirement *) { return 1; }
+inline void AdmissionUmdResourceExchangeIdentity(NativeResource *a,
+                                                 NativeResource *b) {
+  std::swap(a->KernelAllocation, b->KernelAllocation);
+  std::swap(*a->Retirement, *b->Retirement);
+}
+inline void rotation_receipt(const AGX_D3D10_WINDOWS_DEVICE *,
+                             AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *const *,
+                             UINT, BOOL) {}
 inline void AcquireSRWLockExclusive(int *) {}
 inline void ReleaseSRWLockExclusive(int *) {}
 inline BOOL presentation_pipe_format(const pipe_resource *resource,

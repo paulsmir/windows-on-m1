@@ -27,6 +27,26 @@ VOID AdmissionUmdRetirementFree(ADMISSION_UMD_RETIREMENT *Retirement) {
     HeapFree(GetProcessHeap(), 0u, Retirement);
 }
 
+VOID AdmissionUmdRetirementExchange(
+    ADMISSION_UMD_RETIREMENT *First, ADMISSION_UMD_RETIREMENT *Second) {
+  const ADMISSION_UMD_RETIREMENT first = *First;
+  const ADMISSION_UMD_RETIREMENT second = *Second;
+  *First = second;
+  First->Next = first.Next;
+  First->RuntimeResource = first.RuntimeResource;
+  *Second = first;
+  Second->Next = second.Next;
+  Second->RuntimeResource = second.RuntimeResource;
+}
+
+ULONG AdmissionUmdRetirementClass(
+    const ADMISSION_UMD_RETIREMENT *Retirement) {
+  return (Retirement->Origin & 15u) | (Retirement->Primary ? 16u : 0u) |
+      (Retirement->Shared ? 32u : 0u) |
+      (Retirement->DeviceAssociated ? 64u : 0u) |
+      (Retirement->KernelResource != 0u ? 128u : 0u);
+}
+
 VOID AdmissionUmdRetirementQueue(
     ADMISSION_UMD_RETIREMENT_QUEUE *Queue,
     ADMISSION_UMD_RETIREMENT *Retirement) {

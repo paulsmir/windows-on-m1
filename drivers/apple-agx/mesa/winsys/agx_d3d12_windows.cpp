@@ -140,6 +140,8 @@ struct AGX_D3D12_OWNER {
   /* EXP1891B: a PSO without an input layout draws with this empty vertex
    * elements state -- Asahi's agx_update_vs always reads the bound one */
   void *EmptyVelems;
+  /* depth and stencil tests off: every draw without a depth-stencil view */
+  void *NoDepthDsa;
   struct AGX_D3D12_PRESENTATION *PendingPresentations; /* C7b: released, kernel allocation still registered */
   /* C70 (EXP1905/1906 GravityMark D3D12): the linear texture every upload
    * into a compressed texture stages through. Asahi's texture_map made a
@@ -1909,6 +1911,11 @@ extern "C" HRESULT AgxD3d12OwnerDestroy(AGX_D3D12_OWNER *owner) {
     owner->Context->delete_fs_state(owner->Context, owner->EmptyFs);
     owner->EmptyFs = NULL;
   }
+  if (owner->Context && owner->NoDepthDsa) {
+    owner->Context->bind_depth_stencil_alpha_state(owner->Context, NULL);
+    owner->Context->delete_depth_stencil_alpha_state(owner->Context, owner->NoDepthDsa);
+    owner->NoDepthDsa = NULL;
+  }
   if (owner->Context && owner->EmptyVelems) {
     owner->Context->bind_vertex_elements_state(owner->Context, NULL);
     owner->Context->delete_vertex_elements_state(owner->Context, owner->EmptyVelems);
@@ -3561,13 +3568,16 @@ extern "C" HRESULT AgxD3d12OwnerCreatePresentationTexture(AGX_D3D12_OWNER *owner
    * same as a 10-bit one, but its linear values are sRGB-encoded. */
   const bool wide = format == DXGI_FORMAT_R10G10B10A2_UNORM || format == DXGI_FORMAT_R16G16B16A16_FLOAT;
   const bool bgrx = format == DXGI_FORMAT_B8G8R8X8_UNORM || format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+  /* EXP3292: D3D9On12 presents an R5G6B5 back buffer the same way. */
+  const bool packed = format == DXGI_FORMAT_B5G6R5_UNORM;
   AGX_D3D12_BUFFER converted = {};
-  if (wide || bgrx || samples > 1u) {
+  if (wide || bgrx || packed || samples > 1u) {
     const HRESULT made = AgxD3d12OwnerCreateTexture2D(owner, format, width, height, 1u, 1u,
                                                       AGX_D3D12_BIND_RENDER_TARGET | (shader_resource ? AGX_D3D12_BIND_SAMPLER : 0u),
                                                       bytes, &converted, samples);
     if (FAILED(made)) return made;
     if (wide) format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    else if (packed) format = DXGI_FORMAT_B8G8R8A8_UNORM;
     else if (format == DXGI_FORMAT_B8G8R8X8_UNORM) format = DXGI_FORMAT_B8G8R8A8_UNORM;
     else if (format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
   }
@@ -6513,6 +6523,20 @@ static void set_more_viewports(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRAW *dra
   owner->Context->set_scissor_states(owner->Context, 1, count, scissors);
   owner->MoreViewports = set;
 }
+/* The depth-stencil state of a draw. Output-Merger Stage (Microsoft): "If no
+ * depth buffer is bound, the depth test always passes", the stencil test too.
+ * Gallium leaves that to the frontend; the pipeline's own state would compare
+ * with the tile's background depth 0.0 and LESS then rejects every fragment
+ * (EXP994, D3D11On12 in EXP3292: the D3D11 default state enables the test). */
+static void *draw_depth_stencil(AGX_D3D12_OWNER *owner, void *pipeline_state, bool depth_bound) {
+  if (depth_bound) return pipeline_state;
+  if (!owner->NoDepthDsa) {
+    const struct pipe_depth_stencil_alpha_state disabled = {};
+    owner->NoDepthDsa = owner->Context->create_depth_stencil_alpha_state(owner->Context, &disabled);
+  }
+  return owner->NoDepthDsa;
+}
+
 
 extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRAW *draw) {
   OwnerLock lock(owner);
@@ -6629,7 +6653,9 @@ extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRA
   pipe->bind_tes_state(pipe, graphics->Ds);
   if (mode == MESA_PRIM_PATCHES) pipe->set_patch_vertices(pipe, static_cast<uint8_t>(draw->Topology - 32));
   pipe->bind_blend_state(pipe, graphics->Blend);
-  pipe->bind_depth_stencil_alpha_state(pipe, graphics->DepthStencil);
+  void *const depth_stencil = draw_depth_stencil(owner, graphics->DepthStencil, fb.zsbuf.texture != NULL);
+  if (!depth_stencil) return E_OUTOFMEMORY;
+  pipe->bind_depth_stencil_alpha_state(pipe, depth_stencil);
   pipe->bind_rasterizer_state(pipe, graphics->Rasterizer);
   if (!count && !owner->EmptyVelems) owner->EmptyVelems = pipe->create_vertex_elements_state(pipe, 0, NULL);
   if (!count && !owner->EmptyVelems) return E_OUTOFMEMORY;
