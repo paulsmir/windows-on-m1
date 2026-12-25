@@ -848,6 +848,13 @@ static unsigned g_lat_reads;          /* reads of the two latched registers, bot
 static unsigned g_lat_at, g_lat_amp;  /* after this many more reads amp g_lat_amp latches g_lat_bits */
 static uint32_t g_lat_bits;
 static int g_lat_revoke;              /* and m1n1 revokes the grant at the same moment */
+/* a register that does not hold what was written: a write of g_bend_on to it (-1: any) leaves g_bend_to */
+static int g_bend_reg = -1, g_bend_on = -1;
+static uint32_t g_bend_amp, g_bend_to;
+/* and one that changes by itself when its amp goes ACTIVE */
+static int g_jump_reg = -1;
+static uint32_t g_jump_amp, g_jump_to;
+static unsigned g_active_writes; /* PWR_CTRL ACTIVE writes, both amps */
 static unsigned g_bus_calls; /* every adapter call, powered or not (F-A2: none without a grant) */
 static int BusRead(void *ctx, uint32_t amp, uint32_t reg, uint32_t *value)
 {
@@ -889,6 +896,13 @@ static int BusWrite(void *ctx, uint32_t amp, uint32_t reg, uint32_t value)
     }
     b->writes++;
     b->reg[amp][reg] = value;
+    if ((int)reg == g_bend_reg && amp == g_bend_amp && (g_bend_on < 0 || (uint32_t)g_bend_on == value))
+        b->reg[amp][reg] = g_bend_to;
+    if (reg == TAS2770_REG_PWR_CTRL && value == TAS2770_PWR_CTRL_ACTIVE) {
+        g_active_writes++;
+        if (g_jump_reg >= 0 && amp == g_jump_amp)
+            b->reg[amp][g_jump_reg] = g_jump_to;
+    }
     if (reg == TAS2770_REG_SW_RST && (value & 1u)) {
         uint32_t lat0 = b->reg[amp][TAS2770_REG_LAT_INT0], lat1 = b->reg[amp][TAS2770_REG_LAT_INT1];
         memset(b->reg[amp], 0, sizeof(b->reg[amp])); /* defaults: 0 dB, software shutdown */
@@ -1898,11 +1912,22 @@ static void TestAmpReadBack(void)
     CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now) == 1 && ss.rb.unnamed_new == 1u);
     (void)Drain(&ss, f.now, NULL, NULL);
     CHECK(ss.model.fault && !ss.model.sdz);
-    /* the same bit already latched before ACTIVE: recorded in the baseline, no fault */
+    /* the same bit already latched before ACTIVE: the read clears it and the receipt keeps it, no fault ... */
+    g_lat_cor = 1;
     UpLat(&ss, &f, 0x80u);
     CHECK(ss.model.amp == AA_AMP_ACTIVE && ss.rb.base_lat[0][1] == 0x80u && !ss.model.fault);
     f.now += SDZP_MS(1000);
     CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now) == 0 && !ss.model.fault && ss.rb.unnamed_new == 0u);
+    /* ... but it is not masked for the stream: latched again, it is a fault (review of c77f8d439, D1) */
+    g_bus.reg[0][TAS2770_REG_LAT_INT1] = 0x80u;
+    f.now += SDZP_MS(1000);
+    CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now) == 1 && ss.rb.unnamed_new == 1u);
+    (void)Drain(&ss, f.now, NULL, NULL);
+    CHECK(ss.model.fault && !ss.model.sdz && f.state == SDZP_LOW);
+    /* a bit the read does not clear is no baseline either: down right after ACTIVE */
+    g_lat_cor = 0;
+    UpLat(&ss, &f, 0x80u);
+    CHECK(ss.model.fault && !ss.model.sdz && f.state == SDZP_LOW && ss.rb.base_lat[0][1] == 0x80u);
     /* stop: read before the shutdown */
     UpLat(&ss, &f, 0);
     f.now += SDZP_MS(10);
@@ -1925,6 +1950,84 @@ static void TestAmpReadBack(void)
     CHECK(!ss.model.fault && !ss.model.sdz && ss.model.sdz_denied && f.state == SDZP_LOW);
     /* nothing is read without a grant */
     CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now + SDZP_MS(5000)) == 0 && ss.rb.last_result == SS_RB_REVOKED);
+}
+
+/* Review of c77f8d439 (architect, 2026-12-25): the one way to harm is a volume that does not attenuate, so what the
+ * amps hold is compared, on both: louder than held, or a gain that is not the programmed one, is a protection fault. */
+static void TestLevelCompared(void)
+{
+    static struct ss_ctx ss;
+    struct fake f;
+    static const uint32_t gains[] = {9u, 11u, 0x14u, 0x2au, 0u, 0xffu};
+    uint32_t a, k;
+
+    for (a = 0; a < 2u; a++) {
+        /* during ACTIVE: one step louder, 0 dB, and a code outside the part's range */
+        const uint32_t vols[] = {CODE_AFTER_ACTIVE - 1u, 0u, TAS2770_DVC_MAX_ATTEN + 1u, 0xffu};
+        for (k = 0; k < 4u; k++) {
+            UpLat(&ss, &f, 0);
+            g_bus.reg[a][TAS2770_REG_PLAY_CFG2] = vols[k];
+            f.now += SDZP_MS(1000);
+            CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now) == 1 && ss.rb.last_result == 6u && ss.rb.faults == 1u);
+            CHECK(ss.rb.amp[a][SS_RB_DVC] == vols[k] && ss.rb.held_dvc == CODE_AFTER_ACTIVE);
+            (void)Drain(&ss, f.now, NULL, NULL);
+            CHECK(ss.model.fault && !ss.model.sdz && f.state == SDZP_LOW && ss.prot.state == SP_STATE_FAULT);
+        }
+        for (k = 0; k < sizeof(gains) / sizeof(gains[0]); k++) {
+            UpLat(&ss, &f, 0);
+            g_bus.reg[a][TAS2770_REG_PLAY_CFG0] = gains[k];
+            f.now += SDZP_MS(1000);
+            CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now) == 1 && ss.rb.last_result == 6u);
+            (void)Drain(&ss, f.now, NULL, NULL);
+            CHECK(ss.model.fault && !ss.model.sdz && f.state == SDZP_LOW);
+        }
+        /* quieter than held harms nothing */
+        UpLat(&ss, &f, 0);
+        g_bus.reg[a][TAS2770_REG_PLAY_CFG2] = TAS2770_DVC_MAX_ATTEN;
+        f.now += SDZP_MS(1000);
+        CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now) == 0 && !ss.model.fault && ss.rb.last_result == SS_RB_OK);
+        /* the raise to the ceiling did not land: the amp is louder than asked */
+        g_bend_amp = a;
+        g_bend_reg = TAS2770_REG_PLAY_CFG2;
+        g_bend_on = CODE_AFTER_ACTIVE;
+        g_bend_to = CODE_AFTER_ACTIVE - 2u;
+        UpLat(&ss, &f, 0);
+        f.now += SDZP_MS(1000);
+        (void)SsReadBackTick(&ss, &g_amp_bus, f.now);
+        (void)Drain(&ss, f.now, NULL, NULL);
+        CHECK(ss.model.fault && !ss.model.sdz && f.state == SDZP_LOW);
+        /* right before ACTIVE: the floor write did not take - no ACTIVE write at all, on either amp */
+        g_bend_on = -1;
+        g_bend_to = 0;
+        g_active_writes = 0;
+        UpLat(&ss, &f, 0);
+        CHECK(g_active_writes == 0u && ss.model.fault && !ss.model.sdz && f.state == SDZP_LOW);
+        CHECK(ss.rb.last_why == SS_RB_PRE_ACTIVE && ss.rb.last_result == 6u);
+        /* the same for the gain */
+        g_bend_reg = TAS2770_REG_PLAY_CFG0;
+        g_bend_to = 0x14u;
+        g_active_writes = 0;
+        UpLat(&ss, &f, 0);
+        CHECK(g_active_writes == 0u && ss.model.fault && !ss.model.sdz && f.state == SDZP_LOW);
+        g_bend_reg = -1;
+        /* right after ACTIVE */
+        g_jump_amp = a;
+        g_jump_reg = TAS2770_REG_PLAY_CFG0;
+        g_jump_to = 0x10u;
+        UpLat(&ss, &f, 0);
+        CHECK(ss.model.fault && !ss.model.sdz && ss.rb.last_why == SS_RB_ACTIVE && ss.rb.last_result == 6u);
+        g_jump_reg = -1;
+        /* at the stop */
+        UpLat(&ss, &f, 0);
+        g_bus.reg[a][TAS2770_REG_PLAY_CFG2] = 0;
+        f.now += SDZP_MS(10);
+        (void)SsElapse(&ss, f.now);
+        Submit(&ss, AA_SE_PAUSE, f.now);
+        CHECK(ss.model.fault && !ss.model.sdz && ss.rb.last_result == 6u);
+    }
+    /* untouched: comes up */
+    UpLat(&ss, &f, 0);
+    CHECK(ss.model.amp == AA_AMP_ACTIVE && !ss.model.fault && ss.rb.faults == 0u);
 }
 
 static int RegIdx(const struct ss_ctx *ss, uint32_t reg)
@@ -2195,6 +2298,7 @@ int main(void)
     TestAmpReadBack();
     TestAmpReadBackV2();
     TestLatchNeverLost();
+    TestLevelCompared();
     TestLatchAnyReader();
     TestLateLandingCorrected();
     TestGateResetOnPowerEdges();
