@@ -76,6 +76,7 @@ using UINT=unsigned; using BOOLEAN=int;
 #define DXGI_FORMAT_B8G8R8A8_UNORM_SRGB 91u
 #define DXGI_FORMAT_R8G8B8A8_UNORM 28u
 #define DXGI_FORMAT_A8_UNORM 65u
+#define DXGI_FORMAT_B8G8R8X8_UNORM 88u
 #define D3D10_DDI_BIND_SHADER_RESOURCE 8u
 #define D3D10_DDI_BIND_RENDER_TARGET 32u
 #define D3D10_DDI_BIND_PRESENT 128u
@@ -85,6 +86,8 @@ using UINT=unsigned; using BOOLEAN=int;
 #define D3DKMDT_GDISURFACE_TEXTURE 1u /* d3dkmdt.h */
 #define D3DDDIFMT_A8R8G8B8 21u
 #define D3DDDIFMT_A8B8G8R8 32u
+#define D3DDDIFMT_X8R8G8B8 22u
+#define D3DDDIFMT_X8B8G8R8 33u
 struct Mip {unsigned TexelWidth,TexelHeight,TexelDepth;};
 struct Primary {struct {struct {unsigned Numerator,Denominator;} RefreshRate;} ModeDesc;};
 struct D3D11DDIARG_CREATERESOURCE {

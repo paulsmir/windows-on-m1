@@ -126,14 +126,20 @@ C_ASSERT(ADMISSION_UMD_STORAGE_A8R8G8B8 == (UINT)D3DDDIFMT_A8R8G8B8);
  * (umd_primary_retention.h ADMISSION_UMD_RETENTION_LINK). */
 C_ASSERT(FIELD_OFFSET(ADMISSION_UMD_RETIREMENT, Next) == 0);
 
-/* The storage AdmissionUmdDescribePrimary gives each shared DXGI format. */
+/* The storage AdmissionUmdDescribePrimary gives each shared DXGI format, and
+ * the pairs of the KMD's GDI textures (AdmissionGdiSurfaceResource): DXGI has
+ * no format of its own for X8B8G8R8. */
 static BOOLEAN AdmissionUmdSharedFormatStorage(UINT DxgiFormat,
                                                UINT StorageFormat) {
   switch (DxgiFormat) {
   case DXGI_FORMAT_B8G8R8A8_UNORM:
   case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
     return StorageFormat == (UINT)D3DDDIFMT_A8R8G8B8;
+  case DXGI_FORMAT_B8G8R8X8_UNORM:
+    return StorageFormat == (UINT)D3DDDIFMT_X8R8G8B8;
   case DXGI_FORMAT_R8G8B8A8_UNORM:
+    return StorageFormat == (UINT)D3DDDIFMT_A8B8G8R8 ||
+           StorageFormat == (UINT)D3DDDIFMT_X8B8G8R8;
   case DXGI_FORMAT_A8_UNORM:
     return StorageFormat == (UINT)D3DDDIFMT_A8B8G8R8;
   default:
@@ -1135,7 +1141,12 @@ VOID APIENTRY AdmissionUmdOpenResource(
       info->PrivateDriverDataSize != sizeof(*description) ||
       !AdmissionAllocationDescriptionValid(description) ||
       (description->Format != (UINT)D3DDDIFMT_A8R8G8B8 &&
-       description->Format != (UINT)D3DDDIFMT_A8B8G8R8) ||
+       description->Format != (UINT)D3DDDIFMT_A8B8G8R8 &&
+       /* only a GDI texture names its DXGI_FORMAT for an X8 storage */
+       (resourceData == NULL ||
+        (resourceData->Flags & ADMISSION_PRESENT_RESOURCE_GDI) == 0u ||
+        (description->Format != (UINT)D3DDDIFMT_X8R8G8B8 &&
+         description->Format != (UINT)D3DDDIFMT_X8B8G8R8))) ||
       description->Type != (UINT)D3DKMDT_GDISURFACE_TEXTURE ||
       description->BytesPerPixel != 4u ||
       /* PITCH-2: the create path's size rule, not a separate cap */

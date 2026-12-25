@@ -14,7 +14,9 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 The production functions are executed on the host.
 """
 from pathlib import Path
-import re
+import os
+import subprocess
+import tempfile
 import unittest
 
 from test_g4_segment_placement_replay import SHIM, allocation_body
@@ -165,7 +167,77 @@ int main(void){DXGK_PRESENTATIONCAPS c;c.Value=0;AdmissionGdiAccelCaps(&c);
 '''
 
 
+OPENERS = r'''
+#include <cassert>
+#include <cstring>
+#include <initializer_list>
+using UINT=unsigned;using BOOLEAN=int;using BOOL=int;using D3DDDIFORMAT=unsigned;
+#define TRUE 1
+#define FALSE 0
+#define DXGI_FORMAT_B8G8R8A8_UNORM 87u
+#define DXGI_FORMAT_B8G8R8A8_UNORM_SRGB 91u
+#define DXGI_FORMAT_B8G8R8X8_UNORM 88u
+#define DXGI_FORMAT_R8G8B8A8_UNORM 28u
+#define DXGI_FORMAT_A8_UNORM 65u
+#define D3DKMDT_GDISURFACE_TEXTURE 1u
+#define D3DDDIFMT_A8R8G8B8 21u
+#define D3DDDIFMT_X8R8G8B8 22u
+#define D3DDDIFMT_A8B8G8R8 32u
+#define D3DDDIFMT_X8B8G8R8 33u
+typedef enum {AgxWin32AsahiLinearFormatNone,AgxWin32AsahiLinearFormatBgra8Unorm,
+ AgxWin32AsahiLinearFormatRgba8Unorm} AGX_WIN32_ASAHI_LINEAR_FORMAT;
+#include "agx_d3d12_shared_open.h"
+'''
+OPENER_CASES = r'''
+int main(){
+ for(unsigned f:{21u,22u,32u,33u}) for(unsigned h:{1u,3u,767u,1600u}) for(unsigned w:{1u,801u,2560u}){
+  ADMISSION_ALLOCATION_DESCRIPTION d;ADMISSION_PRESENT_RESOURCE_DATA r;
+  AgxD3d12SharedDescription out;AGX_WIN32_ASAHI_LINEAR_FORMAT linear;
+  assert(AdmissionAllocationDescribe(w,h,4,1,f,0,&d) && AdmissionGdiSurfaceResource(&d,&r));
+  /* D3D12, then D3D11 (DWM): the storage of the format the resource names */
+  assert(AgxD3d12DecodeShared(&r,sizeof(r),&d,sizeof(d),&out));
+  assert(out.Format==r.Format && out.Pitch==d.Pitch && out.Bytes==d.Size);
+  assert(AdmissionUmdSharedFormatStorage(r.Format,d.Format));
+  assert(presentation_linear_format(d.Format,&linear));
+  assert(linear==(f<32?AgxWin32AsahiLinearFormatBgra8Unorm:AgxWin32AsahiLinearFormatRgba8Unorm));
+  /* the Mesa layout of a linear texture ends on a 128-byte line */
+  assert(((unsigned long long)d.Pitch*h+127&~127ull)<=d.Size);
+  /* red and blue are never confused, nor an X8 storage taken without the flag */
+  ADMISSION_PRESENT_RESOURCE_DATA bad=r;bad.Format=f<32?28u:87u;
+  assert(!AgxD3d12DecodeShared(&bad,sizeof(bad),&d,sizeof(d),&out));
+  assert(!AdmissionUmdSharedFormatStorage(bad.Format,d.Format));
+  bad=r;bad.Flags&=~ADMISSION_PRESENT_RESOURCE_GDI;
+  assert(AgxD3d12DecodeShared(&bad,sizeof(bad),&d,sizeof(d),&out)==(f==21||f==32));
+ }
+}
+'''
+
+
 class GdiAccelSurfaces(unittest.TestCase):
+    def test_every_window_texture_opens_in_d3d11_and_d3d12(self):
+        agx = RENDER.parent
+        text = (OPENERS +
+                function((RENDER / 'umd/src/umd.c').read_text(),
+                         'AdmissionUmdSharedFormatStorage') +
+                function((agx / 'mesa/winsys/agx_d3d10_windows.cpp').read_text(),
+                         'presentation_linear_format') + OPENER_CASES)
+        with tempfile.TemporaryDirectory() as tmp:
+            source, binary = Path(tmp) / 'case.cpp', Path(tmp) / 'case'
+            source.write_text(text)
+            object_ = Path(tmp) / 'allocation.o'
+            subprocess.run([os.environ.get('CC', 'clang'), '-std=c11', '-c',
+                            '-I', str(RENDER / 'include'),
+                            str(RENDER / 'src/render_allocation.c'), '-o', str(object_)],
+                           check=True)
+            built = subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                                    '-Wno-parentheses', '-fsanitize=address,undefined',
+                                    '-I', str(RENDER / 'include'), '-I', str(agx / 'd3d12'),
+                                    str(source), str(object_), '-o', str(binary)],
+                                   capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+
     def test_surfaces_are_described_for_every_opener(self):
         source = (RENDER / 'src/allocation_windows.c').read_text()
         body = ''.join(function(source, name) for name in (

@@ -352,9 +352,13 @@ static BOOL presentation_linear_format(D3DDDIFORMAT windowsFormat,
                                        AGX_WIN32_ASAHI_LINEAR_FORMAT *format) {
   if(!format) return FALSE;
   switch(windowsFormat) {
+  /* An X8 format (a GDI texture) has the same bytes; its DxgiFormat gives
+   * the views an alpha of 1. */
   case D3DDDIFMT_A8R8G8B8:
+  case D3DDDIFMT_X8R8G8B8:
     *format=AgxWin32AsahiLinearFormatBgra8Unorm;return TRUE;
   case D3DDDIFMT_A8B8G8R8:
+  case D3DDDIFMT_X8B8G8R8:
     *format=AgxWin32AsahiLinearFormatRgba8Unorm;return TRUE;
   default: return FALSE;
   }
