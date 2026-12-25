@@ -49,6 +49,7 @@ C_ASSERT(AA_SPK_CHANNELS == AA_HP_CHANNELS && AA_SPK_CONTAINER_BYTES == AA_HP_CO
 
 static LONG MaxLevel(VOID);
 static VOID SpkDmaCapture(PAA_DEVICE_CONTEXT Ctx);
+static VOID SpkDartSample(PAA_DEVICE_CONTEXT Ctx, ULONG Point);
 static VOID SpkLinkCapture(PAA_DEVICE_CONTEXT Ctx, ULONG Point);
 C_ASSERT(sizeof(((AA_DEVICE_CONTEXT *)0)->SpkVolRcpt) == 32); /* d0-receipt-decode.ps1 SpkVolRcpt */
 
@@ -197,12 +198,15 @@ NTSTATUS AaSpeakerLinkAction(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ UCHAR Kind)
         if (NT_SUCCESS(status)) {
             SpkLinkCapture(Ctx, AA_SLR_START); /* receipts only: reads */
             SpkDmaCapture(Ctx);
+            SpkDartSample(Ctx, AA_SDE_START);
         }
         break;
     case AA_SA_FSM_STOP:
         SpkLinkCapture(Ctx, AA_SLR_STOP); /* receipts only: reads, before the stop */
+        SpkDartSample(Ctx, AA_SDE_BEFORE_STOP);
         status = SpkLink(Ctx, Kind, &l);
         DataStop(Ctx, NT_SUCCESS(status) ? &l : NULL);
+        SpkDartSample(Ctx, AA_SDE_AFTER_STOP);
         status = STATUS_SUCCESS; /* teardown always advances */
         break;
     case AA_SA_FSM_UNPREPARE:
@@ -646,12 +650,13 @@ static VOID SpkDmaCapture(PAA_DEVICE_CONTEXT Ctx)
 
     if (!Ctx->SpkRcptLock || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
+    ++Ctx->SpkDmaSeq;
     r = (struct aa_spk_dma_rcpt *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*r), AA_POOL_TAG); /* zeroed */
     if (!r)
         return;
     r->version = AA_SDR_VERSION;
     r->bytes = AA_SDR_BYTES;
-    r->seq = ++Ctx->SpkDmaSeq;
+    r->seq = Ctx->SpkDmaSeq;
     r->dart_pa = (uint64_t)Ctx->Mem[AA_MMIO_DART].Physical.QuadPart;
     r->dart_stream = sid;
     r->dart_config = DartRead(Ctx, AA_DART_REG_CONFIG);
@@ -699,6 +704,44 @@ static VOID SpkDmaCapture(PAA_DEVICE_CONTEXT Ctx)
         WdfRegistryClose(key);
     }
     ExFreePoolWithTag(r, AA_POOL_TAG);
+}
+
+/* SpkDartRcpt (apple_audio_spk_rcpt.h): one look at the DART's fault registers.  PASSIVE, SpkLock held, from the
+ * model's own link actions.  The start opens the receipt, the look after the stop writes and closes it; a stop
+ * without a start writes nothing. */
+static VOID SpkDartSample(PAA_DEVICE_CONTEXT Ctx, ULONG Point)
+{
+    DECLARE_CONST_UNICODE_STRING(vDart, L"SpkDartRcpt");
+    struct aa_spk_dart_rcpt *r = &Ctx->SpkDart;
+    WDFKEY key;
+
+    if (!Ctx->SpkRcptLock || KeGetCurrentIrql() != PASSIVE_LEVEL || Point >= AA_SDE_POINTS)
+        return;
+    if (Point == AA_SDE_START) {
+        RtlZeroMemory(r, sizeof(*r));
+        r->version = AA_SDE_VERSION;
+        r->bytes = AA_SDE_BYTES;
+        r->seq = Ctx->SpkDmaSeq;
+        r->dart_stream = Ctx->Machine->dma.dart_stream;
+    } else if (!r->points) {
+        return;
+    }
+    if (Point == AA_SDE_BEFORE_STOP) {
+        WdfSpinLockAcquire(Ctx->StreamLock);
+        r->running = Ctx->Strm[AA_RT_SPEAKER].Running ? 1u : 0u;
+        WdfSpinLockRelease(Ctx->StreamLock);
+    }
+    r->sample[Point][0] = DartRead(Ctx, AA_DART_REG_ERROR);
+    r->sample[Point][1] = DartRead(Ctx, AA_DART_REG_ERROR_ADDR_LO);
+    r->sample[Point][2] = DartRead(Ctx, AA_DART_REG_ERROR_ADDR_HI);
+    r->points |= 1u << Point;
+    if (Point != AA_SDE_AFTER_STOP)
+        return;
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        (VOID)AaRcptAssign(key, &vDart, r, (ULONG)sizeof(*r));
+        WdfRegistryClose(key);
+    }
+    r->points = 0;
 }
 
 /* The jack poll's live publish (PASSIVE, at most once a second): a capture only while the speaker model has

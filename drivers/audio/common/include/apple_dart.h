@@ -23,7 +23,9 @@ extern "C" {
 #define AA_DART_STREAM_COMMAND_BUSY 0x4u
 #define AA_DART_STREAM_COMMAND_INVALIDATE 0x100000u
 #define AA_DART_REG_STREAM_SELECT 0x34u
-#define AA_DART_REG_ERROR 0x40u
+#define AA_DART_REG_ERROR 0x40u /* bit 31 a fault is recorded, 27:24 its stream, 4:0 read, write, no PTE, no PMD, no TTBR */
+#define AA_DART_REG_ERROR_ADDR_LO 0x50u /* the device address of that fault */
+#define AA_DART_REG_ERROR_ADDR_HI 0x54u
 #define AA_DART_REG_CONFIG 0x60u
 #define AA_DART_CONFIG_LOCK 0x8000u
 #define AA_DART_REG_ENABLED_STREAMS 0xfcu

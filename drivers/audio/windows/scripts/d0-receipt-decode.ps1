@@ -517,7 +517,7 @@ $ci = InstOf $CurInst
 'AaInstance ' + $(if ($ci) { '0x' + $ci[0].ToString('x16') + ' boot=' + [DateTime]::FromFileTimeUtc([int64]$ci[1]).ToString('yyyy-MM-ddTHH:mm:ssZ') } else { 'none (a package before 0.1.12.18)' })
 'Receipt instances:'
 foreach ($n in 'StreamRcptTx', 'StreamRcptRx', 'StreamRcptSpk', 'PosRcptTx', 'PosRcptRx', 'PosRcptSpk', 'JackRcpt', 'SdzGuardRcpt',
-               'SpkB3Rcpt', 'SpkAmpRcpt', 'SpkCircuitRcpt', 'SpkVolRcpt', 'SpkLinkRcpt', 'SpkPcmRcpt', 'SpkSenseRcpt', 'SpkRingRcpt', 'SpkDmaRcpt', 'SpkShadowRcpt', 'SpkFeedRcpt', 'SpkGuardTestRcpt') {
+               'SpkB3Rcpt', 'SpkAmpRcpt', 'SpkCircuitRcpt', 'SpkVolRcpt', 'SpkLinkRcpt', 'SpkPcmRcpt', 'SpkSenseRcpt', 'SpkRingRcpt', 'SpkDmaRcpt', 'SpkDartRcpt', 'SpkShadowRcpt', 'SpkFeedRcpt', 'SpkGuardTestRcpt') {
     if ($p.$n) { '  ' + $n.PadRight(15) + ' ' + (InstText $p.$n) }
 }
 # SpkGuardTestRcpt (guard test package only): guard checkpoints 2 and 3 (struct ss_gt_rcpt, speaker_supervisor.h).
@@ -1028,6 +1028,35 @@ elseif ($dm -and $dm.Length -ge 512 -and [BitConverter]::ToUInt32($dm, 0) -eq 1)
 } elseif ($dm) { 'SpkDmaRcpt: unknown version or size ' + $dm.Length }
 else { 'SpkDmaRcpt none' }
 'S-DMA VERDICT: ' + $dmV
+
+# SpkDartRcpt v1 (struct aa_spk_dart_rcpt, 64 B + trailer): the DART's fault register and fault address after the start,
+# before the stop and after the stop of one speaker stream.  Layout: 4 u32 (version, bytes, seq, dart_stream), 3 x 3 u32 at
+# 16 (ERROR, ADDR_LO, ADDR_HI), points, running u32 at 52.  Written after the stop; seq = start of its SpkDmaRcpt.
+# The driver never clears a recorded fault: one that was there at the start can hide a new one.
+$de = $p.SpkDartRcpt
+$deV = 'NO DATA'
+if ($de -and (InstState $de) -ne 'CURRENT') { 'SpkDartRcpt ' + (InstText $de) + ' - not judged' }
+elseif ($de -and $de.Length -ge 64 -and [BitConverter]::ToUInt32($de, 0) -eq 1) {
+    $g = 0..15 | ForEach-Object { [int64][BitConverter]::ToUInt32($de, 4 * $_) }
+    'SpkDartRcpt v1 start=' + $g[2] + ' speaker stream ' + $g[3] + ', running at the stop: ' + $(if ($g[14]) { 'yes' } else { 'NO' })
+    $deK = @(); $deOk = ($g[13] -eq 7)
+    for ($i = 0; $i -lt 3; $i++) {
+        $e = $g[4 + 3 * $i]; $why = @()
+        foreach ($x in @(16, 'read'), @(8, 'write'), @(4, 'no page entry'), @(2, 'no L1 entry'), @(1, 'no table')) { if ($e -band $x[0]) { $why += $x[1] } }
+        if ($e -eq 0xffffffffL) { $deOk = $false }
+        $deK += (H8 $e) + ' ' + (H8 $g[6 + 3 * $i]) + '_' + (H8 $g[5 + 3 * $i])
+        '  ' + @('after the start', 'before the stop', 'after the stop')[$i].PadRight(16) + 'ERROR=' + (H8 $e) + ' address ' + (H8 $g[6 + 3 * $i]) + '_' + (H8 $g[5 + 3 * $i]) +
+            $(if ($e -eq 0xffffffffL) { ': not read' } elseif ($e -band 0x80000000L) { ': FAULT, stream ' + (($e -shr 24) -band 15) + $(if ((($e -shr 24) -band 15) -eq $g[3]) { ' (the speakers)' } else { ' (NOT the speakers)' }) + ', ' + ($why -join ', ') } else { ': no fault recorded' })
+    }
+    $f = 0..2 | ForEach-Object { ($g[4 + 3 * $_] -band 0x80000000L) -ne 0 }
+    $deV = if (-not $deOk -or ($f[0] -and -not $f[1]) -or ($f[1] -and -not $f[2])) { 'INCOMPLETE' }  # not read, or cleared by someone else
+           elseif ($f[1] -and $deK[1] -ne $deK[0]) { 'NEW FAULT DURING THE STREAM' }
+           elseif ($f[2] -and $deK[2] -ne $deK[1]) { 'NEW FAULT AT THE STOP' }
+           elseif ($f[0]) { 'OLD FAULT, NOTHING NEW SEEN' }
+           else { 'NO FAULT' }
+} elseif ($de) { 'SpkDartRcpt: unknown version or size ' + $de.Length }
+else { 'SpkDartRcpt none' }
+'S-DART VERDICT: ' + $deV
 
 # SpkShadowRcpt v1 (struct aa_shd_rcpt, 112 B + trailer): the protection model on the captured V/I chunks as a shadow.
 # It never drives the volume.  Layout: 10 u32 (version, bytes, starts, chunks, active_chunks, short_chunks, faults,

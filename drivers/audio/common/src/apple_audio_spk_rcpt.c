@@ -318,6 +318,7 @@ void AaSprBoundary(struct aa_spk_pcm_rcpt *r, struct aa_spr_state *s, const vola
 }
 
 typedef char aa_sdr_size_check[(sizeof(struct aa_spk_dma_rcpt) == AA_SDR_BYTES) ? 1 : -1];
+typedef char aa_sde_size_check[(sizeof(struct aa_spk_dart_rcpt) == AA_SDE_BYTES) ? 1 : -1];
 
 uint32_t AaSdrPageCount(uint32_t ring_bytes)
 {

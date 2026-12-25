@@ -184,6 +184,23 @@ struct aa_spk_dma_rcpt {
     uint32_t desc[2][4];    /* the last words pushed for ring descriptors 0 and 1 */
     struct aa_sdr_page page[AA_SDR_PAGES];
 };
+/*
+ * SpkDartRcpt v1: the DART's fault register and the device address of the fault at three points of one speaker stream:
+ * after its start, before its stop (the DMA still runs) and after it.  Written after the stop.  Reads only: a recorded
+ * fault is never cleared, so one that was there at the start can hide a new one.
+ */
+#define AA_SDE_VERSION 1u
+#define AA_SDE_BYTES 64u
+enum aa_sde_point { AA_SDE_START = 0, AA_SDE_BEFORE_STOP = 1, AA_SDE_AFTER_STOP = 2, AA_SDE_POINTS = 3 };
+struct aa_spk_dart_rcpt {
+    uint32_t version, bytes;
+    uint32_t seq;                      /* the stream start: seq of its SpkDmaRcpt */
+    uint32_t dart_stream;              /* the speaker's stream id */
+    uint32_t sample[AA_SDE_POINTS][3]; /* ERROR, ERROR_ADDR_LO, ERROR_ADDR_HI (0xffffffff: not read) */
+    uint32_t points;                   /* bit per point taken */
+    uint32_t running;                  /* 1: the stream still ran just before the stop; 0: it had stopped by itself */
+    uint32_t rsvd;
+};
 /* The 4 KiB pages listed for a ring: all of them, or the first seven and the last. */
 uint32_t AaSdrPageCount(uint32_t ring_bytes);
 uint32_t AaSdrPageOffset(uint32_t ring_bytes, uint32_t i);
