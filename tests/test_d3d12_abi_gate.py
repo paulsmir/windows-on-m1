@@ -116,7 +116,8 @@ class D3d12AbiGate(unittest.TestCase):
         self.assertIn('if (TypedUavLoadFormat(format)) *support |= D3D12DDI_FORMAT_SUPPORT_UAV_READS;', source)
         # nothing optional is claimed beyond resource binding tier 2 (C47: heap
         # ranges for SRVs, UAVs and samplers); tier 3 only where constant
-        # buffer ranges read the heap too (DirectHeaps, interface 0094)
+        # buffer ranges read the heap too (DirectHeaps: interface 0094, or 0076
+        # on request)
         self.assertIn('d.ResourceBindingTier = DirectHeaps() ? D3D12DDI_RESOURCE_BINDING_TIER_3 : D3D12DDI_RESOURCE_BINDING_TIER_2;', caps)
         self.assertEqual(caps.count('D3D12DDI_RESOURCE_BINDING_TIER_3'), 1)
         for claim in ('D3D12DDI_RESOURCE_HEAP_TIER_2',

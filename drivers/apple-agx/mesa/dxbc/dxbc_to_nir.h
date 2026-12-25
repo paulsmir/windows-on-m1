@@ -23,6 +23,14 @@ extern "C" {
 
 struct nir_shader;
 struct nir_shader_compiler_options;
+struct nir_builder;
+struct nir_def;
+
+/* binding tier 3: the four dwords at register 'row' of the constant buffer at
+ * index 'heap' of the descriptor heap, through the texture descriptor of its
+ * heap form (a texel per 16-byte register; a read past the view returns 0,
+ * as D3D12 wants of a CBV descriptor) */
+struct nir_def *dxbc_nir_heap_cbv_row(struct nir_builder *b, struct nir_def *heap, struct nir_def *row);
 
 /* Binding conventions for shader model 5 resources (the frontend binds to
  * match): a typed UAV u# is image slot #, a raw or structured UAV u# is

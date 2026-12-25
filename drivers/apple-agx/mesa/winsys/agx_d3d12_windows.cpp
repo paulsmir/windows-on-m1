@@ -2659,22 +2659,23 @@ static const uint32_t *shader_binding_limits() {
   };
   return t_shader_minmax ? minmax_limits : owner_binding_limits;
 }
+/* Binding tier 3 (AgxD3d12OwnerDirectHeaps): CBV ranges read the heap too */
+static bool g_direct_heaps;
 /* SRV-1: the DXBC frontend's limits; APPLE_AGX_D3D12_SRV_SSBO reaches it as
  * the SRV limit flag DXBC_BINDING_SRV_SSBO */
 static const uint32_t *dxbc_binding_limits() {
   const uint32_t *limits = shader_binding_limits();
-  if (!srv1_ssbo()) return limits;
+  if (!srv1_ssbo() && !g_direct_heaps) return limits;
   static thread_local uint32_t flagged[DXBC_BINDING_KIND_COUNT];
   memcpy(flagged, limits, sizeof(flagged));
-  flagged[DXBC_BINDING_SRV] |= DXBC_BINDING_SRV_SSBO;
+  if (srv1_ssbo()) flagged[DXBC_BINDING_SRV] |= DXBC_BINDING_SRV_SSBO;
+  if (g_direct_heaps) flagged[DXBC_BINDING_CBV] |= DXBC_BINDING_HEAP_RANGES;
   return flagged;
 }
 #ifdef APPLE_AGX_D3D12_DXIL
 /* T5b step B2: the DXIL frontend's limits; APPLE_AGX_D3D12_SRV_STATIC_FIRST
  * reaches it as the SRV limit flag DXBC_BINDING_SRV_STATIC_FIRST (the DXBC
  * frontend keeps shader_binding_limits()) */
-/* Binding tier 3 (AgxD3d12OwnerDirectHeaps): CBV ranges read the heap too */
-static bool g_direct_heaps;
 static const uint32_t *dxil_binding_limits() {
   const uint32_t *limits = shader_binding_limits();
   if (!t5b_srv_static_first() && !srv1_ssbo() && !g_direct_heaps) return limits;
@@ -2687,13 +2688,7 @@ static const uint32_t *dxil_binding_limits() {
   return flagged;
 }
 #endif
-extern "C" void AgxD3d12OwnerDirectHeaps(BOOL on) {
-#ifdef APPLE_AGX_D3D12_DXIL
-  g_direct_heaps = on != FALSE;
-#else
-  (void)on;
-#endif
-}
+extern "C" void AgxD3d12OwnerDirectHeaps(BOOL on) { g_direct_heaps = on != FALSE; }
 /* C65S: the variant's slot-sampler min/max wrap of a translated stage */
 static void wrap_slot_minmax(struct nir_shader *nir, mesa_shader_stage stage) {
   if (!nir || !t_slot_minmax) return;

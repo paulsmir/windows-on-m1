@@ -450,20 +450,25 @@ static HRESULT VolumeLayoutCaps(const D3D12DDIARG_GETCAPS *arg) {
 }
 /* Resource binding tier 3 (and the direct heap access of SM 6.6) in an
  * interface 0094 process with the native owner; APPLE_AGX_D3D12_BINDING_TIER3=0
- * keeps such a process at tier 2. Every driver path it adds asks this first. */
+ * keeps such a process at tier 2, =1 gives tier 3 to an interface 0076 (the
+ * default) process too, until hardware has measured what it costs there.
+ * Tier 2 has at most 14 CBVs in all tables of a stage (Hardware Tiers, Win32
+ * documentation), so an unbounded CBV range is refused below tier 3. Every
+ * driver path it adds asks this first. */
 static bool DirectHeaps() {
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
-    if (!Negotiated0094()) return false; /* every other process: one load per draw */
-    static const bool off = [] {
+    if (!Negotiated0094() && !Negotiated0076()) return false; /* every other process: one load per draw */
+    static const char asked = [] {
         char value[2] = {};
-        return GetEnvironmentVariableA("APPLE_AGX_D3D12_BINDING_TIER3", value, sizeof(value)) == 1 && value[0] == '0';
+        return GetEnvironmentVariableA("APPLE_AGX_D3D12_BINDING_TIER3", value, sizeof(value)) == 1 ? value[0] : '\0';
     }();
-    return !off && ShaderModel6Enabled();
+    return (Negotiated0094() ? asked != '0' : asked == '1') && ShaderModel6Enabled();
 #else
     return false;
 #endif
 }
-/* SM 6.6 only on request (APPLE_AGX_D3D12_SM66=1, in a tier 3 process): a
+/* SM 6.6 only on request (APPLE_AGX_D3D12_SM66=1, in a tier 3 process of
+ * interface 0094; its direct heap access never meets a tier 2 process): a
  * compute shader's CalculateLevelOfDetail is refused at pipeline creation,
  * and that four consecutive threads of a group are one hardware quad is not
  * measured. Int64Ops must stay FALSE with it: 6.6 then requires 64-bit
@@ -474,7 +479,7 @@ static bool ShaderModel66() {
         char value[2] = {};
         return GetEnvironmentVariableA("APPLE_AGX_D3D12_SM66", value, sizeof(value)) == 1 && value[0] == '1';
     }();
-    return on && DirectHeaps();
+    return on && Negotiated0094() && DirectHeaps();
 #else
     return false;
 #endif
