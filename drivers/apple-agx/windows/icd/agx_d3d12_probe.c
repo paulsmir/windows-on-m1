@@ -10449,7 +10449,13 @@ static int mpo_kmt(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence 
     return 0;
 }
 
+/* queue Wait orders later Executes */
+#include "agx_d3d12_probe_qwait.h"
+
 static const struct { const char *name; probe_step step; } named_steps[] = {
+    {"QWAIT", qwait},
+    {"QWAITLIFE", qwait_life},
+    {"QWAITX", qwaitx},
     {"OVPAIR", ov_pair},
     {"OVPAIRH", ov_pair_heavy},
     {"MEMBW", mem_bw},
