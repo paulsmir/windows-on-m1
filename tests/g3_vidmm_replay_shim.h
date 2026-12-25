@@ -282,7 +282,7 @@ typedef struct _ADMISSION_OBJECT_DEVICE { UINT Magic; void *Adapter; } ADMISSION
 typedef struct { UINT Magic,Flags; ADMISSION_OBJECT_DEVICE *Device;
   UINT FenceOutstanding, NodeOrdinal; } ADMISSION_OBJECT_CONTEXT;
 typedef struct _ADMISSION_DEVICE { ADMISSION_OBJECT_DEVICE Object; LONG Win32Generation; ADMISSION_G3_PROCESS *GpuvaG3Process; } ADMISSION_DEVICE;
-typedef struct { ADMISSION_ALLOCATION_OBJECT Object; ULONG QualificationCookie,Win32ClassId,Win32Flags,WrittenPrimary,Presentation; UINT PrimaryRefreshNumerator,PrimaryRefreshDenominator; ADMISSION_POOL_PLACEMENT PoolPlacement; volatile LONGLONG LocalPlacement; ULONG GdiType,GdiSegment; } ADMISSION_ALLOCATION_HANDLE;
+typedef struct { ADMISSION_ALLOCATION_OBJECT Object; ULONG QualificationCookie,Win32ClassId,Win32Flags,WrittenPrimary,Presentation,SrgbEncoded; UINT PrimaryRefreshNumerator,PrimaryRefreshDenominator; ADMISSION_POOL_PLACEMENT PoolPlacement; volatile LONGLONG LocalPlacement; ULONG GdiType,GdiSegment; } ADMISSION_ALLOCATION_HANDLE;
 #define ADMISSION_G3_SYSTEM_SHAPE_COUNT 16u
 typedef struct { ULONG ClassId,Win32Flags,Traits,SizeLog2; ULONGLONG Groups[4]; ULONGLONG UnpublishedVa,UnpublishedIpa; } ADMISSION_G3_SYSTEM_SHAPE;
 #define ADMISSION_OPEN_ALLOCATION_MAGIC 0x4f504152u

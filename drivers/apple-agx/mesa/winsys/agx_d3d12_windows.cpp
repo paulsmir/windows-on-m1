@@ -3647,6 +3647,8 @@ extern "C" HRESULT AgxD3d12OwnerCreatePresentationTexture(AGX_D3D12_OWNER *owner
    * shared or blt-presented later, but leaves the scan-out reserve. */
   AdmissionUmdCreateResourceWithMetadata(device, &create, resource, runtime,
                                          (record->Converted ? ADMISSION_PRESENT_RESOURCE_CONVERTED : 0u) |
+                                             (record->Converted && record->Converted->format == PIPE_FORMAT_R16G16B16A16_FLOAT
+                                                  ? ADMISSION_PRESENT_RESOURCE_SRGB_ENCODED : 0u) |
                                              (runtime_primary ? 0u : ADMISSION_PRESENT_RESOURCE_POOL),
                                          runtime_primary ? ADMISSION_UMD_CREATE_RUNTIME_PRIMARY : 0u);
   HRESULT hr = record->Resource.Magic == ADMISSION_UMD_RESOURCE_MAGIC && record->Resource.Retirement

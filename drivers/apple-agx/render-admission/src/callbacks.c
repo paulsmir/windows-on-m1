@@ -223,7 +223,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiPresent(
    * here (it wrote 10 KB of registry here once a second). */
   if (adapter != NULL)
     AdmissionQueueMpoPublish(adapter);
-  if (device != NULL && Present != NULL && Present->Flags.Value == 1u) {
+  if (device != NULL && Present != NULL &&
+      AdmissionPresentBltFlags(Present->Flags.Value)) {
     status = AdmissionPresentBlt(device, Context, Present);
     if (!NT_SUCCESS(status))
       AdmissionRecordPresent(device, Present, 4u, status);

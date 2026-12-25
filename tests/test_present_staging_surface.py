@@ -336,11 +336,11 @@ class PresentStagingSurface(unittest.TestCase):
         check_start_switch(self, 'PresentSkipOff', 'Wom1PresentSkipOff')
 
     def test_flip_presents_never_reach_the_blt_receipt(self):
-        """A flip has Flags.Value != 1, so it takes neither the blt nor its receipt."""
+        """No flip has Flags.Blt, so it takes neither the blt nor its receipt."""
         source = (RENDER / 'src/callbacks.c').read_text()
         present = function(source, 'AdmissionDdiPresent')
         self.assertEqual(present.count('AdmissionPresentBlt('), 1)
-        self.assertRegex(present, r'Present->Flags\.Value == 1u\) \{\n\s+status = AdmissionPresentBlt\(')
+        self.assertRegex(present, r'AdmissionPresentBltFlags\(Present->Flags\.Value\)\) \{\n\s+status = AdmissionPresentBlt\(')
         self.assertNotIn('AdmissionNotePresentStaging', source)
 
 

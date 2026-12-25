@@ -81,7 +81,7 @@ static LONG InterlockedIncrement(volatile LONG *p){return __atomic_add_fetch(p,1
             present.count("AdmissionStandardPresentTraceRecordWindows"), 2
         )
         blt = present[
-            present.index("Present->Flags.Value == 1u"):
+            present.index("AdmissionPresentBltFlags(Present->Flags.Value)"):
             present.index("Present->pDmaBuffer != NULL")
         ]
         self.assertIn("traceEvent.AllocationToken", blt)

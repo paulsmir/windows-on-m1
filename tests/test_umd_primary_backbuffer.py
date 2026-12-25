@@ -181,6 +181,12 @@ WRITTEN
         # D1: every target the runtime did not mark leaves the scan-out reserve
         self.assertIn('(runtime_primary ? 0u : ADMISSION_PRESENT_RESOURCE_POOL),', present)
         self.assertEqual(owner.count('ADMISSION_UMD_CREATE_RUNTIME_PRIMARY'), 1)
+        # EXP3310: without the mark the kernel refuses every present of a half-float window
+        self.assertIn('record->Converted->format == PIPE_FORMAT_R16G16B16A16_FLOAT', present)
+        self.assertIn('? ADMISSION_PRESENT_RESOURCE_SRGB_ENCODED : 0u) |', present)
+        d3d11 = (AGX / 'mesa/winsys/agx_d3d10_windows.cpp').read_text()
+        self.assertIn('(record->Private && record->Private->format==PIPE_FORMAT_R16G16B16A16_FLOAT?', d3d11)
+        self.assertIn('ADMISSION_PRESENT_RESOURCE_SRGB_ENCODED:0u),0u);', d3d11)
 
 
 if __name__ == '__main__':

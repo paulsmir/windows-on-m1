@@ -61,7 +61,7 @@ typedef struct { unsigned Type, Format; uint64_t Size; unsigned CpuVisible, Rese
     ADMISSION_ALLOCATION_DESCRIPTION;
 typedef struct { ADMISSION_ALLOCATION_DESCRIPTION Description; } ALLOCATION_OBJECT;
 typedef struct { ALLOCATION_OBJECT Object; unsigned Win32ClassId, Win32Flags;
-                 int WrittenPrimary, Presentation, ScanoutCapable, NativeLayout;
+                 int WrittenPrimary, Presentation, SrgbEncoded, ScanoutCapable, NativeLayout;
                  unsigned PrimaryRefreshNumerator, PrimaryRefreshDenominator;
                  ULONGLONG PoolReserved;
                  ULONGLONG LocalChargeBytes; unsigned LocalChargeSlot;
@@ -70,6 +70,7 @@ typedef struct { ALLOCATION_OBJECT Object; unsigned Win32ClassId, Win32Flags;
 #define ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY 1u
 #define ADMISSION_PRESENT_RESOURCE_POOL 4u
 #define ADMISSION_PRESENT_RESOURCE_GDI 8u
+#define ADMISSION_PRESENT_RESOURCE_SRGB_ENCODED 16u
 typedef struct { unsigned Magic, Version, Bytes, Flags, Reserved,
                  RefreshNumerator, RefreshDenominator; } ADMISSION_PRESENT_RESOURCE_DATA;
 static int replay_resource_valid;

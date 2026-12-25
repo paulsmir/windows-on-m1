@@ -95,8 +95,8 @@ int main(void){
  /* the flag combinations no creator may ask for */
  r.Magic=ADMISSION_PRESENT_RESOURCE_MAGIC;r.Version=4;r.Bytes=sizeof(r);r.Format=87;
  r.RefreshNumerator=r.RefreshDenominator=0;
- for(unsigned f=0;f<32;++f){r.Flags=f;
-  assert(AdmissionPresentResourceDataValid(&r)==(f<16&&!((f&1)&&(f&4))&&!((f&8)&&(f&3))));}
+ for(unsigned f=0;f<64;++f){r.Flags=f;
+  assert(AdmissionPresentResourceDataValid(&r)==(f<32&&!((f&1)&&(f&4))&&!((f&8)&&(f&3))&&!((f&16)&&!(f&2))));}
  return 0;
 }
 '''
