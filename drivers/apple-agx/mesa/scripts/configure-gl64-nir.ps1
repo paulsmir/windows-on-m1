@@ -6,10 +6,13 @@
 # Meson build with clang-cl named by CC/CXX as X64B1's was, ARM64 a cross build
 # whose executables are linked but never run.
 param([ValidateSet('x64','arm64')][string]$Architecture='x64',[string]$Name='',[int]$Jobs=4)
-if(!$Name){$Name="nir-$Architecture-gl-ndebug"}
+if(!$Name){$Name="nir-$Architecture-gl-unsigned-ndebug"}
 $builderRoot = if ($env:APPLE_AGX_BUILDER_ROOT) { $env:APPLE_AGX_BUILDER_ROOT } else { 'C:\Users\pauls\APB12E~1\active' }  # builder root: APPLE AGX\active (8.3 alias, no space)
 $ErrorActionPreference='Stop'
 $root="$builderRoot\AD04-fullcompiler-001"
+# the pinned Mesa tree with the unsigned bit-fields of project-shader-info-abi.py in shader_info.h: the one of the D3D drivers
+$mesa="$builderRoot\EXP1811-x64-mesa-projected-source\mesa"
+if((Get-FileHash "$mesa\src\compiler\shader_info.h").Hash -ne '551fc36c52943b400bca9a1c7df094f0972609a1c7ba538ce9d3205bc80188ee'){throw "shader_info.h of $mesa is not the output of project-shader-info-abi.py"}
 $tool='C:\VS2022Community\VC\Tools\MSVC\14.44.35207'
 $kit='C:\Program Files (x86)\Windows Kits\10'
 $clang="$builderRoot\AD04-asahi-windows-compiler\llvm20\bin"
@@ -30,7 +33,7 @@ if($Architecture -eq 'arm64'){
 if(Test-Path "$root\$Name"){throw "Preserve existing configure $Name"}
 $out=Join-Path $root ("$Architecture-gl-config-"+[guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory $out | Out-Null
-$args=@('setup',"$root\$Name","$builderRoot\AD04-d3d10-frontend-build\mesa")+$cross+@(
+$args=@('setup',"$root\$Name",$mesa)+$cross+@(
  '--buildtype=debugoptimized','--wrap-mode=nofallback',
  '-Dplatforms=windows','-Dgallium-drivers=softpipe','-Dvulkan-drivers=[]','-Dopengl=true',
  '-Dgles1=disabled','-Dgles2=disabled','-Dglx=disabled','-Degl=disabled',
