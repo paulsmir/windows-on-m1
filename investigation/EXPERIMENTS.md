@@ -112992,3 +112992,15 @@ Launch: CAND_DIR=AGX-S131-a2b540d0d-signed/package promo-boot.sh 3315 3314 EXP33
 - The desktop was made ready for the owner at 18:35:22Z (watcher o3315, journal empty). A session of the owner in this boot, if there is one, is recorded as a separate observation.
 
 Verdict: function PASS for the parts run, the depth resolve stays open; speed below the limit. By the order of the architect this is called a regression only after 3123 has run the same evening under the same conditions. Next: EXP3316, control pair on 3123.
+
+EXP3316 HARDWARE BEFORE 2026-12-25T18:59:43Z:
+Control pair of 30.0.3123.0 (AGX-S123B-0bc88ffac-signed, source 0bc88ffac1ad0c029f6e04b063942a3fd7cb72a5, SHA256SUMS sha256 7a591d427450b0977033589b797b14bf73c966dc4e1d00103cba0bdc5afdd760), architect decision 2026-12-25: a FULL mean of 3131 below 10128.0 is not called a regression before 3123 has run the same evening under the same conditions. Pair: m1n1 750619fa + Mu 170a91b4, the standing pair. Installed by KIT-CTL3123-0bc88ffac; the package bound before is 30.0.3131.0 (EXP3315). Base of the driver line is STANDING 30.0.3119.0. Recovery: 3131 with all 8 files and a restart, then 3123 itself; emergency only 3113.
+SINGLE VARIABLE: the GPU package. Same scripts, same order as EXP3315: health, smoke set, settle, three short runs, two FULL runs, before anything else.
+HYPOTHESIS: the packages since 3123 cost 0.2 to 0.3 percent in the FULL run.
+WHY THIS HYPOTHESIS: 1. nine FULL runs of 3126 to 3131 on this day lie at 10089 to 10133, 3123 had 10155 and 10143 on the same morning; 2. the missing frames are spread over the whole scene, the start stall explains only one run; 3. the small-program placement of 3130 is excluded by an A/B in EXP3313.
+AGAINST IT: memory at the start was lower today than in the morning, and other conditions of the day are not controlled. The share of DRAM fast mode in the first 175 s was about 55 percent for 3119 to 3123 and about 15 percent for 3129 to 3131 and goes with the score, so it is read in every run here; it follows the P cluster state and may be a condition of the day.
+EXPECTED: 3123 at or above 10143 means the packages; 3123 at 10110 to 10130 means the day, not the package. Between them: no verdict from one pair.
+NOTE: the same-build check is not asked for 3123, its 32-bit parts carry another build mark; the package is held by its hash list and was measured in this form in EXP3293.
+STOP: a bugcheck, a GPU reset, dwm restarted: evidence, back to 3131. No GPU reset is provoked, the display stays on.
+Launch: CAND_DIR=AGX-S123B-0bc88ffac-signed/package promo-boot.sh 3316 3315 EXP3315-vis bef3316body.txt, started by chain3316.sh.
+- Launcher launch-kbd3316.sh sha256 36066506aca227c8 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 5224f74e7.
