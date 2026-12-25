@@ -112138,3 +112138,12 @@ WHY THIS HYPOTHESIS: in EXP3286 the same policy worked for single processes on t
 HYPOTHESIS: the desktop starts, dwm lives for 5 minutes, and dxv full without an exclusion ends with the 4x cases PASS and all other cases as in EXP3286.
 STOP: dead desktop, dwm restart, GPU reset or bugcheck. Way back: EXP3285-exit/msaa-off.sh off (one restart), then 3121 by KIT-VIS3122 RESTAGE=1, then 3120, STANDING 3119, emergency 3113.
 Restart by EXP3285-exit/rb.sh, which now writes the start and end stamps and the last-known record.
+
+EXP3287 HARDWARE ACTUAL 2026-12-25T04:17:29Z: 30.0.3122.0 with MSAA at its default passed. Boot 04:04:52Z after one ordered restart of 04:04:17Z, SSH after 25 s. Evidence .local/experiments/EXP3286-games (s5.out, end87.out, rb3287.out), EXP3287-vis, handoff/dx-visible/runs/full-3122-msaa.
+- APPLE_AGX_D3D_MSAA_CAPS is absent in winlogon, dwm and explorer. APPLE_AGX_D3D12_GPU_WAIT=1 is still in the user environment. lastknown_fresh7 judged this boot PASS, so the new stamps of the restart script work.
+- dwm 1388 (started 04:04:46Z) is the same process at 04:10:05Z and at 04:17:00Z, after the whole set.
+- dxv full without exclusion, 128 results: 82 PASS, 46 NOT_PROVABLE, no REFUSED and no FAIL. Against the EXP3286 run with MSAA off: 104 same; the four 4x cases REFUSED 0x80070057 -> PASS on arm64, x64 and x86; the four d3d9ex-flipex cases were not in that run and give x8-win and a8-win PASS, x8-borderless and x8-exclusive NOT_PROVABLE. The suite itself ends with exit code 3, because 57 cases differ from its older expectation list; no case is worse.
+- 4101 events 0, bugcheck events 0, new dumps 0, no application error since the boot. Wom1LocalCharge at the end: words 18, 19 and 21 = 0, word 20 = 99.
+- ACPI\APPL8900 has problem 28 (no driver); it was listed already in EXP3281, before this package.
+- Not shown: which view dwm uses for X8 buffers (no UMD trace of dwm).
+- VERDICT: hypothesis confirmed. All five steps of the first run of 3122 are done. Next: KEEP kit of 3122 with GravityMark. No promotion.
