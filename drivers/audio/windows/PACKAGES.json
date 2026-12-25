@@ -98,6 +98,20 @@
       "sys_sha256": "80b805ed3d0851284c85ea0cdd786a6985495dbb1db802c851068a73ce92bf94",
       "handoff": ".local/experiments/AUDIO-SHADOW-0.1.12.21",
       "build_properties": "AaSpeakerProtection=true AaSpkStage=S (no L7 probe)"
+    },
+    "0.1.12.22": {
+      "commit": "f978ed063cb024f1c317b9b038ddad3b271e8e86",
+      "source_hash": "a15b23d08e316f2670e479d6eef5a8ba878487e61cc14e58697ecccb63b81753",
+      "sys_sha256": "8ddb79496552fec0469f6707a8227d3ed5149a972a3d046bf4a03862131d709a",
+      "handoff": ".local/experiments/AUDIO-SPK-0.1.12.22",
+      "build_properties": "AaSpeakerProtection=true AaSpkStage=silent (no L7 probe)"
+    },
+    "0.1.12.23": {
+      "commit": "71e4622755ae82877aa96416fbf677af0e273c99",
+      "source_hash": "dae77ff36537e8ff5ceb9b6b32718fd881ab69e971f4d48edb39aa12ee2c640e",
+      "sys_sha256": "8aafe109c0b81ca054a39d5131bc4cecea4a862ce082a8172d47187256b4f193",
+      "handoff": ".local/experiments/AUDIO-SPK-0.1.12.23",
+      "build_properties": "AaSpeakerProtection=true AaSpkStage=S (no L7 probe)"
     }
   }
 }
