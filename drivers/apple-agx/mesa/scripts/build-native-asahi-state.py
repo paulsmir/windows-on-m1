@@ -42,6 +42,27 @@ def project_viewport_depth_range(state):
         old, '      util_viewport_zmin_zmax(&vp[i], clip_halfz, &minz, &maxz);')
 
 
+def project_depth_staging_tiled(pipe):
+    """A staging texture with a depth or stencil format is GPU tiled.
+
+    agx_linear_allowed refuses linear only for PIPE_BIND_DEPTH_STENCIL. A
+    staging texture has no such bind, so it became linear, but a copy into it
+    draws depth, and the hardware always stores depth tiled: the CPU then read
+    tiled data as rows (EXP3297, D3D12 depth texture to buffer). Tiled without
+    compression, the CPU map needs no second staging texture.
+    """
+    old = ('   if (agx_linear_allowed(pres) && pres->base.usage == PIPE_USAGE_STAGING)\n'
+           '      return DRM_FORMAT_MOD_LINEAR;\n')
+    if pipe.count(old) != 1:
+        raise SystemExit('Ambiguous staging modifier anchor')
+    return pipe.replace(old, """   if (pres->base.usage == PIPE_USAGE_STAGING &&
+       util_format_is_depth_or_stencil(pres->base.format) &&
+       agx_twiddled_allowed(pres))
+      return DRM_FORMAT_MOD_APPLE_GPU_TILED;
+
+""" + old)
+
+
 def project_buffer_view_offset(state):
     """Buffer views that do not start at a multiple of 16 bytes.
 
@@ -7429,6 +7450,7 @@ agx_win32_pack_image_view(void *texture, void *pbe, const struct pipe_image_view
          return NULL;
       }
 """, 1)
+            pipe_text = project_depth_staging_tiled(pipe_text)
             pipe_target.write_text(pipe_text)
             overlays.setdefault('src/gallium/drivers/asahi/agx_pipe.c', {})[
                 'after_staging_failure'] = hashlib.sha256(
