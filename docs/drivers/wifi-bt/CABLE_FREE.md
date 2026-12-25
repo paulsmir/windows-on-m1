@@ -15,7 +15,7 @@ Written 2026-12-24 from the records, offline.
 | Wi-Fi up in a normal boot | proven | since EXP3164: 85 of 85 bring-ups connected, 84 with SSH over Wi-Fi proven. The miss (EXP3215) was a missing Python module on our side |
 | Time to connect | proven | MAC stage to connected: median 19 s, maximum 66 s |
 | **Boot without the cable** | **blocked** | the MAC is staged over wired SSH and cleared before every ordered end. EXP3270: no wired SSH, so no Wi-Fi |
-| Connect with nobody there | partly | the script's explicit connect always worked. Windows' own auto-connect: yes after restarts in EXP3164, no in 45 s in EXP2981 with the cable up. Never tested from a cold boot with the cable out |
+| Connect with nobody there | partly | the script's explicit connect always worked. Windows' own auto-connect is blocked by a Windows rule while the cable is in, and worked within 3 s with the cable out (EXP2560, EXP2562); see AUTO_CONNECT.md. Never tested from a cold boot with the cable out |
 | Reconnect after a drop | partly | radio off/on: back in 17 s (EXP3164). Access point restart, long lease renewal: not tested |
 | Address without the cable | proven | `guest_wifi_find.py`, 84 boots. The guest ignores ping; use TCP 22 |
 | Cable pulled on a running guest | proven once | EXP2798: more than 8.5 minutes, every probe answered |
