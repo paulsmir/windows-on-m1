@@ -463,7 +463,10 @@ harsh tone of EXP2770, and it can be repeated after every change.
 - **Image correction (2026-12-25, EXP3301):** the release image is **86cda775** (sha256 86cda77560ebac7d8ca86479f9b1ed2a1ba11558514ab14c5d23fefad77ce654),
   the guard image **b016a77a** (sha256 b016a77ae8436d1e5ab64508484303c016892aa6a23f7acf4528e5b96ad70d2f). The former pair 90d06dc0 / 876f8529 was
   built without `APPLE_AUDIO_AMP_BUS=1`; its guard refuses every release, so no speaker step can work on it.
-- **Before:** m1n1 86cda775 + MUAUDSPK002, after checkpoints 1 to 3 of `SPEAKER_GUARD_DEEP_IDLE.md` have passed. Headset out.
+- **Gate (architect's decision, 2026-12-25):** allowed after checkpoint 1 (B2) and B3/S1 have passed, **without** checkpoints 2 and
+  3, which no built package can trigger. Reason: the ceiling is compiled in, so a hang would only repeat a tone at -95.5 dB.
+  **S-SILENT proves nothing about the lease.** Whatever its result, the automatic mute stays unproven and S-LADDER stays closed.
+- **Before:** m1n1 86cda775 + MUAUDSPK002. Headset out.
   `tools/audio_m1n1_preflight.py --level release` must say PASS for the image before the boot, and with `--log` for its launch log
   after the boot (`flags=7 actions=11`, `amp bus planned`, `amp_getter=1`). REFUSED: stop, install no driver.
 - **Permission:** Pavel has allowed this -95.5 dB test (2026-12-25, passed on by the architect). Anything louder only with Pavel at the machine.
@@ -509,7 +512,7 @@ limit: it collects the old ones and names who mutes. Nothing here has run with 0
 
 1. Checkpoint 1 on b016a77a and checkpoints 2 and 3 on 86cda775 passed (`SPEAKER_GUARD_DEEP_IDLE.md` section 6), with the
    graphics package that is installed now. **2 and 3 cannot be run yet: they need a test package that does not exist
-   (corrected 2026-12-25). Until then this ladder is closed.**
+   (corrected 2026-12-25). Until then this ladder is closed (architect, 2026-12-25).**
 2. S-SILENT: **WORDS CORRECT on both sides**, and the muted control fell by 4.5 +-1.5 dB. WORD ERROR, HALF LEVEL or
    INCONCLUSIVE: nobody listens; report.
 3. Pavel at the Mac, headset out, stop word "Стоп" / "Stop" agreed, each step announced with a clock time.
