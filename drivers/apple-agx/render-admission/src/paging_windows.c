@@ -558,6 +558,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionPagingStart(
       Context->Memory.UatReady != APPLE_AGX_TRUE)
     return STATUS_INVALID_DEVICE_STATE;
   KeInitializeSpinLock(&Context->PagingLock);
+  KeInitializeSpinLock(&Context->LocalChargeLock);
   KeInitializeEvent(&Context->PagingIdle, NotificationEvent, TRUE);
   Context->PagingWorkItem = IoAllocateWorkItem(Context->PhysicalDeviceObject);
   if (Context->PagingWorkItem == NULL)

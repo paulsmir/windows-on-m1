@@ -20,6 +20,7 @@
 #include "render_objects.h"
 #include "render_memory.h"
 #include "render_allocation.h"
+#include "render_local_charge.h"
 #include "render_pool_probe.h"
 #include "render_pool_demand.h"
 #include "render_pool_slab.h"
@@ -1012,6 +1013,10 @@ typedef struct _ADMISSION_CONTEXT {
   /* Wom1PresentStagingOff=1: refuse the staging surface of redirected
    * presents as before the fix (one comparison only). */
   BOOLEAN PresentStagingOff;
+  /* D1: segment-2-only presentation bytes per process, guarded by the lock
+   * (render_local_charge.h). */
+  KSPIN_LOCK LocalChargeLock;
+  ADMISSION_LOCAL_CHARGE_TABLE LocalCharge;
   /* Sequence number of the last encoded paging record. */
   volatile LONG64 PagingRecordSeq;
   PVOID PlatformRuntime;
@@ -1512,6 +1517,9 @@ typedef struct _ADMISSION_ALLOCATION_HANDLE {
   ADMISSION_POOL_PLACEMENT PoolPlacement;
   /* M2-f5: segment-3 pages reserved for this allocation at creation. */
   ULONGLONG PoolReserved;
+  /* D1: what LocalCharge counts for this allocation; slot 0: nothing. */
+  ULONGLONG LocalChargeBytes;
+  ULONG LocalChargeSlot;
   /* CUR-1 receipt: 1 + the local-segment (segment 2) offset of the
    * allocation's base from the last user-process page-table update that
    * mapped it consistently there; 0 unknown.  Receipt input only. */

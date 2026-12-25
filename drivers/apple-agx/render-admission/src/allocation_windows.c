@@ -440,6 +440,41 @@ static ULONGLONG AdmissionLocalPlacementMinBytes(ADMISSION_CONTEXT *Context) {
 }
 #endif
 
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+/* D1: FALSE when the calling process would hold more in segment 2 than can be
+ * resident beside DWM's flip chain (render_local_charge.h). DxgkDdiCreate-
+ * Allocation runs in the context of the creating process. */
+static BOOLEAN AdmissionLocalChargeBegin(ADMISSION_CONTEXT *Context,
+    ADMISSION_ALLOCATION_HANDLE *Allocation, ULONGLONG Bytes) {
+  const ULONGLONG limit = AdmissionLocalChargeLimit(
+      AdmissionMemoryVidMmLocalBytes(&Context->Memory),
+      APPLE_AGX_SCANOUT_J313_SURFACE_SIZE);
+  const ULONGLONG process = (ULONGLONG)(ULONG_PTR)PsGetCurrentProcessId();
+  KIRQL irql;
+  UINT slot;
+  KeAcquireSpinLock(&Context->LocalChargeLock, &irql);
+  slot = AdmissionLocalChargeAdd(&Context->LocalCharge, process, Bytes, limit);
+  KeReleaseSpinLock(&Context->LocalChargeLock, irql);
+  if (slot == ADMISSION_LOCAL_CHARGE_REFUSED) return FALSE;
+  if (slot != ADMISSION_LOCAL_CHARGE_UNCOUNTED) {
+    Allocation->LocalChargeSlot = slot;
+    Allocation->LocalChargeBytes = Bytes;
+  }
+  return TRUE;
+}
+
+static VOID AdmissionLocalChargeEnd(ADMISSION_CONTEXT *Context,
+                                    ADMISSION_ALLOCATION_HANDLE *Allocation) {
+  KIRQL irql;
+  if (Allocation->LocalChargeSlot == 0u) return;
+  KeAcquireSpinLock(&Context->LocalChargeLock, &irql);
+  AdmissionLocalChargeRelease(&Context->LocalCharge,
+      Allocation->LocalChargeSlot, Allocation->LocalChargeBytes);
+  KeReleaseSpinLock(&Context->LocalChargeLock, irql);
+  Allocation->LocalChargeSlot = 0u;
+}
+#endif
+
 static NTSTATUS AdmissionCreateAllocationImpl(
     HANDLE Adapter, DXGKARG_CREATEALLOCATION *Args) {
   ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)Adapter;
@@ -807,6 +842,19 @@ static NTSTATUS AdmissionCreateAllocationImpl(
   }
 #endif
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  /* D1: a back buffer (or a D3D10/11 shared surface) has no other place than
+   * segment 2. One that cannot be resident with the others of its process is
+   * refused here; accepted, it would cost the process its device later.
+   * dxgkrnl's own standard allocations carry no resource data. */
+  if (classId == 0u && !r105Enabled && resourceData != NULL &&
+      description->CpuVisible == 0u &&
+      info->SupportedWriteSegmentSet == ADMISSION_LOCAL_SEGMENT_SET &&
+      !AdmissionLocalChargeBegin(context, allocation, aligned)) {
+    info->hAllocation = NULL;
+    (void)AdmissionAllocationDestroy(&allocation->Object);
+    ExFreePoolWithTag(allocation, ADMISSION_POOL_TAG);
+    return STATUS_NO_MEMORY;
+  }
   if (r105Enabled) {
     AdmissionR105Apply(info, &r105);
     AdmissionR105RecordEcho(context->PhysicalDeviceObject, &r105, classId,
@@ -899,6 +947,7 @@ static NTSTATUS AdmissionDestroyAllocationImpl(
     AdmissionMemoryPoolForget(context, &allocation->PoolPlacement);
     /* M2-f5: so does its reservation. */
     AdmissionMemoryPoolUnreserve(context, allocation->PoolReserved);
+    AdmissionLocalChargeEnd(context, allocation);
 #endif
 #ifdef APPLE_AGX_NATIVE_STAGING
     AdmissionNativeStagingUnbind(allocation->NativeStagingBinding);

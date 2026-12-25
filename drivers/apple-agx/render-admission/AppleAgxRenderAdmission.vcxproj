@@ -257,6 +257,7 @@
     <ClInclude Include="include\render_objects.h" />
     <ClInclude Include="include\render_memory.h" />
     <ClInclude Include="include\render_allocation.h" />
+    <ClInclude Include="include\render_local_charge.h" />
     <ClInclude Include="include\render_hvc.h" />
     <ClInclude Include="include\render_paging.h" />
     <ClInclude Include="include\render_gdi.h" />

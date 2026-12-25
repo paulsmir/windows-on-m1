@@ -63,7 +63,8 @@ typedef struct { ADMISSION_ALLOCATION_DESCRIPTION Description; } ALLOCATION_OBJE
 typedef struct { ALLOCATION_OBJECT Object; unsigned Win32ClassId, Win32Flags;
                  int WrittenPrimary, Presentation, ScanoutCapable, NativeLayout;
                  unsigned PrimaryRefreshNumerator, PrimaryRefreshDenominator;
-                 ULONGLONG PoolReserved; }
+                 ULONGLONG PoolReserved;
+                 ULONGLONG LocalChargeBytes; unsigned LocalChargeSlot; }
     ADMISSION_ALLOCATION_HANDLE;
 #define ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY 1u
 #define ADMISSION_PRESENT_RESOURCE_POOL 4u
@@ -105,6 +106,17 @@ static int AdmissionMemoryPoolReserve(ADMISSION_CONTEXT *context, ULONGLONG byte
   (void)context;
   if (replay_reserve_fail) return 0;
   replay_reserved += bytes;
+  return 1;
+}
+/* D1: what a process may hold in segment 2 (test_local_segment_charge.py). */
+static int replay_charge_refuse, replay_charge_calls;
+static ULONGLONG replay_charged;
+static int AdmissionLocalChargeBegin(ADMISSION_CONTEXT *context,
+    ADMISSION_ALLOCATION_HANDLE *allocation, ULONGLONG bytes) {
+  (void)context; ++replay_charge_calls;
+  if (replay_charge_refuse) return 0;
+  replay_charged += bytes;
+  allocation->LocalChargeSlot = 7u; allocation->LocalChargeBytes = bytes;
   return 1;
 }
 /* The staging surface of a redirected present: production tells it by its
