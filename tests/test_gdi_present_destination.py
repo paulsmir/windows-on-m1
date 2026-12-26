@@ -256,7 +256,7 @@ class GdiPresentDestination(unittest.TestCase):
     def test_d3d12_and_the_bridge(self):
         shim = ingress.SHIM.replace('//DEVICE_ERROR', ingress.device_error()).replace(
             '//HEAP_RANGE_TYPES', ingress.heap_ranges.types(ingress.DDI.read_text()))
-        shim = once(shim, 'HRESULT result=S_OK;};', 'HRESULT result=S_OK;ADMISSION_UMD_DEVICE Runtime={};void*Context=this;struct AGX_D3D12_BLT*Blts=nullptr;};')
+        shim = once(shim, 'UINT64 value=0;HRESULT result=S_OK;', 'UINT64 value=0;HRESULT result=S_OK;ADMISSION_UMD_DEVICE Runtime={};void*Context=this;struct AGX_D3D12_BLT*Blts=nullptr;')
         shim = once(shim, 'struct AGX_D3D12_OWNER{', 'struct ADMISSION_UMD_DEVICE{struct{struct{UINT Features;}Info;}Screen;const D3DDDI_DEVICECALLBACKS*KernelCallbacks;struct{HANDLE handle;}RuntimeDevice;};\nstruct AGX_D3D12_OWNER{')
         shim = once(shim, 'HRESULT(*pfnWaitForSynchronizationObjectFromGpuCb)(HANDLE,const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU*);};', 'HRESULT(*pfnWaitForSynchronizationObjectFromGpuCb)(HANDLE,const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU*);HRESULT(*pfnSignalSynchronizationObjectFromGpu2Cb)(HANDLE,const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2*);};')
         shim = once(shim, 'struct D3DDDI_DEVICECALLBACKS{', '''struct D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2{UINT ObjectCount;const D3DKMT_HANDLE*ObjectHandleArray;UINT BroadcastContextCount;const HANDLE*BroadcastContextArray;const UINT64*MonitoredFenceValueArray;};
