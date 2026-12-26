@@ -22,6 +22,7 @@
 #include "apple_agx_g3_native_cache.h"
 #include "apple_agx_g3_tvb.h"
 #include "render_omitted_leaves.h"
+#include "render_pool_demand.h"
 
 typedef int NTSTATUS, BOOLEAN;
 typedef unsigned UINT, ULONG;
@@ -58,7 +59,7 @@ typedef void VOID;
 #define MAILBOX_IPA UINT64_C(0xb0000000)
 
 typedef struct { ULONGLONG GuestIpaAddress, Bytes; } ADMISSION_SCANOUT_MEMORY_VIEW;
-typedef struct { int unused; } ADMISSION_CONTEXT, ADMISSION_G3_PAGING_FAILURE,
+typedef struct { int PoolEvictTrack; } ADMISSION_CONTEXT, ADMISSION_G3_PAGING_FAILURE,
     ADMISSION_BACKEND_MEMORY_VIEW;
 typedef struct { unsigned Granule; void *Slab; ULONGLONG Ipa; } ADMISSION_POOL_PRIVATE;
 typedef union { long long QuadPart; } LARGE_INTEGER;
@@ -225,6 +226,16 @@ static void AdmissionG3PoolPagingRefs(ADMISSION_CONTEXT *a,
     UINT first, UINT count) {
   (void)a; (void)old; (void)next; (void)first; (void)count;
 }
+/* Wom1PoolEvictTrack is off here (tests/g3_vidmm_replay.py counts). */
+static void AdmissionG3PoolUserRefs(ADMISSION_G3_PROCESS *p,
+    const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *ptes, UINT first, UINT count,
+    const ADMISSION_POOL_PLACEMENT *owner, int delta) {
+  (void)p; (void)ptes; (void)first; (void)count; (void)owner; (void)delta;
+}
+static ADMISSION_POOL_DEMAND *AdmissionMemoryPoolLock(ADMISSION_CONTEXT *a) {
+  (void)a; return NULL;
+}
+static void AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *a) { (void)a; }
 static void AdmissionG3CountLeaf64K(ADMISSION_G3_STATE *s,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *u) { (void)s; (void)u; }
 static void AdmissionG3RecordUnmapOwners(ADMISSION_G3_PROCESS *p, ULONGLONG table,
@@ -249,7 +260,10 @@ static NTSTATUS AdmissionG3RejectPaging(ADMISSION_G3_PAGING_FAILURE *f, UINT bra
 static BOOLEAN AdmissionG3LeafGpuPrivate(const void *update) { (void)update; return FALSE; }
 /* No surface of Wom1GdiAccel here (tests/g4_aperture_native_leaf.c counts). */
 #define ADMISSION_ALLOCATION_TYPE_GDI_STAGING_CPUVISIBLE 2u
-typedef struct { ULONG GdiType; } ADMISSION_ALLOCATION_HANDLE;
+typedef struct {
+  ULONG GdiType;
+  ADMISSION_POOL_PLACEMENT PoolPlacement;
+} ADMISSION_ALLOCATION_HANDLE;
 static const ADMISSION_ALLOCATION_HANDLE *AdmissionG3LeafHandle(const void *update) {
   (void)update; return NULL;
 }
