@@ -114353,3 +114353,8 @@ LIMIT OF THE PROOF: a split heap that was granted leaves no receipt; without a p
 STOP: a new refusal, reject-lock2, a lost device, a bugcheck, a GPU reset or timeout, a GPU fault, dwm restarted, wrong pictures: receipts, no repeat. No GPU reset is provoked, the display stays on. Not reachable over Wi-Fi 15 minutes after the launch: leave the machine as it is.
 Launch: CAND_DIR=AGX-S136-fed53ad56-signed/package promo-boot.sh 3391 3390 EXP3390-vis bef3391body.txt, started by chain3391.sh. Recovery: 3135 through RESTAGE=1 promo-boot.sh, then 3134, then 3133 (standing).
 - Launcher launch-kbd3391.sh sha256 4ffe6a7f41080f8e (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 5daa4164b.
+
+EXP3391 ACTUAL 2026-12-26 (boot and smoke; the later steps get their own notes): 30.0.3136.0 is bound and runs, m1n1 750619fa + Mu d911b738, over Wi-Fi alone. Guest up 22:36:37Z.
+- The kit itself ended with rc=1 at 22:36:40Z. Cause: my copy of the kit had lost runfree4/SHA256SUMS, so the Wi-Fi check refused to start. This is a defect of the kit, not of the package. The derive script is corrected.
+- The missing steps were run by hand in the same boot (PAIR3136/restof.sh) and passed: Wi-Fi check PASS, SSH 32 s after the launch, installed files of 3136 bound PASS by hash, Wom1PresentStagingOff 0, GPU_WAIT absent, no reset, no bugcheck line. Contract maps 61, routes 13, equal to the reference.
+- Step 1, smoke: 18 cases, all equal to EXP3365. No refusal receipt, PRIVPOOL_NONE, GDIREAD_OK, dwm 1312 unchanged.
