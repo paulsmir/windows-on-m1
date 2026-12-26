@@ -4352,7 +4352,8 @@ static VOID Apart(VOID (*story)(VOID)) {
 
 int main(int argc, char **argv) {
   pthread_mutex_init(&Baton, NULL);
-  pthread_cond_init(&TurnChanged, NULL);
+  for (ULONG i = 0; i < THREADS; i++)
+    pthread_cond_init(&TurnChanged[i], NULL);
   Thread[0].Used = Thread[0].Turn = TRUE;
   if (argc != 6)
     return 2;

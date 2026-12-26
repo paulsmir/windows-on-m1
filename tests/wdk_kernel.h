@@ -27,7 +27,7 @@ int pthread_mutex_lock(HOST_OBJECT *mutex);
 int pthread_mutex_unlock(HOST_OBJECT *mutex);
 int pthread_cond_init(HOST_OBJECT *condition, const void *attributes);
 int pthread_cond_wait(HOST_OBJECT *condition, HOST_OBJECT *mutex);
-int pthread_cond_broadcast(HOST_OBJECT *condition);
+int pthread_cond_signal(HOST_OBJECT *condition);
 int pthread_create(void **thread, const void *attributes, void *(*routine)(void *), void *context);
 int pthread_join(void *thread, void **result);
 void pthread_exit(void *result);
@@ -98,7 +98,7 @@ typedef struct THREAD {
 #define THREADS 8
 static THREAD Thread[THREADS]; /* 0 is the test */
 static ULONG Self;
-static HOST_OBJECT Baton, TurnChanged;
+static HOST_OBJECT Baton, TurnChanged[THREADS]; /* wakes only the next one */
 
 static VOID GiveTurn(ULONG to) {
   const ULONG from = Self;
@@ -107,9 +107,9 @@ static VOID GiveTurn(ULONG to) {
   Thread[from].Turn = FALSE;
   Thread[to].Turn = TRUE;
   Self = to;
-  pthread_cond_broadcast(&TurnChanged);
+  pthread_cond_signal(&TurnChanged[to]);
   while (!Thread[from].Turn)
-    pthread_cond_wait(&TurnChanged, &Baton);
+    pthread_cond_wait(&TurnChanged[from], &Baton);
   pthread_mutex_unlock(&Baton);
 }
 static void *ThreadMain(void *context) {
@@ -117,7 +117,7 @@ static void *ThreadMain(void *context) {
 
   pthread_mutex_lock(&Baton);
   while (!t->Turn)
-    pthread_cond_wait(&TurnChanged, &Baton);
+    pthread_cond_wait(&TurnChanged[t - Thread], &Baton);
   pthread_mutex_unlock(&Baton);
   t->Routine(t->Context);
   CHECK(FALSE && "a system thread must end itself");
@@ -130,7 +130,7 @@ NTSTATUS PsTerminateSystemThread(NTSTATUS status) {
   Thread[Self].Turn = FALSE;
   Self = 0;
   Thread[0].Turn = TRUE;
-  pthread_cond_broadcast(&TurnChanged);
+  pthread_cond_signal(&TurnChanged[0]);
   pthread_mutex_unlock(&Baton);
   pthread_exit(NULL);
   return status;
