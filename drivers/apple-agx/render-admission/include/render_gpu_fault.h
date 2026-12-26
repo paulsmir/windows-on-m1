@@ -27,6 +27,7 @@
 #define ADMISSION_GPU_FAULT_SKIP_RESUME_GIVEN 3u /* the halt was already resumed */
 #define ADMISSION_GPU_FAULT_SKIP_SWITCH_OFF 4u   /* Wom1GpuFaultInfoRead is not 1 */
 #define ADMISSION_GPU_FAULT_SKIP_NO_SGX 5u       /* SGX registers not mapped */
+#define ADMISSION_GPU_FAULT_SKIP_RESETTING 6u    /* a reset owns or waits for the runtime */
 
 /* The firmware status words of one event, after the bounded wait. Resumed:
  * the driver has resumed a halt of this boot; ResumedHaltCount is the
@@ -43,7 +44,8 @@ typedef struct _ADMISSION_GPU_HALT_STATE {
 unsigned int AdmissionGpuHaltAlreadyResumed(const ADMISSION_GPU_HALT_STATE *State);
 /* ADMISSION_GPU_FAULT_SKIP_NONE when FAULT_INFO may be read, else why not. */
 unsigned int AdmissionGpuFaultInfoSkip(const ADMISSION_GPU_HALT_STATE *State,
-    unsigned int HostHalt, unsigned int SwitchOn, unsigned int SgxMapped);
+    unsigned int HostHalt, unsigned int Resetting, unsigned int SwitchOn,
+    unsigned int SgxMapped);
 
 typedef struct _ADMISSION_GPU_FAULT_EVENT {
   unsigned int Sequence;        /* 1-based event number of this boot */

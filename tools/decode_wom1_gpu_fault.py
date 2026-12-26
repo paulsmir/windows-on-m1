@@ -105,7 +105,8 @@ FAULT_INFO_NOT_READ = 0xacce5515abad1dea
 EVENT_KINDS = {0: 'fault', 1: 'flag', 4: 'timeout', 0x85: 'host_halt'}
 # ADMISSION_GPU_FAULT_SKIP_*: why FAULT_INFO was not read; 0 also in packages
 # that did not record it.
-INFO_SKIPS = ('none', 'host-halt', 'not-halted', 'resume-given', 'switch-off', 'no-sgx')
+INFO_SKIPS = ('none', 'host-halt', 'not-halted', 'resume-given', 'switch-off', 'no-sgx',
+              'resetting')
 EVENT_FLAGS = (('resumed', 1), ('info_read', 2), ('info_valid', 4), ('job_known', 8))
 FAULT_REASONS = ('unmapped', 'af_fault', 'write_only', 'read_only', 'no_access')
 UNIT_LOW = ('DCMP', 'UL1C', 'CMP', 'GSL1', 'IAP', 'VCE', 'TE', 'RAS', 'VDM', 'PPP',
