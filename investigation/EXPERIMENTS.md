@@ -113317,3 +113317,5 @@ EXP3332 HARDWARE BEFORE 2026-12-26T01:52:30Z: one replay of the owner's Portal 2
 - HYPOTHESIS: leaving the level blocks one pfnLockCb for many seconds. WHY THIS HYPOTHESIS: 1. the receipt of EXP3331 names one lock call of 76.5 s; 2. GPU, resets and pool counters were quiet. Candidates: a fence the kernel sees as open, paging of the allocation, a lock held by another thread.
 - WHAT IS STILL UNKNOWN: what the kernel waits for. PASS: no lock over 1 s. No stall means not reproduced by replay, and the recorder command is the next variable.
 - STOP: reset, bugcheck, dwm restarted, a Steam window that asks for something. RECOVERY: end of the game, 3131 by the kit with a restart.
+
+EXP3332 NOTE 2026-12-26T01:54:00Z: first start 01:53:06Z stopped before the game: the Mac script read the watcher's line through a buffered pipe and saw nothing, although the trace may have run. The game and Steam were not started. The check now reads the log file on the guest, before the silent part; everything else as in the BEFORE.
