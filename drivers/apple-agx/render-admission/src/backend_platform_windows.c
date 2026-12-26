@@ -9486,6 +9486,13 @@ static NTSTATUS AdmissionPlatformDestroy(
       Runtime->Backend.Phase != AppleAgxBackendRuntimeStopped ||
       Runtime->Backend.Firmware.CompletedMask != 0u ||
       Runtime->Backend.Firmware.CleanupMask != 0u) {
+    /* A halt of the last reset may have been acknowledged with no job left
+     * to look for it. No worker runs any more: resume it before the stop
+     * conversation, while the firmware and its status page are still there. */
+    if (Runtime->Rtkit.Running != APPLE_AGX_RTKIT_FALSE) {
+      APPLE_AGX_G13_QUEUE_RUNTIME_RESULT queued;
+      (void)AdmissionTdrHaltPendingResolve(Runtime, &queued);
+    }
     if (!Runtime->ProviderReady &&
         Runtime->Backend.Phase == AppleAgxBackendRuntimeStopped) {
       if (AppleAgxFirmwareRollback(&Runtime->Backend.Firmware,
