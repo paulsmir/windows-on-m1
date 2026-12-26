@@ -113755,3 +113755,16 @@ EXP3357 NOTE 2026-12-26T11:21:57Z: C, D and E run on boot EXP3354-vis, because t
 - B filled the runtime's cache: 690 lookups, 0 hits, 687 stores, 0 refused, 4965 KB written. The cache files are still there after the restarts.
 - Pictures: the game's screenshot command left no file. Now the task copies the screen at three times of the second replay, after the measured part. They cannot show an object that came late in the measured part.
 - Tool SHA256SUMS sha256 now 58299f1525b70c6684ba6a185c1ec1c708c27071c71411fe39c54ba893f5e5d8.
+
+EXP3357 HARDWARE ACTUAL 2026-12-26 (disk cache and background compile in Portal 2 on 30.0.3133.0; A and B on boot EXP3346-vis, A2, C, D, E on boot EXP3354-vis, series end 11:42:25Z)
+- All six replays: 0 resets, 0 bugchecks, dwm the same within each boot, refusal receipts and saves unchanged. The switches ended with their game process.
+- Whole measured part, frames per second, longest gap, gaps over 100 / 300 / 700 ms: A off 46.7, 765 ms, 24/3/1. A2 off, first start after a restart 45.9, 1906 ms, 23/6/3. B cache filling 46.6, 803 ms, 23/6/1. C cache filled 47.1, 609 ms, 16/2/0. D background 46.6, 922 ms, 20/3/2. E off 46.0, 865 ms, 25/5/1.
+- First 60 s, frames per second: A 39.3, A2 36.8, B 39.3, C 40.5, D 39.2, E 38.7.
+- Compile lines on the presenting thread: A 10.7 s, A2 10.1 s, B 9.4 s, C 8.5 s, D 1.2 s, E 10.6 s. Longest 70, 69, 70, 46, 41, 70 ms.
+- C: 705 lookups, 694 hits, 0 bad, 10 stores, 0 refused, 389 ms in the cache calls. Native compilations fell from 284 in E to 7. The hypothesis for C is still rejected: the compile time fell by a fifth only. The keys fit, the time is in a step no cache covers.
+- WHERE THE REST IS: in C, over the whole process, 520 pipelines spend 9.9 s between the end of the vertex program's translation and the start of the pixel program's. Only 66 different vertex programs are behind them. In the source only the creation of the vertex state lies there. Which part of it costs the time is not measured.
+- D: the hypothesis is half confirmed. 1113 of 1318 compilations ran on workers, 0 rejected, but the presenting thread then waited 6.7 s in 402 waits for pipelines it needed at once, longest 67 ms. No gain in frames per second or gaps.
+- PICTURES: 12 captures of A2, C, D, E, not at the same tick. One is WRONG: C, third capture, has a solid green block in place of the frame counter text and no crosshair. The first two captures of the same process show both. The other 11 have no visible fault. One frame, cause not known, a link to the cache is neither shown nor excluded. By the plan this is a failure of C.
+- COLD START: the first replay after the restart has a 1906 ms gap and a 936 ms gap without any compile or wait line of the presenting thread, the later replays 598 to 922 ms at the same place. That is like the 1590 ms gap of EXP3355 with 1588 ms unmeasured. Cold files are the likely cause, not measured.
+- LIMITS: one run per arm; A and B on another boot than the rest; captures say nothing about objects late in the measured part.
+- Verdict: neither switch is ready to be on by default.
