@@ -107,6 +107,7 @@ int main() {
  { Bench b(1); assert(b.map()); fail_unlock = true; assert(!b.unmap() && b.s.Mapped && b.s.Lock2Held); fail_unlock = false; assert(b.unmap() && !kind && !un1); }
  /* 2: no touch and no proof here, and the submission is told */
  for (unsigned u = 0; u < 2; ++u) { Bench b(2); unpublished = u; b.way(0, 1); assert(!touches && queries == 1 && b.s.ProofDeferred); }
+ { Bench b(2); b.d.PoolPressure = 1; b.way(0, 1); assert(touches == 1 && queries == 1 && !b.s.ProofDeferred); } /* the pool was short: still pfnLock2Cb, the proof is back */
  { Bench b(2); placed_out = 1; b.way(0, 1); assert(touches == 1 && queries == 2 && !b.s.ProofDeferred); } /* known to be outside: now */
  { Bench b(2); placed_out = 1; reject_pool = true; assert(!b.map() && b.d.LastScreenError == E_OUTOFMEMORY && !kind); }
  { Bench b(2); escape_fail = true; assert(!b.map() && !b.s.ProofDeferred && !kind); }

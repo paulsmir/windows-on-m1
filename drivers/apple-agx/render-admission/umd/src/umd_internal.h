@@ -310,6 +310,7 @@ typedef struct _ADMISSION_UMD_DEVICE {
   volatile LONG Lock2Refused; /* in a row */
   volatile LONG Lock2RefusedTotal;
   volatile LONG Lock2Ingress; /* a queue has deferred work: pfnLock2Cb for all (umd_lock2.h) */
+  volatile LONG PoolPressure; /* the pool was short once: maps are proved at the map (pool_pressure) */
   BOOL DirectCpuPool; /* RC25: opt-in canonical WC maps with pool proof */
 #ifdef APPLE_AGX_NATIVE_STAGING
   BOOL NativeStagingDisabled;

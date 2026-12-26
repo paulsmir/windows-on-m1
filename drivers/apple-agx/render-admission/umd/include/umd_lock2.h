@@ -10,7 +10,8 @@
  *   2 (default)  as 1, and the touch and the proof are left to the first
  *                submission, which proves every buffer it holds anyway. A
  *                game's presenting thread spent 8 s of a replay in the
- *                waits of 0, and none in these (EXP3368).
+ *                waits of 0, and none in these (EXP3368). Once the pool was
+ *                short, both are back at the map, as in 1 (PoolPressure).
  * Only a D3D12 device reads it (AgxD3d12OwnerCreate), so also D3D9On12 and
  * D3D11On12. A native D3D10 or D3D11 device, dwm's too, stays at 0; the OpenGL
  * driver has its own lock.

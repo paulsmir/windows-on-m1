@@ -400,6 +400,17 @@ static ULONGLONG trim_residency_with(ADMISSION_UMD_DEVICE *device, ULONGLONG wan
   return covered;
 }
 
+/* Memory was short: MakeResident had to trim, or a CPU-visible buffer lay
+ * outside the pool. From here on AdmissionUmdGpuvaDeferCpuPoolMap leaves no
+ * proof to a submission, which has one try where a map has seven
+ * (pressure_retry, agx_win32_asahi_bo.c). Never cleared: nothing tells that the shortage is
+ * over. A MakeResident that needs no trim answers for its own bytes and for
+ * the budget of this process, not for the room in the pool, which all
+ * processes share, and a buffer found in the pool answers only for itself. */
+static void pool_pressure(ADMISSION_UMD_DEVICE *device) {
+  if (!device->PoolPressure) InterlockedExchange(&device->PoolPressure, 1);
+}
+
 static ULONGLONG trim_residency(ADMISSION_UMD_DEVICE *device, ULONGLONG want,
                                 UINT *trimmed) {
   return trim_residency_with(device, want, trimmed, false);
@@ -437,6 +448,7 @@ static HRESULT residency_request(ADMISSION_UMD_DEVICE *device,
     }
     if(hr!=E_OUTOFMEMORY || cantTrimFurther ||
        rounds>=ADMISSION_UMD_TRIM_ROUNDS) break;
+    pool_pressure(device);
     UINT slots=0u;
     /* Exhaust eligible idle references on the last bounded trim round;
      * otherwise the round cap could prevent the final overbudget request. */
@@ -2806,6 +2818,7 @@ static int rehome_cpu_pool(ADMISSION_UMD_DEVICE *device, uint64_t token,
     AdmissionUmdDiagnostic("measure-cpu-pool-rehome", E_FAIL, values, ARRAYSIZE(values));
     return 0;
   }
+  pool_pressure(device);
   /* Another in-flight submission may still read this allocation. */
   if (mode == ADMISSION_UMD_REHOME_SUBMIT && holds > 1u && last &&
       !wait_object(device, device->RenderSyncObject, last)) return 0;
@@ -2900,8 +2913,9 @@ int AdmissionUmdGpuvaRestoreCpuMapResidency(ADMISSION_UMD_DEVICE *device,
  * first submission. The CPU pointer is good without it: VidMm maps the CPU view
  * wherever the pages are. native_held_ready proves every buffer of a submission
  * again, with one touch for all that are not published yet. What the map-time
- * proof adds is a clean refusal, so a buffer that already lies outside the pool,
- * or that cannot be asked about, takes the old way. No wait here. */
+ * proof adds is its retries, so a buffer that already lies outside the pool, or
+ * that cannot be asked about, is proved at the map, and every buffer once the
+ * pool was short (pool_pressure). pfnLock2Cb stays in use. No wait here. */
 int AdmissionUmdGpuvaDeferCpuPoolMap(ADMISSION_UMD_DEVICE *device,
                                      uint64_t token) {
   APPLE_AGX_G3_NATIVE_QUERY q = {};
@@ -2909,15 +2923,16 @@ int AdmissionUmdGpuvaDeferCpuPoolMap(ADMISSION_UMD_DEVICE *device,
   uint64_t va = 0, bytes = 0;
   AcquireSRWLockShared(&device->ScreenBufferLock);
   const auto *slot = find_slot(device, token);
-  if (device->DirectCpuPool && !device->DrawTerminal && !device->ScreenClosing &&
+  if (device->DirectCpuPool && !device->DrawTerminal && !device->ScreenClosing && !device->PoolPressure &&
       slot && slot->Active && slot->SystemDirect && slot->Transition && slot->Resident) {
     allocation = slot->KernelAllocation;
     va = slot->CanonicalGpuVa;
     bytes = slot->Bytes;
   }
   ReleaseSRWLockShared(&device->ScreenBufferLock);
-  if (!allocation || !placement_query(device, allocation, va, bytes, &q) ||
-      (q.Reserved2 >> 32) != 0u ||
+  if (!allocation || !placement_query(device, allocation, va, bytes, &q)) return 0;
+  if ((q.Reserved2 >> 32) != 0u) pool_pressure(device);
+  if ((q.Reserved2 >> 32) != 0u ||
       !(q.Ready == 1u || q.Reason == APPLE_AGX_G3_NATIVE_QUERY_NOT_RESIDENT)) return 0;
   AcquireSRWLockExclusive(&device->ScreenBufferLock);
   auto *mapped = find_slot(device, token);

@@ -273,7 +273,7 @@ struct ADMISSION_UMD_DEVICE {
  ADAPTER *Adapter; struct { HANDLE handle; } RuntimeDevice; HANDLE KernelContext,PagingQueue;
  D3DKMT_HANDLE RenderSyncObject; CALLBACKS *KernelCallbacks; int ScreenBufferLock;
  ADMISSION_UMD_SLOT_ARRAY<ADMISSION_UMD_SCREEN_BUFFER,SLOTS> ScreenBuffers; uint64_t NextRenderFence; UINT RenderCbSequence;
- BOOL DrawTerminal,ScreenClosing,BorrowedContext,DirectCpuPool; HRESULT GpuvaFailure;
+ BOOL DrawTerminal,ScreenClosing,BorrowedContext,DirectCpuPool; HRESULT GpuvaFailure; volatile LONG PoolPressure;
  int (*WaitOutside)(int); volatile uint64_t *RenderFenceAddress;
 };
 static int locks;
@@ -282,6 +282,7 @@ static void ReleaseSRWLockShared(int *l) {assert(*l>0);--*l;--locks;}
 static void AcquireSRWLockExclusive(int *l) {assert(*l==0);*l=-1;++locks;}
 static void ReleaseSRWLockExclusive(int *l) {assert(*l==-1);*l=0;--locks;}
 static UINT InterlockedIncrement(UINT *v) {return ++*v;}
+static LONG InterlockedExchange(volatile LONG *v,LONG n) {LONG o=*v;*v=n;return o;}
 static void *GetProcessHeap() {return nullptr;}
 static void *HeapAlloc(void *,unsigned,size_t n) {return calloc(1,n);}
 static void HeapFree(void *,unsigned,void *q) {free(q);}
@@ -316,6 +317,8 @@ static bool stuck_eviction;          /* VidMm never processes an eviction */
 static bool keep_demoting;           /* someone else refills the pool */
 static unsigned demote_next;         /* so many page-ins still land outside */
 static bool leaves_withheld;         /* pool PTEs whose native leaves never publish */
+static bool late_page_in;            /* a page-in that is under way ends at the next touch, outside the pool */
+static unsigned over_budget;         /* so many MakeResident calls must trim first */
 static unsigned makes, eager_evicts, lazy_evicts, touches, jobs;
 static unsigned index_of(D3DKMT_HANDLE h) {for(unsigned i=0;i<3;++i) if(handle_of[i]==h) return i; assert(!"handle");return 0;}
 static void place(unsigned i,unsigned w) {
@@ -326,6 +329,7 @@ static void place(unsigned i,unsigned w) {
 }
 static HRESULT make_cb(HANDLE,D3DDDI_MAKERESIDENT *r) {
  assert(!locks && r->NumAllocations && !r->Flags.MustSucceed);
+ if(over_budget) {--over_budget;r->NumBytesToTrim=65536;return E_OUTOFMEMORY;}
  for(UINT k=0;k<r->NumAllocations;++k) {
   unsigned i=index_of(r->AllocationList[k]);++makes;++refcount[i];
   pending_evict[i]=0;                       /* a queued eviction is cancelled */
@@ -355,6 +359,7 @@ static HRESULT submit_cb(HANDLE,D3DDDICB_SUBMITCOMMAND *r) {
   /* Scheduling the device lets VidMm run its queued page-outs. */
   for(unsigned i=0;i<3 && !stuck_eviction;++i)
    if(pending_evict[i]) {pending_evict[i]=0;place(i,PLACE_NONE);}
+   else if(late_page_in && where[i]==PLACE_NONE && refcount[i]) place(i,PLACE_SYSTEM);
   return S_OK;
  }
  ++jobs;return S_OK;
@@ -381,7 +386,7 @@ static void init(ADMISSION_UMD_DEVICE &d) {
  d.DirectCpuPool=TRUE;
  kmd_init();
  for(unsigned i=0;i<3;++i) {where[i]=PLACE_POOL;refcount[i]=1;pending_evict[i]=0;}
- demote_next=0;pool_free=0;stuck_eviction=keep_demoting=leaves_withheld=false;
+ demote_next=over_budget=0;late_page_in=false;pool_free=0;stuck_eviction=keep_demoting=leaves_withheld=false;
  makes=evicts=eager_evicts=lazy_evicts=touches=jobs=sleeps=rehome_receipts=0;
  render_waited=0;evicts_before_wait=~0u;
  auto &cmd=d.ScreenBuffers[0];cmd.Active=TRUE;cmd.Token=100;cmd.CanonicalGpuVa=0x10000;
@@ -417,10 +422,11 @@ class CpuPoolRehome(unittest.TestCase):
             'AdmissionG3CopyPte', 'AdmissionGpuvaG3NativeQueryEscape',
             'AdmissionGpuvaG3NativeQueryBatchEscape'))
         umd = umd_text if umd_text is not None else UMD.read_text()
-        names = ('find_slot', 'trim_residency_with', 'trim_residency',
+        names = ('find_slot', 'trim_residency_with', 'pool_pressure', 'trim_residency',
                  'residency_request', 'touch_device', 'placement_query',
                  'evict_now', 'rehome_cpu_pool', 'native_held_ready') + tuple(extra_names) + (
-                 'submit', 'AdmissionUmdGpuvaRenderIdle', 'AdmissionUmdGpuvaValidateCpuPoolMap')
+                 'submit', 'AdmissionUmdGpuvaRenderIdle', 'AdmissionUmdGpuvaDeferCpuPoolMap',
+                 'AdmissionUmdGpuvaValidateCpuPoolMap')
         umd_funcs = '\n'.join(umd_function(umd, n) for n in names
                               if n in umd or n == 'find_slot')
         with tempfile.TemporaryDirectory(prefix='rc107-rehome-') as tmp:
@@ -621,6 +627,62 @@ class CpuPoolRehome(unittest.TestCase):
  }
  init(d);place(0,PLACE_SYSTEM);keep_demoting=true;hold(d);d.ScreenBuffers[1].ProofDeferred=TRUE;
  assert(!submit(&d,nullptr,0,0x10000,256,&private_data,4,&fence) && !jobs && makes==4 && !d.DrawTerminal && d.GpuvaFailure==E_OUTOFMEMORY);
+''')
+
+    def test_after_a_shortage_the_proof_is_back_at_the_map(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? A map is tried seven
+        times with sleeps between, a submission once: a buffer whose page-in ends
+        outside a full pool costs the device if its proof was left to the
+        submission, though the memory comes back a moment later. So once a
+        MakeResident had to trim, a repair ran or a buffer lay outside the pool,
+        no proof may be left to a submission. Without a shortage the mark stays
+        off and the map makes the same calls as before: one census, no touch."""
+        self.build(r'''
+ auto &heap=d.ScreenBuffers[1];
+ /* the map of agx_win32_asahi_bo.c, after the lock; memory comes back before the last try */
+ auto map=[&](unsigned &tries) {
+  heap.Mapped=FALSE;heap.Transition=TRUE;d.ScreenBuffers[0].Active=FALSE; /* the command buffer comes later */
+  int ok=0;
+  for(tries=0;!ok && tries<7 && !d.DrawTerminal;) {
+   if(++tries==7) keep_demoting=false;
+   ok=AdmissionUmdGpuvaDeferCpuPoolMap(&d,101) || AdmissionUmdGpuvaValidateCpuPoolMap(&d,101);
+  }
+  heap.Transition=FALSE;heap.Mapped=ok;d.ScreenBuffers[0].Active=TRUE;
+  return ok;
+ };
+ /* somebody else fills the pool while the page-in of the heap is under way */
+ auto shortage=[&]() {place(0,PLACE_NONE);pool_free=0;late_page_in=keep_demoting=true;};
+ unsigned tries=0;
+ /* no shortage: one census, no touch; the submission proves; the mark stays off */
+ init(d);kmd_escapes=0;
+ assert(map(tries) && tries==1 && heap.ProofDeferred && kmd_escapes==1 && !touches && !makes && !evicts);
+ hold(d);assert(submit(&d,nullptr,0,0x10000,256,&private_data,4,&fence)==1 && jobs==1);
+ assert(kmd_escapes==2 && !touches && !makes && !d.PoolPressure);
+ /* a MakeResident within the budget is no shortage; one that must trim is */
+ for(unsigned over=0;over<2;++over) {
+  init(d);d.ScreenBuffers[0].Active=d.ScreenBuffers[3].Resident=FALSE;over_budget=over;
+  D3DDDI_MAKERESIDENT request={};D3DKMT_HANDLE handle=handle_of[2];UINT priority=0;
+  assert(residency_request(&d,&request,&handle,1u,&priority)==E_PENDING && d.PoolPressure==(LONG)over);
+ }
+ /* the mark off: the map is granted, the submission refuses, and tells the next map */
+ init(d);shortage();
+ assert(map(tries) && tries==1 && heap.ProofDeferred && !d.PoolPressure);
+ hold(d);assert(!submit(&d,nullptr,0,0x10000,256,&private_data,4,&fence) && !jobs && d.GpuvaFailure==E_OUTOFMEMORY);
+ assert(d.PoolPressure);
+ /* the mark on: the same buffer is repaired at the map, on its last try */
+ init(d);d.PoolPressure=1;shortage();
+ assert(map(tries) && tries==7 && !heap.ProofDeferred && where[0]==PLACE_POOL && !d.DrawTerminal);
+ hold(d);d.ScreenBuffers[2].CopyHeld=FALSE;d.ScreenBuffers[2].SubmissionHolds=0; /* trimmed: make_resident's part, not here */
+ assert(submit(&d,nullptr,0,0x10000,256,&private_data,4,&fence)==1 && jobs==1);
+ /* and it stays on when everything is well again */
+ release(d);assert(map(tries) && tries==1 && !heap.ProofDeferred && d.PoolPressure);
+ /* a buffer that lies outside at the map: found by the census, or by the repair of the proof */
+ for(unsigned proof=0;proof<2;++proof) {
+  init(d);place(0,PLACE_SYSTEM);keep_demoting=true;heap.Mapped=FALSE;heap.Transition=TRUE;d.ScreenBuffers[0].Active=FALSE;
+  if(proof) assert(!AdmissionUmdGpuvaValidateCpuPoolMap(&d,101) && makes);
+  else assert(!AdmissionUmdGpuvaDeferCpuPoolMap(&d,101) && !touches && !makes);
+  assert(d.PoolPressure && !heap.ProofDeferred);
+ }
 ''')
 
     def test_placement_census_is_not_a_readiness_proof(self):
