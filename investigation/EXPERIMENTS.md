@@ -113554,3 +113554,10 @@ HYPOTHESIS: windows of the blt model work and drawing is fast again, as in EXP33
 EXPECTED: Wom1GdiSurface word 1 = 0, Wom1GdiJobs not renewed, the numbers of EXP3341 again.
 STOP: a bugcheck, a GPU reset, no network. RECOVERY: 3131 with all 8 files and a restart, then 3123; emergency only 3113.
 - Launcher launch-kbd3344.sh sha256 d1561ac468a347c9 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 9b9951cd3.
+
+EXP3344 HARDWARE ACTUAL 2026-12-26 (way back from GDI arm 1, value Wom1GdiAccel removed, launch 06:06:52Z)
+- The ordered end of EXP3342 took 113 s until the USB device went away (12.7 s in the end of EXP3338); the five hung D3D9 processes are the likely reason, not proven. It ended without force.
+- Boot PASS: contract equal, 3132 bound, cable and Wi-Fi up, 0 bugchecks, no GPU reset, dwm 1416.
+- Wom1GdiSurface word 1 = 0. Wom1GdiJobs still shows the last values of EXP3342: a registry value stays when nothing renews it, so in a boot without the switch only a growing receipt would be a leak.
+- Window speed: blt 2560x1600 14.37, 14.39, 14.34, blt 1280x720 61.53, flip 60.90 frames per second. Repaints 2184 ms, scroll 442 ms, 448 resizes in 10 s. Five scene captures equal to EXP3341, 0 differing pixels. dxv smoke 15 PASS as in the control.
+Verdict: confirmed, back on the working profile; the control repeats.
