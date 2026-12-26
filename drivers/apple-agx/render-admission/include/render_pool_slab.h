@@ -17,8 +17,8 @@ typedef struct _ADMISSION_POOL_SLAB {
   unsigned long long Pa[ADMISSION_POOL_SLAB_SLOTS]; /* 64 KiB-aligned */
   unsigned int FreeMask;                       /* bit i: slot i free */
   unsigned int Live;                           /* slots handed out */
-  /* rc86: bit i: slot i still holds the zeroed pages NewSlab returned and
-   * has never been handed out since (no window map, no lease use). */
+  /* Bit i: slot i holds only zeros: the pages NewSlab returned, never handed
+   * out since (no window map, no lease use), or cleared again after use. */
   unsigned int CleanMask;
   struct _ADMISSION_POOL_PRIVATE *PrivateOwner[ADMISSION_POOL_SLAB_SLOTS];
   struct _ADMISSION_POOL_SLAB *Next;
@@ -66,6 +66,8 @@ typedef struct _ADMISSION_POOL_SLABS {
   unsigned long long HoldSlots;
   /* The sum of Live over List. */
   unsigned long long LiveSlots;
+  /* Free slots whose old content has not been cleared. */
+  unsigned long long DirtyFree;
   /* The slab the last slot came from, or 0. While set it is in List, has a
    * free slot and is used more than every other slab with one, so it is the
    * packing choice without a walk of List (and no tie rule applies). */
@@ -101,8 +103,24 @@ int AdmissionPoolSlabGivePrivate(ADMISSION_POOL_SLABS *Slabs,
 /* Hands out Count slots (all or nothing): Slab[i]/Slot[i] for i < Count. */
 int AdmissionPoolSlabTake(ADMISSION_POOL_SLABS *Slabs, unsigned long long Count,
                           ADMISSION_POOL_SLAB **Slab, unsigned int *Slot);
+/* As Take, but within the slab that packing chooses the zero slots go first.
+ * Zero[i] is 1 when slot i holds only zeros; the caller must clear every other
+ * slot before anything but itself can read it. */
+int AdmissionPoolSlabTakeZero(ADMISSION_POOL_SLABS *Slabs, unsigned long long Count,
+                              ADMISSION_POOL_SLAB **Slab, unsigned int *Slot,
+                              unsigned char *Zero);
 void AdmissionPoolSlabGive(ADMISSION_POOL_SLABS *Slabs, ADMISSION_POOL_SLAB *Slab,
                            unsigned int Slot);
+/* Clearing free slots ahead of their next use. NextDirty: the first run of at
+ * most Max free uncleared slots in the most used slab that has one (the next
+ * takes come from there); returns its length, 0 when there is none. The caller
+ * clears those slots and reports them with NoteZero before it drops the pool
+ * lock. */
+unsigned int AdmissionPoolSlabNextDirty(const ADMISSION_POOL_SLABS *Slabs,
+                                        unsigned int Max, ADMISSION_POOL_SLAB **Slab,
+                                        unsigned int *Slot);
+void AdmissionPoolSlabNoteZero(ADMISSION_POOL_SLABS *Slabs, ADMISSION_POOL_SLAB *Slab,
+                               unsigned int Slot, unsigned int Count);
 /* M2-f5: promise Count more slots, taking slabs from Windows until the held
  * slots cover MIN(Reserved, ReserveCap). All or nothing: on a refusal the
  * promise and the slabs taken for it are undone and 0 is returned. M2-f7:

@@ -11519,6 +11519,7 @@ static int pl_box(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64
 #include "agx_d3d12_probe_msabi.h"
 #include "agx_d3d12_probe_soak.h"
 #include "agx_d3d12_probe_bindless.h"
+#include "agx_d3d12_probe_poolzero.h"
 static const struct { const char *name; probe_step step; } named_steps[] = {
     /* the groups N3124 (eight), PLANES (six) and SAMPOS (five) first, run_named counts on it */
     {"INT64", n24_int64}, {"VPRTVS", n24_layer_vs}, {"VPRTDS", n24_layer_ds}, {"SREF", n24_sref},
@@ -11531,6 +11532,7 @@ static const struct { const char *name; probe_step step; } named_steps[] = {
     {"QWAITX", qwaitx},
     {"GATHER", step_gather}, {"MSARRAY", step_msarray}, {"CENTROID", step_centroid},
     {"SOAK4X", soak_4x}, {"MSRES", ms_resolve},
+    {"POOLZERO", pool_zero}, {"POOLZEROW", pz_writer},
     {"BUFRANGE", bl_ranges}, {"CBVHEAP", bl_heapcbv}, {"CBVWIDE", bl_wide}, {"DIRECTHEAP", bl_direct},
     {"OVPAIR", ov_pair},
     {"OVPAIRH", ov_pair_heavy},
@@ -11569,6 +11571,7 @@ static void run_named(IDXGIAdapter1 *adapter, int argc, char **argv, int from) {
     for (int b = from; b < argc; ++b)
         if (!strcmp(argv[b], "plant")) g_plant = 1;
         else if (!strncmp(argv[b], "minutes=", 8)) g_minutes = (UINT)strtoul(argv[b] + 8, NULL, 10);
+        else if (!strncmp(argv[b], "wait=", 5)) g_wait = (UINT)strtoul(argv[b] + 5, NULL, 10);
         else if (!strncmp(argv[b], "cell=", 5)) g_cell = (UINT)strtoul(argv[b] + 5, NULL, 10);
     for (int b = from; b < argc; ++b) {
         for (unsigned g = 0; g < sizeof(groups) / sizeof(groups[0]); ++g) {

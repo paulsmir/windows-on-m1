@@ -541,11 +541,12 @@ def decode_pool(data):
     v15 (rc109) appends the graphics policy segment 3 was sized from;
     v16 (POOL-LADDER) appends the opt-in 256 KiB slab rung (removed again);
     v17 appends the slabs held for a refused creation to v15;
-    v18 appends what Windows paged out of the pool and back."""
+    v18 appends what Windows paged out of the pool and back;
+    v19 appends the used slots that were cleared before their next use."""
     if len(data) < 16:
         raise ValueError('truncated Wom1M2PoolDemand header')
     version, size, granule, last_window = struct.unpack_from('<4I', data)
-    if size != {7: 304, 8: 360, 9: 432, 10: 448, 11: 576, 12: 608, 13: 640, 14: 704, 15: 752, 16: 808, 17: 776, 18: 808}.get(version) or len(data) != size or granule != 65536:
+    if size != {7: 304, 8: 360, 9: 432, 10: 448, 11: 576, 12: 608, 13: 640, 14: 704, 15: 752, 16: 808, 17: 776, 18: 808, 19: 864}.get(version) or len(data) != size or granule != 65536:
         raise ValueError('unsupported Wom1M2PoolDemand version, length or granule')
     names = (
         'segment_bytes', 'committed_granules', 'peak_granules', 'commits',
@@ -570,7 +571,7 @@ def decode_pool(data):
                                 12: 'admission_decision', 13: 'admission_decision',
                                 14: 'admission_decision', 15: 'admission_decision',
                                 16: 'admission_decision', 17: 'admission_decision',
-                                18: 'admission_decision'}[version])
+                                18: 'admission_decision', 19: 'admission_decision'}[version])
     if version >= 8:
         result['floor_refusals'], = struct.unpack_from('<Q', data, 304)
         fields = ('request_bytes', 'reserved_bytes', 'held_bytes', 'committed_bytes',
@@ -673,6 +674,19 @@ def decode_pool(data):
             meaning=('completed transfers out of the pool and back; in_flight_max: most bytes '
                      'coming back at one time; need_max: most bytes that came back before '
                      'later page-outs completed for as much'))
+    result['cleared_slots'] = None
+    if version >= 19:
+        names = ('commit_granules', 'commit_us', 'ahead_granules', 'ahead_us',
+                 'ahead_us_max', 'ahead_failures', 'dirty_free_granules')
+        cleared = dict(zip(names, struct.unpack_from('<7Q', data, 808)))
+        for kind in ('commit', 'ahead'):
+            count = cleared[kind + '_granules']
+            cleared[kind + '_us_per_granule'] = (round(cleared[kind + '_us'] / count, 2)
+                                                 if count else None)
+        cleared['meaning'] = ('commit: used 64 KiB slots cleared inside a page-table update '
+                              '(the time is part of commit_us); ahead: cleared by the 500 ms '
+                              'worker; dirty_free: free slots not cleared yet')
+        result['cleared_slots'] = cleared
     result['pool_ladder'] = None
     if version == 16:
         names = ('rung256_calls', 'rung256_ok', 'rung256_us', 'rung256_us_max',
