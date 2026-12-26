@@ -113484,3 +113484,12 @@ EXP3338 HARDWARE ACTUAL 2026-12-26 (way back to the standing pair 750619fa + 170
 - GPU package 30.0.3132.0 bound, no problem code; launch contract equal to the reference; cable and Wi-Fi up; dwm 1408.
 - 0 bugchecks, 0 PACED, 0 STORM, 0 DART faults.
 Verdict: confirmed, the machine is back on the working profile. No speed was measured in this boot.
+
+EXP3341 HARDWARE BEFORE 2026-12-26T05:44:40Z (GDI acceleration, arm 0: the control with the switch absent, in the running boot EXP3338-vis, no restart, no change)
+- Order: architect 2026-12-26, sheet .local/handoff/gdi-accel/SHEET.md. Package 30.0.3132.0 (fc5a6a0bf) on m1n1 750619fa + Mu 170a91b4; base of the driver line is STANDING 30.0.3119.0, emergency only 3113. All 18 named commits of arch/gdi-accel-2 are in fc5a6a0bf (git ancestry).
+- SINGLE VARIABLE: none, this is the control for EXP3342 (device value Wom1GdiAccel=1).
+- HYPOTHESIS: without the value nothing of GDI acceleration runs. WHY THIS HYPOTHESIS: 1. the switch is read at the start of the device and is 0 there; 2. all caps, surface types and the command DDI hang on it.
+- Steps: receipts; own scene tool gdiscene.exe (classic GDI drawing, move, resize, scroll, list, menu, Start menu, console) with screen captures; own window speed tool bltfps (D3D11, clear and Present(0) per frame, blt model at 2560x1600 and 1280x720, flip model for comparison); dxv smoke; receipts.
+- Tools: gdiscene.cs 712bfbdd65d76b18, bltfps.c 57510b2fd8ff1993, bltfps_arm64.exe 0e84e790e4f8e407, bltfps_x64.exe 4a0ed72cabf71d12, run-desk.ps1 a8a446f775384293, read.ps1 2940272b82d2cdc5.
+- EXPECTED: Wom1GdiSurface word 1 = 0 and no surface, Wom1GdiJobs absent; the blt window at 2560x1600 near 10 frames per second; dxv smoke as before. FAILURE: any other value in the two receipts, the switch leaks.
+- Evidence: .local/experiments/EXP3341-gdi0/evidence/arm0; captures stay local. RECOVERY: nothing is changed; 3131 with all 8 files, then 3123.
