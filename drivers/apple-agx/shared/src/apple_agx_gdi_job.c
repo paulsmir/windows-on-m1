@@ -1096,3 +1096,247 @@ unsigned long long AppleAgxGdiJobCpuRest(const APPLE_AGX_GDI_JOB *Job,
               extent(Job->Rects[i].Top, Job->Rects[i].Bottom);
   return pixels > At->Done ? pixels - At->Done : 0ULL;
 }
+
+/* ---- The bounce arena ---------------------------------------------------- */
+
+enum { TOUCH_SOURCE, TOUCH_DESTINATION, TOUCH_TABLE, TOUCH_ROLES };
+typedef struct {
+  unsigned long long Va, SurfaceBytes;       /* of the surface */
+  unsigned long long Low, High;              /* the touched bytes */
+  unsigned int Pitch, RowBytes, Rows;
+  int Write, Read, Whole;                    /* Whole: writes all of it */
+} TOUCH;
+
+/* What operation o does to one of its surfaces; 0: nothing. */
+static int touch(const APPLE_AGX_GDI_JOB *job, unsigned int o,
+                 unsigned int role, TOUCH *t) {
+  const APPLE_AGX_GDI_JOB_OP *op = &job->Ops[o];
+  const APPLE_AGX_GDI_SURFACE_VIEW *s =
+      role == TOUCH_SOURCE ? &op->Source : &op->Destination;
+  APPLE_AGX_GDI_JOB_RECT r;
+  zero_bytes(t, sizeof(*t));
+  if (op->Skip) return 0;
+  if (role == TOUCH_TABLE) {
+    t->Va = t->Low = op->Table;
+    t->SurfaceBytes = t->Pitch = t->RowBytes = APPLE_AGX_GDI_GAMMA_ROW_BYTES;
+    t->High = t->Low + t->RowBytes;
+    t->Rows = 1u;
+    t->Read = 1;
+    return op->Table != 0ULL;
+  }
+  if (role == TOUCH_SOURCE && op->Mapping == APPLE_AGX_GDI_MAP_NONE) return 0;
+  r = op_box(job, op);
+  if (role == TOUCH_DESTINATION) {
+    t->Write = 1;
+    switch (op->Kernel) {
+    case AppleAgxGdiKernelIdFill: case AppleAgxGdiKernelIdCopy:
+    case AppleAgxGdiKernelIdCopy8: case AppleAgxGdiKernelIdStretch:
+    case AppleAgxGdiKernelIdCombine:
+      t->Whole = op->RectCount == 1u;
+      break;
+    default: /* mixes with the old pixels, or leaves some */
+      t->Read = 1;
+      break;
+    }
+  } else {
+    t->Read = 1;
+    if (op->Mapping == APPLE_AGX_GDI_MAP_OFFSET) {
+      const int x = op->SourceRect.Left - op->DestinationRect.Left;
+      const int y = op->SourceRect.Top - op->DestinationRect.Top;
+      r.Left += x; r.Right += x; r.Top += y; r.Bottom += y;
+    } else {
+      r = op->SourceRect;
+    }
+  }
+  t->Va = s->Va;
+  t->SurfaceBytes = (unsigned long long)(s->Height - 1u) * s->Pitch +
+                    (unsigned long long)s->Width * s->BytesPerPixel;
+  t->Pitch = s->Pitch;
+  t->Rows = extent(r.Top, r.Bottom);
+  t->RowBytes = extent(r.Left, r.Right) * s->BytesPerPixel;
+  t->Low = s->Va + (unsigned long long)(unsigned int)r.Top * s->Pitch +
+           (unsigned long long)(unsigned int)r.Left * s->BytesPerPixel;
+  t->High = t->Low + (unsigned long long)(t->Rows - 1u) * t->Pitch + t->RowBytes;
+  return 1;
+}
+
+static unsigned long long segment_end(const APPLE_AGX_GDI_BOUNCE_SEGMENT *s) {
+  return s->Va + (unsigned long long)(s->Rows - 1u) * s->Pitch + s->RowBytes;
+}
+
+/* Make segment s hold segment b too. With one pitch the rows stay rows, else
+ * (or when rows would run into each other) it becomes a single long row. */
+static int segment_join(APPLE_AGX_GDI_BOUNCE_SEGMENT *s,
+                        const APPLE_AGX_GDI_BOUNCE_SEGMENT *b) {
+  const APPLE_AGX_GDI_BOUNCE_SEGMENT *const both[2] = {s, b};
+  const unsigned int pitch = s->Pitch;
+  const unsigned long long low = s->Va < b->Va ? s->Va : b->Va;
+  const unsigned long long end =
+      segment_end(s) > segment_end(b) ? segment_end(s) : segment_end(b);
+  unsigned int i, left = 0u, right = 0u, bottom = 0u;
+  if (end - low > APPLE_AGX_GDI_BOUNCE_BYTES) return 0;
+  if (pitch == b->Pitch) {
+    /* A block whose row seems to wrap starts left of the first one's column. */
+    for (i = 0u; i < 2u; ++i) {
+      const unsigned int column = (unsigned int)((both[i]->Va - low) % pitch);
+      if (column + both[i]->RowBytes > pitch && pitch - column > left)
+        left = pitch - column;
+    }
+    for (i = 0u; i < 2u; ++i) {
+      const unsigned long long from = both[i]->Va - (low - left);
+      const unsigned int r = (unsigned int)(from % pitch) + both[i]->RowBytes;
+      const unsigned int l = (unsigned int)(from / pitch) + both[i]->Rows;
+      if (r > right) right = r;
+      if (l > bottom) bottom = l;
+    }
+    if (right <= pitch) {
+      s->Va = low - left;
+      s->RowBytes = right;
+      s->Rows = bottom;
+      return 1;
+    }
+  }
+  s->Va = low;
+  s->Pitch = s->RowBytes = (unsigned int)(end - low);
+  s->Rows = 1u;
+  return 1;
+}
+
+static int segment_add(APPLE_AGX_GDI_BOUNCE *plan, const TOUCH *t) {
+  APPLE_AGX_GDI_BOUNCE_SEGMENT s;
+  unsigned int k;
+  zero_bytes(&s, sizeof(s));
+  s.Va = t->Low;
+  s.Pitch = t->Pitch;
+  s.RowBytes = t->RowBytes;
+  s.Rows = t->Rows;
+  if (t->High - t->Low > APPLE_AGX_GDI_BOUNCE_BYTES) return 0;
+  /* Take in every segment it touches; that may make it touch others. */
+  for (k = 0u; k < plan->Count;) {
+    const APPLE_AGX_GDI_BOUNCE_SEGMENT *b = &plan->Segments[k];
+    if (s.Va >= segment_end(b) || b->Va >= segment_end(&s)) {
+      ++k;
+      continue;
+    }
+    if (!segment_join(&s, b)) return 0;
+    plan->Segments[k] = plan->Segments[--plan->Count];
+    k = 0u;
+  }
+  if (plan->Count == APPLE_AGX_GDI_BOUNCE_MAX_SEGMENTS) return 0;
+  plan->Segments[plan->Count++] = s;
+  return 1;
+}
+
+static APPLE_AGX_GDI_BOUNCE_SEGMENT *segment_of(APPLE_AGX_GDI_BOUNCE *plan,
+                                                const TOUCH *t) {
+  unsigned int i;
+  for (i = 0u; i < plan->Count; ++i)
+    if (t->Low < segment_end(&plan->Segments[i]) &&
+        plan->Segments[i].Va < t->High)
+      return &plan->Segments[i];
+  return 0;
+}
+
+/* Every byte of the touch is one that the segment copies. */
+static int segment_holds(const APPLE_AGX_GDI_BOUNCE_SEGMENT *s, const TOUCH *t) {
+  const unsigned long long from = t->Low - s->Va;
+  if (t->Low < s->Va || t->High > segment_end(s)) return 0;
+  return s->Rows == 1u || (t->Rows == 1u || t->Pitch == s->Pitch
+      ? from % s->Pitch + t->RowBytes <= s->RowBytes : 0);
+}
+
+int AppleAgxGdiBouncePlan(const APPLE_AGX_GDI_JOB *Job,
+                          APPLE_AGX_GDI_REACH Reach, void *Opaque,
+                          APPLE_AGX_GDI_BOUNCE *Plan) {
+  unsigned int o, role, i;
+  unsigned long long at = 0ULL;
+  int grown = 1;
+  TOUCH t;
+  if (!Plan) return 0;
+  zero_bytes(Plan, sizeof(*Plan));
+  if (!Reach || !job_valid(Job)) return 0;
+  for (o = 0u; o < Job->OpCount; ++o)
+    for (role = 0u; role < TOUCH_ROLES; ++role)
+      if (touch(Job, o, role, &t) &&
+          !Reach(Opaque, t.Va, t.SurfaceBytes, t.Write) &&
+          !segment_add(Plan, &t))
+        goto refuse;
+  if (!Plan->Count) return 0;
+  /* What overlaps a segment lives there too: one copy of every byte. Each
+   * round but the last makes a segment larger, up to the arena's size. */
+  while (grown) {
+    grown = 0;
+    for (o = 0u; o < Job->OpCount; ++o)
+      for (role = 0u; role < TOUCH_ROLES; ++role) {
+        const APPLE_AGX_GDI_BOUNCE_SEGMENT *s;
+        if (!touch(Job, o, role, &t) || !(s = segment_of(Plan, &t)) ||
+            segment_holds(s, &t))
+          continue;
+        if (!segment_add(Plan, &t)) goto refuse;
+        grown = 1;
+      }
+  }
+  for (o = 0u; o < Job->OpCount; ++o)
+    for (role = 0u; role < TOUCH_ROLES; ++role) {
+      APPLE_AGX_GDI_BOUNCE_SEGMENT *s;
+      if (!touch(Job, o, role, &t) || !(s = segment_of(Plan, &t))) continue;
+      if (t.Read) s->In = 1u;
+      if (t.Write) s->Out = Plan->Out = 1u;
+    }
+  for (i = 0u; i < Plan->Count; ++i) {
+    APPLE_AGX_GDI_BOUNCE_SEGMENT *s = &Plan->Segments[i];
+    int whole = 0;
+    at += (s->Va - at) & 0xfffULL;
+    s->Offset = (unsigned int)at;
+    at += segment_end(s) - s->Va;
+    if (at > APPLE_AGX_GDI_BOUNCE_BYTES) goto refuse;
+    /* Pixels between the written ones go back as they came. */
+    for (o = 0u; o < Job->OpCount && !whole; ++o)
+      whole = touch(Job, o, TOUCH_DESTINATION, &t) && t.Whole &&
+              t.Low == s->Va && t.RowBytes == s->RowBytes && t.Rows == s->Rows &&
+              (t.Rows == 1u || t.Pitch == s->Pitch);
+    if (!whole) s->In = 1u;
+  }
+  Plan->Bytes = (unsigned int)at;
+  return 1;
+refuse:
+  zero_bytes(Plan, sizeof(*Plan));
+  return 0;
+}
+
+void AppleAgxGdiBounceMove(APPLE_AGX_GDI_JOB *Job,
+                           const APPLE_AGX_GDI_BOUNCE *Plan,
+                           unsigned long long ArenaVa, int Back) {
+  unsigned int o, role, i;
+  TOUCH t;
+  for (o = 0u; o < Job->OpCount; ++o)
+    for (role = 0u; role < TOUCH_ROLES; ++role) {
+      APPLE_AGX_GDI_JOB_OP *op = &Job->Ops[o];
+      unsigned long long *va = role == TOUCH_SOURCE ? &op->Source.Va :
+          role == TOUCH_DESTINATION ? &op->Destination.Va : &op->Table;
+      if (!touch(Job, o, role, &t)) continue;
+      for (i = 0u; i < Plan->Count; ++i) {
+        const APPLE_AGX_GDI_BOUNCE_SEGMENT *s = &Plan->Segments[i];
+        const unsigned long long arena = ArenaVa + s->Offset;
+        const unsigned long long from = Back ? arena : s->Va;
+        if (t.Low < from || t.High > from + (segment_end(s) - s->Va)) continue;
+        *va += (Back ? s->Va : arena) - from;
+        break;
+      }
+    }
+}
+
+int AppleAgxGdiJobReached(const APPLE_AGX_GDI_JOB *Job,
+                          APPLE_AGX_GDI_REACH Reach, void *Opaque,
+                          unsigned long long Va, unsigned long long Bytes) {
+  unsigned int o, role;
+  TOUCH t;
+  if (!Reach || !job_valid(Job)) return 0;
+  for (o = 0u; o < Job->OpCount; ++o)
+    for (role = 0u; role < TOUCH_ROLES; ++role)
+      if (touch(Job, o, role, &t) &&
+          !(t.Low >= Va && t.High <= Va + Bytes) &&
+          !Reach(Opaque, t.Va, t.SurfaceBytes, t.Write))
+        return 0;
+  return 1;
+}

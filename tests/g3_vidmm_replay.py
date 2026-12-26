@@ -37,7 +37,7 @@ FUNCTIONS = {
         "AdmissionGpuvaG3ResolveTable", "AdmissionG3RecordSetRootSeen", "AdmissionDdiSetRootPageTable",
         "AdmissionGpuvaG3SubmitVirtualPaging",
         "AdmissionG4GraphAccess", "AdmissionG4LogicalEnvelopeAccess",
-        "AdmissionG4GraphAccessTyped", "AdmissionG3PresentSurfaceBytes", "AdmissionG3GdiSurfaceAccessible", "AdmissionG3GdiArenaProven", "AdmissionG3GdiProve",
+        "AdmissionG4GraphAccessTyped", "AdmissionG3PresentSurfaceBytes", "AdmissionG3GdiReach", "AdmissionG3GdiArenaProven", "AdmissionG3GdiProve", "AdmissionG3GdiBouncePlan", "AdmissionG3GdiBounceBegin", "AdmissionG3GdiBounceUndo", "AdmissionG3GdiBounceEnd",
         "AdmissionG3PresentAccessible", "AdmissionG4FindPrivateScene", "AdmissionG4FindPrivateResubmission", "AdmissionG4PrivateGraphAccess",
         "AdmissionG4PrivateGeometry", "AdmissionG4PrivateUnqueue", "AdmissionGpuvaG3PrivateContextBusy", "AdmissionGpuvaG3BeginJobAs",
         "AdmissionGpuvaG3BeginJob",
@@ -126,7 +126,8 @@ def generate(revision=None, function_revisions=None):
                 # Real in test_gdi_cpu_draw.py; no GDI job runs here.
                 parts.append("static BOOLEAN AdmissionG3DrawGdiLocked(ADMISSION_G3_STATE *p, "
                              "ADMISSION_RENDER_CONTEXT *c, APPLE_AGX_GDI_JOB *j) "
-                             "{ (void)p; (void)c; (void)j; assert(0); return FALSE; }\n")
+                             "{ (void)p; (void)c; (void)j; assert(0); return FALSE; }\n"
+                             "#define GDI_BOUNCE_STUBS\n#include \"gdi_bounce_replay.h\"\n")
             parts.append(f'#line 1 "{filename}:{name}"\n')
             function_source = source
             if revision is not None and name in (

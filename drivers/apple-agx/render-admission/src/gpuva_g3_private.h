@@ -70,6 +70,25 @@ typedef struct _ADMISSION_G3_BEGIN_SPLITS {
 #define ADMISSION_G3_RETAINED_FIRST_SLOT 2u
 #define ADMISSION_G3_RETAINED_SLOT_COUNT 4u
 
+/* The GDI job that runs through its process's bounce arena, from the copy in
+ * to the end of the copy out; Fence 0: none. */
+typedef struct _ADMISSION_G3_GDI_BOUNCE {
+  ULONG Fence;
+  struct _ADMISSION_G3_PROCESS *Process;
+  ADMISSION_RENDER_CONTEXT *Context; /* lives as long as its fence */
+  APPLE_AGX_GDI_BOUNCE Plan;
+} ADMISSION_G3_GDI_BOUNCE;
+
+/* The memory of one bounce arena, and what a copy needs: nothing is
+ * allocated when a job comes. */
+typedef struct _ADMISSION_GDI_BOUNCE_MEMORY {
+  PMDL Pages;   /* cached, in 64 KiB pieces */
+  PUCHAR Cpu;
+  PMDL Part;    /* the piece of Pages a job uses, for KeFlushIoBuffers */
+  PMDL View;    /* surface pages, ... */
+  PVOID Window; /* ... and the reserved address they are mapped at */
+} ADMISSION_GDI_BOUNCE_MEMORY;
+
 typedef struct _ADMISSION_G3_STATE {
   ADMISSION_CONTEXT *Adapter;
   FAST_MUTEX Lock;
@@ -161,6 +180,7 @@ typedef struct _ADMISSION_G3_STATE {
   /* G2 HW2 receipt-only: private VA reservations made and refused, present
    * arenas made and refused. */
   LONG ReserveMade, ReserveRefused, PresentArenasMade, PresentArenasRefused;
+  ADMISSION_G3_GDI_BOUNCE GdiBounce;
   /* G2 HW2b receipt-only: presents per path reason (AdmissionG3NotePresentPath)
    * and the QPC of the last receipt write. */
   LONG PresentPath[ADMISSION_G2_PRESENT_PATH_REASONS];
@@ -340,6 +360,13 @@ typedef struct _ADMISSION_G3_PROCESS {
   /* The same for GDI jobs (apple_agx_gdi_job.h), in a process with a GDI
    * context while GDI acceleration is on. */
   APPLE_AGX_G3_PRIVATE_EXTENT GdiArena;
+  /* Its bounce arena (render_gdi_job.h): a reserved leaf window after the TVB
+   * window (0: none, always so without GDI acceleration), the leaf table,
+   * the memory, and whether it is mapped. */
+  ULONGLONG BounceVa, BounceLeafIpa;
+  APPLE_AGX_G3_PRIVATE_EXTENT BounceLeafTable;
+  ADMISSION_GDI_BOUNCE_MEMORY *BounceMemory;
+  BOOLEAN BounceMapped, BounceRefused;
   APPLE_AGX_G3_PRIVATE_MANAGER PrivateManager;
   APPLE_AGX_RENDER_MANAGER_STATE FirmwareManager;
   /* rc80 (apple_agx_g3_tvb.h): the 256 MiB TVB window reserved right after
@@ -387,7 +414,10 @@ static inline void AdmissionG3NativeInvalidatePtes(ADMISSION_G3_PROCESS *p,
       AppleAgxG3NativeCacheInvalidate(&p->NativeReady, ptes[i].Allocation);
 }
 
-/* Link the private window's leaf, then every registered TVB window leaf,
+/* The private, the TVB and the GDI bounce window. */
+#define ADMISSION_G3_PRIVATE_LEAVES (2u + APPLE_AGX_G3_TVB_LEAVES)
+
+/* Link the private window's leaf, then every registered TVB and bounce leaf,
  * below the current root (after a root bind or a parent update). */
 static inline BOOLEAN AdmissionG3AttachPrivateLeaves(ADMISSION_G3_PROCESS *p) {
   UINT i;
@@ -398,13 +428,15 @@ static inline BOOLEAN AdmissionG3AttachPrivateLeaves(ADMISSION_G3_PROCESS *p) {
         !AppleAgxGpuvaG3GraphAttachPrivate(&p->Graph,
             p->TvbVa + (ULONGLONG)i * APPLE_AGX_G3_TVB_LEAF_BYTES,
             p->PrivateMiddleIpa, p->TvbLeafIpa[i])) return FALSE;
-  return TRUE;
+  return !p->BounceLeafIpa ||
+      AppleAgxGpuvaG3GraphAttachPrivate(&p->Graph, p->BounceVa,
+          p->PrivateMiddleIpa, p->BounceLeafIpa) ? TRUE : FALSE;
 }
 
 /* The private leaf set for root parking: entry 0 is the private window. */
 static inline UINT AdmissionG3PrivateLeafSet(const ADMISSION_G3_PROCESS *p,
-    ULONGLONG vas[1u + APPLE_AGX_G3_TVB_LEAVES],
-    ULONGLONG leaves[1u + APPLE_AGX_G3_TVB_LEAVES]) {
+    ULONGLONG vas[ADMISSION_G3_PRIVATE_LEAVES],
+    ULONGLONG leaves[ADMISSION_G3_PRIVATE_LEAVES]) {
   UINT i, count = 1u;
   vas[0] = p->PrivateVa;
   leaves[0] = p->PrivateLeafIpa;
@@ -413,6 +445,10 @@ static inline UINT AdmissionG3PrivateLeafSet(const ADMISSION_G3_PROCESS *p,
       vas[count] = p->TvbVa + (ULONGLONG)i * APPLE_AGX_G3_TVB_LEAF_BYTES;
       leaves[count++] = p->TvbLeafIpa[i];
     }
+  if (p->BounceLeafIpa) {
+    vas[count] = p->BounceVa;
+    leaves[count++] = p->BounceLeafIpa;
+  }
   return count;
 }
 
@@ -449,6 +485,12 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *Adapter,
 BOOLEAN AdmissionG3DrawGdiLocked(ADMISSION_G3_STATE *State,
                                  ADMISSION_RENDER_CONTEXT *Context,
                                  APPLE_AGX_GDI_JOB *Job);
+/* Copy a planned job's surfaces into the bounce arena, or its results out.
+ * Lock as for AdmissionG3DrawGdiLocked. FALSE: not everything was copied. */
+BOOLEAN AdmissionG3GdiBounceCopyLocked(ADMISSION_G3_STATE *State,
+                                       ADMISSION_RENDER_CONTEXT *Context,
+                                       const APPLE_AGX_GDI_BOUNCE *Plan,
+                                       BOOLEAN Out);
 NTSTATUS AdmissionG3ExecuteVirtualPaging(
     ADMISSION_CONTEXT *Adapter, const ADMISSION_PAGING_RECORD *Record);
 NTSTATUS AdmissionGpuvaG3SubmitVirtualPaging(

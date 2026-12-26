@@ -1446,6 +1446,20 @@ Done:
   return ok;
 }
 
+static VOID AdmissionGdiBounceFree(ADMISSION_GDI_BOUNCE_MEMORY *memory) {
+  if (memory->Window != NULL)
+    MmFreeMappingAddress(memory->Window, ADMISSION_POOL_TAG);
+  if (memory->View != NULL)
+    ExFreePoolWithTag(memory->View, ADMISSION_POOL_TAG);
+  if (memory->Part != NULL) IoFreeMdl(memory->Part);
+  if (memory->Cpu != NULL) MmUnmapLockedPages(memory->Cpu, memory->Pages);
+  if (memory->Pages != NULL) {
+    MmFreePagesFromMdl(memory->Pages);
+    ExFreePool(memory->Pages);
+  }
+  ExFreePoolWithTag(memory, ADMISSION_POOL_TAG);
+}
+
 static BOOLEAN AdmissionG3PrivateDestroyStorage(ADMISSION_G3_PROCESS *p) {
   ADMISSION_BACKEND_MEMORY_VIEW view;
   UINT i;
@@ -3732,6 +3746,11 @@ C_ASSERT(APPLE_AGX_G4_PRIVATE_VA_BYTES == APPLE_AGX_G3_PRIVATE_VA_BYTES);
 C_ASSERT((APPLE_AGX_G4_PRIVATE_VA_BASE >> 36) ==
          ((APPLE_AGX_G4_PRIVATE_VA_BASE + APPLE_AGX_G4_PRIVATE_VA_BYTES +
            APPLE_AGX_G3_TVB_VA_BYTES - 1ULL) >> 36));
+/* So does the GDI bounce window behind it. */
+C_ASSERT((APPLE_AGX_G4_PRIVATE_VA_BASE >> 36) ==
+         ((APPLE_AGX_G4_PRIVATE_VA_BASE + APPLE_AGX_G4_PRIVATE_VA_BYTES +
+           APPLE_AGX_G3_TVB_VA_BYTES + APPLE_AGX_G3_TVB_LEAF_BYTES - 1ULL) >> 36));
+C_ASSERT(APPLE_AGX_GDI_BOUNCE_BYTES <= APPLE_AGX_G3_TVB_LEAF_BYTES);
 
 _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateProcess(
     PVOID MiniportDeviceContext, DXGKARG_CREATEPROCESS *Args) {
@@ -3819,6 +3838,22 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateProcess(
         reserve.StartVirtualAddress == base &&
         reserve.SizeInBytes >= APPLE_AGX_G3_TVB_VA_BYTES)
       process->TvbVa = base;
+  }
+  if (adapter->GdiAccel != 0u && !process->CpuOnlyMappings) {
+    /* The GDI bounce arena's leaf window, in the same root slot. Without it
+     * the CPU draws what the GPU cannot reach. */
+    DXGKARGCB_RESERVEGPUVIRTUALADDRESSRANGE reserve = {0};
+    ULONGLONG base = process->PrivateVa + APPLE_AGX_G3_PRIVATE_VA_BYTES +
+        APPLE_AGX_G3_TVB_VA_BYTES;
+    reserve.hDxgkProcess = Args->hDxgkProcess;
+    reserve.SizeInBytes = APPLE_AGX_G3_TVB_LEAF_BYTES;
+    reserve.Alignment = (UINT)APPLE_AGX_G3_TVB_LEAF_BYTES;
+    reserve.BaseAddress = base;
+    if (NT_SUCCESS(adapter->Interface.DxgkCbReserveGpuVirtualAddressRange(
+            adapter->Interface.DeviceHandle, &reserve)) &&
+        reserve.StartVirtualAddress == base &&
+        reserve.SizeInBytes >= APPLE_AGX_G3_TVB_LEAF_BYTES)
+      process->BounceVa = base;
   }
   status = AdmissionG3BootstrapRoot(process);
   if (!NT_SUCCESS(status)) goto Fail;
@@ -4019,6 +4054,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiDestroyProcess(
     ExReleaseFastMutex(&state->Lock);
     return STATUS_DEVICE_BUSY;
   }
+  /* The graph is gone, and with it every mapping of these pages. */
+  if (process->BounceMemory != NULL) {
+    AdmissionGdiBounceFree(process->BounceMemory);
+    process->BounceMemory = NULL;
+    InterlockedDecrement(&adapter->GdiBounce[AdmissionGdiBounceArenas]);
+  }
   while (process->TableShadows != NULL) {
     ADMISSION_G3_TABLE_SHADOW *entry = process->TableShadows;
     if (AppleAgxMemoryRelease(&process->Io, &entry->Memory) !=
@@ -4203,6 +4244,141 @@ static NTSTATUS AdmissionG3GdiArenaEnsureLocked(ADMISSION_G3_PROCESS *process) {
   return status;
 }
 
+/* PASSIVE_LEVEL, no lock: finding the pages may take Windows a while. */
+static ADMISSION_GDI_BOUNCE_MEMORY *AdmissionGdiBounceAllocate(VOID) {
+  ADMISSION_GDI_BOUNCE_MEMORY *memory;
+  PHYSICAL_ADDRESS low, high, skip;
+  const PFN_NUMBER *frames;
+  ULONG i;
+  memory = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*memory),
+                           ADMISSION_POOL_TAG);
+  if (memory == NULL) return NULL;
+  RtlZeroMemory(memory, sizeof(*memory));
+  low.QuadPart = 0;
+  high.QuadPart = (LONGLONG)(ADMISSION_HVC_PHYSICAL_LIMIT - 1ULL);
+  skip.QuadPart = 0x10000;
+  /* Zeroed by Windows: a process sees no bytes of another one. */
+  memory->Pages = MmAllocatePagesForMdlEx(low, high, skip,
+      APPLE_AGX_GDI_BOUNCE_BYTES, MmCached,
+      MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS | MM_ALLOCATE_FULLY_REQUIRED);
+  if (memory->Pages == NULL ||
+      MmGetMdlByteCount(memory->Pages) != APPLE_AGX_GDI_BOUNCE_BYTES)
+    goto Fail;
+  frames = MmGetMdlPfnArray(memory->Pages);
+  for (i = 0u; i < APPLE_AGX_GDI_BOUNCE_BYTES / PAGE_SIZE; ++i)
+    if ((frames[i & ~15u] & 15u) != 0u ||
+        frames[i] != frames[i & ~15u] + (i & 15u))
+      goto Fail;
+  memory->Cpu = MmMapLockedPagesSpecifyCache(memory->Pages, KernelMode,
+      MmCached, NULL, FALSE, NormalPagePriority | MdlMappingNoExecute);
+  if (memory->Cpu == NULL) goto Fail;
+  memory->Part = IoAllocateMdl(MmGetMdlVirtualAddress(memory->Pages),
+      APPLE_AGX_GDI_BOUNCE_BYTES, FALSE, FALSE, NULL);
+  memory->View = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+      MmSizeOfMdl(NULL, ADMISSION_GDI_BOUNCE_WINDOW_BYTES), ADMISSION_POOL_TAG);
+  memory->Window = MmAllocateMappingAddress(ADMISSION_GDI_BOUNCE_WINDOW_BYTES,
+                                            ADMISSION_POOL_TAG);
+  if (memory->Part != NULL && memory->View != NULL && memory->Window != NULL)
+    return memory;
+Fail:
+  AdmissionGdiBounceFree(memory);
+  return NULL;
+}
+
+/* Caller holds the state lock. Once for a process; a refusal is final, so no
+ * job pays for a second try. */
+static BOOLEAN AdmissionG3GdiBounceMapLocked(ADMISSION_G3_PROCESS *p) {
+  ADMISSION_CONTEXT *adapter = p->State->Adapter;
+  const UINT count = APPLE_AGX_GDI_BOUNCE_BYTES / 0x4000u;
+  const PFN_NUMBER *frames;
+  ADMISSION_BACKEND_MEMORY_VIEW view;
+  UINT i, done;
+  LONG why = 3;
+  if (p->BounceMapped) return TRUE;
+  if (p->BounceMemory == NULL || p->BounceRefused || p->Poisoned ||
+      p->Graph.Uncertain || p->Graph.JobInFlight || !p->PrivateMiddleIpa)
+    return FALSE;
+  if (!NT_SUCCESS(AdmissionMemoryRuntimePrivateView(adapter, &view)) ||
+      view.CpuAddress == NULL)
+    return FALSE;
+  if (!p->BounceLeafIpa) {
+    APPLE_AGX_G3_PRIVATE_EXTENT *e = &p->BounceLeafTable;
+    if (!AppleAgxG3PrivateAllocate(&p->State->PrivatePool, p->Graph.ProcessId,
+            0x10000u, e))
+      goto Refused;
+    RtlZeroMemory((PUCHAR)view.CpuAddress + e->Offset, e->Bytes);
+    KeMemoryBarrier();
+    if (!AppleAgxGpuvaG3GraphRegisterTable(&p->Graph,
+            view.GuestIpaAddress + e->Offset, 2u)) {
+      if (!p->Graph.Uncertain) (void)AdmissionG3PrivateFreeExtent(p, &view, e);
+      goto Refused;
+    }
+    p->BounceLeafIpa = view.GuestIpaAddress + e->Offset;
+  }
+  if (!AppleAgxGpuvaG3GraphAttachPrivate(&p->Graph, p->BounceVa,
+          p->PrivateMiddleIpa, p->BounceLeafIpa))
+    goto Refused;
+  why = 4;
+  frames = MmGetMdlPfnArray(p->BounceMemory->Pages);
+  for (done = 0u; p->State->Client.RunPages && done < count;) {
+    unsigned long long pages[AGX_GPUVA_V5_RUN_PAGES];
+    UINT n = count - done, mapped;
+    if (n > AGX_GPUVA_V5_RUN_PAGES) n = AGX_GPUVA_V5_RUN_PAGES;
+    if (n > p->State->Client.RunPages) n = (UINT)p->State->Client.RunPages;
+    for (i = 0u; i < n; ++i)
+      pages[i] = (ULONGLONG)frames[(done + i) * 4u] << PAGE_SHIFT;
+    mapped = AppleAgxGpuvaG3GraphMapRun(&p->Graph, p->BounceLeafIpa, done,
+        pages, n, TRUE, AppleAgxGpuvaG3PrivateBacking, false, NULL);
+    done += mapped;
+    if (mapped != n) break;
+  }
+  /* Finds the pages of the runs already mapped. */
+  for (i = 0u; i < count; ++i)
+    if (!AppleAgxGpuvaG3GraphUpdateLeafBacking(&p->Graph, p->BounceLeafIpa, i,
+            (ULONGLONG)frames[i * 4u] << PAGE_SHIFT, TRUE,
+            AppleAgxGpuvaG3PrivateBacking)) {
+      if (p->Graph.Uncertain ||
+          !AdmissionG3TvbUnmapPages(p, p->BounceLeafIpa, 0u, count))
+        ADMISSION_G3_POISON(p, 1u);
+      goto Refused;
+    }
+  p->BounceMapped = TRUE;
+  return TRUE;
+Refused:
+  p->BounceRefused = TRUE;
+  InterlockedExchange(&adapter->GdiBounce[AdmissionGdiBounceArenaWhy], why);
+  return FALSE;
+}
+
+/* The memory of a process's bounce arena, or none: PASSIVE_LEVEL, no lock. */
+static VOID AdmissionG3GdiBounceEnsure(ADMISSION_G3_PROCESS *process) {
+  ADMISSION_CONTEXT *adapter = process->State->Adapter;
+  ADMISSION_GDI_BOUNCE_MEMORY *memory;
+  volatile LONG *arenas = &adapter->GdiBounce[AdmissionGdiBounceArenas];
+  if (process->BounceVa == 0ULL || process->BounceMemory != NULL) return;
+  if (InterlockedIncrement(arenas) > (LONG)ADMISSION_GDI_BOUNCE_ARENAS) {
+    InterlockedDecrement(arenas);
+    InterlockedExchange(&adapter->GdiBounce[AdmissionGdiBounceArenaWhy], 1);
+    return;
+  }
+  memory = AdmissionGdiBounceAllocate();
+  ExAcquireFastMutex(&process->State->Lock);
+  if (memory != NULL && process->BounceMemory == NULL) {
+    process->BounceMemory = memory;
+    memory = NULL;
+    (void)AdmissionG3GdiBounceMapLocked(process);
+    ExReleaseFastMutex(&process->State->Lock);
+    return;
+  }
+  ExReleaseFastMutex(&process->State->Lock);
+  /* None, or another context of the process was first. */
+  InterlockedDecrement(arenas);
+  if (memory != NULL)
+    AdmissionGdiBounceFree(memory);
+  else
+    InterlockedExchange(&adapter->GdiBounce[AdmissionGdiBounceArenaWhy], 2);
+}
+
 NTSTATUS AdmissionGpuvaG3EnsureGdiArena(ADMISSION_RENDER_CONTEXT *context) {
   ADMISSION_G3_PROCESS *process;
   NTSTATUS status;
@@ -4211,6 +4387,7 @@ NTSTATUS AdmissionGpuvaG3EnsureGdiArena(ADMISSION_RENDER_CONTEXT *context) {
   ExAcquireFastMutex(&process->State->Lock);
   status = AdmissionG3GdiArenaEnsureLocked(process);
   ExReleaseFastMutex(&process->State->Lock);
+  AdmissionG3GdiBounceEnsure(process);
   return status;
 }
 
@@ -4617,13 +4794,12 @@ static ULONG AdmissionG3PresentSurfaceBytes(const APPLE_AGX_PRESENT_SURFACE *s) 
   return bytes > 0xffffffffULL ? 0u : (ULONG)bytes;
 }
 
-static BOOLEAN AdmissionG3GdiSurfaceAccessible(ADMISSION_G3_PROCESS *process,
-    const APPLE_AGX_GDI_SURFACE_VIEW *surface, int write) {
-  const ULONGLONG bytes = (ULONGLONG)(surface->Height - 1u) * surface->Pitch +
-      (ULONGLONG)surface->Width * surface->BytesPerPixel;
+/* APPLE_AGX_GDI_REACH */
+static int AdmissionG3GdiReach(void *opaque, unsigned long long va,
+                               unsigned long long bytes, int write) {
   return bytes <= 0xffffffffULL &&
-      AdmissionG4GraphAccessTyped(process, surface->Va, (ULONG)bytes, write,
-          AppleAgxG4AccessProcess, 0u) ? TRUE : FALSE;
+      AdmissionG4GraphAccessTyped((ADMISSION_G3_PROCESS *)opaque, va,
+          (ULONG)bytes, write, AppleAgxG4AccessProcess, 0u);
 }
 
 static BOOLEAN AdmissionG3GdiArenaProven(const ADMISSION_G3_PROCESS *process,
@@ -4634,27 +4810,88 @@ static BOOLEAN AdmissionG3GdiArenaProven(const ADMISSION_G3_PROCESS *process,
 }
 
 /* All or nothing: the operations build on each other's pixels, so one the
- * GPU cannot reach sends the whole job to the CPU. */
+ * GPU cannot reach sends the whole job through the bounce arena or to the
+ * CPU. What a job in the arena names there is reached. */
 static BOOLEAN AdmissionG3GdiProve(ADMISSION_G3_PROCESS *process,
     const ADMISSION_PRESENT_COMPUTE *present) {
-  const APPLE_AGX_GDI_JOB *job = present->Gdi;
-  ULONG i;
+  const ADMISSION_G3_GDI_BOUNCE *bounce = &process->State->GdiBounce;
+  const BOOLEAN bounced =
+      bounce->Fence != 0u && bounce->Process == process ? TRUE : FALSE;
   if (!AdmissionG3GdiArenaProven(process, present)) return FALSE;
-  for (i = 0u; i < job->OpCount; ++i) {
-    const APPLE_AGX_GDI_JOB_OP *op = &job->Ops[i];
-    if (op->Skip) continue; /* drawn by the CPU */
-    if (AdmissionG3GdiSurfaceAccessible(process, &op->Destination, 1) &&
-        (op->Mapping == APPLE_AGX_GDI_MAP_NONE ||
-         AdmissionG3GdiSurfaceAccessible(process, &op->Source, 0)) &&
-        (op->Table == 0ULL ||
-         AdmissionG4GraphAccessTyped(process, op->Table,
-             APPLE_AGX_GDI_GAMMA_ROW_BYTES, 0, AppleAgxG4AccessProcess, 0u)))
-      continue;
-    InterlockedIncrement(
-        &process->State->Adapter->GdiJobs[AdmissionGdiJobSkipped]);
+  if (AppleAgxGdiJobReached(present->Gdi, AdmissionG3GdiReach, process,
+          bounced ? process->BounceVa : 0ULL,
+          bounced ? bounce->Plan.Bytes : 0ULL))
+    return TRUE;
+  InterlockedIncrement(
+      &process->State->Adapter->GdiJobs[AdmissionGdiJobSkipped]);
+  return FALSE;
+}
+
+/* Can the job go through the bounce arena? Lock held. */
+static BOOLEAN AdmissionG3GdiBouncePlan(ADMISSION_G3_PROCESS *process,
+    const APPLE_AGX_GDI_JOB *job, APPLE_AGX_GDI_BOUNCE *plan) {
+  volatile LONG *counters = process->State->Adapter->GdiBounce;
+  if (!AdmissionG3GdiBounceMapLocked(process)) {
+    InterlockedIncrement(&counters[AdmissionGdiBounceNoArena]);
     return FALSE;
   }
+  if (AppleAgxGdiBouncePlan(job, AdmissionG3GdiReach, process, plan))
+    return TRUE;
+  InterlockedIncrement(&counters[AdmissionGdiBounceNoRoom]);
+  return FALSE;
+}
+
+/* Right before the job starts, with no other job running: copy in, and let
+ * the bound job name the arena. FALSE: nothing changed, the CPU may draw. */
+static BOOLEAN AdmissionG3GdiBounceBegin(ADMISSION_G3_STATE *state,
+    ADMISSION_RENDER_CONTEXT *context, ULONG fence, APPLE_AGX_GDI_JOB *job) {
+  ADMISSION_G3_GDI_BOUNCE *bounce = &state->GdiBounce;
+  ADMISSION_G3_PROCESS *process =
+      (ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
+  if (!AdmissionG3GdiBouncePlan(process, job, &bounce->Plan)) return FALSE;
+  if (!AdmissionG3GdiBounceCopyLocked(state, context, &bounce->Plan, FALSE)) {
+    InterlockedIncrement(&state->Adapter->GdiBounce[AdmissionGdiBounceNoCopy]);
+    return FALSE;
+  }
+  AppleAgxGdiBounceMove(job, &bounce->Plan, process->BounceVa, 0);
+  bounce->Process = process;
+  bounce->Context = context;
+  bounce->Fence = fence;
   return TRUE;
+}
+
+/* The job does not start after all: it names its surfaces again. */
+static VOID AdmissionG3GdiBounceUndo(ADMISSION_G3_STATE *state, ULONG fence) {
+  ADMISSION_G3_GDI_BOUNCE *bounce = &state->GdiBounce;
+  ADMISSION_BACKEND_IMAGE *image;
+  if (bounce->Fence != fence) return;
+  image = &state->Adapter->BackendImage;
+  bounce->Fence = 0u;
+  if (image->BoundFence == fence && image->PresentCompute &&
+      image->Present.Gdi != NULL)
+    AppleAgxGdiBounceMove(image->Present.Gdi, &bounce->Plan,
+                          bounce->Process->BounceVa, 1);
+}
+
+/* The job has ended: its results go to the surfaces before Windows hears of
+ * the fence, and before any other job starts (Fence stays until then). */
+static VOID AdmissionG3GdiBounceEnd(ADMISSION_G3_STATE *state, ULONG fence) {
+  ADMISSION_G3_GDI_BOUNCE *bounce = &state->GdiBounce;
+  volatile LONG *counters;
+  if (bounce->Fence != fence || state->ActiveFence != fence) return;
+  counters = state->Adapter->GdiBounce;
+  InterlockedIncrement(&counters[AdmissionGdiBounceJobs]);
+  if (bounce->Plan.Out) {
+    InterlockedIncrement(&counters[AdmissionGdiBounceJobsOut]);
+    /* After a reset the arena may hold half a picture. */
+    if (bounce->Context->GpuvaG3Poisoned ||
+        !AdmissionG3GdiBounceCopyLocked(state, bounce->Context, &bounce->Plan,
+                                        TRUE)) {
+      InterlockedIncrement(&counters[AdmissionGdiBounceLost]);
+      InterlockedIncrement(&state->Adapter->GdiJobs[AdmissionGdiJobLost]);
+    }
+  }
+  bounce->Fence = 0u;
 }
 
 static BOOLEAN AdmissionG3PresentAccessible(ADMISSION_G3_PROCESS *process,
@@ -4839,6 +5076,8 @@ static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
       process->CpuOnlyMappings)
     return STATUS_INVALID_DEVICE_STATE;
   ExAcquireFastMutex(&state->Lock);
+  /* Left by a job that a reset took away. */
+  if (state->ActiveProcess == NULL) state->GdiBounce.Fence = 0u;
 #ifdef ADMISSION_G3_BEGIN_SPLIT_RECEIPT
   if (state->LockProfile.Enabled) {
     split.Acquired = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
@@ -4905,13 +5144,15 @@ static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
       g4_valid = FALSE;
     } else if (!AdmissionG3PresentAccessible(process, present)) {
       /* A surface left the GPU's reach since the submit. A GDI job cannot
-       * fail: alone, the CPU draws it here and the GPU job runs empty; behind
-       * a running job it is refused, and comes back when that has ended. */
+       * fail: alone, it goes through the bounce arena, or the CPU draws it
+       * here and the GPU job runs empty; behind a running job it is refused,
+       * and comes back when that has ended. */
       if (present->Gdi == NULL || successor || state->ActiveProcess != NULL ||
           state->PrivateCompletionFence != 0u ||
           !AdmissionG3GdiArenaProven(process, present) ||
-          !AdmissionG3DrawGdiLocked(state, context, present->Gdi) ||
-          /* It gave the lock up now and then; the rest is read below. */
+          (!AdmissionG3GdiBounceBegin(state, context, fence, present->Gdi) &&
+           !AdmissionG3DrawGdiLocked(state, context, present->Gdi)) ||
+          /* Both gave the lock up now and then; the rest is read below. */
           !AdmissionG3PresentAccessible(process, present))
         g4_valid = FALSE;
     }
@@ -4948,7 +5189,10 @@ static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
       ? TRUE : FALSE;
   if (!(successor ? (cross || state->ActiveProcess == process) &&
                         state->ActiveFence != 0u &&
-                        state->ActiveFence != fence && state->SuccessorFence == 0u
+                        state->ActiveFence != fence && state->SuccessorFence == 0u &&
+                        /* It would read a surface before the copy out. */
+                        !(state->GdiBounce.Fence != 0u &&
+                          state->GdiBounce.Plan.Out != 0u)
                   : state->ActiveProcess == NULL))
     refusal = 1u;
   else if (state->PrivateCompletionFence)
@@ -4996,6 +5240,9 @@ static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
                        : AppleAgxGpuvaG3GraphBeginJob(&process->Graph,
                              ADMISSION_GPUVA_G3_JOB_VM_SLOT)))
     refusal = 8u;
+  /* Not for a second start of the running job: that one still needs it. */
+  if (refusal != 0u && state->ActiveProcess == NULL)
+    AdmissionG3GdiBounceUndo(state, fence);
   if (Refusal != NULL) *Refusal = refusal;
   /* A refused successor runs again at depth one: only that is final. */
   if (refusal != 0u && !successor)
@@ -5703,6 +5950,7 @@ BOOLEAN AdmissionGpuvaG3CompleteJobTimestamp(ADMISSION_CONTEXT *adapter,
   state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
   if (state == NULL) return FALSE;
   ExAcquireFastMutex(&state->Lock);
+  AdmissionG3GdiBounceEnd(state, fence);
   process = state->ActiveProcess;
   /* A retried completion; rc102: the successor may run meanwhile. */
   if ((process == NULL || state->ActiveFence != fence) &&
@@ -5770,6 +6018,7 @@ _Use_decl_annotations_ VOID AdmissionGpuvaG3AbortJob(ADMISSION_CONTEXT *adapter,
   state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
   if (state == NULL) return;
   ExAcquireFastMutex(&state->Lock);
+  AdmissionG3GdiBounceUndo(state, fence);
   process = state->ActiveProcess;
   if (process != NULL &&
       (state->SuccessorFence == fence || state->ActiveFence == fence)) {
@@ -7223,6 +7472,7 @@ static NTSTATUS AdmissionG3QueuePresentCompute(ADMISSION_CONTEXT *adapter,
       &process->GdiArena : &process->PresentArena;
   ADMISSION_BACKEND_MEMORY_VIEW view;
   ADMISSION_RENDER_PACKET_DESCRIPTION packet;
+  APPLE_AGX_GDI_BOUNCE bounce;
   ULONGLONG mapping_generation;
   KIRQL old_irql;
   BOOLEAN deferred, prepared = FALSE, queued = FALSE;
@@ -7249,7 +7499,10 @@ static NTSTATUS AdmissionG3QueuePresentCompute(ADMISSION_CONTEXT *adapter,
       process->Graph.Uncertain ||
       (!deferred && state->PrivateCompletionFence) ||
       !AdmissionPresentComputeValid(present) ||
-      !AdmissionG3PresentAccessible(process, present)) {
+      (!AdmissionG3PresentAccessible(process, present) &&
+       (present->Gdi == NULL ||
+        !AdmissionG3GdiArenaProven(process, present) ||
+        !AdmissionG3GdiBouncePlan(process, present->Gdi, &bounce)))) {
     ULONG why = arena->Generation ? 7u : 6u;
     ExReleaseFastMutex(&state->Lock);
     ADMISSION_PRESENT_CPU(why);

@@ -27,7 +27,7 @@ class G4RenderLocalViewReplay(unittest.TestCase):
         branches=source.split('/* Branch IDs are a stable diagnostic ABI',1)[1]
         functions='enum {'+branches.split('enum {',1)[1].split('};',1)[0]+'};\n'
         names=('AdmissionG4ObserveEnvelopeReject','AdmissionG4SubmitRejectDetail','AdmissionG4RecordRefusal','AdmissionG4SubmitReject',
-          'AdmissionG4GraphAccess','AdmissionG4LogicalEnvelopeAccess','AdmissionG4GraphAccessTyped','AdmissionG3PresentSurfaceBytes','AdmissionG3GdiSurfaceAccessible','AdmissionG3GdiArenaProven','AdmissionG3GdiProve','AdmissionG3PresentAccessible',
+          'AdmissionG4GraphAccess','AdmissionG4LogicalEnvelopeAccess','AdmissionG4GraphAccessTyped','AdmissionG3PresentSurfaceBytes','AdmissionG3GdiReach','AdmissionG3GdiArenaProven','AdmissionG3GdiProve', 'AdmissionG3GdiBouncePlan', 'AdmissionG3GdiBounceBegin', 'AdmissionG3GdiBounceUndo', 'AdmissionG3GdiBounceEnd','AdmissionG3PresentAccessible',
           'AdmissionG3PrivateSlotPreempted','AdmissionG3PrivateSlotCancelled',
           'AdmissionG4FindPrivateScene','AdmissionG4FindPrivateResubmission','AdmissionG4ResubmissionRefusal',
           'AdmissionG4PrivateGraphAccess','AdmissionG4PrivateGeometry','AdmissionG4PrivateUnqueue',
@@ -223,8 +223,10 @@ class G4RenderLocalViewReplay(unittest.TestCase):
             d=Path(d);(d/'g4_submit_virtual_functions.inc').write_text(functions)
             (d/'replay.c').write_text(prefix+'int main(void) {'+setup+ending)
             exe=d/'replay';subprocess.run([os.environ.get('CC','clang'),'-std=c11','-Wall','-Wextra','-Werror',
-              '-Wno-unused-function','-fsanitize=address,undefined','-I',str(d),'-I',str(ROOT/'drivers/apple-agx/shared/include'),'-I',str(ROOT/'drivers/apple-agx/render-admission/include'),
+              '-Wno-unused-function','-fsanitize=address,undefined','-I',str(d),'-I',str(ROOT/'tests'),'-I',str(ROOT/'drivers/apple-agx/shared/include'),'-I',str(ROOT/'drivers/apple-agx/render-admission/include'),
               str(d/'replay.c'),str(ROOT/'drivers/apple-agx/shared/src/apple_agx_g4_submit.c'),
-              str(ROOT/'drivers/apple-agx/shared/src/apple_agx_scheduler.c'),'-o',str(exe)],check=True)
+              str(ROOT/'drivers/apple-agx/shared/src/apple_agx_scheduler.c'),
+              str(ROOT/'drivers/apple-agx/shared/src/apple_agx_gdi_job.c'),
+              str(ROOT/'drivers/apple-agx/shared/src/apple_agx_cdm.c'),'-o',str(exe)],check=True)
             subprocess.run([str(exe)],check=True,timeout=15,
                            stderr=subprocess.DEVNULL if quiet else None)

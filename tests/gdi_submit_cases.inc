@@ -276,6 +276,83 @@ static void gdi_cases(ADMISSION_CONTEXT *adapter, ADMISSION_G3_STATE *state,
          built.Launches == 2u);
   gdi_mapped_bytes = 0x1000000ULL;
 
+  /* The same with a bounce arena: a GPU job at once. */
+  {
+    static APPLE_AGX_GDI_JOB keep;
+    const int gpu = dispatches;
+    ULONG refusal = 0u;
+    gdi_idle(adapter, state, context);
+    gdi_bounce_arena = 1; gdi_mapped_bytes = 0x10000ULL;
+    offset = 0u; before = gdi_cpu_jobs; drawn = gdi_drawn_here;
+    assert(gdi_render(context, &b, cmd, 2u * sizeof(cmd[0]), &offset) == STATUS_SUCCESS);
+    assert(gdi_submit(adapter, context, &b, 540u) == STATUS_SUCCESS);
+    assert(gdi_cpu_jobs == before && dispatches == gpu + 1 &&
+           adapter->BackendImage.BoundFence == 540u && gdi_bounce_in == 0u);
+    keep = adapter->GdiBoundJob;
+#define UNTOUCHED() (!memcmp(&keep, &adapter->GdiBoundJob, sizeof(keep)) && \
+                     state->GdiBounce.Fence == 0u)
+    /* behind a running job, whose results it may read: not even copied */
+    state->ActiveProcess = process; state->ActiveFence = 50u;
+    assert(AdmissionGpuvaG3BeginJobAs(adapter, context, 540u, TRUE,
+               &adapter->RenderPacket.Description, &refusal) != STATUS_SUCCESS &&
+           refusal == 4u && gdi_bounce_in == 0u && UNTOUCHED());
+    state->ActiveProcess = NULL; state->ActiveFence = 0u;
+    /* refused after the copy: it names its surfaces again */
+    gdi_bounce_poisons = 1;
+    assert(AdmissionGpuvaG3BeginJob(adapter, context, 540u) != STATUS_SUCCESS &&
+           gdi_bounce_in == 1u && UNTOUCHED());
+    gdi_bounce_poisons = 0; process->Poisoned = FALSE;
+    /* a page that cannot be copied: the CPU draws */
+    gdi_bounce_copy_fails = 1;
+    assert(AdmissionGpuvaG3BeginJob(adapter, context, 540u) == STATUS_SUCCESS &&
+           gdi_drawn_here == drawn + 1u && adapter->GdiBoundJob.Ops[1].Skip &&
+           state->GdiBounce.Fence == 0u &&
+           adapter->GdiBounce[AdmissionGdiBounceNoCopy] == 1);
+    gdi_bounce_copy_fails = 0; adapter->GdiBoundJob = keep;
+    state->ActiveProcess = NULL; state->ActiveFence = 0u;
+    /* it runs in the arena; what the GPU reaches stays where it is */
+    assert(AdmissionGpuvaG3BeginJob(adapter, context, 540u) == STATUS_SUCCESS &&
+           gdi_drawn_here == drawn + 1u && gdi_bounce_in == 2u &&
+           state->GdiBounce.Fence == 540u &&
+           adapter->GdiBoundJob.Ops[0].Destination.Va == keep.Ops[0].Destination.Va &&
+           adapter->GdiBoundJob.Ops[1].Destination.Va - process->BounceVa <
+               APPLE_AGX_GDI_BOUNCE_BYTES &&
+           !adapter->GdiBoundJob.Ops[0].Skip && !adapter->GdiBoundJob.Ops[1].Skip);
+    /* nobody starts behind it before the results are back */
+    assert(AdmissionGpuvaG3BeginJobAs(adapter, context, 541u, TRUE,
+               &adapter->RenderPacket.Description, &refusal) != STATUS_SUCCESS &&
+           refusal == 1u && state->GdiBounce.Fence == 540u);
+    assert(AdmissionGpuvaG3BeginJob(adapter, context, 540u) != STATUS_SUCCESS &&
+           state->GdiBounce.Fence == 540u);
+    state->Lock = 1;
+    AdmissionG3GdiBounceEnd(state, 541u); /* another job's end */
+    assert(gdi_bounce_out == 0u && state->GdiBounce.Fence == 540u);
+    AdmissionG3GdiBounceEnd(state, 540u);
+    assert(gdi_bounce_out == 1u && state->GdiBounce.Fence == 0u);
+    AdmissionG3GdiBounceEnd(state, 540u); /* a repeated completion */
+    assert(gdi_bounce_out == 1u && adapter->GdiBounce[AdmissionGdiBounceLost] == 0);
+    state->Lock = 0;
+    /* after a reset the arena is not trusted */
+    adapter->GdiBoundJob = keep;
+    state->ActiveProcess = NULL; state->ActiveFence = 0u;
+    assert(AdmissionGpuvaG3BeginJob(adapter, context, 540u) == STATUS_SUCCESS);
+    context->GpuvaG3Poisoned = 1; state->Lock = 1;
+    AdmissionG3GdiBounceEnd(state, 540u);
+    context->GpuvaG3Poisoned = 0; state->Lock = 0;
+    assert(gdi_bounce_out == 1u && state->GdiBounce.Fence == 0u &&
+           adapter->GdiBounce[AdmissionGdiBounceLost] == 1 &&
+           adapter->GdiJobs[AdmissionGdiJobLost] == 1);
+    adapter->GdiJobs[AdmissionGdiJobLost] = 0;
+    /* a job that a reset took away does not block the next one */
+    adapter->GdiBoundJob = keep; state->GdiBounce.Fence = 99u;
+    state->ActiveProcess = NULL; state->ActiveFence = 0u;
+    gdi_mapped_bytes = 0x1000000ULL;
+    assert(AdmissionGpuvaG3BeginJob(adapter, context, 540u) == STATUS_SUCCESS &&
+           UNTOUCHED());
+#undef UNTOUCHED
+    gdi_bounce_arena = 0;
+  }
+
   /* A second one waits in the pending queue with its own copy, and is bound
    * from there; dropped by a preemption, its private data still holds it. */
   gdi_idle(adapter, state, context);

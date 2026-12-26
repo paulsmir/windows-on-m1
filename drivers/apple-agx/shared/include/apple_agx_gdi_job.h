@@ -242,4 +242,40 @@ int AppleAgxGdiJobOverlaps(const APPLE_AGX_GDI_JOB *Job);
 unsigned long long AppleAgxGdiJobCpuRest(const APPLE_AGX_GDI_JOB *Job,
                                          const APPLE_AGX_GDI_CPU_CURSOR *At);
 
+/* The bounce arena: memory the GPU can map, for surfaces whose 4 KiB pages it
+ * cannot (its pages have 16 KiB). The CPU copies the touched bytes in before
+ * the job and what the job wrote out after it; the operations then name the
+ * arena. A segment is one piece of memory that operations touch, whatever
+ * surface views name it: Rows of RowBytes, Pitch apart, the first byte at Va.
+ * It keeps its layout and its offset in a 4 KiB page, so one distance moves
+ * every address in it. */
+#define APPLE_AGX_GDI_BOUNCE_BYTES 0x1000000u /* one 2560x1600 surface */
+#define APPLE_AGX_GDI_BOUNCE_MAX_SEGMENTS 8u
+typedef struct {
+  unsigned long long Va;
+  unsigned int Pitch, RowBytes, Rows;
+  unsigned int Offset;                 /* of Va, in the arena */
+  unsigned int In, Out;                /* copy before, after the job */
+} APPLE_AGX_GDI_BOUNCE_SEGMENT;
+typedef struct {
+  unsigned int Count, Bytes, Out;      /* Out: any segment has it */
+  APPLE_AGX_GDI_BOUNCE_SEGMENT Segments[APPLE_AGX_GDI_BOUNCE_MAX_SEGMENTS];
+} APPLE_AGX_GDI_BOUNCE;
+/* The GPU can use all Bytes at Va. */
+typedef int (*APPLE_AGX_GDI_REACH)(void *Opaque, unsigned long long Va,
+                                   unsigned long long Bytes, int Write);
+/* Plan the segments of what Reach refuses, and of all that overlaps it.
+ * 0: does not fit, or nothing to do (Count 0). The job is not changed. */
+int AppleAgxGdiBouncePlan(const APPLE_AGX_GDI_JOB *Job,
+                          APPLE_AGX_GDI_REACH Reach, void *Opaque,
+                          APPLE_AGX_GDI_BOUNCE *Plan);
+/* Move the operations into the arena at ArenaVa (4 KiB aligned), or back. */
+void AppleAgxGdiBounceMove(APPLE_AGX_GDI_JOB *Job,
+                           const APPLE_AGX_GDI_BOUNCE *Plan,
+                           unsigned long long ArenaVa, int Back);
+/* All that is outside [Va, Va + Bytes) passes Reach. */
+int AppleAgxGdiJobReached(const APPLE_AGX_GDI_JOB *Job,
+                          APPLE_AGX_GDI_REACH Reach, void *Opaque,
+                          unsigned long long Va, unsigned long long Bytes);
+
 #endif

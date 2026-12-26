@@ -389,7 +389,8 @@ typedef struct { ULONGLONG ProcessId,Va; ULONG Bytes,Hash,GpuHash,Checks; } ADMI
 #ifdef G3_REPLAY_ALL_DDI
 #include "render_omitted_leaves.h"
 #endif
-typedef struct _ADMISSION_G3_STATE { ADMISSION_CONTEXT *Adapter; FAST_MUTEX Lock; KEVENT JobEvent; LIST_ENTRY Processes; APPLE_AGX_GPUVA_V5_CLIENT Client; APPLE_AGX_GPUVA_G3_REGISTRY Registry; APPLE_AGX_G3_PRIVATE_POOL PrivatePool; ULONGLONG NextProcessId; ULONG ProcessCount; ADMISSION_G3_PROCESS *ActiveProcess; void *ActiveContext; ULONG ActiveFence,LastCompletedFence,PrivateCompletionFence; ULONGLONG UnpublishedGroups[32]; ULONGLONG Leaf64KPtes[32]; ULONGLONG SystemGroups[8]; ADMISSION_G3_SYSTEM_SHAPE SystemShapes[ADMISSION_G3_SYSTEM_SHAPE_COUNT]; ULONG SystemShapesGeneration; ADMISSION_G3_UPLOAD_TRACE UploadTrace[ADMISSION_G3_UPLOAD_TRACE_COUNT]; ULONG UploadTraceNext,UploadVerifyChecks,UploadVerifyMismatch,UploadVerifyUnmapped; ADMISSION_G3_UPLOAD_TRACE UploadFirstMismatch; ADMISSION_G3_LEAF_HISTORY LeafHistory[ADMISSION_G3_LEAF_RING]; ULONG LeafHistoryNext; ADMISSION_G3_ALLOC_TRACK AllocTrack[ADMISSION_G3_ALLOC_TRACK_COUNT]; ULONGLONG PrivateStats[16]; struct { ULONG On; ULONGLONG Reused[2],Bytes,Misses,Waits[2],WaitTicks[2]; ULONG EvictGrown,GrownInWindow; ULONGLONG GrownWindow,GrownEvicted,GrownRefused; } SceneFit; ULONG PrivatePressure[12]; LONGLONG ProcessReceiptQpc; LONG ReserveMade,ReserveRefused,PresentArenasMade,PresentArenasRefused; LONG TvbMapRuns; struct { ULONGLONG Steps,Pages,Us,UsMax,Runs,Refused; } TvbGrowth[2]; ULONG TvbGrowthReason;
+#include "gdi_bounce_replay.h"
+typedef struct _ADMISSION_G3_STATE { ADMISSION_G3_GDI_BOUNCE GdiBounce; ADMISSION_CONTEXT *Adapter; FAST_MUTEX Lock; KEVENT JobEvent; LIST_ENTRY Processes; APPLE_AGX_GPUVA_V5_CLIENT Client; APPLE_AGX_GPUVA_G3_REGISTRY Registry; APPLE_AGX_G3_PRIVATE_POOL PrivatePool; ULONGLONG NextProcessId; ULONG ProcessCount; ADMISSION_G3_PROCESS *ActiveProcess; void *ActiveContext; ULONG ActiveFence,LastCompletedFence,PrivateCompletionFence; ULONGLONG UnpublishedGroups[32]; ULONGLONG Leaf64KPtes[32]; ULONGLONG SystemGroups[8]; ADMISSION_G3_SYSTEM_SHAPE SystemShapes[ADMISSION_G3_SYSTEM_SHAPE_COUNT]; ULONG SystemShapesGeneration; ADMISSION_G3_UPLOAD_TRACE UploadTrace[ADMISSION_G3_UPLOAD_TRACE_COUNT]; ULONG UploadTraceNext,UploadVerifyChecks,UploadVerifyMismatch,UploadVerifyUnmapped; ADMISSION_G3_UPLOAD_TRACE UploadFirstMismatch; ADMISSION_G3_LEAF_HISTORY LeafHistory[ADMISSION_G3_LEAF_RING]; ULONG LeafHistoryNext; ADMISSION_G3_ALLOC_TRACK AllocTrack[ADMISSION_G3_ALLOC_TRACK_COUNT]; ULONGLONG PrivateStats[16]; struct { ULONG On; ULONGLONG Reused[2],Bytes,Misses,Waits[2],WaitTicks[2]; ULONG EvictGrown,GrownInWindow; ULONGLONG GrownWindow,GrownEvicted,GrownRefused; } SceneFit; ULONG PrivatePressure[12]; LONGLONG ProcessReceiptQpc; LONG ReserveMade,ReserveRefused,PresentArenasMade,PresentArenasRefused; LONG TvbMapRuns; struct { ULONGLONG Steps,Pages,Us,UsMax,Runs,Refused; } TvbGrowth[2]; ULONG TvbGrowthReason;
 #ifdef G3_REPLAY_ALL_DDI
   APPLE_AGX_GPUVA_G3_LEAF_WORK LeafWork; ADMISSION_OMITTED_LEAVES OmittedLeaves;
   void *SuccessorContext; ULONG SuccessorFence; ADMISSION_G3_PROCESS *SuccessorProcess;
@@ -440,6 +441,7 @@ struct _ADMISSION_G3_PROCESS {
   ULONG MaxTvbBlocks, MaxShape; /* EXP1114 */
   APPLE_AGX_G3_PRIVATE_EXTENT PrivateTables[2];
   APPLE_AGX_G3_PRIVATE_EXTENT PresentArena, GdiArena;
+  GDI_BOUNCE_PROCESS_FIELDS
   APPLE_AGX_G3_PRIVATE_MANAGER PrivateManager;
   APPLE_AGX_RENDER_MANAGER_STATE FirmwareManager;
   ULONGLONG TvbVa;
@@ -523,6 +525,7 @@ struct _ADMISSION_CONTEXT { REPLAY_PACKET RenderPacket;
   volatile LONG PagingPending,PagingWorkersActive,PagingDpcPending,PagingDpcsActive,SchedulerFaulted;
   ADMISSION_BACKEND_IMAGE BackendImage;
   volatile LONG GdiJobs[AdmissionGdiJobCounters];
+  volatile LONG GdiBounce[AdmissionGdiBounceCounters];
   ADMISSION_BACKEND_IMAGE_SNAPSHOT BackendSnapshot;
   struct { REPLAY_APERTURE Aperture; } Memory;
   /* M2-f3 demand pool. */
@@ -889,6 +892,12 @@ static NTSTATUS AdmissionGpuvaG3EnsurePresentArena(ADMISSION_RENDER_CONTEXT *);
 /* No surface of Wom1GdiAccel here (tests/g4_aperture_native_leaf.c counts). */
 static void AdmissionNoteGdiGroup(BOOLEAN mapped) { (void)mapped; abort(); }
 static NTSTATUS AdmissionGpuvaG3EnsureGdiArena(ADMISSION_RENDER_CONTEXT *);
+/* Windows' memory manager: the real ones run in test_gdi_bounce_copy.py. */
+static void AdmissionG3GdiBounceEnsure(ADMISSION_G3_PROCESS *p) { (void)p; }
+#ifndef InterlockedDecrement
+#define InterlockedDecrement(p) (--*(p))
+#endif
+static void AdmissionGdiBounceFree(void *memory) { (void)memory; assert(0); }
 static void AdmissionGpuvaG3DetachContext(ADMISSION_RENDER_CONTEXT *);
 #if defined(G3_PRIVATE_COMBINED)
 #include "g3_r137_completion_shim.h"

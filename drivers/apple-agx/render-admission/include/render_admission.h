@@ -1397,6 +1397,7 @@ typedef struct _ADMISSION_CONTEXT {
   /* The job BackendImage.Present.Gdi points to while one is bound. */
   APPLE_AGX_GDI_JOB GdiBoundJob;
   volatile LONG GdiJobs[AdmissionGdiJobCounters];
+  volatile LONG GdiBounce[AdmissionGdiBounceCounters];
   /* A GDI fence that was accepted and has no packet of its own (the last
    * resort of AdmissionCpuQueueSubmit), until it is reported; 0: none. */
   ULONG GdiLostFence;
@@ -2135,7 +2136,8 @@ void AdmissionRecordG3Reservation(_In_opt_ ADMISSION_CONTEXT *Context,
 #define ADMISSION_LOCAL_CHARGE_RECEIPT_WORDS 22u
 void AdmissionRecordLocalCharge(_In_opt_ ADMISSION_CONTEXT *Context,
                                 _In_ BOOLEAN Now);
-/* Wom1GdiJobs: version 1, then the AdmissionGdiJob* counters. */
+/* Wom1GdiJobs, Wom1GdiBounce: a version, then the AdmissionGdiJob* and
+ * AdmissionGdiBounce* counters. */
 void AdmissionRecordGdiJobs(_In_opt_ ADMISSION_CONTEXT *Context);
 void AdmissionRecordG2PresentPath(_In_opt_ ADMISSION_CONTEXT *Context,
     _In_reads_(ADMISSION_G2_PRESENT_PATH_RECEIPT_WORDS) const ULONG *Values);

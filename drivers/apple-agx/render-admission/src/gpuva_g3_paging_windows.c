@@ -223,8 +223,8 @@ static BOOLEAN AdmissionG3PrepareTableReuse(ADMISSION_G3_PROCESS *process,
   if (process->PrivateLeafIpa) {
     ULONGLONG roots[2] = { table_ipa, process->BootstrapIpa };
     ULONGLONG middles[2] = { 0ULL, 0ULL };
-    ULONGLONG vas[1u + APPLE_AGX_G3_TVB_LEAVES];
-    ULONGLONG leaves[1u + APPLE_AGX_G3_TVB_LEAVES];
+    ULONGLONG vas[ADMISSION_G3_PRIVATE_LEAVES];
+    ULONGLONG leaves[ADMISSION_G3_PRIVATE_LEAVES];
     UINT i, rejected;
     /* rc80: the private branch also holds the TVB window's leaves. */
     UINT leaf_count = AdmissionG3PrivateLeafSet(process, vas, leaves);
@@ -1868,6 +1868,128 @@ _Use_decl_annotations_ BOOLEAN AdmissionG3DrawGdiLocked(
                       current ? ADMISSION_GDI_LOST_PIXELS
                               : ADMISSION_GDI_LOST_CONTEXT);
   return TRUE;
+}
+
+/* Map the surface pages of [va, va + pages * 4 KiB) at the reserved address:
+ * one mapping for many pages, wherever Windows put them. Only system memory;
+ * the GPU maps what lies in the segments itself. */
+static PUCHAR AdmissionG3GdiBounceMapPages(ADMISSION_G3_PROCESS *process,
+    ULONGLONG va, ULONG pages, BOOLEAN write) {
+  ADMISSION_GDI_BOUNCE_MEMORY *memory = process->BounceMemory;
+  PFN_NUMBER *frames = MmGetMdlPfnArray(memory->View);
+  ULONG i;
+  for (i = 0u; i < pages; ++i) {
+    ULONGLONG ipa = 0ULL;
+    UINT segment = 0u;
+    if (!NT_SUCCESS(AdmissionG3ResolveLogicalVa(process,
+            process->Graph.RootIpa, va + (ULONGLONG)i * PAGE_SIZE, write, &ipa,
+            &segment)) ||
+        !NT_SUCCESS(AdmissionG3SnapshotAperture(process->State->Adapter, &ipa,
+            &segment)) ||
+        segment != 0u || (ipa & (PAGE_SIZE - 1ULL)) != 0ULL)
+      return NULL;
+    frames[i] = (PFN_NUMBER)(ipa >> PAGE_SHIFT);
+  }
+  MmInitializeMdl(memory->View, NULL, (SIZE_T)pages * PAGE_SIZE);
+  /* VidMm keeps the pages of a submission's allocations locked. */
+  memory->View->MdlFlags |= MDL_PAGES_LOCKED;
+  return (PUCHAR)MmMapLockedPagesWithReservedMapping(memory->Window,
+      ADMISSION_POOL_TAG, memory->View, MmCached);
+}
+
+static VOID AdmissionG3GdiBounceFlush(ADMISSION_GDI_BOUNCE_MEMORY *memory,
+    ULONG bytes, BOOLEAN read) {
+  MmPrepareMdlForReuse(memory->Part);
+  IoBuildPartialMdl(memory->Pages, memory->Part,
+                    MmGetMdlVirtualAddress(memory->Pages), bytes);
+  KeFlushIoBuffers(memory->Part, read, TRUE);
+}
+
+/* As the CPU drawing: slices, with the tables checked after each gap, and an
+ * end after ADMISSION_GDI_CPU_LIMIT_MS. Only the touched bytes of the touched
+ * rows are read or written. */
+_Use_decl_annotations_ BOOLEAN AdmissionG3GdiBounceCopyLocked(
+    ADMISSION_G3_STATE *state, ADMISSION_RENDER_CONTEXT *context,
+    const APPLE_AGX_GDI_BOUNCE *plan, BOOLEAN out) {
+  ADMISSION_CONTEXT *adapter = state->Adapter;
+  ADMISSION_G3_PROCESS *process =
+      (ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
+  volatile LONG *counters = &adapter->GdiBounce[
+      out ? AdmissionGdiBounceRowsOut : AdmissionGdiBounceRowsIn];
+  LARGE_INTEGER frequency;
+  const LONGLONG start = KeQueryPerformanceCounter(&frequency).QuadPart;
+  const LONGLONG slice =
+      frequency.QuadPart * ADMISSION_GDI_CPU_SLICE_US / 1000000;
+  const LONGLONG end =
+      start + frequency.QuadPart * ADMISSION_GDI_CPU_LIMIT_MS / 1000;
+  LONGLONG now = start, sliceEnd = start + slice;
+  ULONGLONG bytes = 0ULL;
+  ULONG i, rows = 0u;
+  LONG us;
+  BOOLEAN done = AdmissionG3GdiTableCurrent(state, context) &&
+      process->BounceMemory != NULL && process->BounceMapped ? TRUE : FALSE;
+  if (done && out)
+    AdmissionG3GdiBounceFlush(process->BounceMemory, plan->Bytes, TRUE);
+  for (i = 0u; done && i < plan->Count; ++i) {
+    const APPLE_AGX_GDI_BOUNCE_SEGMENT *s = &plan->Segments[i];
+    const ULONGLONG last =
+        s->Va + (ULONGLONG)(s->Rows - 1u) * s->Pitch + s->RowBytes;
+    ULONGLONG at = s->Va;
+    if (!(out ? s->Out : s->In)) continue;
+    rows += s->Rows;
+    bytes += (ULONGLONG)s->Rows * s->RowBytes;
+    while (at < last) {
+      const ULONGLONG page = at & ~(PAGE_SIZE - 1ULL);
+      const ULONGLONG stop =
+          last - page > ADMISSION_GDI_BOUNCE_WINDOW_BYTES ?
+              page + ADMISSION_GDI_BOUNCE_WINDOW_BYTES : last;
+      const PUCHAR surface = AdmissionG3GdiBounceMapPages(process, page,
+          (ULONG)((stop - page + PAGE_SIZE - 1ULL) / PAGE_SIZE), out);
+      ULONGLONG row = (at - s->Va) / s->Pitch;
+      if (surface == NULL) { done = FALSE; break; }
+      for (; row < s->Rows; ++row) {
+        const ULONGLONG first = s->Va + row * s->Pitch;
+        const ULONGLONG from = first > at ? first : at;
+        const ULONGLONG to =
+            first + s->RowBytes < stop ? first + s->RowBytes : stop;
+        PUCHAR arena;
+        if (first >= stop) break;
+        if (from >= to) continue;
+        arena = process->BounceMemory->Cpu + s->Offset +
+            (SIZE_T)(from - s->Va);
+        if (out)
+          RtlCopyMemory(surface + (SIZE_T)(from - page), arena,
+                        (SIZE_T)(to - from));
+        else
+          RtlCopyMemory(arena, surface + (SIZE_T)(from - page),
+                        (SIZE_T)(to - from));
+      }
+      KeMemoryBarrier();
+      MmUnmapReservedMapping(process->BounceMemory->Window,
+                             ADMISSION_POOL_TAG, process->BounceMemory->View);
+      at = stop;
+      now = KeQueryPerformanceCounter(NULL).QuadPart;
+      if (now < sliceEnd) continue;
+      ExReleaseFastMutex(&state->Lock);
+      KeStallExecutionProcessor(ADMISSION_GDI_CPU_GAP_US);
+      ExAcquireFastMutex(&state->Lock);
+      now = KeQueryPerformanceCounter(NULL).QuadPart;
+      sliceEnd = now + slice;
+      if (now >= end || !AdmissionG3GdiTableCurrent(state, context)) {
+        done = FALSE;
+        break;
+      }
+    }
+  }
+  if (done && !out)
+    AdmissionG3GdiBounceFlush(process->BounceMemory, plan->Bytes, FALSE);
+  us = (LONG)((KeQueryPerformanceCounter(NULL).QuadPart - start) * 1000000 /
+              frequency.QuadPart);
+  InterlockedExchangeAdd(&counters[0], (LONG)rows);
+  InterlockedExchangeAdd(&counters[1], (LONG)((bytes + 1023ULL) / 1024ULL));
+  InterlockedExchangeAdd(&counters[2], us);
+  if (us > counters[3]) InterlockedExchange(&counters[3], us);
+  return done;
 }
 
 /* The paging worker, for an ADMISSION_CPU_PACKET_GDI: its fence is active on

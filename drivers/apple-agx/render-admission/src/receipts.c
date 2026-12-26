@@ -2720,6 +2720,7 @@ _Use_decl_annotations_ void AdmissionRecordGdiJobs(ADMISSION_CONTEXT *Context) {
   LARGE_INTEGER frequency;
   LONG64 now, last;
   ULONG values[1u + AdmissionGdiJobCounters], i;
+  ULONG bounce[1u + AdmissionGdiBounceCounters];
   if (Context == NULL || Context->PhysicalDeviceObject == NULL ||
       KeGetCurrentIrql() != PASSIVE_LEVEL)
     return;
@@ -2731,9 +2732,14 @@ _Use_decl_annotations_ void AdmissionRecordGdiJobs(ADMISSION_CONTEXT *Context) {
   values[0] = 2u;
   for (i = 0u; i < AdmissionGdiJobCounters; ++i)
     values[1u + i] = (ULONG)InterlockedCompareExchange(&Context->GdiJobs[i], 0, 0);
+  bounce[0] = 1u;
+  for (i = 0u; i < AdmissionGdiBounceCounters; ++i)
+    bounce[1u + i] =
+        (ULONG)InterlockedCompareExchange(&Context->GdiBounce[i], 0, 0);
   if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
           PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key))) return;
   WriteBinary(key, L"Wom1GdiJobs", values, sizeof(values));
+  WriteBinary(key, L"Wom1GdiBounce", bounce, sizeof(bounce));
   ZwClose(key);
 }
 

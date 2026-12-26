@@ -51,4 +51,29 @@ enum {
   AdmissionGdiJobCounters
 };
 
+/* The bounce arena (apple_agx_gdi_job.h, APPLE_AGX_GDI_BOUNCE). One for each
+ * process with a GDI context, made with the context, at most this many: a
+ * fixed 64 MiB. A process without one draws such jobs with the CPU. */
+#define ADMISSION_GDI_BOUNCE_ARENAS 4u
+/* Surface pages mapped by the CPU at a time. */
+#define ADMISSION_GDI_BOUNCE_WINDOW_BYTES 0x40000u
+
+/* Receipt Wom1GdiBounce (written with Wom1GdiJobs): counters by index. */
+enum {
+  AdmissionGdiBounceArenas = 0,  /* existing now */
+  AdmissionGdiBounceArenaWhy,    /* last refusal: 1 all taken, 2 no pages,
+                                  * 3 leaf table, 4 not mapped */
+  AdmissionGdiBounceJobs,        /* GPU jobs that ran through an arena */
+  AdmissionGdiBounceJobsOut,     /* ... that wrote back */
+  AdmissionGdiBounceRowsIn, AdmissionGdiBounceKiBIn, AdmissionGdiBounceUsIn,
+  AdmissionGdiBounceUsInMax,
+  AdmissionGdiBounceRowsOut, AdmissionGdiBounceKiBOut, AdmissionGdiBounceUsOut,
+  AdmissionGdiBounceUsOutMax,
+  AdmissionGdiBounceNoArena,     /* fell back to the CPU: no arena, */
+  AdmissionGdiBounceNoRoom,      /* the job is larger than the arena, */
+  AdmissionGdiBounceNoCopy,      /* or a page could not be read */
+  AdmissionGdiBounceLost,        /* results not written back */
+  AdmissionGdiBounceCounters
+};
+
 #endif
