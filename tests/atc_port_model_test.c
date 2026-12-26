@@ -329,7 +329,8 @@ static void OpEvent(void *c, const ATC_EVENT *e) {
     W.Pulses++;
     break;
   case AtcEventGoing:
-    CHECK(e->Epoch == Port.Epoch && e->Deadline > Clock);
+    CHECK(e->Epoch == Port.Epoch);
+    CHECK(e->Deadline > Clock || (!Port.Asleep && F.Kind == FaultShortSleep));
     if (!W.Available)
       break;
     W.Available = false;
@@ -466,7 +467,7 @@ static void Nap(void) {
   SleepNow = false;
   W.Running = W.Stuck = false;
   AtcPortSleep(&Port);
-  while (!AtcPortIsOff(&Port) && !(shortNap && guard == 1)) {
+  while (!AtcPortIsOff(&Port) && !(shortNap && guard == F.At % 2)) {
     uint64_t next = RunOnce();
 
     CHECK(++guard < 100);
@@ -483,6 +484,9 @@ static void Nap(void) {
     W.Dart = false;
     Clock += 3000 * MS;
     W.Power = true;
+  } else { /* the driver takes the hardware over in any state */
+    W.Usb = W.Routed = false;
+    W.Mode = AxdPhyOff;
   }
   AtcPortWake(&Port);
   guard = 0;
@@ -743,6 +747,26 @@ static void Held(void) {
   Settled();
 }
 
+/* The mode changes and changes back while a program still holds the host. */
+static void HeldAndBack(void) {
+  Where = "held and back";
+  Begin(0);
+  Listen(true);
+  Cable(PLUG | HOSTROLE, USB3 | DP(PIN_D) | LEVEL);
+  Pump(3000 * MS);
+  Cable(PLUG | HOSTROLE, USB2 | DP(PIN_C) | LEVEL);
+  Pump(540 * MS);
+  CHECK(W.Host == HostLeaving);
+  W.HostAt = Clock + 60000 * MS;
+  Cable(PLUG | HOSTROLE, USB3 | DP(PIN_D) | LEVEL);
+  Pump(30000 * MS);
+  CHECK(W.Host == HostLeaving && Port.Wait == AtcWaitRemoval);
+  CHECK(W.Mode == AxdPhyUsb3Dp2 && W.Usb);
+  Pump(31000 * MS);
+  CHECK(W.Hosts == 2);
+  Settled();
+}
+
 /* The display driver comes late, goes, comes again. */
 static void LateListener(void) {
   uint32_t epoch;
@@ -970,6 +994,7 @@ int main(void) {
   ReplugHalfRead();
   BusFails();
   SleepTwice();
+  HeldAndBack();
   StrayHost();
   Asleep();
   Sweep(FaultRead, "failed read");

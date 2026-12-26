@@ -172,8 +172,9 @@ static inline void AtcPortRole(ATC_PORT *port, bool host) {
  * is gone.  Complete when AtcPortIsOff.  The power may then be cut. */
 void AtcPortSleep(ATC_PORT *port);
 bool AtcPortIsOff(const ATC_PORT *port);
-/* The power is back.  A USB host that still exists finds its controller
- * working after the runs until AtcPortIsRestored. */
+/* The power is back and the hardware is off, whatever AtcPortIsOff said before.
+ * A USB host that still exists finds its controller working after the runs until
+ * AtcPortIsRestored. */
 void AtcPortWake(ATC_PORT *port);
 bool AtcPortIsRestored(const ATC_PORT *port);
 

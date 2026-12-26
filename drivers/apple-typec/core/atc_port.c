@@ -313,10 +313,8 @@ static bool Step(ATC_PORT *port) {
       (port->Reported ? !port->UsbUp : port->HostRole && !port->Dismissed))
     return Dismiss(port);
 
-  /* A display that is being taken away does not come back in this epoch, and a
-   * sleep that ended half way leaves a PHY without its USB controller. */
-  if (port->Going || !Same(&wanted, &port->Now) ||
-      (port->Now.Mode != AxdPhyOff && !port->UsbUp))
+  /* A display that is being taken away does not come back in this epoch. */
+  if (port->Going || !Same(&wanted, &port->Now))
     return port->Going || port->Now.Mode != AxdPhyOff
                ? Down(port, now)
                : Up(port, &wanted, now);
@@ -371,13 +369,21 @@ void AtcPortWake(ATC_PORT *port) {
   if (!port->Asleep)
     return;
   port->Asleep = false;
+  if (port->Offered) { /* it did not get that far */
+    port->GoingUntil = port->Ops->Now(port->Context);
+    if (!port->Going)
+      Tell(port, AtcEventGoing, 0);
+    port->Offered = port->Going = port->Claimed = false;
+  }
+  port->UsbUp = false;
+  port->Now.Mode = AxdPhyOff;
   port->Failures = 0;
   port->TryAgain = 0;
   port->RunningSince = 0;
   port->HaltedSince = 0;
   /* Only for a USB host, also one that is being removed: it may still read the
    * registers.  A display is offered anew. */
-  port->Restore = (port->Reported || port->HostRole) && !port->UsbUp &&
+  port->Restore = (port->Reported || port->HostRole) &&
                   port->Before.Mode != AxdPhyOff;
   port->ControllerEvent = true;
   port->ReadFailed = false;
