@@ -113804,3 +113804,11 @@ EXP3360 HARDWARE BEFORE 2026-12-26T12:02:12Z: kernel trace of the first Portal 2
 - EXPECTED if true: the presenting or main thread waits for reads in most of the gap. Failure: little disk time inside the gaps, then the split by processor and waits decides.
 - STOP: reset, bugcheck, dwm restarted, saves changed, refusal receipt changed, C: below 5 GB. RECOVERY: end the game; 3132, then 3119.
 - Tool .local/experiments/KIT-P2COLD, SHA256SUMS sha256 7943052b2eac74bd7a90a290e665ea609548f90136bf950dee953b0dc3ecc1da. Evidence .local/experiments/EXP3360-p2cold/.
+
+EXP3359 HARDWARE BEFORE 2026-12-26T12:03:27Z:
+Plain Windows restart on the standing pair m1n1 750619fa + Mu 170a91b4, for the cold trace of EXP3360. GPU package 30.0.3133.0 (3c80239f3) stays bound; it is the STANDING package since 2026-12-26, way back 3132, then 3119. Started from the Mac only, nothing is written to the boot partition.
+- SINGLE VARIABLE: none, this is a restart. Its only purpose is that Windows has not yet read the files of Portal 2 in this boot.
+- EXPECTED: contract the same, hypervisor counts 0, net and Wi-Fi up, no receipt switch set. STOP: anything else; then receipts, no second start.
+- RECOVERY: the same pair started again from the Mac; the package is not touched.
+- Evidence experiments/EXP3359-vis/.
+- Launcher launch-kbd3359.sh sha256 4184b8b98f20f30c (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 050daa87b.
