@@ -113822,3 +113822,14 @@ EXP3361 HARDWARE BEFORE 2026-12-26T12:08:47Z: draw lines around a right and a wr
 - Tool .local/experiments/KIT-P2DRAW, SHA256SUMS sha256 b5f94be80d87909920eef7be2aa2396658e32ed84d9f2abc80b84389a069a2b4. Evidence .local/experiments/EXP3361-p2draw/ (pictures and log local only).
 
 EXP3359 HARDWARE ACTUAL 2026-12-26 (plain restart on the standing pair, 30.0.3133.0 bound, no install): chain end 12:06:12Z rc 0, BOOT PASS. Guest boot 12:03:47Z. No bugcheck, no GPU reset, dwm unchanged to 12:10:45Z; display, Wi-Fi SSH and storage alive. USB input and the count of processors were not read. VERDICT: healthy boot, base of EXP3360 and EXP3361.
+
+EXP3360 HARDWARE ACTUAL 2026-12-26 (first replay after the restart EXP3359, 12:06:19Z to 12:08:27Z)
+- Trace: 349 MB, start 7 s before playdemo, the first second holds events, so the start is not overwritten. ETL sha256 equal on guest and Mac. Saves unchanged, no reset, no bugcheck.
+- Longest frame gaps: 1990 ms at 2.5 s, 1079 ms at 1.4 s, 1059 ms at 5.1 s of the recording. The first two repeat the 1906 and 936 ms of EXP3357 A2.
+- GAP 1079 ms: file reading. Main thread runs 393 ms, waits 371 ms in the executive and 281 ms on page-in. The game reads 108.4 MiB in 1415 requests, disk busy for 285 ms of the gap; models, materials and sounds from pak01_*.vpk.
+- GAP 1990 ms: not the disk. The game reads 6.4 MiB, disk busy 71 ms. Main thread runs 376 ms and waits 1503 ms in the executive; 281 of its 350 samples have filesystem_stdio.dll as owner. It opens files 1512 times, 1022 of them for names that do not exist. In the 0.3 s looked at with stacks, 212 of 237 ms of waiting have WdFilter.sys on the stack, the file filter of Windows Defender. MsMpEng.exe used 1922 ms of processor time in this gap.
+- GAP 1059 ms: pipeline compile. The presenting thread runs 663 ms, 562 ms in compile lines, and the main thread waits 622 ms for it. The game's disk time is 169 ms.
+- SSD DRIVER: game requests take 197, 131 and 436 us at the device in the three gaps and 216, 152 and 569 us in all, so queueing is 19, 21 and 133 us. The longest request took 25.9 ms. The SSD driver is not the cause of the largest gap.
+- LIMITS: one run. Stacks were read for 0.3 s of the 1990 ms gap; the share of the filter in the rest is inferred from the same kind of wait. Many of these waits end by short-lived threads inside the game process; what those threads are is not known. The sampler itself held the main thread for about 29 ms in each of the first two gaps. Whether the gap goes away without the filter was not tested, and no Defender setting was changed.
+- VERDICT: the first gap is reading, the second is mostly waiting under the Defender file filter, the third is compile.
+- NEXT: none for the SSD driver from this trace.
