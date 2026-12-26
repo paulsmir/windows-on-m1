@@ -113842,3 +113842,11 @@ EXP3361 HARDWARE ACTUAL 2026-12-26 (draw lines around the overlay counter, 12:09
 - NOT PROVEN: the draw line does not name its pipeline, so the link is by time of creation. The sRGB difference changes brightness and does not by itself explain a solid box. Blend, texture, sampler and constants per draw are not in the log of 3133. So it stays open whether the box comes from a state lost before us or from our handling of the other state.
 - VERDICT: the state is different on arrival; the owner of the wrong picture is not settled.
 - NEXT: one receipt in a later package for draws of a chosen pixel shader: pipeline, blend, target format, texture format and swizzle, sampler, first constants.
+
+EXP3362 HARDWARE BEFORE 2026-12-26T12:14:42Z: dry run of the lock2 replay tool on STANDING 30.0.3133.0 (3c80239f3), boot EXP3359-vis, pair 750619fa + 170a91b4, no install (order of the architect, replay permission PAVEL-OK-P2REPLAY.txt).
+- PURPOSE: the tool, not the driver. One replay of pavel1.dem with the word LOCK2=2, a name that 3133 does not contain, so the driver behaves as standing.
+- WHY THIS HYPOTHESIS: 1. the tool never ran on the guest; 2. a fault in it would cost a run of 3134.
+- EXPECTED: the word reaches the game's environment, log and pictures are copied, check.py says CHECK_OK, saves unchanged.
+- STOPS CHECKED BEFORE: no GO file and driver 3133 both end the series without a start; eight altered copies of EXP3358 F3 (refusal, reset, poison, decision, missing wait, lock2 line, envelope, unreadable) all give CHECK_STOP; F1 and F3 as recorded give CHECK_OK.
+- STOP: reset, bugcheck, dwm restarted, saves changed, new refusal. RECOVERY: end the game; 3132, then 3119.
+- Tool .local/bench-tools/p2lock2, SHA256SUMS sha256 6e6aa75a03ebf1f8fada39592238b1cbafff999210ea6a0d58861bb7d6e2f5c9. Evidence .local/experiments/EXP3362-p2lock2dry/.
