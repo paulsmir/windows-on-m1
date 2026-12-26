@@ -492,11 +492,12 @@ unsigned int AdmissionTdrHaltRecoverHungQueue(
 unsigned int AdmissionTdrHaltRecoverJobEnded(
     const ADMISSION_GPU_RECOVERY_SNAPSHOT *Before);
 
-/* Wom1GpuHangStream (opt-in device value of the same name = 1): where the hung
+/* Wom1GpuHangStreamData (opt-in device value Wom1GpuHangStream = 1): where the hung
  * job's command streams are and their first and last bytes, copied once per
  * fence before the firmware is resumed, or at the reset when no event came.
  * Head and Tail are a program's command words: local evidence, never a
- * tracked file. Nothing is waited for: a busy lock, a job that no longer owns
+ * tracked file. Other users of the PC may be able to read the device key, so
+ * the switch is never on by default and the value is deleted once saved. Nothing is waited for: a busy lock, a job that no longer owns
  * its page tables or a page without proof is recorded as such and not read. */
 #define ADMISSION_GPU_HANG_STREAM_VERSION 1u
 #define ADMISSION_GPU_HANG_STREAM_BYTES 256u

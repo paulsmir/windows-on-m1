@@ -13,6 +13,7 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
   program's words unless asked.
 Runs the production bodies against the real graph lookup.
 """
+import base64
 from pathlib import Path
 import json
 import os
@@ -244,13 +245,13 @@ class HangStream(unittest.TestCase):
                             str(SHARED / 'src/apple_agx_gpuva_g3_translation.c'),
                             str(SHARED / 'src/apple_agx_gpuva_broker_v5_client.c'),
                             '-o', str(tmp / 'hang')], check=True)
-            raw = tmp / 'Wom1GpuHangStream.bin'
+            raw = tmp / 'Wom1GpuHangStreamData.bin'
             subprocess.run([str(tmp / 'hang'), str(raw)], check=True, timeout=60)
 
             def decode(*extra):
                 return json.loads(subprocess.run(
                     [sys.executable, str(DECODER), str(raw), *extra], check=True,
-                    capture_output=True, text=True).stdout)['Wom1GpuHangStream']
+                    capture_output=True, text=True).stdout)['Wom1GpuHangStreamData']
             plain = decode()
             self.assertNotIn('words', json.dumps(plain))
             self.assertEqual((plain['captures'], plain['first']['fence'], plain['last']['fence']),
@@ -261,6 +262,31 @@ class HangStream(unittest.TestCase):
             self.assertIsNone(plain['last']['vdm']['length'])
             self.assertIsNone(plain['last']['vdm']['tail'])
             self.assertEqual(len(decode('--stream-words')['last']['vdm']['head']['words']), 64)
+            # A collector map: the switch (REG_DWORD) beside the receipt, and
+            # the receipt of the first package under the switch's name.
+            saved = tmp / 'state.json'
+            receipt = base64.b64encode(raw.read_bytes()).decode()
+            for old, names in ((base64.b64encode(b'\1\0\0\0').decode(), ['Wom1GpuHangStreamData']),
+                               (receipt, ['Wom1GpuHangStreamData', 'Wom1GpuHangStream'])):
+                saved.write_text(json.dumps({'Wom1GpuHangStream': old,
+                                             'Wom1GpuHangStreamData': receipt}))
+                result = json.loads(subprocess.run(
+                    [sys.executable, str(DECODER), str(saved)], check=True,
+                    capture_output=True, text=True).stdout)
+                self.assertEqual(sorted(result), sorted(names))
+
+    def test_receipt_and_switch_have_different_names(self):
+        """F4: under one name the first capture replaced the REG_DWORD switch
+        by the receipt, and deleting the switch deleted the evidence. No value
+        the driver writes may carry the name of a switch it reads."""
+        source = (RENDER / 'src/backend_platform_windows.c').read_text()
+        switches = set(re.findall(
+            r'AdmissionPlatformSwitchEnabled\(\s*\w+,\s*L"(\w+)"\)', source))
+        publish = body(source, 'AdmissionPublishFirmwareRecovery')
+        written = set(re.findall(r'RtlInitUnicodeString\(&name, L"(\w+)"\)', publish))
+        self.assertIn('Wom1GpuHangStream', switches)
+        self.assertIn('Wom1GpuHangStreamData', written)
+        self.assertFalse(switches & written)
 
     def test_every_use_is_behind_the_switch(self):
         source = (RENDER / 'src/backend_platform_windows.c').read_text()

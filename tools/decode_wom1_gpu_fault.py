@@ -52,12 +52,14 @@ Receipts (REG_BINARY under the APPL0002 device key):
                         PTEs, captured before recovery. Unknown capture state
                         is distinct from an absent mapping; CPU metadata only.
                         v2 freezes up to eight matching paging-ring records.
-  Wom1GpuHangStream     v1, 2320 bytes (Wom1GpuHangStream=1): the hung job's
+  Wom1GpuHangStreamData v1, 2320 bytes (Wom1GpuHangStream=1): the hung job's
                         process, stream addresses and lengths, and the first
                         and last 256 bytes of each stream (first and latest
                         captured job of the boot). The words are a program's
-                        content: printed only with --stream-words, and never
-                        to be stored in a tracked file.
+                        content: printed only with --stream-words, never to
+                        be stored in a tracked file, and deleted from the
+                        device key once saved. The first package wrote it
+                        under the switch's own name; that is still read.
 Dump blackbox:
   --dbginfo HEX         the DxgkDdiCollectDbgInfo snapshot (v1 32 or v2 56
                         bytes; dxgkrnl trims trailing zero bytes) from the
@@ -91,9 +93,10 @@ POST_RESUME_NAME = 'Wom1GpuFaultPostResume'
 # rc82: whether the KMD reports soft faults to the UMD (Wom1SoftFaults = 1).
 SOFT_FAULTS_NAME = 'Wom1SoftFaultState'
 # The hung job's command streams (Wom1GpuHangStream = 1).
-HANG_NAME = 'Wom1GpuHangStream'
+HANG_NAME = 'Wom1GpuHangStreamData'
+HANG_SWITCH = 'Wom1GpuHangStream'
 NAMES = (FAULT_NAME, RESET_NAME, RECOVERY_NAME, OMITTED_NAME, MAPPING_NAME, MAPPING_LAST_NAME,
-         POST_RESUME_NAME, SOFT_FAULTS_NAME, HANG_NAME)
+         POST_RESUME_NAME, SOFT_FAULTS_NAME, HANG_NAME, HANG_SWITCH)
 RAW_NAMES = NAMES + (POOL_NAME,)
 
 FAULT_INFO_NOT_READ = 0xacce5515abad1dea
@@ -964,10 +967,10 @@ HANG_CAPTURE = struct.Struct('<8I')
 def decode_hang(data, words=False):
     capture_bytes = HANG_CAPTURE.size + 2 * HANG_STREAM.size
     if len(data) != 16 + 2 * capture_bytes:
-        raise ValueError('unsupported Wom1GpuHangStream length')
+        raise ValueError('unsupported Wom1GpuHangStreamData length')
     version, size, captures, _ = struct.unpack_from('<4I', data, 0)
     if (version, size) != (1, len(data)):
-        raise ValueError('unsupported Wom1GpuHangStream version')
+        raise ValueError('unsupported Wom1GpuHangStreamData version')
 
     def status(value):
         if value >= len(HANG_STATUS):
@@ -1007,7 +1010,8 @@ def decode_hang(data, words=False):
             'first': capture(16), 'last': capture(16 + capture_bytes)}
 
 
-DECODERS = {HANG_NAME: decode_hang, MAPPING_NAME: decode_fault_mapping, MAPPING_LAST_NAME: decode_fault_mapping,
+DECODERS = {HANG_NAME: decode_hang, HANG_SWITCH: decode_hang,
+            MAPPING_NAME: decode_fault_mapping, MAPPING_LAST_NAME: decode_fault_mapping,
             OMITTED_NAME: decode_omitted_leaves, FAULT_NAME: decode_fault, RESET_NAME: decode_reset,
             RECOVERY_NAME: decode_recovery, POOL_NAME: decode_pool,
             POST_RESUME_NAME: decode_post_resume, SOFT_FAULTS_NAME: decode_soft_faults}
@@ -1043,13 +1047,15 @@ def main():
     parser.add_argument('--dbginfo', help='CollectDbgInfo snapshot bytes as hex')
     parser.add_argument('--enumtag', type=Path, help='cdb .enumtag output of a 0x116 dump')
     parser.add_argument('--stream-words', action='store_true',
-                        help='also print the command words of Wom1GpuHangStream (keep them local)')
+                        help='also print the command words of Wom1GpuHangStreamData (keep them local)')
     args = parser.parse_args()
     result = {}
     for path in args.inputs:
         for name, data in read_receipts(path).items():
-            result[name] = (decode_hang(data, args.stream_words) if name == HANG_NAME
-                            else DECODERS[name](data))
+            if name == HANG_SWITCH and len(data) == 4:
+                continue  # the switch itself, not a receipt
+            result[name] = (decode_hang(data, args.stream_words)
+                            if name in (HANG_NAME, HANG_SWITCH) else DECODERS[name](data))
     if args.dbginfo:
         result['CollectDbgInfo'] = decode_dbginfo(bytes.fromhex(re.sub(r'\s', '', args.dbginfo)))
     if args.enumtag:

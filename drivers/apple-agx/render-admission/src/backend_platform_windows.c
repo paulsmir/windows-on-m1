@@ -6855,7 +6855,8 @@ static VOID AdmissionPublishFirmwareRecovery(
         sizeof(runtime->GpuFaultMappingLast));
   }
   if (hang) {
-    RtlInitUnicodeString(&name, L"Wom1GpuHangStream");
+    /* Not the switch's name: a receipt there would end the switch. */
+    RtlInitUnicodeString(&name, L"Wom1GpuHangStreamData");
     (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, &runtime->Hang,
                         sizeof(runtime->Hang));
   }
