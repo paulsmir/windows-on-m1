@@ -65,6 +65,11 @@ typedef struct DCP_BACKEND {
   DCP_BACKEND_CONFIG Config;
   DCP_DART Firmware, Frames, Piodma;
   DCP_MEMORY Roots[2][DCP_DART_MAX_ROOTS]; /* frames, register DMA */
+  struct {
+    uint64_t Address, Physical, Size; /* Size 0: no range */
+    DCP_MEMORY Black;
+    bool Shown; /* or not proved to be hidden */
+  } Range;
   bool Confirmed; /* the last reset was confirmed and all DARTs are clean */
   bool Touched;   /* a DART was written since Init */
   uint32_t Removed; /* left-over entries found at the last reset */
@@ -85,14 +90,18 @@ DCP_STATUS DcpBackendMapFrame(DCP_BACKEND *backend, const uint64_t *pages,
                               uint32_t count, uint64_t *address);
 /*
  * One contiguous range that all pictures lie in, read-only for the display.
- * DcpUnsupported: this DART cannot do that, nothing was mapped.  Unmap it only
- * when no frame inside it is read any more, or as the proof that none can be:
- * DcpOk means that the display cannot reach it.
+ * It is always mapped; hidden, every address of it shows one black page.  So
+ * nothing faults, and hiding it is the proof that no picture is read any more.
  */
+/* Hidden at first.  DcpUnsupported: this DART cannot forbid writing, nothing
+ * was mapped.  DcpBusy: before the first reset. */
 DCP_STATUS DcpBackendMapRange(DCP_BACKEND *backend, uint64_t physical,
-                              uint64_t size, uint64_t *address);
-DCP_STATUS DcpBackendUnmapRange(DCP_BACKEND *backend, uint64_t address,
-                                uint64_t size);
+                              uint64_t size);
+/* DcpOk: confirmed.  Anything else: call it again, or reset first. */
+DCP_STATUS DcpBackendHideRange(DCP_BACKEND *backend);
+/* The core must hold no frame from before the range was hidden: the display
+ * would show that memory again. */
+DCP_STATUS DcpBackendShowRange(DCP_BACKEND *backend);
 
 /* After FrameRetired, and before the memory is given back.  Anything but
  * DcpOk: the memory must be kept. */

@@ -211,22 +211,59 @@ static void TestMappings(void) {
   CHECK(DcpBackendFree(&B) == DcpOk && Allocated() == 0);
 }
 
-/* The whole picture memory, once, and the display cannot write to it. */
+/* The whole picture memory, once: the display can look, not write, and what it
+ * sees can be taken away without a fault. */
+static void CheckRange(uint64_t physical, bool black) {
+  uint64_t p;
+  bool text;
+
+  for (uint64_t at = 0; at < B.Range.Size; at += 0x4000) {
+    CHECK(Walk(1, 0, B.Range.Address + at, &p, &text) && !text && WalkNoWrite);
+    CHECK(p == (black ? physical : physical + at));
+  }
+  CHECK(Empty(1, 4, B.Range.Address));
+  CHECK(Empty(1, 0, B.Range.Address + B.Range.Size));
+}
+
 static void TestReadOnlyRange(void) {
   const uint64_t base = 0x840000000ull, size = 0x18000000ull; /* 384 MiB */
   DCP_DART_FORMAT old = DcpDartT8020;
-  uint64_t a = 1, b = 0, p, page = 0x900000000ull;
+  uint64_t b = 0, p, page = 0x900000000ull, a, black;
+  size_t before;
   bool text;
 
   Start();
-  CHECK(DcpBackendMapRange(&B, base, size, &a) == DcpBusy && a == 0);
+  CHECK(DcpBackendMapRange(&B, base, size) == DcpBusy);
+  CHECK(DcpBackendHideRange(&B) == DcpEmpty);
+  CHECK(DcpBackendShowRange(&B) == DcpEmpty);
   CHECK(DcpBackendOps.Reset(&B) == DcpOk);
-  CHECK(DcpBackendMapRange(&B, base, size, &a) == DcpOk && a != 0);
-  for (uint64_t at = 0; at < size; at += 0x4000) {
-    CHECK(Walk(1, 0, a + at, &p, &text) && p == base + at && !text);
-    CHECK(WalkNoWrite);
-  }
-  CHECK(Empty(1, 4, a) && Empty(1, 0, a + size));
+  before = Allocated();
+  CHECK(DcpBackendMapRange(&B, base + 1, 0x4000) == DcpInvalid);
+  CHECK(DcpBackendMapRange(&B, base, 0) != DcpOk);
+  CHECK(DcpBackendMapRange(&B, 0xffffffff0000ull, 0x4000) == DcpInvalid);
+  CHECK(B.Range.Size == 0 && Empty(1, 0, 0x4000));
+
+  /* A type without the bit says so and maps nothing. */
+  old.NoWriteBits = 0;
+  B.Frames.Format = &old;
+  CHECK(DcpBackendMapRange(&B, base, 0x8000) == DcpUnsupported);
+  CHECK(B.Range.Size == 0 && Empty(1, 0, 0x4000));
+  B.Frames.Format = &DcpDartT8020;
+  AllocationsLeft = 0;
+  CHECK(DcpBackendMapRange(&B, base, size) == DcpFull && B.Range.Size == 0);
+  AllocationsLeft = 5; /* some of the tables only */
+  CHECK(DcpBackendMapRange(&B, base, size) != DcpOk && B.Range.Size == 0);
+  AllocationsLeft = UINT32_MAX;
+  CHECK(Allocated() >= before);
+
+  CHECK(DcpBackendMapRange(&B, base, size) == DcpOk && !B.Range.Shown);
+  CHECK(DcpBackendMapRange(&B, base, size) == DcpBusy);
+  a = B.Range.Address;
+  black = B.Range.Black.Physical;
+  CHECK(a != 0 && FindMemory(black, 0x4000) != NULL);
+  CheckRange(black, true);
+  CHECK(DcpBackendShowRange(&B) == DcpOk && B.Range.Shown);
+  CheckRange(base, false);
   CHECK(DcpDartIsReadOnly(&B.Frames, a, size));
   /* One writable page in it is seen, and so is a hole. */
   CHECK(DcpDartUnmap(&B.Frames, a + 0x4000, 0x4000) == DcpOk);
@@ -238,22 +275,55 @@ static void TestReadOnlyRange(void) {
   CHECK(DcpBackendMapFrame(&B, &page, 1, &b) == DcpOk);
   CHECK(Walk(1, 0, b, &p, &text) && !WalkNoWrite);
   CHECK(DcpBackendUnmapFrame(&B, b, 1) == DcpOk);
-  CHECK(DcpBackendUnmapRange(&B, a, size) == DcpOk);
-  CHECK(Empty(1, 0, a) && Empty(1, 0, a + size - 0x4000));
-  CHECK(DcpBackendMapRange(&B, base + 1, 0x4000, &a) == DcpInvalid && a == 0);
-  CHECK(DcpBackendMapRange(&B, base, 0, &a) != DcpOk && a == 0);
+  CHECK(DcpBackendHideRange(&B) == DcpOk && !B.Range.Shown);
+  CheckRange(black, true);
+  CheckForgotten(base, size); /* also what the DART remembered */
+  /* A reset does not bring it back. */
+  CHECK(DcpBackendShowRange(&B) == DcpOk);
+  CHECK(DcpBackendHideRange(&B) == DcpOk);
+  CHECK(DcpBackendOps.Reset(&B) == DcpOk);
+  CheckRange(black, true);
+  CHECK(DcpDartPoint(&B.Frames, a + size, base, 0x2000000, false) ==
+        DcpInvalid); /* no table there */
 
-  /* A type without the bit says so and maps nothing. */
-  old.NoWriteBits = 0;
-  B.Frames.Format = &old;
-  CHECK(DcpBackendMapRange(&B, base, 0x8000, &a) == DcpUnsupported && a == 0);
-  CHECK(Empty(1, 0, 0x4000));
-  B.Frames.Format = &DcpDartT8020;
-
-  /* The display still sees it until the invalidation is confirmed. */
-  CHECK(DcpBackendMapRange(&B, base, 0x8000, &a) == DcpOk);
+  /* Not confirmed: not hidden.  The second try or a reset settles it. */
+  CHECK(DcpBackendShowRange(&B) == DcpOk);
   Hw.StuckAfter = 1;
-  CHECK(DcpBackendUnmapRange(&B, a, 0x8000) != DcpOk);
+  CHECK(DcpBackendHideRange(&B) != DcpOk && B.Range.Shown);
+  CHECK(DcpBackendHideRange(&B) == DcpOk && !B.Range.Shown);
+  CheckForgotten(base, size);
+  CHECK(DcpBackendShowRange(&B) == DcpOk);
+  Hw.StuckAfter = 1;
+  CHECK(DcpBackendHideRange(&B) != DcpOk);
+  CHECK(DcpBackendOps.Reset(&B) == DcpOk);
+  CHECK(DcpBackendHideRange(&B) == DcpOk && !B.Range.Shown);
+  CHECK(DcpBackendFree(&B) == DcpOk && Allocated() == 0);
+
+  /* Not even at the end: tables and black page stay. */
+  Start();
+  CHECK(DcpBackendOps.Reset(&B) == DcpOk);
+  CHECK(DcpBackendMapRange(&B, base, 0x8000) == DcpOk);
+  black = B.Range.Black.Physical;
+  Hw.StuckAfter = 1;
+  CHECK(DcpBackendShowRange(&B) != DcpOk && B.Range.Shown);
+  CHECK(DcpBackendFree(&B) != DcpOk && FindMemory(black, 0x4000) != NULL);
+}
+
+static void TestFaults(void) {
+  DCP_DART_FAULT f;
+
+  Start();
+  CHECK(!DcpHwTakeFault(B.Config.Io, DcpBlockDisplayDart, &f));
+  Hw.Dart[1].Error = 1u << 31 | 4u << 24 | 1u << 2;
+  Hw.Dart[1].ErrorAddress = 0x3412345678ull;
+  CHECK(!DcpHwTakeFault(B.Config.Io, DcpBlockFirmwareDart, &f));
+  CHECK(DcpHwTakeFault(B.Config.Io, DcpBlockDisplayDart, &f));
+  CHECK(f.Stream == 4 && f.Address == 0x3412345678ull && (f.Status & 4u));
+  CHECK(!DcpHwTakeFault(B.Config.Io, DcpBlockDisplayDart, &f));
+  CHECK(DcpBackendOps.Reset(&B) == DcpOk);
+  CHECK(DcpBackendOps.StartCpu(&B) == DcpOk && DcpHwCpuRuns(B.Config.Io));
+  DcpHwHaltCpu(B.Config.Io);
+  CHECK(!DcpHwCpuRuns(B.Config.Io));
   CHECK(DcpBackendOps.Reset(&B) == DcpOk);
   CHECK(DcpBackendFree(&B) == DcpOk && Allocated() == 0);
 }
@@ -461,6 +531,7 @@ int main(int argc, char **argv) {
   TestResetRefuses();
   TestMappings();
   TestReadOnlyRange();
+  TestFaults();
   TestTablesRandomly();
   TestNoMemory();
   TestConfig();

@@ -87,6 +87,14 @@ DCP_STATUS DcpDartMapPages(DCP_DART *dart, uint64_t address,
  * kind of DART has no such bit. */
 DCP_STATUS DcpDartMapReadOnly(DCP_DART *dart, uint64_t address,
                               uint64_t physical, uint64_t size);
+/*
+ * Points a read-only range somewhere else while the device may be reading it.
+ * repeat: every page of the range becomes the one page at physical.  DcpOk: the
+ * device cannot reach the old place any more.  DcpInvalid: not confirmed; the
+ * entries are written, so calling it again only repeats the invalidation.
+ */
+DCP_STATUS DcpDartPoint(DCP_DART *dart, uint64_t address, uint64_t physical,
+                        uint64_t size, bool repeat);
 /* Every page of the range is mapped and carries the bit, read from the tables. */
 bool DcpDartIsReadOnly(const DCP_DART *dart, uint64_t address, uint64_t size);
 

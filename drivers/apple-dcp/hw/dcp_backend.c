@@ -146,6 +146,8 @@ DCP_STATUS DcpBackendInit(DCP_BACKEND *b, const DCP_BACKEND_CONFIG *config) {
   return DcpOk;
 }
 
+static void FreeBlack(DCP_BACKEND *b);
+
 DCP_STATUS DcpBackendFree(DCP_BACKEND *b) {
   if (!b->Touched) { /* no table of ours was ever given to a device */
     FreeRoots(b);
@@ -164,6 +166,7 @@ DCP_STATUS DcpBackendFree(DCP_BACKEND *b) {
     return DcpInvalid;
   b->Confirmed = false;
   b->Touched = false;
+  FreeBlack(b);
   FreeRoots(b);
   return DcpOk;
 }
@@ -404,27 +407,60 @@ DCP_STATUS DcpBackendUnmapFrame(DCP_BACKEND *b, uint64_t address,
   return DcpDartUnmap(&b->Frames, address, (uint64_t)count * DCP_DART_PAGE);
 }
 
-DCP_STATUS DcpBackendMapRange(DCP_BACKEND *b, uint64_t physical, uint64_t size,
-                              uint64_t *address) {
+static void FreeBlack(DCP_BACKEND *b) {
+  if (b->Range.Black.Cpu != NULL)
+    b->Config.Os->Free(b->Config.OsContext, &b->Range.Black);
+  memset(&b->Range, 0, sizeof(b->Range));
+}
+
+DCP_STATUS DcpBackendMapRange(DCP_BACKEND *b, uint64_t physical,
+                              uint64_t size) {
+  uint64_t address = 0;
   DCP_STATUS status;
 
-  *address = 0;
-  if (!b->Touched)
+  if (!b->Touched || b->Range.Size != 0)
     return DcpBusy;
-  status = DcpDartFind(&b->Frames, size, DCP_DART_PAGE, address);
-  if (status == DcpOk)
-    status = DcpDartMapReadOnly(&b->Frames, *address, physical, size);
-  /* What the tables say, not what was asked for. */
-  if (status == DcpOk && !DcpDartIsReadOnly(&b->Frames, *address, size)) {
-    (void)DcpDartUnmap(&b->Frames, *address, size);
-    status = DcpInvalid;
-  }
+  status = DcpDartFind(&b->Frames, size, DCP_DART_PAGE, &address);
   if (status != DcpOk)
-    *address = 0;
+    return status;
+  if (!b->Config.Os->Allocate(b->Config.OsContext, DCP_DART_PAGE,
+                              &b->Range.Black)) {
+    memset(&b->Range, 0, sizeof(b->Range));
+    return DcpFull;
+  }
+  b->Range.Address = address;
+  b->Range.Physical = physical;
+  b->Range.Size = size;
+  /* Checks the place and builds the tables.  No picture can be read yet. */
+  status = DcpDartMapReadOnly(&b->Frames, address, physical, size);
+  if (status == DcpOk)
+    status = DcpBackendHideRange(b);
+  /* What the tables say, not what was asked for. */
+  if (status == DcpOk && !DcpDartIsReadOnly(&b->Frames, address, size))
+    status = DcpInvalid;
+  if (status == DcpOk)
+    return DcpOk;
+  if (!b->Frames.Stale && DcpDartUnmap(&b->Frames, address, size) == DcpOk)
+    FreeBlack(b);
+  return status; /* not confirmed: the black page stays with the tables */
+}
+
+DCP_STATUS DcpBackendHideRange(DCP_BACKEND *b) {
+  DCP_STATUS status;
+
+  if (b->Range.Size == 0)
+    return DcpEmpty;
+  status = DcpDartPoint(&b->Frames, b->Range.Address, b->Range.Black.Physical,
+                        b->Range.Size, true);
+  if (status == DcpOk)
+    b->Range.Shown = false;
   return status;
 }
 
-DCP_STATUS DcpBackendUnmapRange(DCP_BACKEND *b, uint64_t address,
-                                uint64_t size) {
-  return DcpDartUnmap(&b->Frames, address, size);
+DCP_STATUS DcpBackendShowRange(DCP_BACKEND *b) {
+  if (b->Range.Size == 0)
+    return DcpEmpty;
+  b->Range.Shown = true;
+  return DcpDartPoint(&b->Frames, b->Range.Address, b->Range.Physical,
+                      b->Range.Size, false);
 }

@@ -41,6 +41,11 @@ bool DcpHwCpuRuns(const DCP_IO *io) {
   return (io->Read32(io->Context, DcpBlockCpu, CPU_CONTROL) & CPU_RUN) != 0;
 }
 
+void DcpHwHaltCpu(const DCP_IO *io) {
+  io->Write32(io->Context, DcpBlockCpu, CPU_CONTROL,
+              io->Read32(io->Context, DcpBlockCpu, CPU_CONTROL) & ~CPU_RUN);
+}
+
 DCP_STATUS DcpHwStartCpu(const DCP_IO *io) {
   uint32_t control = io->Read32(io->Context, DcpBlockCpu, CPU_CONTROL);
 
@@ -57,6 +62,11 @@ DCP_STATUS DcpHwStartCpu(const DCP_IO *io) {
 #define COMMAND_INVALIDATE (1u << 20)
 #define COMMAND_BUSY (1u << 2)
 #define DART_STREAMS 0x34u
+#define DART_ERROR 0x40u
+#define ERROR_FLAG (1u << 31)
+#define ERROR_STREAM(status) ((status) >> 24 & 0xfu)
+#define DART_ERROR_LOW 0x50u
+#define DART_ERROR_HIGH 0x54u
 #define DART_CONFIG 0x60u
 #define CONFIG_LOCK (1u << 15)
 #define DART_TCR(stream) (0x100u + 4u * (stream))
@@ -142,4 +152,19 @@ bool DcpHwInvalidate(const DCP_IO *io, DCP_BLOCK_KIND dart, uint32_t stream) {
     io->Delay(io->Context, 1);
   }
   return false;
+}
+
+bool DcpHwTakeFault(const DCP_IO *io, DCP_BLOCK_KIND dart,
+                    DCP_DART_FAULT *fault) {
+  uint32_t status = io->Read32(io->Context, dart, DART_ERROR);
+
+  if ((status & ERROR_FLAG) == 0)
+    return false;
+  fault->Status = status;
+  fault->Stream = ERROR_STREAM(status);
+  fault->Address =
+      (uint64_t)io->Read32(io->Context, dart, DART_ERROR_HIGH) << 32 |
+      io->Read32(io->Context, dart, DART_ERROR_LOW);
+  io->Write32(io->Context, dart, DART_ERROR, status);
+  return true;
 }

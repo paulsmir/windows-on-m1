@@ -73,6 +73,8 @@ typedef struct FAKE_DART {
   uint32_t Streams, Enabled, Config, Command;
   uint32_t Tcr[16], Ttbr[64];
   uint32_t Invalidations;
+  uint32_t Error; /* status word of a fault */
+  uint64_t ErrorAddress;
   /* What it may still remember: pages it could read since the last finished
    * invalidation of the stream. */
   struct {
@@ -184,6 +186,12 @@ static uint32_t FakeRead32(void *context, DCP_BLOCK_KIND block, uint32_t at) {
     return DartOf(block)->Command;
   if (at == 0x60)
     return DartOf(block)->Config;
+  if (at == 0x40)
+    return DartOf(block)->Error;
+  if (at == 0x50)
+    return (uint32_t)DartOf(block)->ErrorAddress;
+  if (at == 0x54)
+    return (uint32_t)(DartOf(block)->ErrorAddress >> 32);
   if (at >= 0x100 && at < 0x140)
     return DartOf(block)->Tcr[(at - 0x100) / 4];
   CHECK(at >= 0x200 && at < 0x300);
@@ -204,6 +212,11 @@ static void FakeWrite32(void *context, DCP_BLOCK_KIND block, uint32_t at,
     return;
   }
   dart = DartOf(block);
+  if (at == 0x40) {
+    CHECK(value == dart->Error); /* writing the status clears it */
+    dart->Error = 0;
+    return;
+  }
   /* Set-up only with a stopped coprocessor.  Invalidation is allowed always. */
   CHECK(at == 0x34 || at == 0x20 || !(Hw.CpuControl & 0x10));
   if (at == 0xfc) {

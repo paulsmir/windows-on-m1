@@ -51,6 +51,8 @@ bool DcpHwSend(const DCP_IO *io, uint8_t endpoint, uint64_t message);
 bool DcpHwReceive(const DCP_IO *io, uint8_t *endpoint, uint64_t *message);
 DCP_STATUS DcpHwStartCpu(const DCP_IO *io);
 bool DcpHwCpuRuns(const DCP_IO *io);
+/* Stops the CPU where it is.  No proof for memory: only a reset is one. */
+void DcpHwHaltCpu(const DCP_IO *io);
 
 /* ---- DART ---------------------------------------------------------------- */
 
@@ -72,6 +74,15 @@ void DcpHwEnableStream(const DCP_IO *io, DCP_BLOCK_KIND dart, uint32_t stream);
 /* The stream reaches nothing any more.  Then its roots may be freed. */
 DCP_STATUS DcpHwClearDart(const DCP_IO *io, DCP_BLOCK_KIND dart,
                           uint32_t stream);
+typedef struct DCP_DART_FAULT {
+  uint32_t Status;
+  uint32_t Stream;
+  uint64_t Address;
+} DCP_DART_FAULT;
+
+/* Reads and clears a translation fault.  Interrupt level. */
+bool DcpHwTakeFault(const DCP_IO *io, DCP_BLOCK_KIND dart,
+                    DCP_DART_FAULT *fault);
 /* Two registers belong together: callers of one DART must be serialized. */
 bool DcpHwInvalidate(const DCP_IO *io, DCP_BLOCK_KIND dart, uint32_t stream);
 

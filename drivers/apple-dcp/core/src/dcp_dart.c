@@ -239,6 +239,28 @@ DCP_STATUS DcpDartMapReadOnly(DCP_DART *dart, uint64_t address,
   return MapAll(dart, address, NULL, physical, size, dart->Format->NoWriteBits);
 }
 
+DCP_STATUS DcpDartPoint(DCP_DART *dart, uint64_t address, uint64_t physical,
+                        uint64_t size, bool repeat) {
+  const uint64_t bits = dart->Format->LeafBits | dart->Format->NoWriteBits;
+  uint64_t *leaf = NULL;
+  uint64_t at;
+
+  if (dart->Format->NoWriteBits == 0 || !RangeOk(dart, address, size) ||
+      physical > ~(uint64_t)0 - size || !PhysicalOk(dart, physical) ||
+      !PhysicalOk(dart, repeat ? physical : physical + size - DCP_DART_PAGE))
+    return DcpInvalid;
+  for (at = 0; at < size; at += DCP_DART_PAGE)
+    if (at == 0 || ((address + at) & (DCP_DART_SPAN - 1u)) == 0)
+      if (Leaf(dart, address + at) == NULL)
+        return DcpInvalid; /* not mapped by us: nothing was written */
+  for (at = 0; at < size; at += DCP_DART_PAGE, leaf++) {
+    if (at == 0 || ((address + at) & (DCP_DART_SPAN - 1u)) == 0)
+      leaf = Leaf(dart, address + at);
+    *leaf = EntryFor(dart, repeat ? physical : physical + at) | bits;
+  }
+  return Invalidate(dart) ? DcpOk : DcpInvalid;
+}
+
 bool DcpDartIsReadOnly(const DCP_DART *dart, uint64_t address, uint64_t size) {
   const uint64_t bits = dart->Format->NoWriteBits;
   uint64_t at;
