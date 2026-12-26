@@ -6231,6 +6231,7 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBackendComplete(
   BOOLEAN reported = FALSE;
   BOOLEAN preemption_waiting = FALSE;
   BOOLEAN faulted;
+  BOOLEAN gdi_lost;
   NTSTATUS sync_status;
   KIRQL old_irql;
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
@@ -6240,17 +6241,12 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBackendComplete(
   if (runtime == NULL)
     return APPLE_AGX_BACKEND_FALSE;
   /* G4-r2b: a job the firmware dropped retires like a completed one in the
-   * KMD and is reported to Windows as faulted. */
+   * KMD and is reported to Windows as faulted (a GDI job: see gdi_lost). */
   if (Fence == 0u || Node != 0u || Engine != 0u ||
       (Status != AppleAgxBackendCompletionSuccess &&
        Status != AppleAgxBackendCompletionDropped &&
-       Status != AppleAgxBackendCompletionRefused &&
-       Status != AppleAgxBackendCompletionRefusedGdi))
+       Status != AppleAgxBackendCompletionRefused))
     return APPLE_AGX_BACKEND_FALSE;
-  faulted = Status == AppleAgxBackendCompletionDropped ||
-                    Status == AppleAgxBackendCompletionRefused
-                ? TRUE
-                : FALSE;
   adapter = runtime->Adapter;
 #if ADMISSION_JOB_AHEAD_BUILD
   /* rc102: the kicked successor's end came with the running job's (one
@@ -6286,8 +6282,7 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBackendComplete(
 #endif
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   /* A refused job has no graph job, stamps, manager or timestamp to end. */
-  if (Status != AppleAgxBackendCompletionRefused &&
-      Status != AppleAgxBackendCompletionRefusedGdi) {
+  if (Status != AppleAgxBackendCompletionRefused) {
     ADMISSION_RENDER_CONTEXT *g3_context = runtime->CompletionContext;
     ULONGLONG timestampVa = 0ULL, timestampEnd = 0ULL;
     if (g3_context == NULL && adapter != NULL)
@@ -6357,6 +6352,22 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBackendComplete(
       return APPLE_AGX_BACKEND_FALSE;
     }
   }
+  /* Windows owns the device of a GDI context and stops with bugcheck 0x119
+   * if any of its jobs fails (render_gdi_job.h), a present included. Such a
+   * fence completes without the drawing and the context stays good. The
+   * context tells, not the image: that may hold the next job already.
+   * Dropped comes only after every queue of the job retired its entries
+   * (AppleAgxG13PollRecovery): the GPU no longer uses its memory. A job that
+   * still hangs never gets here; it is the reset's. */
+  gdi_lost = Status != AppleAgxBackendCompletionSuccess &&
+                     runtime->CompletionContext != NULL &&
+                     (runtime->CompletionContext->Object.Flags &
+                      ADMISSION_CONTEXT_GDI) != 0u
+                 ? TRUE
+                 : FALSE;
+  faulted = Status != AppleAgxBackendCompletionSuccess && !gdi_lost
+                ? TRUE
+                : FALSE;
   if (runtime->Completion.Phase == AppleAgxCompletionClaimed) {
     if (!(faulted
               ? AppleAgxSchedulerFaultActiveFence(
@@ -6555,6 +6566,16 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBackendComplete(
   }
   runtime->AheadFinishedDropped =
       Status != AppleAgxBackendCompletionSuccess ? TRUE : FALSE;
+  /* The fault itself stays in its own receipts (Wom1GpuFault,
+   * Wom1FirmwareRecovery); this one counts the lost drawing. */
+  if (gdi_lost) {
+    InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobLost]);
+    InterlockedExchange(&adapter->GdiJobs[AdmissionGdiJobLostWhy],
+                        Status == AppleAgxBackendCompletionDropped
+                            ? ADMISSION_GDI_LOST_DROPPED
+                            : ADMISSION_GDI_LOST_CONTEXT);
+    AdmissionRecordGdiJobs(adapter);
+  }
 #if defined(APPLE_AGX_EXP907_FRAME_RECEIPT)
   AdmissionDwmFrameRecordCompletion(adapter, runtime->CompletionContext, Fence);
 #endif
@@ -8167,18 +8188,14 @@ static BOOLEAN AdmissionJobWindowNextWindows(ADMISSION_CONTEXT *adapter,
  * DXGKARGCB_NOTIFY_INTERRUPT_DATA). So the owner's device is lost and every
  * other context goes on; before this the scheduler stopped for all of them
  * until a TDR.
- * A GDI job is the exception: Windows owns its device and stops with bugcheck
- * 0x119 if it fails (render_gdi_job.h). Its fence completes without the
- * drawing, counted like every lost GDI job, and its context stays good: the
- * next job may draw again.
+ * A job of a GDI context is the exception: AdmissionBackendComplete completes
+ * its fence without the drawing, and the context stays good.
  * FALSE: the scheduler must stop; no completion is left half done, or the
  * first job after the reset could not be reported either. */
 static BOOLEAN AdmissionPlatformEndRefusedJob(
     ADMISSION_PLATFORM_RUNTIME *runtime, ADMISSION_RENDER_CONTEXT *context,
     ULONG fence) {
   ADMISSION_CONTEXT *adapter = runtime->Adapter;
-  const BOOLEAN gdi = adapter->BackendImage.PresentCompute &&
-      adapter->BackendImage.Present.Gdi != NULL ? TRUE : FALSE;
   BOOLEAN stopped;
   KIRQL old_irql;
   /* A reset poisons the active job's context and stops the scheduler under
@@ -8192,19 +8209,12 @@ static BOOLEAN AdmissionPlatformEndRefusedJob(
   KeReleaseSpinLock(&adapter->SchedulerLock, old_irql);
   if (stopped)
     return FALSE;
-  if (!gdi) /* a GDI job has no private scene to let go */
+  /* A GDI context stays good; its jobs have no private scene to let go. */
+  if ((context->Object.Flags & ADMISSION_CONTEXT_GDI) == 0u)
     AdmissionGpuvaG3RefuseJob(adapter, context, fence);
   if (AdmissionBackendComplete(runtime, fence, 0u, 0u,
-          gdi ? AppleAgxBackendCompletionRefusedGdi
-              : AppleAgxBackendCompletionRefused)) {
-    if (gdi) {
-      InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobLost]);
-      InterlockedExchange(&adapter->GdiJobs[AdmissionGdiJobLostWhy],
-                          ADMISSION_GDI_LOST_CONTEXT);
-      AdmissionRecordGdiJobs(adapter);
-    }
+                               AppleAgxBackendCompletionRefused))
     return TRUE;
-  }
   KeAcquireSpinLock(&adapter->SchedulerLock, &old_irql);
   InterlockedCompareExchange(&adapter->SchedulerFaulted,
                              0x40000L | __LINE__, 0);
