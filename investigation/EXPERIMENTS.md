@@ -113546,3 +113546,11 @@ EXP3342 HARDWARE ACTUAL 2026-12-26 (GDI acceleration, arm 1, Wom1GdiAccel=1, lau
 - dxv smoke: 6 PASS, 3 NOT_PROVABLE, 4 hung, 5 refused; control 15 PASS, 3 NOT_PROVABLE. dxv full, Counter-Strike and GravityMark not run.
 - Bench errors: the first trace task did not start (script policy); the stack of the hung child was not taken.
 Verdict: rejected as a switch for users in this package. The desktop is right with it, but blt windows break, D3D9 programs hang for good and classic drawing is 8 to 79 times slower. The value is removed in EXP3344.
+
+EXP3344 HARDWARE BEFORE 2026-12-26T06:06:45Z:
+Way back from GDI acceleration arm 1 (EXP3342): the device value Wom1GdiAccel is removed, ordered end and start on the standing pair m1n1 750619fa + Mu 170a91b4. GPU package 30.0.3132.0 (fc5a6a0bf) stays bound; base of the driver line is STANDING 30.0.3119.0. Started from the Mac only, nothing is written to the boot partition.
+SINGLE VARIABLE against EXP3342: the value is absent again. Against EXP3338: none by intent.
+HYPOTHESIS: windows of the blt model work and drawing is fast again, as in EXP3341. WHY THIS HYPOTHESIS: 1. the switch is read only at the start of the device; 2. the sheet names no other state.
+EXPECTED: Wom1GdiSurface word 1 = 0, Wom1GdiJobs not renewed, the numbers of EXP3341 again.
+STOP: a bugcheck, a GPU reset, no network. RECOVERY: 3131 with all 8 files and a restart, then 3123; emergency only 3113.
+- Launcher launch-kbd3344.sh sha256 d1561ac468a347c9 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 9b9951cd3.
