@@ -1,6 +1,7 @@
 # S2: design for Secure Enclave keys and Touch ID in Windows on J313
 
-Status: design for review, 2026-12-26. Offline work only. **The SEP allow list stays empty**
+Status: 2026-12-26; decisions of the architect worked in. H0 is written and built, not run. Offline work
+only. **The SEP allow list stays empty**
 (S1 section 5). Nothing here permits a message to the SEP or to the sensor.
 
 Marks as in S1: **[B]** binary, **[H]** existing hardware log, **[P]** public source, **[M]** our
@@ -11,13 +12,16 @@ code or device tree, **[A]** assumed.
 1. **Windows Hello first.** Microsoft documents a check that a driver signed by us does not pass.
    Two projects disagree on whether it blocks a test-signed driver in practice. Test **H0** settles
    this with a fake sensor and no SEP. Run it before anything else.
-2. **If H0 fails**, Touch ID through Windows Hello is closed. A separate sign-in tile is possible,
-   but it is a weaker product (section 1.3).
+2. A separate sign-in tile without Hello is possible, but it is a weaker product and is not pursued
+   (section 1.3).
 3. **Keys alone are not worth the risk.** They help few programs and enable neither BitLocker nor
    Hello.
 4. **The first save by sepOS cannot be undone.** A backup of the store does not bring back the old
    state. This is the real point of no return, not a crash.
-5. Recommendation: do H0 and step R1 (reading the store) only. Decide on the SEP after H0.
+5. Decided: H0 is the only step now. R1 (reading the store) waits, because it copies the machine's own
+   protected records and is useless before H0 has passed.
+6. **If H0 fails, Touch ID is closed for good, and key storage with it** (point 3).
+7. **If H0 passes, that is still not enough.** See the sensor gate in section 2.3.
 
 ## 1. WINDOWS CONTRACT
 
@@ -50,22 +54,20 @@ sensor at the factory, plus virtualization-based security and a TPM [P].
 
 - Hypothesis: Windows 11 in test-signing mode loads our test-signed engine adapter for Hello, and
   allows enrolment and unlock.
-- Build: a software-only WBDI driver on a root device and an engine adapter that returns a fixed
-  test identity. It never opens SPI, the sensor or the SEP.
-- Place: a throwaway Windows 11 virtual machine, not J313. Repeat once on ARM64 only if it passes.
-- Pass: Settings offers fingerprint, enrolment finishes, and the lock screen unlocks with it.
-- Fail: the adapter is refused, or fingerprint never appears. The Biometrics event log gives the
-  reason.
+- Steps, machine, and the rules for pass, fail and undecided: `H0_TEST_SHEET.md`. The rules were fixed
+  before any run.
+- It counts only if the lock screen unlocks with test signing and no other bypass.
+- A second part answers separately for a **normal Windows** without test signing, because the final
+  driver must run there.
+- Place: a throwaway Windows 11 virtual machine, never J313. No host is chosen yet.
 - **The signature check must not be patched or bypassed.** If it refuses, that is the answer.
-- Remove the fake sensor at once: it unlocks for anyone.
-- Way back: delete the virtual machine.
 
-### 1.3 If H0 fails: a credential provider
+### 1.3 Not pursued: a credential provider
 
 Windows supports third-party sign-in tiles [P]. Such a tile could unlock with the SEP's match result.
 It is not Windows Hello: no passkeys, no Hello in apps. It must also hold the Windows password or a
-certificate, so it is only as safe as that storage. It would need its own decision. It carries
-the same SEP risk as section 3.
+certificate, so it is only as safe as that storage. It carries the same SEP risk as section 3. **It is
+not a fallback:** a failed H0 closes the line.
 
 ### 1.4 Who would use a key storage provider
 
@@ -115,8 +117,11 @@ The main SEP record (type 2) is shared by every system on the Mac [B][H].
 
 Reading state, matching and enrolment all go through sbio. **Provision, unprovision and every write
 to the sensor stay forbidden in S2 and later.** The macOS driver itself writes to the sensor during
-a session (key exchange, reset) [B]. So a working Touch ID driver cannot exist under this rule. The
-rule would need a separate, informed decision, and none is requested here.
+a session (key exchange, reset) [B]. So a working Touch ID driver cannot exist under this rule.
+
+**Sensor gate.** If a working driver needs session writes to the sensor, a passed H0 is not enough. The
+question to Pavel is then a sensor risk that may be permanent. This gate is separate from the disk risk
+of section 4: a yes to one is not a yes to the other. None is requested here.
 
 ## 3. TRANSLATION
 
@@ -226,15 +231,16 @@ This J313 is the only test machine of every driver line. Losing its boot setup s
 | Step | Action | SEP touched | Reversible |
 |---|---|---|---|
 | H0 | fake sensor in a virtual machine | no | yes |
-| **R1** | read `disk0s1` from Windows into a file, check the format of 2.2 on the Mac | no | yes, read only |
+| R1 | read `disk0s1` from Windows into a file, check the format of 2.2 on the Mac. **Not allowed now**; only after H0 has passed | no | yes, read only |
 | M1 | store writer on copies, with power loss at every write; SEP model; request fuzzing | no | yes |
-| -- | **Gate: architect's review and Pavel's yes to section 4, backup done** | | |
+| -- | **Gate 1, disk: architect's review and Pavel's yes to section 4, backup done** | | |
 | K1 | start sepOS, answer nothing | yes | yes; no harm seen in six macOS 13.5 runs |
 | K2 | serve the store for reading; no sks request; stop at the first save request | yes | probably; the refused save is itself a risk [A] |
 | K3 | serve reading and saving, `get_capabilities` only | yes | **no, from the first save** |
 | K4 | create a key, sign, restart, sign again, then check macOS | yes | **no** |
+| -- | **Gate 2, sensor (2.3): Pavel's own yes to a risk that may be permanent.** Before any Touch ID step | | |
 
-R1 is the first real step on the machine and only reads. K2 has no clean end, because sepOS may ask to
+K2 has no clean end, because sepOS may ask to
 save at any time. It is better to go from K1 to K3 once M1 is proven. Hardware steps come after the
 present GPU, display and sound runs.
 

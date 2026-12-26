@@ -1,0 +1,95 @@
+;
+; H0FakeSensor.inf - fake fingerprint sensor for test H0 (docs/drivers/sep/H0_TEST_SHEET.md).
+; No hardware, no security: whoever is administrator "touches" it. Throwaway virtual machine only.
+;
+; It deliberately carries no [SignatureAttributes] section: this package has no Windows Hello
+; signature and does not pretend to have asked for one.
+;
+[Version]
+Signature="$WINDOWS NT$"
+Class=Biometric
+ClassGuid={53D29EF7-377C-4D14-864B-EB3A85769359}
+Provider=%ProviderName%
+DriverVer=12/25/2026,0.0.1.0
+CatalogFile=H0FakeSensor.cat
+PnpLockdown=1
+
+[DestinationDirs]
+H0_CopyDriver=13
+; the biometric service looks for adapters here
+H0_CopyEngine=11,WinBioPlugIns
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+H0FakeSensor.dll=1
+H0FakeEngine.dll=1
+
+[Manufacturer]
+%ProviderName%=H0Models,NTarm64.10.0...22000,NTamd64.10.0...22000
+
+[H0Models.NTarm64.10.0...22000]
+%H0.DeviceDesc%=H0_Install,Root\H0FakeSensor
+
+[H0Models.NTamd64.10.0...22000]
+%H0.DeviceDesc%=H0_Install,Root\H0FakeSensor
+
+[H0_Install.NT]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT
+CopyFiles=H0_CopyDriver,H0_CopyEngine
+
+[H0_CopyDriver]
+H0FakeSensor.dll
+
+[H0_CopyEngine]
+H0FakeEngine.dll
+
+[H0_Install.NT.hw]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT.HW
+AddReg=H0_DeviceAddReg,H0_PlugInAddReg,H0_DatabaseAddReg
+
+[H0_DeviceAddReg]
+HKR,,"DeviceCharacteristics",0x00010001,0x0100
+HKR,,"Security",,"D:P(A;;GA;;;BA)(A;;GA;;;SY)"
+; the framework ignores a sensor that it cannot open alone
+HKR,,"Exclusive",0x00010001,1
+
+[H0_PlugInAddReg]
+HKR,WinBio\Configurations,DefaultConfiguration,,"0"
+HKR,WinBio\Configurations\0,SensorMode,0x00010001,1
+HKR,WinBio\Configurations\0,SystemSensor,0x00010001,1
+HKR,WinBio\Configurations\0,SensorAdapterBinary,,"WinBioSensorAdapter.DLL"
+HKR,WinBio\Configurations\0,EngineAdapterBinary,,"H0FakeEngine.dll"
+HKR,WinBio\Configurations\0,StorageAdapterBinary,,"WinBioStorageAdapter.DLL"
+HKR,WinBio\Configurations\0,DatabaseId,,"0FD1A198-4046-43F5-A99F-EC18A50187A3"
+
+[H0_DatabaseAddReg]
+HKLM,%DatabaseKey%,BiometricType,0x00010001,0x00000008
+HKLM,%DatabaseKey%,Attributes,0x00010001,0x00000001
+HKLM,%DatabaseKey%,Format,,"00000000-0000-0000-0000-000000000000"
+HKLM,%DatabaseKey%,InitialSize,0x00010001,0x00000020
+HKLM,%DatabaseKey%,AutoCreate,0x00010001,0x00000001
+HKLM,%DatabaseKey%,AutoName,0x00010001,0x00000001
+HKLM,%DatabaseKey%,FilePath,,""
+HKLM,%DatabaseKey%,ConnectionString,,""
+
+[H0_Install.NT.Services]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT.Services
+
+[H0_Install.NT.Wdf]
+UmdfService=H0FakeSensor,H0_Umdf
+UmdfServiceOrder=H0FakeSensor
+
+[H0_Umdf]
+UmdfLibraryVersion=2.33.0
+ServiceBinary=%13%\H0FakeSensor.dll
+
+[Strings]
+ProviderName="public_windows"
+DiskName="H0 test disk"
+H0.DeviceDesc="H0 FAKE fingerprint sensor (test only, no security)"
+DatabaseKey="System\CurrentControlSet\Services\WbioSrvc\Databases\{0FD1A198-4046-43F5-A99F-EC18A50187A3}"
