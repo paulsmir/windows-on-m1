@@ -3,7 +3,8 @@
 Trace level 2 (APPLE_AGX_UMD_REFUSALS_ONLY=2) exists to measure a stutter
 without the trace causing one: a per-draw receipt must return before any
 formatting or clock read, while refusals, failed statuses, present, wait,
-frame, shader statistics and device lines must not be lost. Absent, 0 and 1
+frame, shader statistics, device and memory shortage lines (a repair that worked
+is no refusal) must not be lost. Absent, 0 and 1
 write exactly what they wrote before. The writer itself runs.
 """
 from pathlib import Path
@@ -65,7 +66,8 @@ int main(int argc, char **argv) {
   const char *keep[] = {"reject-d3d12-command", "reject-private-escape", "device-create", "runtime-set-error", "measure-d3d12-present",
     "measure-d3d12-prepare-present", "measure-present-destroy", "measure-d3d12-wait", "measure-d3d12-wait-path", "measure-d3d12-queue-wait",
     "measure-frame-arm", "measure-slow-buffer-wait", "measure-d3d12-shader-stats", "measure-d3d12-view-mismatch", "measure-d3d12-clear-rect",
-    "measure-d3d12-dropped-call", "measure-d3d12-tag-draw", "measure-d3d12-unbound-root", "measure-d3d12-predication", "measure-d3d12-pso-eager",
+    "measure-d3d12-dropped-call", "measure-d3d12-tag-draw",
+    "measure-cpu-pool-rehome", "measure-trim", "measure-make-resident-trimmed", "measure-d3d12-unbound-root", "measure-d3d12-predication", "measure-d3d12-pso-eager",
     "measure-d3d12-pass-store", "measure-d3d12-disk-cache", "measure-d3d12-disk-feature", "measure-d3d12-disk-identity",
     "measure-d3d12-translation"};
   const char *drop[] = {"measure-d3d12-cbv", "measure-d3d12-subresource-info", "measure-d3d12-draw", "measure-umd-submit", "measure-batch-deps",
