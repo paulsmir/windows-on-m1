@@ -113687,3 +113687,13 @@ EXP3356 HARDWARE BEFORE 2026-12-26T10:36:39Z: one replay of the owner's pavel1.d
 - EXPECTED: gaps near those of EXP3349 (606, 336 and 906 ms). If they are more than 50 percent longer, the observers changed the picture and the split is given with that caution.
 - STOP: GPU reset, bugcheck, dwm restarted, saves changed, sign-in or update window. RECOVERY: end the game, 3132, 3119.
 - Tool .local/bench-tools/p2load, SHA256SUMS sha256 dc3a74c59c9d6095cff340aaff9d58e2eeed95fc8bba68632891c8c263414bae. Evidence .local/experiments/EXP3356-p2load/.
+
+EXP3356 HARDWARE ACTUAL 2026-12-26 (Portal 2 level start with trace and sampler on 30.0.3133.0, boot EXP3346-vis, 10:37:05Z to 10:38:53Z)
+- The run was clean: dwm 1384, 0 resets, 0 bugchecks, saves unchanged, refusal receipts unchanged, Steam closed in order. Three longest gaps: 360 ms at 10:37:41.273Z, 792 ms at 10:37:42.496Z, 305 ms at 10:38:03.957Z (EXP3349: 606, 336, 906).
+- DEFECT of the measurement: the trace memory was too small. The 503 MB hold only the last part, nothing before 15 s after the trace start, so the first two gaps are not in it. Cause not proven; the page fault events and the sampler's own suspends are the new load. For these two gaps only the sampler and the driver log count, file reading, disk time and wake-ups stay open.
+- 792 ms gap: 552 ms compilation of 37 graphics states on the thread that presents, 22 ms page waits, 220 ms not measured by the driver log. Of 118 samples of that thread 102 are in our 32-bit driver and 16 in D3D12Core. Named functions are the Mesa shader compiler: algebraic patterns, common subexpressions, copy propagation, memory management. About half of the innermost samples have no usable name.
+- 305 ms gap, the only one inside the trace: the presenting thread ran 247 ms and was off 59 ms, 12 of them suspended by the sampler. 235 ms compilation of 6 states. One disk read of 36 KB, 254 microseconds. So not file reading and not another thread. The game's other threads waited.
+- 360 ms gap: the driver log shows no wait or compilation of 1 ms or more. The game's main thread was in shaderapidx9, materialsystem, datacache and filesystem_stdio, 9 of 70 samples in the file system module. Whether these ran or waited is not known.
+- Compilation in total: this run 770 states, 5.5 s; owner's run EXP3355 1273 states, 9.3 s in 88 s of play, 374 of them over 10 ms, longest 76 ms.
+- NOT EXPLAINED: the 1590 ms gap of EXP3355 with 1588 ms unmeasured did not appear here. The replay cannot answer it.
+- Verdict: the expectation of the plan (processor time or files above our driver) is rejected for the 792 and 305 ms gaps, they are mostly our own compilation. Open for the rest.
