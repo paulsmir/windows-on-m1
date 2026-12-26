@@ -114396,3 +114396,11 @@ EXP3392 ACTUAL 2026-12-27 (30.0.3136.0 with Wom1GdiAccel=1, step 6 of the sheet,
 - SPEED, not good: the scroll part of the scene took 12941 ms, with the switch off in EXP3341 458 and 442 ms. 100 repaints 3325 ms against 1835 and 2184. 301 moves 3625 ms against 3515 and 3668. Resizes in 10 s 369 against 524 and 448. The package differs too, 3341 was an earlier one. The bounce receipt shows 1816 jobs with 13.7 ms each for the copy in, longest 83 ms, 24.9 s in total: the likely place, not proven.
 Verdict: the hang of the D3D9 window is gone and pictures are right: function PASS. As a speed-up of classic drawing it is a loss in this test, so the switch goes back to absent as planned.
 - Evidence: .local/experiments/EXP3392-vis/evidence/gdi, pictures local only.
+
+EXP3393 HARDWARE BEFORE 2026-12-26T23:16:39Z:
+Restart with Wom1GdiAccel removed after step 6 of the kit sheet of 3136. GPU 30.0.3136.0 (fed53ad56) stays bound, under test and not accepted; STANDING is 30.0.3133.0. Pair m1n1 750619fa + Mu MUWLANMAC01 d911b738, over Wi-Fi alone.
+SINGLE VARIABLE against EXP3392: Wom1GdiAccel absent again.
+HYPOTHESIS: the desktop is as in EXP3391 and Wom1GdiSurface word 1 is 0. WHY THIS HYPOTHESIS: the switch is read only at the start of the driver, and it was absent in EXP3391.
+USE: if steps 1 to 5 were clean, the FULL GravityMark of 3136 runs in this fresh boot; its limit is the FULL of 3133 of the same evening minus 0.2 percent.
+STOP: hang, bugcheck, SError, GPU reset. Not reachable over Wi-Fi 15 minutes after the launch: leave the machine as it is.
+- Launcher launch-kbd3393.sh sha256 ccbb6212c05826db (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 764ccfa09.
