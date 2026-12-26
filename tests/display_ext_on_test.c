@@ -294,7 +294,20 @@ unsigned __int64 NtRead64(const volatile VOID *Register) {
   Attach();
   return Machine[Mapped[i].Pipe]->Read64(Mapped[i].Block, at);
 }
+/* The first pipe is called late while it is already hiding its pictures. */
+static BOOLEAN LateHiding;
+static PUCHAR Attached[PIPES];
+static VOID CallLate(VOID) {
+  DEX_UNIT *unit = (DEX_UNIT *)Attached[0];
+
+  if (LateHiding && unit != NULL && !unit->Pipe.Open &&
+      unit->Joined != DEX_NO_SOURCE) {
+    LateHiding = FALSE;
+    InterlockedExchange(&unit->Late, 1);
+  }
+}
 VOID NtWrite32(volatile VOID *Register, unsigned int Value) {
+  CallLate();
   FIND(at);
   NOT_IN_PULSE();
   Attach();
@@ -3862,6 +3875,19 @@ static VOID Sleepers(VOID) {
     Play(4000 * MS);
     CHECK(StartsAgain(0) - restarts <= 1); /* one start for one cause */
     CHECK(Child.Connected[1]);
+  }
+  Describe("late, but it is hiding already");
+  Settle();
+  CHECK(Show(both, FALSE) == STATUS_SUCCESS);
+  Play(1500 * MS);
+  {
+    const ULONG restarts = StartsAgain(0);
+
+    LateHiding = TRUE;
+    CHECK(Show(all, TRUE) == STATUS_SUCCESS);
+    Play(1500 * MS);
+    CHECK(!LateHiding && StartsAgain(0) == restarts);
+    Alive(300, 20);
   }
   Describe("a commit that nobody works on");
   Settle();

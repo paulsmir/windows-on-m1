@@ -499,6 +499,7 @@ VOID DexFlipsReleased(DEX_UNIT *Unit, DEX_RELEASE Reason) {
     (VOID)DexGroupRelease(&source->Group, Unit->Target, Reason,
                           Unit->Backend.Range.ReadOnly);
     Unit->Joined = DEX_NO_SOURCE;
+    InterlockedExchange(&Unit->Late, 0); /* nobody waits for it any more */
     IdleIfAlone(source);
   }
   DexFlipUnlock(a, irql);
