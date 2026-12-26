@@ -36,6 +36,9 @@ typedef enum FAULT {
   FaultUnplug,  /* cable pulled after message n */
   FaultHotplug, /* the firmware reports "unplugged" after message n */
   FaultRing,    /* shared memory is damaged at message n */
+  FaultRefuseStart,  /* swap start n is refused */
+  FaultRefuseSubmit, /* swap submit n is refused */
+  FaultAbort,        /* swap n is given up instead of shown */
   FaultLate,    /* an endpoint asks for its buffer after the start */
   FaultCount,
 } FAULT;
@@ -43,13 +46,15 @@ typedef enum FAULT {
 static struct {
   FAULT Kind;
   uint32_t At;
-  uint32_t Messages, Allocations, Maps, Unmaps, Resets, Starts, Links;
+  uint32_t Messages, Allocations, Maps, Unmaps, Resets, Starts, Links, Swaps;
   bool Hit;
   uint32_t SendRefusals; /* every n-th Send says "full" */
   bool Isr;              /* also run the core at interrupt level */
   bool LinkLate;
   bool LinkHold; /* the port driver does not answer */
   bool Flood;    /* the mailbox never gets empty */
+  bool BadList;  /* a part of the mode list is missing */
+  uint64_t WorkerDelay; /* how late the passive run comes */
 } F;
 
 static bool Fires(FAULT kind, uint32_t *counter) {
@@ -247,6 +252,10 @@ static struct {
   uint32_t SwapCount;
   uint64_t Scanout; /* address the hardware reads now */
   uint32_t SwapsDone;
+  bool NoSwaps; /* unplugged: none ends before the next mode set */
+  /* Two callbacks at once, see TwoCallbacks. */
+  uint32_t Deep;
+  uint64_t DeepDue, DeepDelay;
   uint32_t EdidCalls, ModeCalls, Presented;
   uint64_t LateDue;
   MODEL_EP Ep[256];
@@ -404,6 +413,8 @@ static void QueueProperty(const char *key, size_t size) {
 
   DcpPut32(c->In, (uint32_t)size);
   for (uint32_t at = 0; at < size; at += 0x1000) {
+    if (F.BadList && at == 0x1000)
+      continue;
     c = Queue(127, 0, 0x1008, 4);
     DcpPut32(c->In, at);
     /* which blob: remembered by key */
@@ -483,10 +494,45 @@ static bool MayRefuse(void) {
   return F.Hit && (F.Kind == FaultMap || F.Kind == FaultUnmap);
 }
 
+/* A bare callback without input, 4 bytes of output. */
+static void DeepSay(uint32_t context, const char *tag) {
+  uint8_t *p = M.Shared + Base((uint8_t)context);
+
+  memset(p, 0, 16);
+  memcpy(p, tag, 4);
+  DcpPut32(p + 8, 4);
+  Say(0x37, 2 | (uint64_t)context << 8 | 16ull << 32);
+}
+
+/* Two callbacks of independent parts of the firmware are open, each with a call
+ * inside.  The call of the older one ends first. */
+static void DeepCall(uint32_t context) {
+  if (M.Deep == 1) {
+    CHECK(context == 2);
+    DeepSay(4, "602D");
+    M.Deep = 2;
+  } else {
+    CHECK(M.Deep == 2 && context == 0);
+    Say(0x37, 2 | 2ull << 8 | 1u << 6);
+    M.Deep = 3;
+    M.DeepDue = Clock + (M.DeepDelay ? M.DeepDelay : 5 * MS);
+  }
+}
+
+static void DeepAnswered(void) {
+  CHECK(M.Deep == 4 || M.Deep == 5); /* not before both calls have ended */
+  CHECK(DcpGet32(M.Shared + Base(M.Deep == 4 ? 4 : 3) + 12) == 1);
+  M.Deep = M.Deep == 4 ? 5 : 0;
+}
+
 static void CallbackAnswered(void) {
   CALLBACK *c = &M.Queue[M.QueueTail % MAX_CALLBACKS];
   const uint8_t *out = M.Shared + Base(c->Context) + 12 + c->InSize;
 
+  if (M.Deep != 0) {
+    DeepAnswered();
+    return;
+  }
   EXPECT(M.CallbackOpen);
   M.CallbackOpen = false;
   M.QueueTail++;
@@ -547,7 +593,7 @@ static void CallbackAnswered(void) {
   case 126:
   case 127:
   case 128:
-    EXPECT(DcpGet32(out) == 1);
+    EXPECT(DcpGet32(out) == 1 || (c->Id == 128 && F.BadList));
     break;
   case 576:
     for (int i = 0; i < 0x4c; i++)
@@ -609,6 +655,10 @@ static void HostCall(uint64_t message) {
   uint32_t queued = M.QueueHead;
 
   EXPECT(p[3] == 'A' && length == 12 + in + size);
+  if (M.Deep != 0) {
+    DeepCall(context);
+    return;
+  }
   EXPECT(id != 132); /* there is no backlight on this pipe */
   if (context == 0) {
     /* Part of a callback.  The command below it may just have ended: then the
@@ -657,6 +707,7 @@ static void HostCall(uint64_t message) {
     } else {
       M.ModeSet = false;
       M.Scanout = 0;
+      M.SwapId = 0; /* it may count from the start: the host must cope */
       EXPECT(M.SwapCount == 0 || F.Kind != FaultNone);
       M.SwapCount = 0;
       if (M.BufferId != 0) {
@@ -670,6 +721,7 @@ static void HostCall(uint64_t message) {
     EXPECT(M.Powered);
     M.ModeCalls++;
     M.ModeSet = true;
+    M.NoSwaps = false;
     QueueHotplug(0); /* must be ignored */
     QueueHotplug(1);
     DcpPut32(out, 2);
@@ -677,7 +729,10 @@ static void HostCall(uint64_t message) {
   case 407:
     for (uint32_t i = 0; i < in; i++)
       EXPECT(input[i] == 0);
-    DcpPut32(out, ++M.SwapId);
+    if (Fires(FaultRefuseStart, &F.Swaps))
+      DcpPut32(out + DcpIomfbAbi13_5.Swap->StartResult, 1);
+    else
+      DcpPut32(out, ++M.SwapId);
     break;
   case 408: {
     uint32_t enabled = DcpGet32(input + 0x104);
@@ -693,11 +748,15 @@ static void HostCall(uint64_t message) {
     } else {
       EXPECT(enabled == 0x80000007 && DcpGet32(input + 0x10c) == 0xff000000);
     }
+    if (Fires(FaultRefuseSubmit, &F.Swaps)) {
+      DcpPut32(out + DcpIomfbAbi13_5.Swap->SubmitResult, 1);
+      break;
+    }
     M.Swap[M.SwapCount].Id = M.SwapId;
     M.Swap[M.SwapCount].Address = address;
     /* Sometimes the completion overtakes the answer. */
     M.Swap[M.SwapCount].Due = Clock + (M.SwapId % 4 == 0 ? 0 : 16 * MS);
-    if (M.SwapId % 4 == 0) {
+    if (M.SwapId % 4 == 0 && !M.NoSwaps && F.Kind != FaultAbort) {
       CALLBACK *c = Queue(589, 0, 0x6f0, 0);
 
       DcpPut32(c->In, M.SwapId);
@@ -782,6 +841,7 @@ static void ServiceCall(uint8_t number, uint32_t channel, uint16_t tag,
     } else if (!level && M.Hpd) {
       QueueHotplug(0);
     }
+    M.NoSwaps |= !level;
     M.Hpd = level;
     M.Connected = level;
   } else {
@@ -917,6 +977,8 @@ static void Management(uint64_t message) {
   }
 }
 
+static bool SwapReady(void) { return M.SwapCount != 0 && !M.NoSwaps; }
+
 /* One step of the firmware.  False if it has nothing to do. */
 static bool ModelStep(void) {
   bool busy = false;
@@ -953,11 +1015,20 @@ static bool ModelStep(void) {
     Train();
     busy = true;
   }
-  if (M.SwapCount && Clock >= M.Swap[0].Due) {
-    CALLBACK *c = Queue(589, 3, 0x6f0, 0);
+  if (M.Deep == 3 && Clock >= M.DeepDue) {
+    Say(0x37, 2 | 1u << 6);
+    M.Deep = 4;
+    busy = true;
+  }
+  if (SwapReady() && Clock >= M.Swap[0].Due) {
+    bool aborted = Fires(FaultAbort, &F.Swaps);
+    CALLBACK *c = Queue(aborted ? 592 : 589, 3, aborted ? 4 : 0x6f0, 0);
 
     DcpPut32(c->In, M.Swap[0].Id);
-    M.Scanout = M.Swap[0].Address;
+    if (!aborted)
+      M.Scanout = M.Swap[0].Address;
+    if (M.SwapsDone % 3 == 0)
+      Queue(209, 3, 0, 8); /* needs a passive run */
     if (++M.SwapsDone % 5 == 0) { /* without a call of the host */
       Queue(206, 3, 0, 4);
       Queue(100, 3, 0, 0);
@@ -1043,6 +1114,7 @@ static void HwFree(void *context, const DCP_MEMORY *memory) {
 #ifdef ON_REGISTERS
   CHECK(Leads(&Backend.Firmware, memory->Physical, memory->Size) == 0);
   CHECK(Leads(&Backend.Piodma, memory->Physical, memory->Size) == 0);
+  CheckForgotten(memory->Physical, memory->Size);
 #else
   for (size_t i = 0; i < 512; i++)
     CHECK(!Map[i].Used || Map[i].Physical + Map[i].Size <= memory->Physical ||
@@ -1095,8 +1167,16 @@ static void ModelPut(uint8_t endpoint, uint64_t message) {
   CHECK(Running && ModelHead - ModelTail < QUEUE);
   ToModel[ModelHead++ % QUEUE] = (MAIL){endpoint, message};
 }
+/* The reset left these behind; they mean nothing any more. */
+static uint32_t OldMail;
 static bool ModelPeek(uint8_t *endpoint, uint64_t *message, bool take) {
-  CHECK(Running);
+  if (!Running) {
+    CHECK(Level == 0);
+    *endpoint = 0x37;
+    *message = 2 | 2u << 8 | 1u << 6;
+    OldMail -= take && OldMail;
+    return OldMail + take != 0;
+  }
   if (F.Flood) {
     *endpoint = 2;
     *message = 5ull << 52 | 77;
@@ -1109,7 +1189,14 @@ static bool ModelPeek(uint8_t *endpoint, uint64_t *message, bool take) {
   HostTail += take;
   return true;
 }
-static void ModelRun(void) { Running = true; }
+static void PowerCycleWithMail(void) {
+  PowerCycle();
+  OldMail = 3;
+}
+static void ModelRun(void) {
+  CHECK(OldMail == 0);
+  Running = true;
+}
 static bool StuckFault(void) { return Fires(FaultUnmap, &F.Unmaps); }
 static bool ResetFault(void) { return Fires(FaultReset, &F.Resets); }
 
@@ -1121,7 +1208,7 @@ static void NewMachine(DCP_CORE *core) {
   FakeFull = ModelFull;
   FakePut = ModelPut;
   FakePeek = ModelPeek;
-  FakeReset = PowerCycle;
+  FakeReset = PowerCycleWithMail;
   FakeRun = ModelRun;
   FakeStuck = StuckFault;
   FakeIgnoreReset = ResetFault;
@@ -1225,7 +1312,7 @@ static void NewMachine(DCP_CORE *core) {
 static DCP_CORE Core;
 static struct {
   uint32_t Requests, JobsDone;
-  uint32_t Accepted, Done, Retired, Shown;
+  uint32_t Accepted, Done, Retired, Shown, Invalid;
   uint8_t Seen[MAX_COOKIES]; /* 1 accepted, 2 done, 3 retired */
   DCP_STATUS JobStatus[16];
   uint32_t JobValue[16];
@@ -1264,6 +1351,7 @@ static void Events(void) {
       H.Seen[e.Cookie] = 2;
       H.Done++;
       H.Shown += e.Status == DcpOk;
+      H.Invalid += e.Status == DcpInvalid;
       break;
     case DcpEventFrameRetired:
       CHECK(e.Cookie < MAX_COOKIES && H.Seen[e.Cookie] == 2);
@@ -1314,6 +1402,18 @@ static void Pump(uint64_t limit) {
       Level = 1;
       next = DcpCoreRun(&Core, false);
       Level = 0;
+      if (Core.NeedPassive && F.WorkerDelay && Core.State == DcpCoreReady) {
+        /* Everything else goes on while the worker thread has to wait. */
+        for (uint32_t i = 0; i < 4 && Running && !M.Dead; i++) {
+          Clock += F.WorkerDelay / 4;
+          ModelStep();
+          CHECK(DcpCoreInterrupt(&Core));
+          Level = 1;
+          next = DcpCoreRun(&Core, false);
+          Level = 0;
+          CHECK(Core.NeedPassive && (next == 0 || next > Clock));
+        }
+      }
       if (Core.NeedPassive)
         next = DcpCoreRun(&Core, true);
     } else {
@@ -1328,11 +1428,13 @@ static void Pump(uint64_t limit) {
     if (Clock >= end)
       return;
     /* Nothing to do now: go to the next time that matters. */
-    if (M.SwapCount && Running && !M.Dead &&
+    if (SwapReady() && Running && !M.Dead &&
         (next == 0 || M.Swap[0].Due < next))
       next = M.Swap[0].Due;
     if (M.LateDue != 0 && Running && !M.Dead && (next == 0 || M.LateDue < next))
       next = M.LateDue;
+    if (M.Deep == 3 && (next == 0 || M.DeepDue < next))
+      next = M.DeepDue;
     if (next == 0)
       return;
     CHECK(next <= Clock + 10000 * MS);
@@ -1433,6 +1535,7 @@ static void Life(void) {
   }
   Ask(DcpCoreConnect(&Core, 1, 2, 0x1e));
   Pump(3000 * MS);
+  Ask(DcpCoreReadEdid(&Core));
   Mode(0);
   Pump(20000 * MS);
   Present(4, 10 * MS);
@@ -1458,14 +1561,14 @@ static void Finish(void) {
   if (status != DcpOk) {
     CHECK(Core.State == DcpCorePoisoned);
     CHECK(DcpCoreStart(&Core) != DcpOk);
-    CHECK(DcpCoreInterrupt(&Core));
+    CHECK(!DcpCoreInterrupt(&Core)); /* the caller has to mask the line */
     /* Nobody waits for ever, but the memory stays. */
     CHECK(H.JobsDone == H.Requests);
     CHECK(H.Done == H.Accepted && H.Retired <= H.Accepted);
     return;
   }
   CHECK(Core.State == DcpCoreOff);
-  CHECK(DcpCoreInterrupt(&Core)); /* must not touch the mailbox */
+  CHECK(!DcpCoreInterrupt(&Core)); /* and must not touch the mailbox */
   CHECK(Settled());
   CHECK(H.JobsDone == H.Requests);
   CHECK(H.Done == H.Accepted && H.Retired == H.Accepted);
@@ -1480,7 +1583,9 @@ static void Clean(void) {
   CHECK(H.JobStatus[DcpJobConnect] == DcpOk && H.JobValue[DcpJobConnect] == 2);
   CHECK(H.JobStatus[DcpJobSetMode] == DcpOk);
   CHECK(H.JobStatus[DcpJobStop] == DcpOk);
-  CHECK(H.Shown >= 15 && H.Accepted >= 28);
+  CHECK(H.Invalid == 0); /* no frame was given up */
+  /* With a late worker one is refused: the mode set still runs. */
+  CHECK(H.Shown >= 15 && H.Accepted >= (F.WorkerDelay ? 27u : 28u));
   CHECK(Core.EdidSize == EdidSize && !memcmp(Core.Edid, EdidData, EdidSize));
   CHECK(Core.UnknownCallbacks == 1 && Core.LastUnknown == 777);
   CHECK(Core.Attributes.NativeWidth == 3440);
@@ -1552,7 +1657,7 @@ static void LateEndpoint(void) {
   F.Kind = FaultLate;
   F.Isr = true;
   Life();
-  CHECK(Core.State == DcpCoreStopped && H.Failure == 0 && H.Edids == 1);
+  CHECK(Core.State == DcpCoreStopped && H.Failure == 0 && H.Edids == 2);
   Finish();
 }
 
@@ -1591,6 +1696,8 @@ static void OldLinkAnswer(void) {
 /* A mode that was chosen for the monitor before must not reach the next. */
 static void ModeAcrossReplug(void) {
   DCP_FRAME frame;
+  DCP_TIMING timing;
+  uint32_t hotPlugs;
 
   Where = "mode across replug";
   memset(&F, 0, sizeof(F));
@@ -1609,14 +1716,188 @@ static void ModeAcrossReplug(void) {
   Ask(DcpCoreConnect(&Core, 1, 2, 0x1e));
   Pump(20000 * MS);
   CHECK(H.JobStatus[DcpJobSetMode] == DcpEmpty && M.ModeCalls == 1);
+  CHECK(H.JobStatus[DcpJobReadEdid] == DcpEmpty && Core.EdidSize == 0);
   CHECK(DcpCorePresent(&Core, &frame, Cookie + 1) == DcpBusy);
   Mode(0);
   Pump(20000 * MS);
   CHECK(H.JobStatus[DcpJobSetMode] == DcpOk && M.ModeCalls == 2);
   Present(2, 40 * MS);
+
+  /* The list of the next monitor arrives damaged: no list, not the old one. */
+  timing = Core.Timings[0];
+  Ask(DcpCoreDisconnect(&Core));
+  CHECK(Core.TimingCount == 0 && Core.Attributes.NativeWidth == 0);
+  Pump(3000 * MS);
+  F.BadList = true;
+  Ask(DcpCoreConnect(&Core, 1, 2, 0x1e));
+  Pump(3000 * MS);
+  F.BadList = false;
+  CHECK(Core.TimingCount == 0);
+  Ask(DcpCoreSetMode(&Core, timing.Id, timing.Colors[0].Id));
+  Pump(20000 * MS);
+  CHECK(H.JobStatus[DcpJobSetMode] == DcpInvalid && M.ModeCalls == 2);
+
+  /* The firmware reports the unplug while the request waits for a frame. */
+  Ask(DcpCoreDisconnect(&Core));
+  Ask(DcpCoreConnect(&Core, 1, 2, 0x1e));
+  Pump(3000 * MS);
+  Mode(0);
+  Pump(20000 * MS);
+  CHECK(M.ModeCalls == 3);
+  Present(1, 40 * MS);
+  M.NoSwaps = true;
+  Present(1, 5 * MS);
+  Mode(1);
+  hotPlugs = H.HotPlugs;
+  QueueHotplug(0);
+  Pump(20000 * MS);
+  CHECK(H.HotPlugs == hotPlugs + 1 && M.ModeCalls == 3);
+  CHECK(H.JobStatus[DcpJobSetMode] == DcpEmpty);
+
+  /* A new list of the same monitor arrives damaged. */
+  CHECK(Core.TimingCount != 0);
+  F.BadList = true;
+  QueueProperty("TimingElements", TimingsSize);
+  Pump(1000 * MS);
+  CHECK(Core.TimingCount == 0);
   Ask(DcpCoreStop(&Core));
   Pump(20000 * MS);
   Finish();
+}
+
+static void TwoCallbacks(void) {
+  Where = "two callbacks";
+  memset(&F, 0, sizeof(F));
+  Ready();
+  M.Deep = 1;
+  DeepSay(3, "602D");
+  Pump(100 * MS);
+  CHECK(M.Deep == 0 && Core.State == DcpCoreReady && Core.NestDepth == 0);
+  Ask(DcpCoreStop(&Core));
+  Pump(20000 * MS);
+  Finish();
+}
+
+/* The processor had no time for us, and the answer is behind much other mail. */
+static void StalledHost(void) {
+  DCP_FRAME frame;
+
+  Where = "stalled host";
+  memset(&F, 0, sizeof(F));
+  Ready();
+  Ask(DcpCoreConnect(&Core, 1, 2, 0x1e));
+  Pump(3000 * MS);
+  Ask(DcpCorePowerOn(&Core));
+  Mode(0);
+  Pump(20000 * MS);
+  frame = FrameOf(++Cookie, Core.ScreenWidth, Core.ScreenHeight);
+  CHECK(DcpCorePresent(&Core, &frame, Cookie) == DcpOk);
+  H.Seen[Cookie] = 1;
+  H.Accepted++;
+  DcpCoreRun(&Core, true);
+  CHECK(Core.FrameState == DcpFrameStarting);
+  for (uint32_t i = 0; i < 40; i++)
+    Say(2, 5ull << 52 | 77);
+  ModelStep();
+  CHECK(DcpCoreInterrupt(&Core));
+  Clock += 700 * MS;
+  Pump(1000 * MS);
+  CHECK(Core.State == DcpCoreReady && H.Shown == 1);
+
+  /* The firmware waits for a callback that only the late worker can answer;
+   * after that it needs its own time for the frame. */
+  frame = FrameOf(++Cookie, Core.ScreenWidth, Core.ScreenHeight);
+  CHECK(DcpCorePresent(&Core, &frame, Cookie) == DcpOk);
+  H.Seen[Cookie] = 1;
+  H.Accepted++;
+  DcpCoreRun(&Core, true);
+  CHECK(Core.FrameState == DcpFrameStarting);
+  Queue(209, 3, 0, 8);
+  NextCallback();
+  CHECK(DcpCoreInterrupt(&Core));
+  Level = 1;
+  DcpCoreRun(&Core, false);
+  Level = 0;
+  CHECK(Core.NeedPassive);
+  Clock += 700 * MS;
+  DcpCoreRun(&Core, true);
+  CHECK(Core.State == DcpCoreReady && Core.FrameState == DcpFrameStarting);
+  Pump(1000 * MS);
+  CHECK(Core.State == DcpCoreReady && H.Shown == 2);
+
+  /* A request waits 900 ms for the channel.  Its answer may still take the
+   * full second after that. */
+  M.DeepDelay = 900 * MS;
+  M.Deep = 1;
+  DeepSay(3, "602D");
+  Pump(1);
+  CHECK(M.Deep == 3);
+  Ask(DcpCorePowerOff(&Core));
+  DcpCoreRun(&Core, true);
+  CHECK(!Core.StepSent);
+  Clock = M.DeepDue;
+  ModelStep();
+  CHECK(M.Deep == 4 && DcpCoreInterrupt(&Core));
+  DcpCoreRun(&Core, true);
+  CHECK(Core.StepSent);
+  Clock += 700 * MS;
+  DcpCoreRun(&Core, true);
+  CHECK(Core.State == DcpCoreReady);
+  Pump(20000 * MS);
+  CHECK(M.Deep == 0 && H.JobStatus[DcpJobPowerOff] == DcpOk && !Core.Powered);
+  Ask(DcpCoreStop(&Core));
+  Pump(20000 * MS);
+  Finish();
+}
+
+/* A call that is never answered must be noticed in a flood, too. */
+static void SilentFlood(void) {
+  Where = "silent flood";
+  memset(&F, 0, sizeof(F));
+  Ready();
+  F.Flood = true;
+  Ask(DcpCorePowerOn(&Core));
+  for (uint32_t i = 0; i < 2000 && Core.State == DcpCoreReady; i++) {
+    (void)DcpCoreInterrupt(&Core);
+    (void)DcpCoreRun(&Core, true);
+    ModelTail = ModelHead;
+    Clock += MS;
+  }
+  F.Flood = false;
+  F.Hit = true;
+  Events();
+  CHECK(Core.State == DcpCoreFailed);
+  Finish();
+}
+
+/* A reset that is refused while pictures are shown and on their way: all of them
+ * end, but the memory of those that the hardware may read is never retired. */
+static void PoisonWithFrames(void) {
+  size_t kept;
+
+  Where = "poison with frames";
+  memset(&F, 0, sizeof(F));
+  Ready();
+  Ask(DcpCoreConnect(&Core, 1, 2, 0x1e));
+  Pump(3000 * MS);
+  Ask(DcpCorePowerOn(&Core));
+  Mode(0);
+  Pump(20000 * MS);
+  Present(3, 40 * MS);
+  Present(2, 2 * MS);
+  CHECK(H.Accepted == 5 && H.Done < 5);
+  kept = Allocated();
+  F.Kind = FaultReset;
+  F.At = 1;
+  CHECK(DcpCoreReset(&Core) == DcpInvalid && Core.State == DcpCorePoisoned);
+  Events();
+  CHECK(H.Done == 5 && H.JobsDone == H.Requests);
+  CHECK(H.Retired >= 2 && H.Retired <= 3); /* before; and one never sent */
+  CHECK(Allocated() == kept);
+  CHECK(DcpCoreReset(&Core) == DcpInvalid && DcpCoreStart(&Core) != DcpOk);
+  Events();
+  CHECK(H.Done == 5 && Allocated() == kept);
+  NewMachine(&Core);
 }
 
 /* Power off without a cable: no blank picture, so no proof for the last frame.
@@ -1652,6 +1933,28 @@ static void PowerOffWithoutProof(void) {
   Ask(DcpCorePowerOff(&Core));
   Pump(20000 * MS);
   CHECK(H.Retired == 3);
+  /* The numbers start again and pass that of the blank picture. */
+  Ask(DcpCorePowerOn(&Core));
+  Mode(0);
+  Pump(20000 * MS);
+  Present(6, 40 * MS);
+  CHECK(H.Shown == 9 && H.Invalid == 0 && H.Retired == 8);
+  Ask(DcpCorePowerOff(&Core));
+  /* The same with a frame that is still held from before. */
+  Ask(DcpCorePowerOn(&Core));
+  Mode(0);
+  Pump(20000 * MS);
+  Present(1, 40 * MS);
+  Ask(DcpCoreDisconnect(&Core));
+  Ask(DcpCorePowerOff(&Core));
+  Ask(DcpCoreConnect(&Core, 1, 2, 0x1e));
+  Ask(DcpCorePowerOn(&Core));
+  Pump(20000 * MS);
+  Mode(0);
+  Pump(20000 * MS);
+  CHECK(H.Retired == 9);
+  Present(2, 40 * MS);
+  CHECK(H.Shown == 12 && H.Invalid == 0 && H.Retired == 11);
   Ask(DcpCoreStop(&Core));
   Pump(20000 * MS);
   Finish();
@@ -1715,9 +2018,18 @@ int main(int argc, char **argv) {
   F.LinkLate = true;
   Where = "clean, slow mailbox and link";
   Clean();
+  memset(&F, 0, sizeof(F));
+  F.Isr = true;
+  F.WorkerDelay = 1600 * MS;
+  Where = "late worker";
+  Clean();
   LateEndpoint();
   OldLinkAnswer();
   ModeAcrossReplug();
+  TwoCallbacks();
+  SilentFlood();
+  StalledHost();
+  PoisonWithFrames();
   PowerOffWithoutProof();
   Flood();
   Where = "";
@@ -1726,6 +2038,9 @@ int main(int argc, char **argv) {
   Sweep(FaultUnmap, "unmap", 1);
   Sweep(FaultReset, "reset", 1);
   Sweep(FaultLink, "link", 1);
+  Sweep(FaultRefuseStart, "refused start", 1);
+  Sweep(FaultRefuseSubmit, "refused swap", 1);
+  Sweep(FaultAbort, "swap given up", 1);
 #ifndef ON_REGISTERS
   Sweep(FaultMap, "map", 1);
   Sweep(FaultStart, "start", 1);

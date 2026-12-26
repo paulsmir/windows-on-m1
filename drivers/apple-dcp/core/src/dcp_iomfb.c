@@ -189,7 +189,8 @@ DCP_STATUS DcpIomfbMessage(DCP_IOMFB *iomfb, uint64_t message,
       return DcpInvalid;
     event->Kind = DcpIomfbCallDone;
     event->Frame = (uint8_t)(i - 1);
-    event->Nested = channel->Calls[i - 1].Level > 0;
+    event->Level = channel->Calls[i - 1].Level;
+    event->Nested = event->Level > 0;
     event->OutputSize = channel->Calls[i - 1].OutputSize;
     return DcpOk;
   }
@@ -219,6 +220,8 @@ DCP_STATUS DcpIomfbMessage(DCP_IOMFB *iomfb, uint64_t message,
   if (event->Known)
     event->Action = known->Action;
   channel->CallbackDepth++;
+  event->Level =
+      iomfb->Channel[0].CallbackDepth + iomfb->Channel[1].CallbackDepth;
   return DcpOk;
 }
 

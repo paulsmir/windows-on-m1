@@ -288,7 +288,7 @@ void DcpiEndpointRun(DCP_CORE *core, DCP_ENDPOINT *ep) {
   if (!ep->RxPending || ep->ApPending || !DcpiAlive(core))
     return;
   if (ep->Row->Role == DcpRoleLink && !core->Passive) {
-    core->NeedPassive = true;
+    DcpiHold(core);
     return;
   }
   /* One answer at a time: an entry behind an open call waits for it. */

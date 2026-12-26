@@ -28,6 +28,7 @@ static void OsFree(void *context, const DCP_MEMORY *memory) {
   (void)context;
   CHECK(m != NULL && !m->Fixed && m->Cpu == memory->Cpu &&
         m->Size == memory->Size);
+  CheckForgotten(memory->Physical, memory->Size);
   free(m->Cpu);
   memset(m, 0, sizeof(*m));
 }
@@ -141,6 +142,10 @@ static void TestResetRefuses(void) {
     }
     CHECK(DcpBackendOps.Reset(&B) == DcpInvalid);
     CHECK(DcpBackendOps.StartCpu(&B) == DcpInvalid);
+    if (i < 3) { /* no table was written: nothing can reach the memory */
+      CHECK(DcpBackendFree(&B) == DcpOk && Allocated() == 0);
+      continue;
+    }
     CHECK(DcpBackendFree(&B) == DcpInvalid); /* the memory stays */
     CHECK(Allocated() >= 8);
   }

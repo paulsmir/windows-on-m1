@@ -1,6 +1,7 @@
 # Portable DCP core
 
-**Not verified yet**, see `docs/drivers/tb-extdisplay/E2_STATE.md`.
+Tested on the host only, never on hardware. What the tests prove and what not:
+`docs/drivers/tb-extdisplay/E2_STATE.md`.
 
 Drives one display pipe of Apple's display coprocessor: start, messages,
 memory, link, modes, EDID, frames, stop and recovery. Plain C, no operating

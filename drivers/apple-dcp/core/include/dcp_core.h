@@ -58,7 +58,9 @@ typedef struct DCP_HW_OPS {
   void (*Free)(void *context, const DCP_MEMORY *memory);
   /*
    * Addresses are as the device sees them.  *address = 0 asks for any address
-   * with that alignment, otherwise for exactly this one.
+   * with that alignment, otherwise for exactly this one.  DcpInvalid: the
+   * device may know the address in spite of the failure, only a reset helps.
+   * Any other error: refused, nothing changed.
    */
   DCP_STATUS (*Map)(void *context, DCP_SPACE space, uint64_t physical,
                     uint64_t size, uint64_t alignment, uint64_t *address);
@@ -239,6 +241,7 @@ typedef struct DCP_ENDPOINT {
 typedef struct DCP_NEST {
   DCP_IOMFB_EVENT Event;
   uint32_t Index;
+  bool Ready; /* its call has ended; it goes on when it is the innermost */
 } DCP_NEST;
 
 typedef struct DCP_JOB {
@@ -284,6 +287,9 @@ typedef struct DCP_CORE {
   uint32_t EventHead, EventCount;
 
   /* Everything from here on is cleared by DcpCoreReset. */
+  uint64_t HeldSince;   /* mail waits for a passive run since then, 0 = none */
+  bool Judge;           /* all mail is handled: deadlines count now */
+  uint32_t LimitedRuns; /* in a row that ended at the limit */
   uint32_t Boot; /* step */
   uint32_t BootEndpoint;
   uint64_t BootDeadline;
@@ -373,8 +379,12 @@ DCP_STATUS DcpCoreStart(DCP_CORE *core);
  */
 DCP_STATUS DcpCoreReset(DCP_CORE *core);
 
-/* Interrupt: empties the mailbox; does nothing while the pipe is off.  False:
- * the inbox is full, mask the line and call again after DcpCoreRun. */
+/*
+ * Interrupt: empties the mailbox.  False: the line stays asserted, so mask it.
+ * Either the inbox is full: call again after DcpCoreRun and unmask on true.  Or
+ * the core does not listen (off, in a reset, poisoned) and did not touch the
+ * mailbox: unmask after the next successful DcpCoreStart.
+ */
 bool DcpCoreInterrupt(DCP_CORE *core);
 
 /*
@@ -394,15 +404,17 @@ bool DcpCoreNextEvent(DCP_CORE *core, DCP_EVENT *event);
  */
 DCP_STATUS DcpCoreConnect(DCP_CORE *core, uint32_t port, uint32_t lanes,
                           uint32_t maxRateCode);
-/* Takes effect at once for frames; the firmware is told in order. */
+/* Takes effect at once for frames; the firmware is told in order.  Timings,
+ * Attributes and Edid of the monitor are gone. */
 DCP_STATUS DcpCoreDisconnect(DCP_CORE *core);
+/* DcpEmpty: the display was lost after the request. */
 DCP_STATUS DcpCoreReadEdid(DCP_CORE *core);
 DCP_STATUS DcpCorePowerOn(DCP_CORE *core);
 /*
  * Both ids from Timings; what is not listed there or is over the limits of the
  * pipe gives JobDone(DcpInvalid).  DcpEmpty: the display was lost after the
- * request; the list may have changed, choose again.  Value is the firmware's own answer: 2 on
- * the internal panel, not yet known for a monitor.
+ * request; the list may have changed, choose again.  Value is the firmware's
+ * own answer: 2 on the internal panel, not yet known for a monitor.
  */
 DCP_STATUS DcpCoreSetMode(DCP_CORE *core, uint32_t timingId, uint32_t colorId);
 /*
@@ -414,7 +426,8 @@ DCP_STATUS DcpCorePowerOff(DCP_CORE *core);
 /* Powers down and quiets the firmware.  DcpCoreReset comes next. */
 DCP_STATUS DcpCoreStop(DCP_CORE *core);
 
-/* The port driver has carried out Link request id.  Late answers are ignored. */
+/* The port driver has carried out Link request id.  Late answers are ignored.
+ * Run the core afterwards: the answer to the firmware goes out there. */
 void DcpCoreLinkDone(DCP_CORE *core, uint32_t id, DCP_STATUS status);
 
 /*

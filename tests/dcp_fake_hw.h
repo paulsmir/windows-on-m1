@@ -68,10 +68,18 @@ static size_t Allocated(void) {
 
 /* ---- registers ------------------------------------------------------------ */
 
+#define TLB 65536u
 typedef struct FAKE_DART {
   uint32_t Streams, Enabled, Config, Command;
   uint32_t Tcr[16], Ttbr[64];
   uint32_t Invalidations;
+  /* What it may still remember: pages it could read since the last finished
+   * invalidation of the stream. */
+  struct {
+    uint32_t Stream;
+    uint64_t Physical;
+  } Tlb[TLB];
+  uint32_t TlbCount;
 } FAKE_DART;
 
 static struct {
@@ -99,6 +107,56 @@ static bool (*FakeIgnoreReset)(void);
 static FAKE_DART *DartOf(DCP_BLOCK_KIND block) {
   CHECK(block == DcpBlockFirmwareDart || block == DcpBlockDisplayDart);
   return &Hw.Dart[block == DcpBlockDisplayDart];
+}
+
+/* Reads ahead everything that the stream can reach. */
+static void FillTlb(FAKE_DART *dart, uint32_t stream) {
+  if (!(dart->Enabled >> stream & 1) || dart->Tcr[stream] != 0x80)
+    return;
+  for (uint32_t r = 0; r < 4; r++) {
+    uint32_t root = dart->Ttbr[stream * 4 + r];
+    const MEM *first = FindMemory((uint64_t)(root & 0x7fffffff) << 12, 0x4000);
+
+    for (uint32_t i = 0; root >> 31 && first && i < 2048; i++) {
+      uint64_t entry = DcpGet64(first->Cpu +
+                                (((uint64_t)(root & 0x7fffffff) << 12) -
+                                 first->Physical) + i * 8);
+      uint64_t at = entry & 0xffffffc000ull;
+      const MEM *second = entry & 1 ? FindMemory(at, 0x4000) : NULL;
+
+      for (uint32_t j = 0; second && j < 2048; j++) {
+        uint64_t leaf = DcpGet64(second->Cpu + (at - second->Physical) + j * 8);
+
+        if (!(leaf & 1))
+          continue;
+        CHECK(dart->TlbCount < TLB);
+        dart->Tlb[dart->TlbCount].Stream = stream;
+        dart->Tlb[dart->TlbCount++].Physical = leaf & 0xffffffc000ull;
+      }
+    }
+  }
+}
+
+static void Invalidated(FAKE_DART *dart, bool finished) {
+  uint32_t i, kept = 0;
+
+  if (finished) {
+    for (i = 0; i < dart->TlbCount; i++)
+      if (!(dart->Streams >> dart->Tlb[i].Stream & 1))
+        dart->Tlb[kept++] = dart->Tlb[i];
+    dart->TlbCount = kept;
+  }
+  for (i = 0; i < 16; i++)
+    if (dart->Streams >> i & 1)
+      FillTlb(dart, i);
+}
+
+/* Memory that a device may still reach must not be given back. */
+static void CheckForgotten(uint64_t physical, uint64_t size) {
+  for (uint32_t d = 0; d < 2; d++)
+    for (uint32_t i = 0; i < Hw.Dart[d].TlbCount; i++)
+      CHECK(Hw.Dart[d].Tlb[i].Physical < physical ||
+            Hw.Dart[d].Tlb[i].Physical >= physical + size);
 }
 
 static uint32_t FakeRead32(void *context, DCP_BLOCK_KIND block, uint32_t at) {
@@ -158,6 +216,7 @@ static void FakeWrite32(void *context, DCP_BLOCK_KIND block, uint32_t at,
     dart->Invalidations++;
     if ((Hw.StuckAfter && --Hw.StuckAfter == 0) || (FakeStuck && FakeStuck()))
       dart->Command = 4;
+    Invalidated(dart, dart->Command == 0);
   } else {
     CHECK(!(dart->Config & 1u << 15)); /* a locked DART ignores it */
     if (at >= 0x100 && at < 0x140) {

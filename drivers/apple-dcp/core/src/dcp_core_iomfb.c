@@ -190,8 +190,7 @@ static void DoMapRegister(DCP_CORE *core, const uint8_t *in, uint8_t *out) {
   }
   if (address == 0) {
     if (slot == DCP_MAX_REGISTERS ||
-        core->Ops->Map(core->Context, DcpSpaceFirmware, physical, size,
-                       DCP_DEVICE_PAGE, &address) != DcpOk)
+        DcpiMap(core, DcpSpaceFirmware, physical, size, &address) != DcpOk)
       return;
     core->Registers[slot].Used = true;
     core->Registers[slot].Index = index;
@@ -232,8 +231,8 @@ static void DoMapPhysical(DCP_CORE *core, const uint8_t *in, uint8_t *out) {
   block = DcpiNewBlock(core);
   if (block == NULL)
     return;
-  if (core->Ops->Map(core->Context, DcpSpaceFirmware, physical, mapped,
-                     DCP_DEVICE_PAGE, &block->Address) != DcpOk) {
+  if (DcpiMap(core, DcpSpaceFirmware, physical, mapped, &block->Address) !=
+      DcpOk) {
     memset(block, 0, sizeof(*block));
     return;
   }
@@ -252,8 +251,8 @@ static void DoMapPiodma(DCP_CORE *core, const uint8_t *in, uint8_t *out) {
   if (block == NULL || !block->Owned || block->Piodma)
     return;
   address = block->Address; /* the same address in both spaces */
-  if (core->Ops->Map(core->Context, DcpSpacePiodma, block->Memory.Physical,
-                     block->MapSize, DCP_DEVICE_PAGE, &address) != DcpOk)
+  if (DcpiMap(core, DcpSpacePiodma, block->Memory.Physical, block->MapSize,
+              &address) != DcpOk)
     return;
   block->Piodma = true;
   DcpPut64(out + 8, address);
@@ -284,8 +283,17 @@ static void DoPropertyEnd(DCP_CORE *core, const DCP_IOMFB_EVENT *event) {
   char key[DCP_PROPERTY_KEY + 1];
 
   if (DcpPropertyEnd(&core->Property, event->Input, event->InputSize, key) !=
-      DcpOk)
+      DcpOk) {
+    static const char list[] = "TimingElements";
+
+    /* As below: a list that did not arrive whole is an empty list. */
+    if (event->InputSize >= sizeof(list) &&
+        memcmp(event->Input, list, sizeof(list)) == 0) {
+      core->TimingCount = 0;
+      DcpiEmit(core, DcpEventModes, DcpEmpty, 0, 0);
+    }
     return;
+  }
   if (strcmp(key, "TimingElements") == 0) {
     uint32_t count;
 
@@ -342,6 +350,7 @@ void DcpiCallback(DCP_CORE *core, const DCP_IOMFB_EVENT *event) {
 
     nest->Event = *event;
     nest->Index = 0;
+    nest->Ready = false;
     NestNext(core);
     return;
   }
@@ -440,10 +449,20 @@ static void CallDone(DCP_CORE *core, const DCP_IOMFB_EVENT *event) {
     return;
   }
   if (event->Nested) {
-    if (core->NestDepth == 0)
+    uint32_t i = core->NestDepth;
+
+    /* The answers of two open callbacks may come in any order. */
+    while (i > 0 && core->Nest[i - 1u].Event.Level != event->Level)
+      i--;
+    if (i == 0) {
       DcpiFail(core, DcpFailIomfb);
-    else
+      return;
+    }
+    core->Nest[i - 1u].Ready = true;
+    while (core->NestDepth != 0 && core->Nest[core->NestDepth - 1u].Ready) {
+      core->Nest[core->NestDepth - 1u].Ready = false;
       NestNext(core);
+    }
     return;
   }
   core->CallOwner = OWNER_NONE;
@@ -473,7 +492,7 @@ void DcpiIomfbMail(DCP_CORE *core, uint64_t message) {
     if (event.Known && NeedsPassive(event.Action) && !core->Passive) {
       core->Stash = event;
       core->Stashed = true;
-      core->NeedPassive = true;
+      DcpiHold(core);
       break;
     }
     DcpiCallback(core, &event);

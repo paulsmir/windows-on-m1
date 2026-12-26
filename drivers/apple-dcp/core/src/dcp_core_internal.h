@@ -17,6 +17,15 @@ void DcpiEmit(DCP_CORE *core, DCP_EVENT_KIND kind, DCP_STATUS status,
 void DcpiSend(DCP_CORE *core, uint8_t endpoint, uint64_t message);
 bool DcpiAlive(const DCP_CORE *core);
 
+/* Mail has to wait for a passive run.  Until then no deadline counts, and
+ * afterwards all are later by the time that was lost. */
+void DcpiHold(DCP_CORE *core);
+/* A deadline has passed, and the answer is not in the mail either. */
+bool DcpiExpired(DCP_CORE *core, uint64_t deadline);
+/* Maps memory or registers.  An unconfirmed failure fails the core. */
+DCP_STATUS DcpiMap(DCP_CORE *core, DCP_SPACE space, uint64_t physical,
+                   uint64_t size, uint64_t *address);
+
 /* Host memory; with map also mapped for the firmware.  NULL: core failed. */
 DCP_BLOCK *DcpiPrivate(DCP_CORE *core, size_t size, bool map,
                        uint64_t alignment);

@@ -131,6 +131,9 @@ typedef struct DCP_IOMFB_EVENT {
   bool OutOfBand;
   bool Nested; /* CallDone: the call was made inside a callback */
   uint8_t Frame; /* CallDone: which call */
+  /* Callback: how many are open with it.  CallDone: that number of the
+   * callback in which the call was made. */
+  uint32_t Level;
   uint8_t Context;
   uint16_t Id;
   bool Known; /* Id and sizes match the ABI table */

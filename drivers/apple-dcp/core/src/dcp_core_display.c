@@ -131,7 +131,8 @@ void DcpiFrameRun(DCP_CORE *core) {
   uint64_t now = DcpiNow(core);
   DCP_STATUS status;
 
-  if (core->FrameState != DcpFrameIdle && now >= core->FrameDeadline) {
+  if (core->FrameState != DcpFrameIdle &&
+      DcpiExpired(core, core->FrameDeadline)) {
     if (core->FrameState == DcpFrameShowing) {
       Report(core, &core->Held[core->HeldCount - 1u], DcpInvalid);
       Missed(core);
@@ -241,7 +242,8 @@ void DcpiFrameCompleted(DCP_CORE *core, uint32_t swapId) {
     core->Progress = true;
     return;
   }
-  for (i = 0; i < core->HeldCount; i++)
+  /* Newest first: the firmware may count from the start after a power cycle. */
+  for (i = core->HeldCount; i-- > 0;)
     if (core->Held[i].SwapId == swapId) {
       core->MissedFrames = 0;
       Report(core, &core->Held[i], DcpOk);
@@ -262,7 +264,7 @@ void DcpiFrameCompleted(DCP_CORE *core, uint32_t swapId) {
 void DcpiFrameAborted(DCP_CORE *core, uint32_t swapId) {
   uint32_t i;
 
-  for (i = 0; i < core->HeldCount; i++)
+  for (i = core->HeldCount; i-- > 0;)
     if (core->Held[i].SwapId == swapId) {
       Report(core, &core->Held[i], DcpInvalid);
       if (IsCurrent(core, i)) {
@@ -333,7 +335,8 @@ void DcpiJobsAbort(DCP_CORE *core) {
 }
 
 bool DcpiModeSetRunning(const DCP_CORE *core) {
-  return core->JobCount != 0 && core->Jobs[0].Kind == DcpJobSetMode;
+  return core->JobCount != 0 && core->Jobs[0].Kind == DcpJobSetMode &&
+         core->StepSent;
 }
 
 /* One step is one call: sent in one pass, its answer read in a later one. */
@@ -342,6 +345,7 @@ static DCP_STATUS Sent(DCP_CORE *core, DCP_STATUS status) {
     return DcpOk; /* tried again until the deadline */
   if (status == DcpOk) {
     core->StepSent = true;
+    core->StepDeadline = 0; /* the answer has the full time from now */
     core->Progress = true;
   }
   return status;
@@ -441,7 +445,7 @@ static STEP Connect(DCP_CORE *core, const DCP_JOB *job, DCP_STATUS *status) {
       return StepEnd;
     }
     return After(core->Port.LinkConfigured ||
-                 DcpiNow(core) >= core->StepDeadline);
+                 DcpiExpired(core, core->StepDeadline));
   default:
     AxdDptxBuildSetHpd(request, true);
     step = Service(core, DcpRoleLink, AXD_DPTX_CMD_SET_HPD_GROUP,
@@ -475,7 +479,7 @@ static STEP Disconnect(DCP_CORE *core, DCP_STATUS *status) {
   return step == StepNext ? StepEnd : step;
 }
 
-static STEP ReadEdid(DCP_CORE *core, DCP_STATUS *status) {
+static STEP ReadEdid(DCP_CORE *core, const DCP_JOB *job, DCP_STATUS *status) {
   uint8_t request[DCP_AV_EDID_REQUEST_SIZE];
   const uint8_t *edid;
   size_t size;
@@ -483,11 +487,19 @@ static STEP ReadEdid(DCP_CORE *core, DCP_STATUS *status) {
 
   if (!core->StepSent)
     core->EdidSize = 0; /* never show an old monitor's data */
+  if (!core->StepSent && core->Epoch != job->Epoch) {
+    *status = DcpEmpty;
+    return StepEnd;
+  }
   DcpAvBuildEdidRequest(request, EDID_MAX);
   step = Service(core, DcpRoleMonitor, DCP_AV_GROUP, DCP_AV_COPY_EDID, request,
                  sizeof(request), sizeof(request) + EDID_MAX, status);
   if (step != StepNext)
     return step;
+  if (core->Epoch != job->Epoch) {
+    *status = DcpEmpty; /* unplugged meanwhile */
+    return StepEnd;
+  }
   *status = DcpAvParseEdidReply(core->Reply, core->ReplySize, EDID_MAX, &edid,
                                 &size);
   if (*status == DcpOk) {
@@ -633,7 +645,7 @@ static STEP PowerOff(DCP_CORE *core, DCP_STATUS *status) {
     /* The frames go only when the blank picture has replaced them. */
     core->StepSent = true;
     Limit(core, FRAME_LIMIT);
-    return After(core->BlankDone || DcpiNow(core) >= core->StepDeadline);
+    return After(core->BlankDone || DcpiExpired(core, core->StepDeadline));
   case 3:
     input[13] = 1; /* client flag 2 */
     return After(Method(core, DcpMethodAbortSwaps, input, CALL_LIMIT));
@@ -642,8 +654,11 @@ static STEP PowerOff(DCP_CORE *core, DCP_STATUS *status) {
   default: {
     STEP step = SetPower(core, false);
 
-    if (step == StepNext && core->BlankDone)
-      DcpiFramesRelease(core);
+    if (step == StepNext) {
+      if (core->BlankDone)
+        DcpiFramesRelease(core);
+      core->BlankId = 0; /* the number may be used again */
+    }
     return step;
   }
   }
@@ -710,7 +725,7 @@ void DcpiJobRun(DCP_CORE *core) {
     step = Disconnect(core, &status);
     break;
   case DcpJobReadEdid:
-    step = ReadEdid(core, &status);
+    step = ReadEdid(core, &job, &status);
     break;
   case DcpJobPowerOn:
     step = PowerOn(core);
@@ -732,7 +747,7 @@ void DcpiJobRun(DCP_CORE *core) {
   if (!DcpiAlive(core))
     return;
   if (step == StepWait) {
-    if (core->StepDeadline == 0 || DcpiNow(core) < core->StepDeadline)
+    if (core->StepDeadline == 0 || !DcpiExpired(core, core->StepDeadline))
       return;
     if (job.Kind != DcpJobReadEdid) {
       DcpiFail(core, DcpFailCallTimeout);
@@ -775,6 +790,14 @@ static DCP_STATUS Request(DCP_CORE *core, DCP_JOB_KIND kind, uint32_t a,
   return DcpOk;
 }
 
+/* What was read from one monitor says nothing about the next. */
+static void ForgetMonitor(DCP_CORE *core) {
+  core->TimingCount = 0;
+  core->EdidSize = 0;
+  memset(&core->TimingCounts, 0, sizeof(core->TimingCounts));
+  memset(&core->Attributes, 0, sizeof(core->Attributes));
+}
+
 DCP_STATUS DcpCoreConnect(DCP_CORE *core, uint32_t port, uint32_t lanes,
                           uint32_t maxRateCode) {
   uint32_t rate;
@@ -786,8 +809,10 @@ DCP_STATUS DcpCoreConnect(DCP_CORE *core, uint32_t port, uint32_t lanes,
   if (core->Connected)
     return DcpBusy;
   status = Request(core, DcpJobConnect, port, lanes << 8 | maxRateCode);
-  if (status == DcpOk)
+  if (status == DcpOk) {
     core->Connected = true;
+    ForgetMonitor(core);
+  }
   return status;
 }
 
@@ -799,6 +824,7 @@ DCP_STATUS DcpCoreDisconnect(DCP_CORE *core) {
   status = Request(core, DcpJobDisconnect, 0, 0);
   if (status == DcpOk) {
     core->Connected = false;
+    ForgetMonitor(core);
     DcpiFramesOffline(core);
   }
   return status;

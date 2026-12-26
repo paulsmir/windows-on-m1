@@ -66,6 +66,7 @@ typedef struct DCP_BACKEND {
   DCP_DART Firmware, Frames, Piodma;
   DCP_MEMORY Roots[2][DCP_DART_MAX_ROOTS]; /* frames, register DMA */
   bool Confirmed; /* the last reset was confirmed and all DARTs are clean */
+  bool Touched;   /* a DART was written since Init */
   uint32_t Removed; /* left-over entries found at the last reset */
   uint32_t Added;   /* segments that were not mapped */
 } DCP_BACKEND;
@@ -75,7 +76,7 @@ extern const DCP_HW_OPS DcpBackendOps; /* context: DCP_BACKEND */
 /* Checks the configuration and allocates the roots.  No register access. */
 DCP_STATUS DcpBackendInit(DCP_BACKEND *backend,
                           const DCP_BACKEND_CONFIG *config);
-/* Only after a confirmed reset and with all frames unmapped. */
+/* After Init, or after a confirmed reset with all frames unmapped. */
 DCP_STATUS DcpBackendFree(DCP_BACKEND *backend);
 
 /* Mapping of a frame for the scanout.  pages: 16 KiB each. */

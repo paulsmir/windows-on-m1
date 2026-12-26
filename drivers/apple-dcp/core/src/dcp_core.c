@@ -23,6 +23,8 @@
 /* Limits of one DcpCoreRun: it may be a DPC, and the firmware may flood us. */
 #define PASSES_PER_RUN 16u
 #define MAIL_PER_PASS 16u
+/* A flood must not hide a call that is never answered. */
+#define FLOODED_RUNS 8u
 #define OUT_RESERVE 32u /* room for what one pass can send */
 
 enum {
@@ -96,8 +98,9 @@ bool DcpCoreNextEvent(DCP_CORE *core, DCP_EVENT *event) {
 bool DcpCoreInterrupt(DCP_CORE *core) {
   uint32_t head = core->InHead;
 
+  /* The line is level-triggered: "handled" would mean again and again. */
   if (!core->Listening)
-    return true;
+    return false;
   for (;;) {
     DCP_MAIL *mail = &core->In[head % DCP_INBOX];
 
@@ -184,6 +187,16 @@ DCP_BLOCK *DcpiPrivate(DCP_CORE *core, size_t size, bool map,
   }
   DcpiFail(core, DcpFailMemory);
   return NULL;
+}
+
+DCP_STATUS DcpiMap(DCP_CORE *core, DCP_SPACE space, uint64_t physical,
+                   uint64_t size, uint64_t *address) {
+  DCP_STATUS status = core->Ops->Map(core->Context, space, physical, size,
+                                     DCP_DEVICE_PAGE, address);
+
+  if (status == DcpInvalid)
+    DcpiFail(core, DcpFailMemory);
+  return status;
 }
 
 static bool UnmapBlock(DCP_CORE *core, DCP_BLOCK *block) {
@@ -340,7 +353,7 @@ static void HandleMail(DCP_CORE *core) {
     if (core->Stashed)
       return;
     if (!core->Passive && NeedsMemory(core, &mail)) {
-      core->NeedPassive = true;
+      DcpiHold(core);
       return;
     }
     DCP_BARRIER(); /* copied before the slot is given back */
@@ -424,7 +437,7 @@ static void BootRun(DCP_CORE *core) {
   static const uint8_t system[] = {DCP_RTK_EP_CRASHLOG, DCP_RTK_EP_SYSLOG,
                                    DCP_RTK_EP_DEBUG,    DCP_RTK_EP_IOREPORT,
                                    DCP_RTK_EP_OSLOG,    DCP_RTK_EP_TRACEKIT};
-  bool late = DcpiNow(core) >= core->BootDeadline;
+  bool late = DcpiExpired(core, core->BootDeadline);
   uint32_t i;
 
   switch (core->Boot) {
@@ -528,19 +541,53 @@ static uint64_t NextDeadline(DCP_CORE *core) {
   }
   if (core->OutCount != 0 || core->InTail != core->InHead)
     Earlier(&next, now + RETRY);
+  /* Passed, but not judged in this run. */
+  if (next != 0 && next <= now)
+    next = now + RETRY;
   return next;
 }
 
+void DcpiHold(DCP_CORE *core) {
+  uint64_t now = DcpiNow(core);
+
+  core->NeedPassive = true;
+  if (core->HeldSince == 0)
+    core->HeldSince = now ? now : 1u;
+}
+
+/* The firmware had to wait for us: that time does not count. */
+static void EndHold(DCP_CORE *core) {
+  uint64_t late = DcpiNow(core) - core->HeldSince;
+
+  core->BootDeadline += late;
+  if (core->StepDeadline != 0)
+    core->StepDeadline += late;
+  core->FrameDeadline += late;
+  core->HeldSince = 0;
+}
+
+bool DcpiExpired(DCP_CORE *core, uint64_t deadline) {
+  return core->HeldSince == 0 &&
+         ((core->Judge && !core->Progress) ||
+          core->LimitedRuns >= FLOODED_RUNS) &&
+         DcpiNow(core) >= deadline;
+}
+
 uint64_t DcpCoreRun(DCP_CORE *core, bool passive) {
-  uint32_t i, passes = 0;
+  /* If the inbox is full, more mail may wait in the mailbox itself. */
+  bool full = core->InHead - core->InTail == DCP_INBOX;
+  uint32_t i, passes;
 
   core->Passive = passive;
-  core->NeedPassive = core->Stashed && !passive;
+  if (passive && core->HeldSince != 0)
+    EndHold(core);
+  core->NeedPassive = core->HeldSince != 0;
   if (core->State == DcpCoreBooting && !passive) {
-    core->NeedPassive = true;
+    DcpiHold(core);
     return 0;
   }
-  do {
+  core->Judge = false;
+  for (passes = 0; passes < PASSES_PER_RUN; passes++) {
     core->Progress = false;
     if (!DcpiAlive(core))
       break;
@@ -562,7 +609,14 @@ uint64_t DcpCoreRun(DCP_CORE *core, bool passive) {
       DcpiJobRun(core);
     /* Also in the pass that stops or fails the core. */
     Flush(core);
-  } while (core->Progress && ++passes < PASSES_PER_RUN);
+    /* Deadlines count in a last pass, when all mail has been handled. */
+    if (core->Progress)
+      core->Judge = false;
+    else if (core->Judge || core->HeldSince != 0 || full)
+      break;
+    else
+      core->Judge = true;
+  }
 
   if (!DcpiAlive(core)) {
     core->InTail = core->InHead;
@@ -571,8 +625,10 @@ uint64_t DcpCoreRun(DCP_CORE *core, bool passive) {
   if (core->Progress) { /* over the limit: again at once */
     uint64_t now = DcpiNow(core);
 
+    core->LimitedRuns++;
     return now ? now : 1u;
   }
+  core->LimitedRuns = 0;
   return NextDeadline(core);
 }
 
@@ -624,7 +680,7 @@ DCP_STATUS DcpCoreReset(DCP_CORE *core) {
   core->OutHead = 0;
   core->OutCount = 0;
   /* Everything behind the event queue belongs to one life of the firmware. */
-  memset((uint8_t *)core + offsetof(DCP_CORE, Boot), 0,
-         sizeof(*core) - offsetof(DCP_CORE, Boot));
+  memset((uint8_t *)core + offsetof(DCP_CORE, HeldSince), 0,
+         sizeof(*core) - offsetof(DCP_CORE, HeldSince));
   return DcpOk;
 }

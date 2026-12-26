@@ -3,6 +3,8 @@
 
 #include <string.h>
 
+#define MAILBOX_MAX 1024u /* far more than it can hold */
+
 /* ---- page tables --------------------------------------------------------- */
 
 static uint64_t *FirmwareTable(void *context, uint64_t physical) {
@@ -145,6 +147,10 @@ DCP_STATUS DcpBackendInit(DCP_BACKEND *b, const DCP_BACKEND_CONFIG *config) {
 }
 
 DCP_STATUS DcpBackendFree(DCP_BACKEND *b) {
+  if (!b->Touched) { /* no table of ours was ever given to a device */
+    FreeRoots(b);
+    return DcpOk;
+  }
   if (!b->Confirmed ||
       /* The reset stopped the coprocessor, not proven for the scanout. */
       DcpHwClearDart(b->Config.Io, DcpBlockDisplayDart,
@@ -157,6 +163,7 @@ DCP_STATUS DcpBackendFree(DCP_BACKEND *b) {
       DcpDartRelease(&b->Piodma) != DcpOk)
     return DcpInvalid;
   b->Confirmed = false;
+  b->Touched = false;
   FreeRoots(b);
   return DcpOk;
 }
@@ -210,13 +217,29 @@ static bool StopCpu(DCP_BACKEND *b) {
          !DcpHwCpuRuns(b->Config.Io);
 }
 
+/* Whether the reset empties the mailbox is not known.  An old message would be
+ * taken for the first one of the new start. */
+static bool Drain(const DCP_IO *io) {
+  uint8_t endpoint;
+  uint64_t message;
+  uint32_t i;
+
+  for (i = 0; i < MAILBOX_MAX; i++)
+    if (!DcpHwReceive(io, &endpoint, &message))
+      return true;
+  return false;
+}
+
 static DCP_STATUS Reset(void *context) {
   DCP_BACKEND *b = context;
   const DCP_BACKEND_CONFIG *c = &b->Config;
 
   b->Confirmed = false;
   c->Os->WaitInterrupt(c->OsContext);
-  if (!StopCpu(b) || ReadRoots(b) != DcpOk ||
+  if (!StopCpu(b))
+    return DcpInvalid;
+  b->Touched = true;
+  if (ReadRoots(b) != DcpOk ||
       DcpDartClean(&b->Firmware, c->Segments, c->SegmentCount, &b->Removed) !=
           DcpOk ||
       DcpDartEnsure(&b->Firmware, c->Segments, c->SegmentCount, &b->Added) !=
@@ -225,7 +248,7 @@ static DCP_STATUS Reset(void *context) {
       InstallRoots(b, 1, &b->Piodma, c->Row->PiodmaStream) != DcpOk)
     return DcpInvalid;
   /* m1n1 resets once more after it had to map a part of the image. */
-  if (b->Added != 0 && !StopCpu(b))
+  if ((b->Added != 0 && !StopCpu(b)) || !Drain(c->Io))
     return DcpInvalid;
   b->Confirmed = true;
   return DcpOk;
