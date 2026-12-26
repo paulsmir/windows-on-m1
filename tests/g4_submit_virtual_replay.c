@@ -16,6 +16,8 @@
 #include "apple_agx_present_job.h"
 #include "render_job_ahead.h"
 #include "render_gdi_job.h"
+#include "render_g4_refusal.h"
+#include "apple_agx_g4_render_rules.h"
 /* render_backend_image.h: a KMD present blt compute job (G2 HW2b). */
 typedef struct _ADMISSION_PRESENT_COMPUTE {
   APPLE_AGX_PRESENT_ARENA Arena;
@@ -230,6 +232,10 @@ typedef struct REPLAY_ADAPTER {
   void *GpuvaG3State;
   int Started;
   int ObjectAdapter;
+  struct _ADMISSION_G4_REFUSAL_SLOT {
+    volatile LONG Claim, Count, Written;
+    ADMISSION_G4_REFUSAL First;
+  } G4PreflightRefusal, G4BeginRefusal;
   volatile int G4SubmitFailureClaim;
   volatile int G4SubmitFailureCount;
   struct _ADMISSION_G4_SUBMIT_FAILURE {
@@ -745,13 +751,13 @@ static void deferred_bad_word_cases(ADMISSION_CONTEXT *adapter,
     {"vertex scratch without its helper", 10u}, {"no scissor array", 11u},
     {"no depth-bias array", 11u}, {"a ZLS control without a buffer", 12u},
     {"a colour target too small for two samples", 15u},
-    /* refused by validate_render: no rule number */
-    {"a misaligned scissor array", 0u}, {"a misaligned depth-bias array", 0u},
-    {"a sampler count without a heap", 0u}, {"a sampler heap without a count", 0u},
-    {"too many samplers", 0u}, {"bits above ISP_ZLS_PIXELS", 0u},
-    {"a depth width of 16385", 0u}, {"a depth height of 16385", 0u},
-    {"a fragment helper without its argument", 0u},
-    {"a fragment helper argument without its helper", 0u},
+    /* the parser's own rules */
+    {"a misaligned scissor array", 17u}, {"a misaligned depth-bias array", 18u},
+    {"a sampler count without a heap", 21u}, {"a sampler heap without a count", 21u},
+    {"too many samplers", 20u}, {"bits above ISP_ZLS_PIXELS", 19u},
+    {"a depth width of 16385", 19u}, {"a depth height of 16385", 19u},
+    {"a fragment helper without its argument", 22u},
+    {"a fragment helper argument without its helper", 22u},
     {"a version 1 envelope", 0u},
   };
   struct { APPLE_AGX_G4_PRIVATE_HEADER Header; unsigned char Native[280]; } v1;
@@ -1447,6 +1453,32 @@ static void render_compute_cases(ADMISSION_CONTEXT *adapter,
     PREFLIGHT_INIT(); ((APPLE_AGX_G4_NATIVE_COMPUTE *)(q.Private+sizeof(v5.Header)+sizeof(v5.ComputeCommand)))->Flags=1;
     assert(AdmissionGpuvaG4PreflightEscape(adapter,&e)==STATUS_SUCCESS && !q.Ready);
     assert(q.ParseResult==AppleAgxG4ParseInvalid);
+    /* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? A bad D3D or OpenGL
+     * job stops here, before SubmitCommandCb: without the count the bench
+     * reads zero refusals while a game loses its device. The one refusal the
+     * UMD answers with a touch must stay out, or every game counts it. */
+    assert(adapter->G4PreflightRefusal.Count==2 && adapter->G4PreflightRefusal.Claim==2);
+    {
+      const ADMISSION_G4_REFUSAL *r=&adapter->G4PreflightRefusal.First;
+      assert(r->Version==1u && r->Bytes==64u && r->Pid==4321u && r->Envelope==5u && !r->Fence && !r->Refusal);
+      assert(r->ParseResult==AppleAgxG4ParseUnmapped && r->Subsite==AppleAgxG4FailureAccess &&
+             r->Kind==AppleAgxG4AccessComputePreemption);
+      memset(&adapter->G4PreflightRefusal,0,sizeof(adapter->G4PreflightRefusal));
+      PREFLIGHT_INIT();
+      ((APPLE_AGX_G4_NATIVE_RENDER *)(void *)(q.Private+sizeof(v5)-sizeof(APPLE_AGX_G4_NATIVE_RENDER)))->IspDbiasBase+=32u;
+      assert(AdmissionGpuvaG4PreflightEscape(adapter,&e)==STATUS_SUCCESS && !q.Ready);
+      assert(adapter->G4PreflightRefusal.Count==1 && r->ParseResult==AppleAgxG4ParseInvalid &&
+             r->Subsite==AppleAgxG4FailureRule && r->Kind==AppleAgxG4AccessRender &&
+             r->Ordinal==AppleAgxG4RuleDbiasAlign && q.Failure.Ordinal==AppleAgxG4RuleDbiasAlign);
+      APPLE_AGX_GPUVA_G3_LOGICAL_PTE *pte=&((ADMISSION_G3_PROCESS *)
+          context->GpuvaG3Process)->TableShadows->LogicalPtes[dma_va>>12];
+      const APPLE_AGX_GPUVA_G3_LOGICAL_PTE written=*pte;
+      PREFLIGHT_INIT(); memset(pte,0,sizeof(*pte)); /* the command buffer has no entries yet */
+      assert(AdmissionGpuvaG4PreflightEscape(adapter,&e)==STATUS_SUCCESS && !q.Ready);
+      assert(q.ParseResult==AppleAgxG4ParseUnmapped && q.Failure.Kind==AppleAgxG4AccessCpuEnvelope);
+      *pte=written;
+      assert(adapter->G4PreflightRefusal.Count==1);
+    }
     PREFLIGHT_INIT(); q.PrivateBytes=sizeof(q.Private)+1;
     assert(AdmissionGpuvaG4PreflightEscape(adapter,&e)==STATUS_INVALID_PARAMETER);
     PREFLIGHT_INIT(); e.hContext=NULL;
@@ -1459,6 +1491,7 @@ static void render_compute_cases(ADMISSION_CONTEXT *adapter,
     assert(AdmissionGpuvaG4PreflightEscape(adapter,&e)==STATUS_SUCCESS && !q.Ready);adapter->SchedulerFaulted=0;
     PREFLIGHT_INIT(); ++scene->Geometry.WidthPx;
     assert(AdmissionGpuvaG4PreflightEscape(adapter,&e)==STATUS_SUCCESS && !q.Ready);--scene->Geometry.WidthPx;
+    assert(adapter->G4PreflightRefusal.Count==1); /* the parser refused none of these */
     assert(dispatches==before_dispatch && !scene->Queued && !scene->Submitting && !scene->Fence &&
            !context->Object.FenceOutstanding && !adapter->Scheduler.QueueCount);
     context->GpuvaG3RootIpa=saved_root;
@@ -1556,11 +1589,23 @@ static void compute_cases(ADMISSION_CONTEXT *adapter, ADMISSION_G3_STATE *state,
   /* BeginJob re-proves the bound envelope against the current graph. */
   begin_before = graph_begin_calls;
   compute_preempt_mapped = 0;
+  memset(&adapter->G4BeginRefusal, 0, sizeof(adapter->G4BeginRefusal));
   assert(AdmissionGpuvaG3BeginJob(adapter, context, 40u) != STATUS_SUCCESS);
   assert(graph_begin_calls == begin_before);
   compute_preempt_mapped = 1;
   assert(AdmissionGpuvaG3BeginJob(adapter, context, 41u) != STATUS_SUCCESS);
   assert(AdmissionGpuvaG3BeginJob(adapter, context, 40u) == STATUS_SUCCESS);
+  {
+    /* The depth-one refusal stops the scheduler: the receipt must say which
+     * check, which fence and what the parser missed. The first one is kept. */
+    const ADMISSION_G4_REFUSAL *r = &adapter->G4BeginRefusal.First;
+    assert(adapter->G4BeginRefusal.Count == 2 && r->Refusal == 4u &&
+           r->Fence == 40u && r->Pid == 4321u && r->Envelope == 4u &&
+           r->ParseResult == AppleAgxG4ParseUnmapped &&
+           r->Subsite == AppleAgxG4FailureAccess &&
+           r->Kind == AppleAgxG4AccessComputePreemption &&
+           r->Va == 0x60000ULL && r->Write);
+  }
   assert(graph_begin_calls == begin_before + 1 &&
          graph_begin_slot == ADMISSION_GPUVA_G3_JOB_VM_SLOT);
   /* V1: without a retained slot table the builders keep the baseline slot. */

@@ -52,7 +52,8 @@ def replay_functions(production):
         "AdmissionG3QueuePresentCompute", "AdmissionG3SubmitGdiCpu", "AdmissionG3SubmitGdi",
         "AdmissionDdiSubmitCommandVirtualInner",
         "AdmissionG3AcceptGdiContext", "AdmissionDdiSubmitCommandVirtual"))
-    functions = function_body(production, "AdmissionG4SubmitRejectDetail") + "\n" + functions
+    functions = function_body(production, "AdmissionG4SubmitRejectDetail") + "\n" + \
+        function_body(production, "AdmissionG4RecordRefusal") + "\n" + functions
     return functions
 
 

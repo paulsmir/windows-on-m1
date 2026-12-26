@@ -56,6 +56,7 @@
 #include "render_qualification.h"
 #include "render_output_queue.h"
 #include "render_gpu_fault.h"
+#include "render_g4_refusal.h"
 #include "apple_agx_wddm_feature_contract.h"
 #include "apple_agx_scheduler.h"
 #include "apple_agx_platform_provider.h"
@@ -1190,6 +1191,12 @@ typedef struct _ADMISSION_CONTEXT {
 #endif
   volatile LONG G3PrivateFailureClaim;
   APPLE_AGX_G3_PRIVATE_FAILURE G3PrivateFailure;
+  /* Wom1G4PreflightRefusal and Wom1G4BeginRefusal (render_g4_refusal.h).
+   * Written: the Count last put into the registry. */
+  struct _ADMISSION_G4_REFUSAL_SLOT {
+    volatile LONG Claim, Count, Written;
+    ADMISSION_G4_REFUSAL First;
+  } G4PreflightRefusal, G4BeginRefusal;
   volatile LONG G4SubmitFailureClaim;
   volatile LONG G4SubmitFailureCount;
   /* EXP1901N receipt-only (Wom1G4BindRefusal, published with
@@ -2043,6 +2050,7 @@ void AdmissionRecordGpuvaG3BrokerFailures(
 void AdmissionRenderCorrelationSubmitFailureWindows(
     _In_opt_ ADMISSION_CONTEXT *Context);
 void AdmissionRecordG4SubmitFailure(_In_opt_ ADMISSION_CONTEXT *Context);
+void AdmissionRecordG4Refusals(_In_opt_ ADMISSION_CONTEXT *Context);
 void AdmissionRecordG4PreemptOverlap(_In_opt_ ADMISSION_CONTEXT *Context);
 void AdmissionRecordG3CopyQueryFailure(_In_opt_ ADMISSION_CONTEXT *Context);
 void AdmissionRecordG3LeafHistory(_In_opt_ ADMISSION_CONTEXT *Context);

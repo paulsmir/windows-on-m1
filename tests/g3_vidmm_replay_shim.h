@@ -496,7 +496,10 @@ typedef struct { unsigned State; ADMISSION_RENDER_PACKET_DESCRIPTION Description
 #define ADMISSION_CPU_PACKET_GDI 4u
 typedef struct { ULONG Kind,Bytes; struct { ADMISSION_GDI_SUBMISSION Gdi; } Data; } ADMISSION_CPU_PACKET;
 #endif
-struct _ADMISSION_CONTEXT { REPLAY_PACKET RenderPacket; BOOLEAN InterfaceValid,GdiAccel; ULONG GpuIdRegisters[5],GpuCoreMask; LONG RenderDpcFence,SchedulerDpcPending; DXGKRNL_INTERFACE Interface; void *GpuvaG3State; BOOLEAN Started;
+#include "../drivers/apple-agx/render-admission/include/render_g4_refusal.h"
+struct _ADMISSION_CONTEXT { REPLAY_PACKET RenderPacket;
+  struct _ADMISSION_G4_REFUSAL_SLOT { volatile LONG Claim, Count, Written; ADMISSION_G4_REFUSAL First; } G4PreflightRefusal, G4BeginRefusal;
+  BOOLEAN InterfaceValid,GdiAccel; ULONG GpuIdRegisters[5],GpuCoreMask; LONG RenderDpcFence,SchedulerDpcPending; DXGKRNL_INTERFACE Interface; void *GpuvaG3State; BOOLEAN Started;
   PDEVICE_OBJECT PhysicalDeviceObject; ADMISSION_CONTEXT *ObjectAdapter;
   volatile LONG G3CopyQueryFailureClaim;
   ULONG G3CopyQueryFailurePredicate,G3CopyQueryFailureStatus;
@@ -861,6 +864,7 @@ static void AdmissionRecordGpuvaG3Flush(ADMISSION_CONTEXT *a,const ADMISSION_G3_
 static void AdmissionRecordG3PagingWait(ADMISSION_CONTEXT *a) {(void)a;}
 static void AdmissionRecordG3PteWait(ADMISSION_CONTEXT *a) {(void)a;}
 static void AdmissionRecordG4DrawSnapshot(ADMISSION_CONTEXT *a) {(void)a;}
+static void AdmissionRenderCorrelationSubmitFailureWindows(ADMISSION_CONTEXT *a) {(void)a;}
 static void AdmissionRecordGpuvaG3UnpublishedGroups(ADMISSION_CONTEXT *a,const ULONGLONG *counts) {(void)a;(void)counts;}
 static void AdmissionRecordGpuvaG3Leaf64KPtes(ADMISSION_CONTEXT *a,const ULONGLONG *counts) {(void)a;(void)counts;}
 static void AdmissionRecordGpuvaG3SystemGroups(ADMISSION_CONTEXT *a,const ULONGLONG *counts) {(void)a;(void)counts;}

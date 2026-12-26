@@ -554,8 +554,8 @@ typedef enum {
   AppleAgxG4FailureNone = 0,
   AppleAgxG4FailureAccess = 1,
   AppleAgxG4FailureOutput = 2,
-  /* Ordinal = the rule AppleAgxG4RenderRefusal names (Kind render), or the
-   * process range of the wrong size (Kind process). */
+  /* Ordinal = the rule number of apple_agx_g4_render_rules.h (Kind render),
+   * or the process range of the wrong size (Kind process). */
   AppleAgxG4FailureRule = 3
 } APPLE_AGX_G4_FAILURE_SUBSITE;
 typedef struct {

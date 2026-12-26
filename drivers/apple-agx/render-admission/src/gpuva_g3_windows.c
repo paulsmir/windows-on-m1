@@ -239,6 +239,36 @@ static NTSTATUS AdmissionG4SubmitRejectDetail(
   return status;
 }
 
+/* Receipt-only (render_g4_refusal.h): count a refusal, keep the first one. */
+static void AdmissionG4RecordRefusal(ADMISSION_CONTEXT *adapter,
+    struct _ADMISSION_G4_REFUSAL_SLOT *slot, ULONG refusal, ULONG fence,
+    ULONG pid, ULONG envelope, ULONG parse,
+    const APPLE_AGX_G4_FAILURE *failure) {
+  if (InterlockedCompareExchange(&slot->Claim, 1, 0) == 0) {
+    ADMISSION_G4_REFUSAL *first = &slot->First;
+    RtlZeroMemory(first, sizeof(*first));
+    first->Version = ADMISSION_G4_REFUSAL_VERSION;
+    first->Bytes = sizeof(*first);
+    first->Refusal = refusal;
+    first->Fence = fence;
+    first->Pid = pid;
+    first->Envelope = envelope;
+    first->ParseResult = parse;
+    first->Subsite = failure->Subsite;
+    first->Kind = failure->Kind;
+    first->Ordinal = failure->Ordinal;
+    first->Va = failure->Va;
+    first->AccessBytes = failure->Bytes;
+    first->Write = failure->Write;
+    KeMemoryBarrier();
+    InterlockedExchange(&slot->Claim, 2);
+  }
+  /* After the claim: a writer that sees the count finds the record, or is
+   * started again by the call below. */
+  (void)InterlockedIncrement(&slot->Count);
+  AdmissionRenderCorrelationSubmitFailureWindows(adapter);
+}
+
 /* EXP1901N receipt-only: the first prepared job whose backend-image bind
  * failed (1 compute, 2 present, 3 render). Read without the scheduler lock:
  * the bind itself runs outside it. */
@@ -4696,6 +4726,9 @@ static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
   ADMISSION_G3_STATE *state;
   ADMISSION_G3_PROCESS *process;
   APPLE_AGX_G4_SUBMIT_VIEW g4_view = {0};
+  /* Receipt-only: what the second parse said. */
+  APPLE_AGX_G4_FAILURE parse_failure = {0};
+  ULONG parse_result = AppleAgxG4ParseOk;
   BOOLEAN g4_valid = TRUE;
   BOOLEAN cross = FALSE;
   ADMISSION_G3_PRIVATE_SCENE *private_scene = NULL;
@@ -4740,14 +4773,15 @@ static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
       if (prelude_valid) {
         RtlCopyMemory(state->G4ReparseV5.Command, image->G4Command,
                       image->G4CommandBytes);
-        prelude_valid = AppleAgxG4ParseSubmitComputeFlagsEx(&state->G4ReparseV5,
+        parse_result = (ULONG)AppleAgxG4ParseSubmitComputeFlagsEx(&state->G4ReparseV5,
             (unsigned int)sizeof(state->G4ReparseV5.Header) + image->G4CommandBytes,
             (unsigned int)sizeof(state->G4ReparseV5.Header) + image->G4CommandBytes,
             image->G4Header.Base.CommandVa, image->G4CommandBytes,
             APPLE_AGX_G13_COMPUTE_PREEMPT_BYTES, ADMISSION_G4_RENDER_PARSE_FLAGS(adapter),
             private_scene ? AdmissionG4PrivateGraphAccess : AdmissionG4GraphAccessTyped,
             private_scene ? (void *)private_scene : (void *)process,
-            &g4_view, NULL) == AppleAgxG4ParseOk && g4_view.HasCompute &&
+            &g4_view, &parse_failure);
+        prelude_valid = parse_result == AppleAgxG4ParseOk && g4_view.HasCompute &&
             RtlCompareMemory(&g4_view.Compute, &image->G4PreludeCompute,
                              sizeof(g4_view.Compute)) == sizeof(g4_view.Compute);
       }
@@ -4756,14 +4790,14 @@ static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
         image->G4CommandBytes == 0u ||
         image->G4CommandBytes > APPLE_AGX_G4_NATIVE_MAX_BYTES ||
         !prelude_valid ||
-        (!image->G4WithCompute && AppleAgxG4ParseSubmitFlagsEx(&image->G4Header,
+        (!image->G4WithCompute && (parse_result = (ULONG)AppleAgxG4ParseSubmitFlagsEx(&image->G4Header,
             (unsigned int)sizeof(image->G4Header) + image->G4CommandBytes,
             (unsigned int)sizeof(image->G4Header) + image->G4CommandBytes,
             image->G4Header.Base.CommandVa, image->G4CommandBytes,
             ADMISSION_G4_RENDER_PARSE_FLAGS(adapter),
             private_scene ? AdmissionG4PrivateGraphAccess : AdmissionG4GraphAccessTyped,
             private_scene ? (void *)private_scene : (void *)process,
-            &g4_view, NULL) != AppleAgxG4ParseOk) ||
+            &g4_view, &parse_failure)) != AppleAgxG4ParseOk) ||
         (private_scene && !AdmissionG4PrivateGeometry(private_scene,&g4_view)) ||
         image->G4Header.Base.CommandVa != context->GpuvaG3DmaBufferVa ||
         image->G4CommandBytes != context->GpuvaG3DmaBufferBytes)
@@ -4793,14 +4827,14 @@ static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
     ADMISSION_BACKEND_IMAGE *image = &adapter->BackendImage;
     APPLE_AGX_G4_COMPUTE_VIEW compute_view;
     if (image->BoundFence != fence ||
-        AppleAgxG4ParseComputeFlagsEx(&image->G4ComputeEnvelope,
+        (parse_result = (ULONG)AppleAgxG4ParseComputeFlagsEx(&image->G4ComputeEnvelope,
             (unsigned int)sizeof(image->G4ComputeEnvelope),
             (unsigned int)sizeof(image->G4ComputeEnvelope),
             image->G4ComputeEnvelope.Header.Base.CommandVa,
             image->G4ComputeEnvelope.Header.Base.CommandBytes,
             APPLE_AGX_G13_COMPUTE_PREEMPT_BYTES,
             ADMISSION_G4_COMPUTE_PARSE_FLAGS(adapter), AdmissionG4GraphAccessTyped,
-            process, &compute_view, NULL) != AppleAgxG4ParseOk ||
+            process, &compute_view, &parse_failure)) != AppleAgxG4ParseOk ||
         image->G4ComputeEnvelope.Header.Base.CommandVa !=
             context->GpuvaG3DmaBufferVa ||
         image->G4ComputeEnvelope.Header.Base.CommandBytes !=
@@ -4869,6 +4903,17 @@ static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
                              ADMISSION_GPUVA_G3_JOB_VM_SLOT)))
     refusal = 8u;
   if (Refusal != NULL) *Refusal = refusal;
+  /* A refused successor runs again at depth one: only that is final. */
+  if (refusal != 0u && !successor)
+    AdmissionG4RecordRefusal(adapter, &adapter->G4BeginRefusal, refusal, fence,
+        process->OsProcessId,
+        adapter->BackendImage.G4Native ?
+            (adapter->BackendImage.G4WithCompute ?
+                 APPLE_AGX_G4_PRIVATE_VERSION_RENDER_COMPUTE :
+                 adapter->BackendImage.G4Header.Base.Version) :
+        adapter->BackendImage.G4Compute ?
+            APPLE_AGX_G4_PRIVATE_VERSION_COMPUTE : 0u,
+        parse_result, &parse_failure);
   if (refusal == 0u) {
     if (private_scene) {
       ADMISSION_BACKEND_IMAGE *image=&adapter->BackendImage;
@@ -7787,6 +7832,19 @@ NTSTATUS AdmissionGpuvaG4PreflightEscape(ADMISSION_CONTEXT *adapter,
   /* R147: SetRoot is only guaranteed before scheduled execution. */
   q.Status = (ULONG)AdmissionG4PreflightLocked(adapter, process, context, &q);
   q.Ready = q.Status == (ULONG)STATUS_SUCCESS;
+  /* The refusal unpublished_envelope (umd_gpuva_windows.c) answers with one
+   * touch and a second check is normal: a new command buffer whose entries
+   * VidMm has not written yet. */
+  if (q.ParseResult != AppleAgxG4ParseOk &&
+      !(q.ParseResult == AppleAgxG4ParseUnmapped &&
+        q.Failure.Subsite == AppleAgxG4FailureAccess &&
+        q.Failure.Kind == AppleAgxG4AccessCpuEnvelope && !q.Failure.Write &&
+        q.Failure.Va == q.CommandVa && q.Failure.Bytes == q.CommandBytes)) {
+    APPLE_AGX_G4_PRIVATE_HEADER header;
+    RtlCopyMemory(&header, q.Private, sizeof(header));
+    AdmissionG4RecordRefusal(adapter, &adapter->G4PreflightRefusal, 0u, 0u,
+        process->OsProcessId, header.Version, q.ParseResult, &q.Failure);
+  }
 Output:
   ExReleaseFastMutex(&state->Lock);
   RtlCopyMemory(args->pPrivateDriverData, &q, sizeof(q));

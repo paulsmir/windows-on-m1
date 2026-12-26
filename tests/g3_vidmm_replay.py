@@ -23,7 +23,7 @@ M1N1 = m1n1_path("src")
 FUNCTIONS = {
     "receipts.c": ["AdmissionRecordG3CopyQueryFailure", "AdmissionRecordG3LeafHistory", "AdmissionRecordG3CopyTransferFailure", "AdmissionRecordG3PrivateFailure", "AdmissionRecordG3PrivateProcesses", "AdmissionRecordG3PrivatePressure"],
     "gpuva_g3_windows.c": [
-        "AdmissionG3AllocateNode", "AdmissionG3FreeNode",
+        "AdmissionG3AllocateNode", "AdmissionG3FreeNode", "AdmissionG4RecordRefusal",
         "AdmissionGpuvaG3FindProcess", "AdmissionG3BootstrapRoot",
         "AdmissionGpuvaG3BrokerTable", "AdmissionGpuvaG3MirrorTable",
         "AdmissionG3Fnv", "AdmissionG3UscVa", "AdmissionG3TraceUpload", "AdmissionG3VerifyUploads",

@@ -3085,6 +3085,39 @@ _Use_decl_annotations_ void AdmissionRecordG4SubmitFailure(
   ZwClose(key);
 }
 
+/* Publish the preflight and BeginJob refusals (render_g4_refusal.h) when
+ * there are new ones. Only the export worker calls this. */
+_Use_decl_annotations_ void AdmissionRecordG4Refusals(
+    ADMISSION_CONTEXT *Context) {
+  ULONG i;
+  if (Context == NULL || Context->PhysicalDeviceObject == NULL ||
+      KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return;
+  for (i = 0u; i < 2u; ++i) {
+    struct _ADMISSION_G4_REFUSAL_SLOT *slot =
+        i == 0u ? &Context->G4PreflightRefusal : &Context->G4BeginRefusal;
+    const LONG count = InterlockedCompareExchange(&slot->Count, 0, 0);
+    ADMISSION_G4_REFUSAL snapshot;
+    HANDLE key = NULL;
+    if (count == slot->Written ||
+        InterlockedCompareExchange(&slot->Claim, 0, 0) != 2)
+      continue;
+    snapshot = slot->First;
+    snapshot.Total = (ULONG)count;
+    snapshot.WrittenMs = (ULONG)(KeQueryInterruptTime() / 10000ull);
+    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(
+            Context->PhysicalDeviceObject, PLUGPLAY_REGKEY_DEVICE,
+            KEY_SET_VALUE, &key)))
+      return;
+    WriteBinary(key, i == 0u ? L"Wom1G4PreflightRefusal" :
+                               L"Wom1G4BeginRefusal",
+                &snapshot, sizeof(snapshot));
+    (void)ZwFlushKey(key);
+    ZwClose(key);
+    slot->Written = count;
+  }
+}
+
 /* EXP1210 receipt-only: publish the preemption/submission overlap counters
  * (PASSIVE, from the correlation export worker) when they changed. */
 _Use_decl_annotations_ void AdmissionRecordG4PreemptOverlap(

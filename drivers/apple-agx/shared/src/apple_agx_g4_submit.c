@@ -59,13 +59,34 @@ static APPLE_AGX_G4_PARSE_RESULT refuse_rule(AGX4_ACCESS_STATE *state,
   return AppleAgxG4ParseInvalid;
 }
 
+/* The rules only the parser has: words the builder copies unseen. */
+static unsigned int parser_rule(const APPLE_AGX_G4_NATIVE_RENDER *render) {
+  /* Mesa and hk upload the scissor and depth-bias arrays at 64 bytes. */
+  if (render->IspScissorBase & 63ULL) return AppleAgxG4RuleScissorAlign;
+  if (render->IspDbiasBase & 63ULL) return AppleAgxG4RuleDbiasAlign;
+  /* ISP_ZLS_PIXELS: two 15-bit fields, size - 1, nothing above them. */
+  if ((render->IspZlsPixels & 0x7fffu) >= 16384u ||
+      ((render->IspZlsPixels >> 15) & 0x7fffu) >= 16384u ||
+      (render->IspZlsPixels >> 30) != 0u) return AppleAgxG4RuleZlsPixels;
+  /* The sampler heap as a compute command names it. */
+  if (render->SamplerCount > APPLE_AGX_G4_MAX_SAMPLERS)
+    return AppleAgxG4RuleSamplerCount;
+  if ((render->SamplerCount != 0u) != (render->SamplerHeap != 0ULL))
+    return AppleAgxG4RuleSamplerPair;
+  /* A helper program and its scratch argument come together. */
+  if ((render->FragmentHelper.Binary == 0u) !=
+      (render->FragmentHelper.Data == 0ULL))
+    return AppleAgxG4RuleFragmentHelper;
+  return 0u;
+}
+
 static APPLE_AGX_G4_PARSE_RESULT validate_render(
     const unsigned char *data, AGX4_ACCESS_STATE *access) {
   APPLE_AGX_G4_NATIVE_RENDER render;
   struct address {
     unsigned long long Va; unsigned int Bytes; int Write;
   } addresses[19];
-  unsigned int index, count = 0u;
+  unsigned int index, count = 0u, rule;
   unsigned long long timestamp_va;
 #define AGX4_RANGE(value, bytes, write) do { \
   addresses[count].Va = (value); addresses[count].Bytes = (bytes); \
@@ -84,20 +105,10 @@ static APPLE_AGX_G4_PARSE_RESULT validate_render(
       (render.Samples != 1u && render.Samples != 2u &&
        render.Samples != 4u) ||
       /* EXP1287: zero bytes only for a single-sampled render (Mesa). */
-      (!render.SampleSizeBytes && render.Samples != 1u) ||
-      /* Mesa and hk upload the scissor and depth-bias arrays at 64 bytes. */
-      (render.IspScissorBase & 63ULL) || (render.IspDbiasBase & 63ULL) ||
-      /* ISP_ZLS_PIXELS: two 15-bit fields, size - 1, nothing above them. */
-      (render.IspZlsPixels & 0x7fffu) >= 16384u ||
-      ((render.IspZlsPixels >> 15) & 0x7fffu) >= 16384u ||
-      (render.IspZlsPixels >> 30) != 0u ||
-      /* The sampler heap as a compute command names it. */
-      render.SamplerCount > APPLE_AGX_G4_MAX_SAMPLERS ||
-      (render.SamplerCount != 0u) != (render.SamplerHeap != 0ULL) ||
-      /* A helper program and its scratch argument come together. */
-      (render.FragmentHelper.Binary == 0u) !=
-          (render.FragmentHelper.Data == 0ULL))
+      (!render.SampleSizeBytes && render.Samples != 1u))
     return AppleAgxG4ParseInvalid;
+  rule = parser_rule(&render);
+  if (rule) return refuse_rule(access, AppleAgxG4AccessRender, rule);
   if (render.TimestampsVertex.StartHandle ||
       render.TimestampsVertex.EndHandle)
     return AppleAgxG4ParseUnsupported;

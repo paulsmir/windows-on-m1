@@ -64,17 +64,17 @@ class G4RenderRules(unittest.TestCase):
                 ("    if (header_v2.Process[APPLE_AGX_G4_HEAP_RANGE].Bytes !=\n"
                  "        APPLE_AGX_G4_HEAP_RANGE_BYTES)", "    if (0)", submit),
                 # ... or one of its own rules
-                ("(render.IspDbiasBase & 63ULL)", "0", submit),
+                ("(render->IspDbiasBase & 63ULL)", "(0)", submit),
                 ("render.SamplerCount * APPLE_AGX_G4_SAMPLER_BYTES, 0);", "1u, 0);", submit),
-                ("(render.SamplerCount != 0u) != (render.SamplerHeap != 0ULL)", "0", submit),
-                ("(render.FragmentHelper.Binary == 0u) !=\n"
-                 "          (render.FragmentHelper.Data == 0ULL)", "0", submit),
+                ("(render->SamplerCount != 0u) != (render->SamplerHeap != 0ULL)", "0", submit),
+                ("(render->FragmentHelper.Binary == 0u) !=\n"
+                 "      (render->FragmentHelper.Data == 0ULL)", "0", submit),
                 # rules that would refuse what the drivers send
-                ("(render.IspScissorBase & 63ULL)", "(render.IspScissorBase & 127ULL)", submit),
-                ("render.SamplerCount > APPLE_AGX_G4_MAX_SAMPLERS",
-                 "render.SamplerCount >= APPLE_AGX_G4_MAX_SAMPLERS", submit),
-                ("(render.IspZlsPixels & 0x7fffu) >= 16384u",
-                 "(render.IspZlsPixels & 0x7fffu) >= 16383u", submit),
+                ("(render->IspScissorBase & 63ULL)", "(render->IspScissorBase & 127ULL)", submit),
+                ("render->SamplerCount > APPLE_AGX_G4_MAX_SAMPLERS",
+                 "render->SamplerCount >= APPLE_AGX_G4_MAX_SAMPLERS", submit),
+                ("(render->IspZlsPixels & 0x7fffu) >= 16384u",
+                 "(render->IspZlsPixels & 0x7fffu) >= 16383u", submit),
                 ("if (first->Size < minimum) return 15u;",
                  "if (first->Size <= minimum) return 15u;",
                  "include/apple_agx_g4_render_rules.h")):

@@ -10,6 +10,22 @@
  * is built later, by the worker: a rule only the builder knew stopped the
  * scheduler for every process. Pure functions, no access to GPU memory. */
 
+/* Rule numbers. 2..16 are AppleAgxG4RenderRefusal's, shared by the parser and
+ * the builder (BindFailure 300 + number). The ones below are the parser's own:
+ * the builder does not look at these words. A submit, preflight or begin
+ * receipt names either kind as Subsite 3 (AppleAgxG4FailureRule), Kind 4
+ * (render), Ordinal = number. The numbers are a stable diagnostic ABI: never
+ * reuse one. 23 is the next free one; arch/layers takes it for "the layers do
+ * not fit the attachments" (it was 17 on that branch). */
+enum {
+  AppleAgxG4RuleScissorAlign = 17,   /* IspScissorBase not on 64 bytes */
+  AppleAgxG4RuleDbiasAlign = 18,     /* IspDbiasBase not on 64 bytes */
+  AppleAgxG4RuleZlsPixels = 19,      /* ISP_ZLS_PIXELS above 16384 or bit 30+ */
+  AppleAgxG4RuleSamplerCount = 20,   /* more than 1024 samplers */
+  AppleAgxG4RuleSamplerPair = 21,    /* sampler count without heap, or reverse */
+  AppleAgxG4RuleFragmentHelper = 22  /* helper without argument, or reverse */
+};
+
 /* One queue-lifetime buffer manager owns exactly this heap range. */
 #define APPLE_AGX_G4_HEAP_RANGE 2u
 #define APPLE_AGX_G4_HEAP_RANGE_BYTES (APPLE_AGX_G4_TVB_WINDOW_BLOCKS * 0x20000u)
