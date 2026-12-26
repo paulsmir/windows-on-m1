@@ -27,6 +27,7 @@ typedef struct _ADMISSION_GDI_SUBMISSION {
 #define ADMISSION_GDI_LOST_CONTEXT 2u /* no process, or stale tables */
 #define ADMISSION_GDI_LOST_QUEUE 3u   /* queue full, or the adapter stops */
 #define ADMISSION_GDI_LOST_OTHER 4u   /* a submission that is no GDI job */
+#define ADMISSION_GDI_LOST_DROPPED 5u /* the firmware dropped it (GPU fault) */
 
 /* Receipt Wom1GdiJobs (registry, at most every 2 s): counters by index. */
 enum {

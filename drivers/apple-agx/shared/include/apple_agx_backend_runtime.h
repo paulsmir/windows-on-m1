@@ -27,9 +27,6 @@ typedef enum _APPLE_AGX_BACKEND_COMPLETION_STATUS {
    * a private scene in use or a firmware command. The backend never reports
    * this one. */
   AppleAgxBackendCompletionRefused,
-  /* The same for a GDI job, which Windows does not allow to fail: its fence
-   * completes, its drawing is lost (render_gdi_job.h). */
-  AppleAgxBackendCompletionRefusedGdi,
 } APPLE_AGX_BACKEND_COMPLETION_STATUS;
 
 /* The device-specific fault code Windows gets for such a job. Above every

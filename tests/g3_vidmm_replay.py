@@ -177,6 +177,8 @@ def generate(revision=None, function_revisions=None):
     for name in ("Initialize", "Begin", "Matches", "Advance", "CanReport", "MarkReported", "Finish"):
         parts.append(body(completion,"AppleAgxCompletionTransaction"+name))
     backend = (SRC / "backend_platform_windows.c").read_text()
+    parts.append("#ifndef ADMISSION_CONTEXT_GDI\n#define ADMISSION_CONTEXT_GDI (1u << 1)\n#endif\n")
+    parts.append("static void AdmissionRecordGdiJobs(ADMISSION_CONTEXT *context) { (void)context; }\n")
     for name in ("AdmissionNotifyCompletionAtInterrupt", "AdmissionBackendComplete"):
         parts.append(body(backend,name))
     parts.append("#endif\n")

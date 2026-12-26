@@ -124,6 +124,8 @@ SHIM = retire_source() + r'''
 #include "apple_agx_exp208_relocation.h"
 #include "j313_agx_g2.generated.h"
 #include "render_gpu_fault.h"
+#include "render_gdi_job.h"
+#include "render_objects.h"
 #include "render_job_window.h"
 #include "render_rc_progress.h"
 /* rc102: the receipt of the wired depth-2 window (no successor here). */
@@ -208,7 +210,7 @@ typedef struct {
   ADMISSION_G3_PROCESS *SuccessorProcess; /* C1: none here */
 } ADMISSION_G3_STATE;
 typedef struct _ADMISSION_RENDER_CONTEXT {
-  struct { unsigned FenceOutstanding; } Object;
+  struct { unsigned FenceOutstanding, Flags; } Object;
   BOOLEAN GpuvaG3Poisoned;
   void *GpuvaG3Process;
 } ADMISSION_RENDER_CONTEXT;
@@ -234,6 +236,7 @@ typedef struct _ADMISSION_CONTEXT {
   /* rc102: the pending head a kicked successor would be (none here) */
   struct { unsigned State, Fence; ADMISSION_RENDER_CONTEXT *Context; } G4Pending[2];
   ULONG G4PendingHead, G4PendingCount;
+  LONG GdiJobs[AdmissionGdiJobCounters];
   LONG SubmitReportedFence; /* SubmitPath v2: reported, retire pending */
   ULONG SubmitRequeue; /* F-A2: Wom1SubmitRequeue, off here */
 } ADMISSION_CONTEXT;
@@ -284,6 +287,9 @@ static APPLE_AGX_GPUVA_G3_LOGICAL_PTE pte;
 static unsigned char local_bytes[0x2000];
 static void KeAcquireSpinLock(unsigned *l, KIRQL *irql) { (void)l; *irql = 0; assert(!lock_depth++); }
 static void KeReleaseSpinLock(unsigned *l, KIRQL irql) { (void)l; (void)irql; assert(lock_depth-- == 1); }
+static LONG InterlockedIncrement(volatile LONG *p) { return ++*p; }
+static unsigned gdi_records;
+static void AdmissionRecordGdiJobs(ADMISSION_CONTEXT *c) { (void)c; ++gdi_records; }
 static LONG InterlockedExchange(LONG *p, LONG v) { LONG old = *p; *p = v; return old; }
 static LONG InterlockedCompareExchange(LONG *p, LONG v, LONG c) { LONG old = *p; if (old == c) *p = v; return old; }
 static UINT64 KeQueryInterruptTime(void) { return 1; }
