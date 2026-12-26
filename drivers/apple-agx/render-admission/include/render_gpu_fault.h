@@ -18,6 +18,33 @@
 #define ADMISSION_GPU_FAULT_INFO_VALID 4u  /* FAULT_INFO bit 0 (Asahi regs.rs) */
 #define ADMISSION_GPU_FAULT_JOB_KNOWN 8u   /* the event's fence owned the slot */
 
+/* ADMISSION_GPU_FAULT_EVENT.InfoSkip. The state reasons come before the
+ * switch, so a run with the switch off still shows whether the read would
+ * have been allowed (SWITCH_OFF = only the switch was missing). */
+#define ADMISSION_GPU_FAULT_SKIP_NONE 0u         /* read allowed (or an older package) */
+#define ADMISSION_GPU_FAULT_SKIP_HOST_HALT 1u    /* no firmware event behind the halt */
+#define ADMISSION_GPU_FAULT_SKIP_NOT_HALTED 2u   /* halted stayed 0 for 100 ms */
+#define ADMISSION_GPU_FAULT_SKIP_RESUME_GIVEN 3u /* the halt was already resumed */
+#define ADMISSION_GPU_FAULT_SKIP_SWITCH_OFF 4u   /* Wom1GpuFaultInfoRead is not 1 */
+#define ADMISSION_GPU_FAULT_SKIP_NO_SGX 5u       /* SGX registers not mapped */
+
+/* The firmware status words of one event, after the bounded wait. Resumed:
+ * the driver has resumed a halt of this boot; ResumedHaltCount is the
+ * firmware's halt_count at the latest of them. A Fault message carries no
+ * counter (Asahi fw/channels.rs EventMsg::Fault), so halt_count identifies
+ * its halt like the counter of a Timeout message. */
+typedef struct _ADMISSION_GPU_HALT_STATE {
+  unsigned int HaltCount, Halted, Resume;
+  unsigned int Resumed, ResumedHaltCount;
+} ADMISSION_GPU_HALT_STATE;
+
+/* 1 when the firmware runs and its latest halt is one the driver already
+ * resumed: an event seen in this state is late or repeated. */
+unsigned int AdmissionGpuHaltAlreadyResumed(const ADMISSION_GPU_HALT_STATE *State);
+/* ADMISSION_GPU_FAULT_SKIP_NONE when FAULT_INFO may be read, else why not. */
+unsigned int AdmissionGpuFaultInfoSkip(const ADMISSION_GPU_HALT_STATE *State,
+    unsigned int HostHalt, unsigned int SwitchOn, unsigned int SgxMapped);
+
 typedef struct _ADMISSION_GPU_FAULT_EVENT {
   unsigned int Sequence;        /* 1-based event number of this boot */
   unsigned int EventKind;       /* firmware event: 0 Fault, 4 Timeout */
@@ -26,7 +53,7 @@ typedef struct _ADMISSION_GPU_FAULT_EVENT {
   unsigned int SubmitToEventMs; /* job kick to event */
   unsigned int HaltCount;       /* firmware status halt_count (+0x10) */
   unsigned int Flags;           /* ADMISSION_GPU_FAULT_* */
-  unsigned int Reserved;
+  unsigned int InfoSkip;        /* why FAULT_INFO was not read: ADMISSION_GPU_FAULT_SKIP_* */
   unsigned long long ContextToken; /* ADMISSION_RENDER_CONTEXT of the job */
   unsigned long long FaultInfo;    /* raw FAULT_INFO or ..._NOT_READ */
 } ADMISSION_GPU_FAULT_EVENT;

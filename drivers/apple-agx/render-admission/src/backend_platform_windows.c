@@ -345,6 +345,10 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
   volatile LONG FirmwareRecoveries;
   ULONG LastFirmwareRecoveryKind, LastFirmwareRecoveryFence;
   BOOLEAN FirmwareRecoveryUnpublished;
+  /* halt_count of the latest halt the driver resumed (its owner writes it:
+   * the worker, or the Resetting holder with the worker idle). */
+  BOOLEAN HaltResumed;
+  ULONG ResumedHaltCount;
   /* G4-recovery receipt: submit-to-recovery latency, jobs past the KMD
    * deadline (no longer terminal) and the longest job. */
   ULONGLONG JobSubmitMs;
@@ -4254,22 +4258,41 @@ static VOID AdmissionRcSampleWindows(ADMISSION_PLATFORM_RUNTIME *runtime,
  * work and continues with the queues. FW status layout (m1n1
  * InitData_FWStatus): halt_count +0x10, halted +0x20, resume +0x30. The
  * firmware-shared mapping is coherent (AdmissionTransportFlush is a barrier). */
-/* G4-r3 (EXP1296): the event's job, captured before the firmware is resumed
- * (Asahi handle_timeout/handle_fault read FAULT_INFO, then recover()). The
- * FAULT_INFO read is opt-in: it aborted under earlier mappings (EXP592,
+static VOID AdmissionFirmwareHaltState(
+    const ADMISSION_PLATFORM_RUNTIME *Runtime, const volatile ULONG *Status,
+    ADMISSION_GPU_HALT_STATE *State) {
+  State->HaltCount = Status[0x10u / 4u];
+  State->Halted = Status[0x20u / 4u];
+  State->Resume = Status[0x30u / 4u];
+  State->Resumed = Runtime->HaltResumed ? 1u : 0u;
+  State->ResumedHaltCount = Runtime->ResumedHaltCount;
+}
+
+/* G4-r3 (EXP1296): the event's job, captured before the firmware is resumed.
+ * The FAULT_INFO read is opt-in: it aborted under earlier mappings (EXP592,
  * EXP671). Layout (Asahi regs.rs get_fault_info, G13): bit 0 valid, 1-3
- * reason, 4 read, 7-8 level, 9-16 unit, 17-22 VM slot, 30+ address >> 6. */
+ * reason, 4 read, 7-8 level, 9-16 unit, 17-22 VM slot, 30+ address >> 6.
+ *
+ * The register sits in the GPU's own power domain; with the GPU power-gated
+ * the load never returns and the guest freezes (EXP2027: read after the
+ * resume; EXP2030: gone without that read). It is therefore read only while
+ * the firmware is halted by the event being handled and before the driver
+ * resumes it. That a halted firmware keeps the GPU powered is OBSERVED, not
+ * documented: no such read froze in EXP1922, EXP1941-1965, EXP2005 and
+ * EXP2025-2124. No source states it, so the switch stays off by default. */
 static VOID AdmissionGpuFaultCapture(ADMISSION_PLATFORM_RUNTIME *Runtime,
     ULONG Fence, ULONG EventKind, const volatile ULONG *Status,
     ADMISSION_GPU_FAULT_EVENT *Event) {
   ADMISSION_CONTEXT *adapter = Runtime->Adapter;
+  ADMISSION_GPU_HALT_STATE halt;
   KIRQL oldIrql;
   RtlZeroMemory(Event, sizeof(*Event));
   Event->EventKind = EventKind;
   Event->Fence = Fence;
   Event->SubmitToEventMs = Runtime->JobSubmitMs != 0ULL
       ? (ULONG)(AdmissionPlatformNowMs() - Runtime->JobSubmitMs) : 0u;
-  Event->HaltCount = Status[0x10u / 4u];
+  AdmissionFirmwareHaltState(Runtime, Status, &halt);
+  Event->HaltCount = halt.HaltCount;
   Event->FaultInfo = ADMISSION_GPU_FAULT_INFO_NOT_READ;
   KeAcquireSpinLock(&adapter->SchedulerLock, &oldIrql);
   if (AdmissionRenderPacketState(&adapter->RenderPacket) ==
@@ -4292,8 +4315,10 @@ static VOID AdmissionGpuFaultCapture(ADMISSION_PLATFORM_RUNTIME *Runtime,
   /* A host halt has no firmware event behind it: the job may have been
    * resumed long ago and the GPU be power-gated, where this load wedged the
    * guest (rc92, EXP2027). Only the firmware's own Timeout/Fault is read. */
-  if (Runtime->ReadFaultInfo && Runtime->SgxBase != NULL &&
-      EventKind != ADMISSION_TDR_HOST_HALT_EVENT_KIND) {
+  Event->InfoSkip = AdmissionGpuFaultInfoSkip(&halt,
+      EventKind == ADMISSION_TDR_HOST_HALT_EVENT_KIND ? 1u : 0u,
+      Runtime->ReadFaultInfo ? 1u : 0u, Runtime->SgxBase != NULL ? 1u : 0u);
+  if (Event->InfoSkip == ADMISSION_GPU_FAULT_SKIP_NONE) {
     Event->FaultInfo = READ_REGISTER_ULONG64((volatile ULONG64 *)(
         Runtime->SgxBase + ADMISSION_PLATFORM_SGX_FAULT_INFO_OFFSET));
     Event->Flags |= ADMISSION_GPU_FAULT_INFO_READ;
@@ -4340,6 +4365,20 @@ static APPLE_AGX_BACKEND_BOOL AdmissionTransportRecover(
     return APPLE_AGX_BACKEND_FALSE;
   pending = (volatile ULONG *)((UCHAR *)regionC->CpuAddress +
                                ADMISSION_REGIONC_PENDING_STAMPS_OFFSET);
+  /* Asahi recover(): up to 100 ms for halted. The driver's own resume writes
+   * halted = 0, so halted != 0 is a halt it has not resumed; halt_count may
+   * be stored after halted, so the same bound also waits for a new count
+   * (without one the halt is resumed as before, but FAULT_INFO is not read). */
+  deadline = AdmissionPlatformNowMs() + 100u;
+  KeMemoryBarrier();
+  while (status[0x20u / 4u] == 0u ||
+         (runtime->HaltResumed &&
+          status[0x10u / 4u] == runtime->ResumedHaltCount)) {
+    if (AdmissionPlatformNowMs() >= deadline)
+      break;
+    KeStallExecutionProcessor(50u);
+    KeMemoryBarrier();
+  }
   AdmissionGpuFaultCapture(runtime, Fence, EventKind, status, &event);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   {
@@ -4358,16 +4397,11 @@ static APPLE_AGX_BACKEND_BOOL AdmissionTransportRecover(
   AdmissionHangStreamCapture(runtime, Fence, ADMISSION_GPU_HANG_SOURCE_EVENT,
                              EventKind);
 #endif
-  deadline = AdmissionPlatformNowMs() + 100u;
   KeMemoryBarrier();
-  while (status[0x20u / 4u] == 0u) {
-    if (AdmissionPlatformNowMs() >= deadline) {
-      AdmissionGpuFaultReceiptRecord(&runtime->GpuFault, &event);
-      runtime->GpuFaultUnpublished = TRUE;
-      return APPLE_AGX_BACKEND_FALSE;
-    }
-    KeStallExecutionProcessor(50u);
-    KeMemoryBarrier();
+  if (status[0x20u / 4u] == 0u) {
+    AdmissionGpuFaultReceiptRecord(&runtime->GpuFault, &event);
+    runtime->GpuFaultUnpublished = TRUE;
+    return APPLE_AGX_BACKEND_FALSE;
   }
   /* Asahi gpu.rs mark_pending_events / fw/initdata.rs PendingStamp:
    * 256 {info, wait_value} records, bit 0 means pending. The serialized
@@ -4385,6 +4419,8 @@ static APPLE_AGX_BACKEND_BOOL AdmissionTransportRecover(
       pending[index + 1u] = 0u;
     }
   }
+  runtime->ResumedHaltCount = status[0x10u / 4u];
+  runtime->HaltResumed = TRUE;
   KeMemoryBarrier();
   status[0x20u / 4u] = 0u;
   KeMemoryBarrier();
@@ -4402,6 +4438,24 @@ static APPLE_AGX_BACKEND_BOOL AdmissionTransportRecover(
     runtime->MaxFirmwareRecoveryMs = runtime->LastFirmwareRecoveryMs;
   runtime->FirmwareRecoveryUnpublished = TRUE;
   return APPLE_AGX_BACKEND_TRUE;
+}
+
+/* The queue runtime asks after a Timeout/Fault it could not recover: is this
+ * a late or repeated event of a halt that was already resumed? */
+static APPLE_AGX_BACKEND_BOOL AdmissionTransportHaltResumed(void *Context) {
+  ADMISSION_PLATFORM_RUNTIME *runtime = Context;
+  const volatile ULONG *status;
+  ADMISSION_GPU_HALT_STATE halt;
+  if (runtime == NULL)
+    return APPLE_AGX_BACKEND_FALSE;
+  status = (const volatile ULONG *)runtime->Initdata
+      .DataObjects[AppleAgxInitdataMemoryFirmwareStatus].CpuAddress;
+  if (status == NULL)
+    return APPLE_AGX_BACKEND_FALSE;
+  KeMemoryBarrier();
+  AdmissionFirmwareHaltState(runtime, status, &halt);
+  return AdmissionGpuHaltAlreadyResumed(&halt) != 0u
+             ? APPLE_AGX_BACKEND_TRUE : APPLE_AGX_BACKEND_FALSE;
 }
 
 static APPLE_AGX_BACKEND_BOOL AdmissionTransportDoorbell(
@@ -9863,6 +9917,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
   runtime->QueueIo.ReadU32 = AdmissionTransportReadU32;
   runtime->QueueIo.Quiesce = AdmissionTransportQuiesce;
   runtime->QueueIo.Recover = AdmissionTransportRecover;
+  runtime->QueueIo.HaltResumed = AdmissionTransportHaltResumed;
   runtime->QueueIo.RecoverChannel = AdmissionTransportRecoverChannel;
 
   runtime->FirmwarePrimitives.Context = runtime;
@@ -10616,6 +10671,9 @@ static VOID AdmissionFwRestartResetKmdState(
   InterlockedExchange64(&runtime->LastProgressMs, 0);
   InterlockedExchange64(&runtime->LastPollMs, 0);
   runtime->JobSubmitMs = 0ULL;
+  /* The new firmware counts its halts from the rebuilt status block. */
+  runtime->HaltResumed = FALSE;
+  runtime->ResumedHaltCount = 0u;
   /* The template buffer manager's InitBM named a slot to the old firmware. */
   runtime->UnmanagedInitBmSlot = 0u;
   runtime->AheadManager = NULL;

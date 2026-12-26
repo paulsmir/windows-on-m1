@@ -111,6 +111,11 @@ typedef struct _APPLE_AGX_G13_QUEUE_RUNTIME_IO {
       APPLE_AGX_BACKEND_U32 PipeType,
       APPLE_AGX_BACKEND_U64 QueueInfoGpuAddress,
       APPLE_AGX_BACKEND_U32 EventValue);
+  /* Optional: asked when Recover failed for a Timeout or Fault. True only if
+   * the firmware runs and its latest halt was already resumed: the event is
+   * late or repeated and changes nothing. A Fault message has no counter of
+   * its own; the platform compares the firmware's halt count instead. */
+  APPLE_AGX_BACKEND_BOOL (*HaltResumed)(void *Context);
 } APPLE_AGX_G13_QUEUE_RUNTIME_IO;
 
 /* D3D-G1b: a TA submission may lead with a firmware Barrier work item

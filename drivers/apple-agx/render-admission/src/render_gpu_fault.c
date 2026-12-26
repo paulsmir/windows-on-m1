@@ -64,6 +64,28 @@ unsigned int AdmissionTdrHaltRecoverStep(unsigned int HaltSent,
   return ADMISSION_TDR_RECOVER_SKIP_NONE;
 }
 
+unsigned int AdmissionGpuHaltAlreadyResumed(const ADMISSION_GPU_HALT_STATE *State) {
+  return State->Halted == 0u && State->Resumed != 0u &&
+         State->HaltCount == State->ResumedHaltCount ? 1u : 0u;
+}
+
+unsigned int AdmissionGpuFaultInfoSkip(const ADMISSION_GPU_HALT_STATE *State,
+    unsigned int HostHalt, unsigned int SwitchOn, unsigned int SgxMapped) {
+  if (HostHalt != 0u)
+    return ADMISSION_GPU_FAULT_SKIP_HOST_HALT;
+  if (AdmissionGpuHaltAlreadyResumed(State) != 0u)
+    return ADMISSION_GPU_FAULT_SKIP_RESUME_GIVEN;
+  if (State->Halted == 0u)
+    return ADMISSION_GPU_FAULT_SKIP_NOT_HALTED;
+  if (State->Resume != 0u ||
+      (State->Resumed != 0u && State->HaltCount == State->ResumedHaltCount))
+    return ADMISSION_GPU_FAULT_SKIP_RESUME_GIVEN;
+  if (SwitchOn == 0u)
+    return ADMISSION_GPU_FAULT_SKIP_SWITCH_OFF;
+  return SgxMapped == 0u ? ADMISSION_GPU_FAULT_SKIP_NO_SGX
+                         : ADMISSION_GPU_FAULT_SKIP_NONE;
+}
+
 unsigned int AdmissionTdrHaltRecoverOutcome(
     const ADMISSION_GPU_TDR_HALT_RECOVER *Recover, unsigned int Entry,
     unsigned int ResetSucceeded) {

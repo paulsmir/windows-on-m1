@@ -60,6 +60,7 @@ int main(int argc, char **argv) {
   AdmissionGpuFaultReceiptInitialize(&receipt);
   /* A Timeout without a halt (no resume), info not read. */
   e = event(0x100u, 4u, ADMISSION_GPU_FAULT_JOB_KNOWN, ADMISSION_GPU_FAULT_INFO_NOT_READ);
+  e.InfoSkip = ADMISSION_GPU_FAULT_SKIP_NOT_HALTED;
   AdmissionGpuFaultReceiptRecord(&receipt, &e);
   assert(e.Sequence == 1u);
   /* A storm of resumed Timeouts with an invalid FAULT_INFO read. */
@@ -136,6 +137,8 @@ class Wom1GpuFaultReceipt(unittest.TestCase):
         self.assertEqual((first['sequence'], first['event'], first['fence'], first['flags']),
                          (1, 'timeout', '0x100', ['job_known']))
         self.assertEqual(first['fault_info'], {'read': False})
+        self.assertEqual(first['fault_info_skipped'], 'not-halted')
+        self.assertEqual(fault['last']['fault_info_skipped'], 'none')
         self.assertEqual(fault['first_valid'], fault['last'])
         last = fault['last']
         self.assertEqual((last['sequence'], last['event'], last['fence'], last['process_id']),

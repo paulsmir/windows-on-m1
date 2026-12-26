@@ -291,6 +291,7 @@ typedef struct {
   unsigned LastFirmwareRecoveryMs, MaxFirmwareRecoveryMs;
   unsigned PublishedDeadlineExpiries, LongestJobMs, LongestJobFence;
   ULONGLONG JobSubmitMs;
+  int HaltResumed; unsigned ResumedHaltCount;
   int HangUnpublished;
   ADMISSION_GPU_HANG_RECEIPT Hang;
 } ADMISSION_PLATFORM_RUNTIME;

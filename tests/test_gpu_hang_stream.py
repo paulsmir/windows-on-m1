@@ -270,9 +270,9 @@ class HangStream(unittest.TestCase):
         for at in uses:
             self.assertIn('if (runtime->HangStream', source[at - 220:at])
         # EXP2027: with the GPU power-gated the FAULT_INFO load wedged the
-        # guest; a host halt has no firmware event that proves it powered.
+        # guest: test_gpu_fault_info_safe_read.py runs the rule.
         self.assertRegex(body(source, 'AdmissionGpuFaultCapture'),
-                         r'EventKind != ADMISSION_TDR_HOST_HALT_EVENT_KIND\) \{\s*'
+                         r'if \(Event->InfoSkip == ADMISSION_GPU_FAULT_SKIP_NONE\) \{\s*'
                          r'Event->FaultInfo = READ_REGISTER_ULONG64')
         # Before the resume, and at the reset only by the owner of the runtime.
         recover = body(source, 'AdmissionTransportRecover')

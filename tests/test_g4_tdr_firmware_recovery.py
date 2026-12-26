@@ -59,6 +59,7 @@ typedef struct {
   unsigned LastFirmwareRecoveryKind, LastFirmwareRecoveryFence;
   unsigned LastFirmwareRecoveryMs, MaxFirmwareRecoveryMs, FirmwareRecoveryUnpublished;
   ULONGLONG JobSubmitMs;
+  BOOLEAN HaltResumed; ULONG ResumedHaltCount;
 } ADMISSION_PLATFORM_RUNTIME;
 static unsigned irql, now, barriers, observed_resume;
 static ULONG status_words[0x80/4];

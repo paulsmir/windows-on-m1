@@ -100,6 +100,9 @@ FAULT_INFO_NOT_READ = 0xacce5515abad1dea
 # 0x85: the TDR-3H-R1 host halt (ADMISSION_TDR_HOST_HALT_EVENT_KIND), recorded
 # by the recovery routine like a firmware event; never a firmware event kind.
 EVENT_KINDS = {0: 'fault', 1: 'flag', 4: 'timeout', 0x85: 'host_halt'}
+# ADMISSION_GPU_FAULT_SKIP_*: why FAULT_INFO was not read; 0 also in packages
+# that did not record it.
+INFO_SKIPS = ('none', 'host-halt', 'not-halted', 'resume-given', 'switch-off', 'no-sgx')
 EVENT_FLAGS = (('resumed', 1), ('info_read', 2), ('info_valid', 4), ('job_known', 8))
 FAULT_REASONS = ('unmapped', 'af_fault', 'write_only', 'read_only', 'no_access')
 UNIT_LOW = ('DCMP', 'UL1C', 'CMP', 'GSL1', 'IAP', 'VCE', 'TE', 'RAS', 'VDM', 'PPP',
@@ -222,7 +225,7 @@ def decode_fault_info(value):
 
 
 def decode_event(data, offset):
-    (sequence, kind, fence, pid, ms, halt_count, flags, _reserved,
+    (sequence, kind, fence, pid, ms, halt_count, flags, skip,
      context, info) = EVENT.unpack_from(data, offset)
     if sequence == 0:
         return None
@@ -236,6 +239,7 @@ def decode_event(data, offset):
         'flags': [name for name, bit in EVENT_FLAGS if flags & bit],
         'context': f'{context:#x}',
         'fault_info': decode_fault_info(info),
+        'fault_info_skipped': name_of(INFO_SKIPS, skip),
     }
 
 

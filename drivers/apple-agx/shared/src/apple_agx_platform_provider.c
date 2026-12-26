@@ -486,6 +486,15 @@ static APPLE_AGX_BACKEND_BOOL AppleAgxPlatformQueueRecover(
              : APPLE_AGX_BACKEND_FALSE;
 }
 
+static APPLE_AGX_BACKEND_BOOL AppleAgxPlatformQueueHaltResumed(void *Context) {
+  APPLE_AGX_PLATFORM_PROVIDER *provider = Context;
+  return provider != PLATFORM_NULL && provider->BindingReady &&
+                 provider->CallerQueueRuntimeIo.HaltResumed != PLATFORM_NULL
+             ? provider->CallerQueueRuntimeIo.HaltResumed(
+                   provider->CallerQueueRuntimeIo.Context)
+             : APPLE_AGX_BACKEND_FALSE;
+}
+
 static APPLE_AGX_BACKEND_BOOL AppleAgxPlatformQueueQuiesce(
     void *Context, APPLE_AGX_BACKEND_U32 Fence) {
   APPLE_AGX_PLATFORM_PROVIDER *provider = Context;
@@ -797,6 +806,7 @@ APPLE_AGX_BACKEND_BOOL AppleAgxPlatformProviderInitialize(
   }
   queue_io.Recover = AppleAgxPlatformQueueRecover;
   queue_io.RecoverChannel = AppleAgxPlatformQueueRecoverChannel;
+  queue_io.HaltResumed = AppleAgxPlatformQueueHaltResumed;
   AppleAgxPlatformZero(&provider_io,
                        (APPLE_AGX_BACKEND_U32)sizeof(provider_io));
   provider_io.Context = Provider;
