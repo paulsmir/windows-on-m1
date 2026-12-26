@@ -113262,3 +113262,10 @@ EXP3328 HARDWARE BEFORE 2026-12-26T01:19:31Z: function probes of 30.0.3132.0 (fc
 - HYPOTHESIS: the hardware reads the descriptor the shader index names, and takes moved sample positions. WHY THIS HYPOTHESIS: 1. the new translator accepts these shaders and the same steps pass on WARP; 2. the same table and texel buffer paths are in use for textures; 3. the sample word is written unchanged by the KMD path.
 - WINDOWS CONTRACT, AGX/ASAHI CONTRACT, TRANSLATION: as in the two sheets. WHAT IS STILL UNKNOWN: different descriptors on the hardware, depth compression with moved positions.
 - STOP: a hang, a lost device, a GPU reset or fault, a bugcheck, dwm restarted; receipts, no repeat. The exit code does not judge, the text does. RECOVERY: 3131 by the kit with a restart.
+
+EXP3328 HARDWARE ACTUAL 2026-12-26 (function probes of 30.0.3132.0 = fc5a6a0bf50017d8525fea5df79bfad79e5d0fd3, boot EXP3327-vis)
+- 01:19:51Z to 01:19:54Z, six arms, every line as expected. A: BUFRANGE PASS, three NOT_OFFERED (tier below 3). B: BUFRANGE, CBVHEAP, CBVWIDE PASS, DIRECTHEAP NOT_OFFERED. C: BUFRANGE, CBVHEAP, DIRECTHEAP PASS, CBVWIDE NOT_OFFERED (Int64ShaderOps 0).
+- S: SPCOVER, SPDEPTH, SPCLEAR, RRMODE, RRMODEZS PASS, group 5 of 5. M: MSRES 12 of 12 right (2x and 4x, colour and depth, AVERAGE, MIN, MAX).
+- D with a planted wrong value: all three FAIL, each line names pixel (6,5), so the probe sees an error.
+- 0 resets, 0 faults, 0 bugchecks, dwm the same process.
+Verdict: hypothesis confirmed for the arm64 probe with small workloads. Not covered: x64 and x86, real programs, the cost of tier 3. Next: desktop, one D3D11 and one 32-bit OpenGL program.
