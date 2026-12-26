@@ -2628,6 +2628,70 @@ static int restore_residency(ADMISSION_UMD_DEVICE *device, uint64_t token) {
   return 1;
 }
 
+/* GDI-2: a buffer without a slot has no known mapping: 0. */
+int AdmissionUmdGpuvaPresentDestination(ADMISSION_UMD_DEVICE *device,
+                                        uint64_t token) {
+  AcquireSRWLockShared(&device->ScreenBufferLock);
+  const bool known=find_slot(device,token)!=nullptr;
+  ReleaseSRWLockShared(&device->ScreenBufferLock);
+  return known && restore_residency(device,token);
+}
+
+/* umd_internal.h. A fence of its own: releases are rare, and may come from
+ * several threads and for several contexts. */
+HRESULT AdmissionUmdPresentsEnd(ADMISSION_UMD_DEVICE *device, HANDLE context) {
+  const D3DDDI_DEVICECALLBACKS *k=device->KernelCallbacks;
+  D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 create={};
+  const UINT look=100u;
+  UINT waited=0u;
+  uint64_t one=1u;
+  HRESULT hr;
+  HANDLE event=CreateEventW(NULL,TRUE,FALSE,NULL);
+  if(!event) return E_OUTOFMEMORY;
+  create.Info.Type=D3DDDI_MONITORED_FENCE;
+  create.Info.MonitoredFence.EngineAffinity=1;
+  hr=k->pfnCreateSynchronizationObject2Cb(device->RuntimeDevice.handle,&create);
+  const volatile UINT64 *value=(const volatile UINT64 *)
+      create.Info.MonitoredFence.FenceValueCPUVirtualAddress;
+  if(SUCCEEDED(hr) && (!create.hSyncObject || !value)) hr=E_FAIL;
+  if(FAILED(hr)) {
+    CloseHandle(event);
+    AdmissionUmdDiagnostic("measure-present-end",hr,NULL,0u);
+    return hr;
+  }
+  D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 signal={};
+  signal.ObjectCount=1;signal.ObjectHandleArray=&create.hSyncObject;
+  signal.BroadcastContextCount=1;signal.BroadcastContextArray=&context;
+  signal.MonitoredFenceValueArray=&one;
+  AdmissionUmdKernelEnter(AgxUmdKernelSignal);
+  hr=k->pfnSignalSynchronizationObjectFromGpu2Cb(device->RuntimeDevice.handle,&signal);
+  AdmissionUmdKernelLeave();
+  if(SUCCEEDED(hr) && !*value) {
+    D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait={};
+    wait.ObjectCount=1;wait.ObjectHandleArray=&create.hSyncObject;
+    wait.FenceValueArray=&one;wait.hAsyncEvent=event;
+    /* A refusal, or an event a removed device never signals: the value, which
+     * a removal sets to its maximum, is looked at all the same. */
+    (void)k->pfnWaitForSynchronizationObjectFromCpuCb(device->RuntimeDevice.handle,&wait);
+    for(;!*value && waited<ADMISSION_UMD_PRESENT_END_MS;waited+=look)
+      if(WaitForSingleObject(event,look)!=WAIT_TIMEOUT && !*value) Sleep(look);
+  }
+  const bool ended=*value!=0u;
+  if(SUCCEEDED(hr) && !ended) hr=HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+  /* A fence the context may still signal stays until the device goes. */
+  if(hr!=HRESULT_FROM_WIN32(ERROR_TIMEOUT)) {
+    D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT destroy={};
+    destroy.hSyncObject=create.hSyncObject;
+    (void)k->pfnDestroySynchronizationObjectCb(device->RuntimeDevice.handle,&destroy);
+  }
+  CloseHandle(event);
+  {
+    UINT values[2]={ended?1u:0u,waited};
+    AdmissionUmdDiagnostic("measure-present-end",hr,values,ARRAYSIZE(values));
+  }
+  return hr;
+}
+
 /* rc107: the KMD's read-only census of where VidMm currently maps this
  * allocation (APPLE_AGX_G3_NATIVE_QUERY_PLACEMENT_VERSION). It is never a
  * native-readiness proof; the batch refuses it. 0 on transport failure or an

@@ -167,6 +167,14 @@ HRESULT AgxD3d10WindowsPresentationSubmit(
     AGX_D3D10_WINDOWS_DEVICE *Device,
     AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *Resource,
     PVOID DxgiContext);
+/* GDI-2: the KMD's Wom1GdiAccel is effective. */
+BOOL AgxD3d10WindowsKernelGdiAccel(AGX_D3D10_WINDOWS_DEVICE *Device);
+/* GDI-2: a blt present into Destination, a window's shared surface. */
+HRESULT AgxD3d10WindowsPresentationSubmitTo(
+    AGX_D3D10_WINDOWS_DEVICE *Device,
+    AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *Resource,
+    AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *Destination,
+    PVOID DxgiContext);
 HRESULT AgxD3d10WindowsPresentationSubmitSurfaces(
     AGX_D3D10_WINDOWS_DEVICE *Device,
     AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *const *Resources,

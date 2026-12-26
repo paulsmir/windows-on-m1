@@ -445,6 +445,7 @@ HRESULT AdmissionUmdReleaseRuntimeResource(
     D3D10DDI_HDEVICE DeviceHandle, D3D10DDI_HRESOURCE ResourceHandle);
 HRESULT AdmissionUmdSubmitPresent(ADMISSION_UMD_DEVICE *Device,
                                   ADMISSION_UMD_RESOURCE *Source,
+                                  const ADMISSION_UMD_RESOURCE *Destination,
                                   PVOID DxgiContext);
 HRESULT APIENTRY AdmissionUmdSetDisplayMode(
     DXGI_DDI_ARG_SETDISPLAYMODE *Args);
@@ -510,6 +511,20 @@ int AdmissionUmdGpuvaFinishDirectMap(ADMISSION_UMD_DEVICE *device,
                                      uint64_t token);
 int AdmissionUmdGpuvaPublishDirectMap(ADMISSION_UMD_DEVICE *device,
                                       uint64_t token);
+/* GDI-2: the destination of a blt present is mapped and resident, its paging
+ * reached. No submission names it, so nothing else waits for that. */
+int AdmissionUmdGpuvaPresentDestination(ADMISSION_UMD_DEVICE *device,
+                                        uint64_t token);
+/* GDI-2: returns when everything queued on Context has ended: the copies
+ * dxgkrnl makes for blt presents name two allocations of ours, and nothing
+ * documents that releasing one waits for them. For the release of such an
+ * allocation, before its context goes; no lock that the context's progress may
+ * need is held. S_OK also after a device removal. Not for ever: a queue the
+ * application itself has stopped gives up after ADMISSION_UMD_PRESENT_END_MS
+ * (longer than Windows' own GPU timeout), and the release goes on as without
+ * this wait. */
+#define ADMISSION_UMD_PRESENT_END_MS 3000u
+HRESULT AdmissionUmdPresentsEnd(ADMISSION_UMD_DEVICE *device, HANDLE context);
 /* Sends delayed presentation uploads whose surface nobody uses; no wait. */
 void AdmissionUmdGpuvaRetryUploads(ADMISSION_UMD_DEVICE *device);
 /* The last attempt, before the slot's allocations are released. */

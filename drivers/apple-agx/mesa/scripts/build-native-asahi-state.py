@@ -3555,8 +3555,7 @@ _Present('''),
       pPresentData && pPresentData->pDXGIContext != NULL};
    AgxD3d10WindowsDiagnostic("native-present-entry",
       pPresentData ? S_OK : E_INVALIDARG, presentValues, 6u);
-   if (!pPresentData || pPresentData->hDstResource != 0 ||
-       pPresentData->SrcSubResourceIndex != 0 ||
+   if (!pPresentData || pPresentData->SrcSubResourceIndex != 0 ||
        (pPresentData->Flags.Value != 0x1u && pPresentData->Flags.Value != 0x2u) ||
        (pPresentData->FlipInterval != DXGI_DDI_FLIP_INTERVAL_IMMEDIATE &&
         pPresentData->FlipInterval != DXGI_DDI_FLIP_INTERVAL_ONE))
@@ -3566,6 +3565,18 @@ _Present('''),
    if (!device || !resource || resource->owner_device != device ||
        !resource->presentation)
       return E_INVALIDARG;
+   if (pPresentData->hDstResource != 0) {
+      /* GDI-2: a blt into the window's shared surface; the kernel copies. */
+      Resource *destination = CastResource(pPresentData->hDstResource);
+      if (!AgxD3d10WindowsKernelGdiAccel(device->windows) ||
+          pPresentData->Flags.Value != 0x1u ||
+          pPresentData->DstSubResourceIndex != 0 || !destination ||
+          destination->owner_device != device || !destination->presentation)
+         return E_INVALIDARG;
+      return AgxD3d10WindowsPresentationSubmitTo(device->windows,
+         resource->presentation, destination->presentation,
+         pPresentData->pDXGIContext);
+   }
    return AgxD3d10WindowsPresentationSubmit(
       device->windows, resource->presentation, pPresentData->pDXGIContext);'''),
         ('''_GetGammaCaps( DXGI_DDI_ARG_GET_GAMMA_CONTROL_CAPS *GetCaps )

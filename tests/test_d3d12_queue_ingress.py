@@ -13,7 +13,8 @@ nothing at all happens in a process that opened no foreign texture. A tile
 mapping update stays behind the queue's deferred Executes; work dropped with
 its queue never lets the application's fence pass; the worker never enters the
 runtime's error callback, whose lock the thread destroying the queue may hold.
-A replay that fails does not let the queue pass work still on the GPU. Before the
+A replay that fails does not let the queue pass work still on the GPU. A device
+removed while an entry is replayed does not free that entry twice. Before the
 first wait of a queue for its worker the owner is told, without its lock held by
 the caller, so that no CPU lock waits for the whole device.
 """
@@ -71,13 +72,17 @@ static void HeapFree(void*,unsigned,void*p){std::lock_guard<std::mutex> l(live_l
 struct SRWLOCK{void*p;}; static std::map<SRWLOCK*,std::mutex> locks; static std::mutex locks_lock;
 static std::mutex &of(SRWLOCK*s){std::lock_guard<std::mutex> l(locks_lock);return locks[s];}
 static void InitializeSRWLock(SRWLOCK*){} static void AcquireSRWLockExclusive(SRWLOCK*s){of(s).lock();} static void ReleaseSRWLockExclusive(SRWLOCK*s){of(s).unlock();}
+struct CONDITION_VARIABLE{void*p;}; static std::map<CONDITION_VARIABLE*,std::condition_variable_any> leaves;
+static std::condition_variable_any &of(CONDITION_VARIABLE*c){std::lock_guard<std::mutex> l(locks_lock);return leaves[c];}
+static void InitializeConditionVariable(CONDITION_VARIABLE*){} static void WakeAllConditionVariable(CONDITION_VARIABLE*c){of(c).notify_all();}
+static BOOL SleepConditionVariableSRW(CONDITION_VARIABLE*c,SRWLOCK*s,DWORD ms,unsigned){if(ms==INFINITE){of(c).wait(of(s));return TRUE;}return of(c).wait_for(of(s),std::chrono::milliseconds(ms))==std::cv_status::no_timeout;}
 struct Object{bool manual,set;std::thread *thread;};
 static HANDLE CreateEventW(void*,BOOL manual,BOOL set,void*){{std::lock_guard<std::mutex> l(live_lock);++live;}return new Object{manual!=0,set!=0,nullptr};}
 static void SetEvent(HANDLE h){std::lock_guard<std::mutex> l(big);((Object*)h)->set=true;changed.notify_all();}
 static DWORD WaitForMultipleObjects(DWORD n,const HANDLE*h,BOOL,DWORD ms){
- std::unique_lock<std::mutex> l(big);
+ std::unique_lock<std::mutex> l(big);const auto end=std::chrono::steady_clock::now()+std::chrono::milliseconds(ms==INFINITE?0:ms);
  for(;;){for(DWORD i=0;i<n;++i){auto*o=(Object*)h[i];if(o->set){if(!o->manual)o->set=false;return i;}}
-  if(!ms)return WAIT_TIMEOUT; changed.wait(l);}
+  if(ms==INFINITE)changed.wait(l);else if(std::chrono::steady_clock::now()>=end)return WAIT_TIMEOUT;else changed.wait_until(l,end);}
 }
 static DWORD WaitForSingleObject(HANDLE h,DWORD ms){return WaitForMultipleObjects(1,&h,FALSE,ms);}
 static bool unborn; static std::atomic<Object*> killed{nullptr}; /* a thread the loader lock holds back; one the end of the process killed */
@@ -110,7 +115,7 @@ static void run_locked(){
   for(auto&c:contexts)while(!c.second.empty()){auto p=c.second.front();
    if(p.kind==0&&*fences[p.fence]<p.value)break;
    if(p.kind==2&&gpu_busy)break;
-   if(p.kind==1)*fences[p.fence]=p.value; /* written as it stands, also backwards */
+   if(p.kind==1&&*fences[p.fence]!=~0ull)*fences[p.fence]=p.value; /* written as it stands, also backwards; a removed device's stay */
    if(p.kind==2)gpu.push_back(p.work);
    c.second.pop_front();again=true;}}
  for(auto w=waiters.begin();w!=waiters.end();)if(*fences[w->fence]>=w->value){w->event->set=true;w=waiters.erase(w);}else ++w;
@@ -190,6 +195,7 @@ static HRESULT AgxD3d12OwnerSubmitForQueue(AGX_D3D12_OWNER*o,HANDLE c){put(o->co
 static void AgxD3d12OwnerDeferredWork(AGX_D3D12_OWNER*o){std::lock_guard<std::recursive_mutex> l(o->lock);o->deferred=true;}
 static HRESULT AgxD3d12OwnerSubmitAndWait(AGX_D3D12_OWNER*){abort();}
 static HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER*o,void*record,UINT*){put(o->context,{2,0,0,*(int*)record});return S_OK;}
+static void AgxD3d12OwnerPresentsEnd(AGX_D3D12_OWNER*,void*,HANDLE){}
 static void ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE q,HRESULT e){SetDeviceError(((AgxD3d12CommandQueue*)q.pDrvPrivate)->device,e);}
 /* ASYNC_PSO: the compiles an Execute waits for; a failed one is its answer */
 static std::atomic<HRESULT> pipelines{S_OK};
@@ -354,6 +360,15 @@ int main(int argc,char**argv){
   owner.result=DXGI_ERROR_DEVICE_HUNG;cpu_signal(f,1);assert(until(g,1)&&done().empty());
   assert(errors.empty()&&once(q,{63})==DXGI_ERROR_DEVICE_HUNG&&errors==std::vector<HRESULT>({DXGI_ERROR_DEVICE_HUNG}));
   assert(once(q,{64})==DXGI_ERROR_DEVICE_REMOVED&&done().empty());q.gone();errors.clear();}
+ owner.result=S_OK;
+ {/* the device is removed while the worker replays, and an application thread sees it first: the entry is freed once */
+  Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{66})==S_OK&&once(q,{67})==S_OK);
+  {std::lock_guard<std::recursive_mutex> o(owner.lock);cpu_signal(f,1);Sleep(50); /* the worker stands in its replay */
+   {std::lock_guard<std::mutex> l(big);*fences[q.ingress->ingress_fence]=~0ull;}
+   assert(once(q,{68})==DXGI_ERROR_DEVICE_REMOVED);assert(q.ingress->gate.state==AGX_C2_REMOVED&&q.ingress->gate.count==2);}
+  for(int i=0;i<2000;++i){AcquireSRWLockExclusive(&q.ingress->lock);const bool empty=!q.ingress->gate.count;ReleaseSRWLockExclusive(&q.ingress->lock);if(empty)break;Sleep(1);}
+  assert(q.ingress->gate.dropped==2&&!q.ingress->gate.replayed);q.gone();done();errors.clear();}
+ owner.result=DXGI_ERROR_DEVICE_HUNG;
  {/* the same while the runtime destroys the queue under its lock: no deadlock, reported by the destroying thread */
   Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{65})==S_OK);
   std::lock_guard<std::recursive_mutex> r(runtime_lock);cpu_signal(f,1);Sleep(30);q.gone();
