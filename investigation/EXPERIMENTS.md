@@ -113353,3 +113353,18 @@ EXP3334 HARDWARE BEFORE 2026-12-26T04:43:53Z: the replay of EXP3332 with the che
 - STOP: reset, bugcheck, dwm restarted, a Steam window that asks for something. RECOVERY: end of the game, 3131 by the kit with a restart.
 
 EXP3333 NOTE 2026-12-26T04:44:25Z: correction of the paging wait line in the EXP3333 ACTUAL. By the source the driver writes Wom1G3PagingWait only when a wait sets a new maximum or times out. The 756 waits and 2.412 s are therefore the counts at the last write, 01:12:23Z, and not those of the whole boot. What holds for the whole boot up to 04:43:07Z: no such wait was longer than 0.056 s and none timed out, or the value would have been written again. So the 76.5 s of EXP3331 were not one long wait and not a row of 3 s timeouts of this kind. A very long row of short waits (at least 1360 of them, each at most 0.056 s) is not excluded by this receipt.
+
+EXP3334 HARDWARE ACTUAL 2026-12-26 (replay with the pass store check, 30.0.3132.0 = fc5a6a0bf50017d8525fea5df79bfad79e5d0fd3, boot EXP3327-vis, 04:44:36Z to 04:49:50Z)
+- Last measure-d3d12-pass-store line: 3136 lookups, 2926 hits, 210 entries, 0 evictions, late 2925, differ 0. The line is a periodic one; what came after it is not counted.
+- No standstill, 0 resets, 0 bugchecks, dwm the same process, saves unchanged in hash and time.
+- Replay part 45.5 fps, 36 frames over 100 ms, with the added check work; not a speed figure.
+Verdict: PASS. The stored records equalled a fresh run at every hit counted.
+- Paging totals since the driver start of this boot, read from Wom1G3PagingProfile written 04:49:32Z, so with the stall of EXP3331 in them: paging worker 41917 runs, 3.996 s in total, longest 0.067 s, this includes its waits for running jobs. Queue to dispatch 2.171 s in total, longest 0.066 s. Building of paging buffers 54.241 s in total, of it UpdatePageTable 134389 calls, 52.871 s, longest 0.475 s.
+- All these parts together are 60.8 s for more than four hours. So the paging queue and worker of the driver are excluded as the cause of the 76.5 s of EXP3331, and so is a long row of short waits left open in the EXP3333 NOTE.
+
+EXP3335 HARDWARE BEFORE 2026-12-26T04:50:23Z: reference replay of Portal 2 on 30.0.3132.0 (fc5a6a0bf50017d8525fea5df79bfad79e5d0fd3) for the comparison with 3133. Boot EXP3327-vis, standing pair 750619fa + 170a91b4, no install, 3132 by order over the base 3119. FULL GRAPHICS. Folder .local/experiments/EXP3335-p2ref, hashes in its SHA256SUMS.
+- SINGLE VARIABLE against EXP3332: no memory trace. Normal settings, same recording and exit, same driver log setting. New and to be kept for 3133: the watcher copies two paging receipts every 5 s, 0.3 ms each time.
+- The Mac is held quiet only for the length of the run. Load of the Mac before and after is recorded.
+- MEASURED: frame intervals of the replay, frames over 100 ms, split into the first 60 s and the rest. One run gives a reference, no spread; EXP3332 and EXP3333 with the trace gave 46.5 and 46.4 fps.
+- HYPOTHESIS: without the trace the figures stay within the spread of these two. WHY THIS HYPOTHESIS: the trace writes to memory only and both runs agreed closely.
+- FAIL: replay not started, reset, bugcheck, dwm restarted, a Steam window that asks for something. RECOVERY: end of the game, 3131 by the kit with a restart.
