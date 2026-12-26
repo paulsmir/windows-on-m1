@@ -9,7 +9,8 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 - a refused pfnLock2Cb that loses the map instead of falling back;
 - the map-time proof left out for a buffer that is known to be outside the pool,
   or without the submission being told to bring the repairs for it;
-- any change at all while the switch is 0;
+- any change at all while the switch is 0, a switch that does not turn it off, or a
+  default other than 2;
 - once a queue has deferred work, a pfnLockCb of a map or of a staging copy: it
   waits for a Present that only our worker can release, which may be the caller;
 - there, a busy buffer locked before its own work ended, or its map granted after
@@ -76,6 +77,8 @@ struct Bench {
   assert(unmap() && !s.Mapped && !s.Lock2Held && !kind && one == l && two == l2 && un1 == l && un2 == (l ? 0 : l2)); }
 };
 int main() {
+ assert(AdmissionUmdLock2Mode('0') == 0 && AdmissionUmdLock2Mode('1') == 1 && AdmissionUmdLock2Mode('2') == 2);
+ assert(AdmissionUmdLock2Mode(0) == 2 && AdmissionUmdLock2Mode('3') == 2 && AdmissionUmdLock2Mode('x') == 2);
  { Bench b(0); b.way(1, 0); assert(touches == 1 && queries == 1 && !b.s.ProofDeferred); }          /* the switch off: as before */
  { Bench b(1); b.way(0, 1); assert(touches == 1 && queries == 1 && !b.s.ProofDeferred); }          /* never used; proof kept */
  { Bench b(1); b.s.LastUseFence = busy_until = 100; b.way(0, 1); }                                  /* its last work just ended */
@@ -147,6 +150,14 @@ class Lock2(unittest.TestCase):
         self.assertIn('slot->Mapped=TRUE;slot->Lock2Held=two;', transfer)
         self.assertRegex(transfer, r'slot->Mapped=FALSE;[^\n]*slot->Lock2Held=FALSE;')
         self.assertNotRegex(GPUVA.read_text(), r'->pfnUnlock2?Cb\(')
+
+    def test_only_a_d3d12_device_reads_the_switch(self):
+        root = GPUVA.parents[3]
+        owner = (root / 'mesa/winsys/agx_d3d12_windows.cpp').read_text()
+        self.assertRegex(owner, r'''Lock2Mode = AdmissionUmdLock2Mode\(\s*GetEnvironmentVariableA\("APPLE_AGX_D3D12_LOCK2", '''
+                                r'''lock2, sizeof\(lock2\)\) == 1 \? lock2\[0\] : '\\0'\);''')
+        sets = [p.name for p in root.rglob('*.c*') if re.search(r'Lock2Mode\s*=[^=]', p.read_text(errors='replace'))]
+        self.assertEqual(sets, ['agx_d3d12_windows.cpp'])  # native D3D11, and so dwm, keeps the old lock
 
     def test_deferred_work_is_told_under_the_owners_lock(self):
         text = (GPUVA.parents[3] / 'mesa/winsys/agx_d3d12_windows.cpp').read_text()

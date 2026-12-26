@@ -2,13 +2,18 @@
 #define UMD_LOCK2_H
 
 /* APPLE_AGX_D3D12_LOCK2: how MapBuffer locks a canonical pool buffer.
- *   0 (default)  pfnLockCb: the kernel first waits for all GPU work of the
+ *   0            pfnLockCb: the kernel first waits for all GPU work of the
  *                device, also when the buffer never saw the GPU;
  *   1            pfnLock2Cb for a buffer that is proven idle. The touch and
  *                the pool proof of the map stay, and the touch waits for the
  *                work of our own context;
- *   2            as 1, and the touch and the proof are left to the first
- *                submission, which proves every buffer it holds anyway.
+ *   2 (default)  as 1, and the touch and the proof are left to the first
+ *                submission, which proves every buffer it holds anyway. A
+ *                game's presenting thread spent 8 s of a replay in the
+ *                waits of 0, and none in these (EXP3368).
+ * Only a D3D12 device reads it (AgxD3d12OwnerCreate), so also D3D9On12 and
+ * D3D11On12. A native D3D10 or D3D11 device, dwm's too, stays at 0; the OpenGL
+ * driver has its own lock.
  *
  * Contract (WDDM 2.0, D3DDDICB_LOCK2): no flags, no renaming, and NO wait for
  * the GPU: the driver synchronizes. So the buffer must have had no submission,
@@ -24,6 +29,12 @@
 #define ADMISSION_UMD_LOCK2_OFF 0u
 #define ADMISSION_UMD_LOCK2_LOCK 1u
 #define ADMISSION_UMD_LOCK2_DEFER 2u
+/* The mode for the one character of the switch; 0: not set, or not one character. */
+static inline unsigned AdmissionUmdLock2Mode(char Switch) {
+  return Switch == '0'   ? ADMISSION_UMD_LOCK2_OFF
+         : Switch == '1' ? ADMISSION_UMD_LOCK2_LOCK
+                         : ADMISSION_UMD_LOCK2_DEFER;
+}
 /* After so many refusals in a row the device keeps to pfnLockCb. */
 #define ADMISSION_UMD_LOCK2_REFUSALS 4
 
