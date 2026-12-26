@@ -98,8 +98,10 @@ int main(int,char**argv){
  AgxD3d12Heap hb{},hw{},plain{};hb.presentation=&back;hb.allocation=501;hw.presentation=&window;hw.allocation=601;
  AgxD3d12Resource b{&hb},w{&hw},x{&plain};
  D3D12DDI_ARG_PRESENTSURFACE s={{&b},0};
+ bool lost=false; /* the present itself finds the device removed */
  auto present=[&](Queue&q,AgxD3d12Resource*to,UINT flags,UINT sub=0){D3D12DDIARG_PRESENT_0001 a={&s,1,{to},sub,{flags},0};
   D3D12DDI_PRESENT_0003 o;memset(&o,0xcc,sizeof(o));list_error=S_OK;Present({&l},{&q},&a,&o);
+  if(lost){assert(list_error==DXGI_ERROR_DEVICE_REMOVED);return o;}
   assert(list_error==S_OK&&o.hSrcAllocation==501&&o.hContext==q.context&&!o.AddedGpuWork&&o.BackBufferMultiplicity==1&&!o.BroadcastContextCount);return o;};
  for(int bridged=0;bridged<2;++bridged){g_foreign_textures=bridged;Queue q(&d);
   /* a flip is never touched, whatever is named */
@@ -110,38 +112,49 @@ int main(int,char**argv){
   if(on){settle_answer=0;assert(!present(q,&w,1).hDstAllocation);settle_answer=1;settled.clear();}
   assert(on||!got("measure-present-destination"));done();receipts.clear();q.gone();}
  if(on)for(int named=0;named<2;++named){/* the bridge defers the list too, and only its worker ends the queue's wait (EXP3373) */
-  receipts.clear();Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{31})==S_OK);
+  receipts.clear();d.blt_presented=0;Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{31})==S_OK);
   std::thread later([&]{Sleep(50);cpu_signal(f,1);});
-  auto o=present(q,named?&w:nullptr,1);assert(o.hDstAllocation==(named?601u:0u));runtime_list(q);
-  assert(got("measure-present-bridge-wait")==1);assert(kernel_present(o,90));later.join();
+  auto o=present(q,named?&w:nullptr,1);assert(o.hDstAllocation==(named?601u:0u));assert(d.blt_presented&&once(q,{21})==S_FALSE);
+  assert(got("measure-present-bridge-wait")>=1);assert(kernel_present(o,90));later.join();
   for(int i=0;i<2000&&gpu_count()<4;++i)Sleep(1);assert(done()==V({31,32,21,90}));
-  /* only the list of the present waits, and only on its own thread; a flip never does */
-  auto h=fence_new();q.wait(h,1);assert(once(q,{33})==S_OK);present(q,&w,2);assert(once(q,{34})==S_OK);
+  /* this thread signals the fence only later: every call comes back after a look, deferred, and nothing passes the wait */
+  auto h=fence_new();q.wait(h,1);const auto t=std::chrono::steady_clock::now();assert(once(q,{33})==S_OK);
+  assert(std::chrono::steady_clock::now()-t<std::chrono::milliseconds(1900));present(q,&w,2);assert(once(q,{34})==S_OK);
   present(q,&w,1);std::thread other([&]{assert(once(q,{35})==S_OK);});other.join();assert(done().empty());
   cpu_signal(h,1);runtime_list(q);for(int i=0;i<2000&&gpu_count()<6;++i)Sleep(1);assert(done()==V({33,32,34,32,35,21}));q.gone();}
+ if(on){/* another queue of the device: what the bridge holds from before the first blt, and what a thread executes during one */
+  d.blt_presented=0;Queue q(&d),r(&d);auto f=fence_new(),g=fence_new();r.wait(f,1);assert(once(r,{101})==S_OK);
+  std::thread later([&]{Sleep(50);cpu_signal(f,1);});auto o=present(q,&w,1);runtime_list(q);assert(r.ingress->gate.replayed==1&&!r.ingress->gate.count);assert(kernel_present(o,91));later.join();
+  for(int i=0;i<2000&&gpu_count()<4;++i)Sleep(1);assert(done().size()==4);
+  r.wait(g,1);std::thread busy([&]{assert(once(r,{102})==S_FALSE);});Sleep(50);
+  /* a queue made and gone while the others wait */
+  {Queue s(&d);s.gone();}
+  o=present(q,&w,1);std::thread soon([&]{Sleep(100);cpu_signal(g,1);});runtime_list(q);assert(kernel_present(o,92));busy.join();soon.join();
+  for(int i=0;i<2000&&gpu_count()<4;++i)Sleep(1);assert(done().size()==4);
+  r.gone();assert(d.queues==&q);q.gone();assert(!d.queues);}
  receipts.clear();
  {/* off: Present and its list come back at once, as before the switch */
   Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{41})==S_OK);
-  if(!on){present(q,&w,1);runtime_list(q);present(q,nullptr,1);runtime_list(q);assert(done().empty()&&!got("measure-present-bridge-wait"));}
+  if(!on){present(q,&w,1);runtime_list(q);present(q,nullptr,1);runtime_list(q);assert(done().empty()&&!got("measure-present-bridge-wait")&&!d.blt_presented);}
   cpu_signal(f,1);
   q.gone();done();}
  if(on){/* the device is lost while the application waits for the bridge: the wait ends */
-  Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{51})==S_OK);
+  d.blt_presented=0;lost=true;Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{51})==S_OK);
   std::thread later([&]{Sleep(50);{std::lock_guard<std::recursive_mutex> o(owner.lock);owner.result=DXGI_ERROR_DEVICE_HUNG;}cpu_signal(f,1);});
   present(q,nullptr,1);once(q,{21});later.join();q.gone();owner.result=S_OK;done();}
  if(on){/* removed, and nobody signals the event the worker sleeps on: the wait ends all the same, and the worker lets the queue go */
-  Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{61})==S_OK);
+  d.blt_presented=0;Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{61})==S_OK);
   std::thread later([&]{Sleep(50);std::lock_guard<std::mutex> l(big);*fences[q.ingress->ingress_fence]=~0ull;});
   present(q,nullptr,1);once(q,{21});later.join();
   for(int i=0;i<2000;++i){AcquireSRWLockExclusive(&q.ingress->lock);const bool empty=!q.ingress->gate.count;ReleaseSRWLockExclusive(&q.ingress->lock);if(empty)break;Sleep(1);}
-  assert(q.ingress->gate.dropped==3&&done().empty());q.gone();}
+  assert(q.ingress->gate.dropped==1&&done().empty());q.gone();}
  if(on){/* removed while the worker is held up in its replay: it can answer nobody, the fence does */
-  Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{65})==S_OK);
+  d.blt_presented=0;Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{65})==S_OK);
   owner.lock.lock();cpu_signal(f,1);Sleep(50); /* this thread has the owner lock, the worker wants it */
   std::thread later([&]{Sleep(50);std::lock_guard<std::mutex> l(big);*fences[q.ingress->ingress_fence]=~0ull;});
   present(q,nullptr,1);once(q,{21});later.join();assert(!q.ingress->gate.replayed&&!q.ingress->gate.dropped);owner.lock.unlock();q.gone();done();}
  if(on){/* a wait of more than one look: still behind the rendering */
-  Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{71})==S_OK);
+  lost=false;d.blt_presented=0;Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{71})==S_OK);
   std::thread later([&]{Sleep(1300);cpu_signal(f,1);});auto o=present(q,nullptr,1);runtime_list(q);assert(kernel_present(o,92));later.join();assert(done()==V({71,32,21,92}));q.gone();}
  /* the kernel's copy is queued behind our back: neither side is released before it has ended */
  auto busy=[](bool b){std::lock_guard<std::mutex> l(big);gpu_busy=b;if(!b)run_locked();};
@@ -272,7 +285,7 @@ static HRESULT k_signal2(HANDLE d,const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROM
 struct D3DDDI_DEVICECALLBACKS{''')
         shim = once(shim, 'k_wait_cpu,k_wait};', 'k_wait_cpu,k_wait,k_signal2};')
         shim = once(shim, 'static void AgxD3d12OwnerPresentsEnd(AGX_D3D12_OWNER*,void*,HANDLE){}', 'static void AgxD3d12OwnerPresentsEnd(AGX_D3D12_OWNER*,void*,HANDLE);')
-        shim = once(shim, 'volatile LONG worker_error;};', 'volatile LONG worker_error,present_thread;};')
+        shim = once(shim, 'volatile LONG worker_error,blt_presented;', 'volatile LONG worker_error,blt_presented,present_thread;')
         shim = once(shim, 'AGX_TILE_GEOMETRY*geometry;};', 'AGX_TILE_GEOMETRY*geometry;void*presentation;D3DKMT_HANDLE allocation;};')
         shim = once(shim, 'struct AgxD3d12Resource{AgxD3d12Heap*heap;};', 'struct AgxD3d12Resource{AgxD3d12Heap*heap;UINT format,width,height;UINT64 bytes;};')
         shim = once(shim, 'job_barrier_count,job_barrier_capacity;};', 'job_barrier_count,job_barrier_capacity;AgxD3d12Device*device;};')
@@ -280,7 +293,6 @@ struct D3DDDI_DEVICECALLBACKS{''')
         shim = once(shim, 'static HRESULT k_signal(HANDLE d,', 'static std::mutex device_lock;\nstatic HRESULT k_signal(HANDLE d,')
         shim = once(shim, 'if(s->hContext==refuse_signal)return E_FAIL;', 'std::unique_lock<std::mutex> entered(device_lock);if(s->hContext==refuse_signal)return E_FAIL;')
         shim = once(shim, 'void*record,UINT*){put(', 'void*record,UINT*a){*a=501;put(')
-        shim += 'static void IngressDrained(AgxD3d12CommandQueue*);\n'
         helpers = ingress.MAIN[:ingress.MAIN.index('int main(')]
         helpers += 'static size_t gpu_count(){std::lock_guard<std::mutex> l(big);return gpu.size();}\n'
         winsys = (WINSYS / 'agx_d3d12_windows.cpp').read_text().replace('\r\n', '\n')

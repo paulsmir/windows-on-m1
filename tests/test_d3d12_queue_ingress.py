@@ -71,7 +71,7 @@ static void *HeapReAlloc(void*,UINT,void*p,SIZE_T n){return realloc(p,n);}
 static void HeapFree(void*,unsigned,void*p){std::lock_guard<std::mutex> l(live_lock);assert(p);--live;free(p);}
 struct SRWLOCK{void*p;}; static std::map<SRWLOCK*,std::mutex> locks; static std::mutex locks_lock;
 static std::mutex &of(SRWLOCK*s){std::lock_guard<std::mutex> l(locks_lock);return locks[s];}
-static void InitializeSRWLock(SRWLOCK*){} static void AcquireSRWLockExclusive(SRWLOCK*s){of(s).lock();} static void ReleaseSRWLockExclusive(SRWLOCK*s){of(s).unlock();}
+static void InitializeSRWLock(SRWLOCK*){} static void AcquireSRWLockExclusive(SRWLOCK*s){of(s).lock();} static void ReleaseSRWLockExclusive(SRWLOCK*s){of(s).unlock();} static void AcquireSRWLockShared(SRWLOCK*s){of(s).lock();} static void ReleaseSRWLockShared(SRWLOCK*s){of(s).unlock();}
 struct CONDITION_VARIABLE{void*p;}; static std::map<CONDITION_VARIABLE*,std::condition_variable_any> leaves;
 static std::condition_variable_any &of(CONDITION_VARIABLE*c){std::lock_guard<std::mutex> l(locks_lock);return leaves[c];}
 static void InitializeConditionVariable(CONDITION_VARIABLE*){} static void WakeAllConditionVariable(CONDITION_VARIABLE*c){of(c).notify_all();}
@@ -168,14 +168,14 @@ static LONG InterlockedCompareExchange(volatile LONG*p,LONG v,LONG c){__atomic_c
 static LONG InterlockedDecrement(volatile LONG*p){return __atomic_sub_fetch(p,1,__ATOMIC_SEQ_CST);}
 #include "agx_d3d12_worker.h"
 struct Runtime{HANDLE handle;}; struct Callbacks{void(*pfnSetErrorCb)(Runtime,HRESULT);HRESULT(*pfnDestroyContextCb)(HANDLE,const D3DDDICB_DESTROYCONTEXT*);};
-struct AgxD3d12Device{const D3DDDI_DEVICECALLBACKS*kernel;Runtime runtime;UINT generation;void*owner;const Callbacks*callbacks;volatile LONG worker_error;};
+struct AgxD3d12Device{const D3DDDI_DEVICECALLBACKS*kernel;Runtime runtime;UINT generation;void*owner;const Callbacks*callbacks;volatile LONG worker_error,blt_presented;SRWLOCK queues_lock;struct AgxD3d12CommandQueue*queues;};
 static std::vector<HRESULT> errors; static void AgxD3d12OwnerRecordError(AGX_D3D12_OWNER*,HRESULT){}
 /* the runtime: its error callback wants the device lock, which it holds while it destroys a queue */
 static void set_error(Runtime,HRESULT e){std::lock_guard<std::recursive_mutex> r(runtime_lock);assert(std::this_thread::get_id()==app);errors.push_back(e);}
 static const Callbacks callbacks={set_error,k_context_gone};
 //DEVICE_ERROR
 
-struct AgxD3d12CommandQueue{bool gpu_wait;HANDLE runtime;UINT flags;HANDLE context;AgxD3d12Device*device;struct AgxD3d12Ingress*ingress;SRWLOCK ingress_admission;bool ingress_tried;volatile LONG blt_thread;};
+struct AgxD3d12CommandQueue{bool gpu_wait;HANDLE runtime;UINT flags;HANDLE context;AgxD3d12Device*device;struct AgxD3d12Ingress*ingress;SRWLOCK ingress_admission;bool ingress_tried;volatile LONG blt_thread;AgxD3d12CommandQueue*next;};
 struct AgxD3d12ViewportSet{AgxD3d12ViewportSet*next;UINT count;};
 enum:UINT{kCommandCopy=1,kCommandDispatch=2,kCommandDraw=5,kCommandGsBind=10,kCommandHsBind=13,kCommandDsBind=14};
 //HEAP_RANGE_TYPES
@@ -236,7 +236,7 @@ static void IngressStop(AgxD3d12CommandQueue*); static void IngressFree(AgxD3d12
 
 MAIN = r'''
 /* the runtime's side */
-struct Queue:AgxD3d12CommandQueue{Queue(AgxD3d12Device*d):AgxD3d12CommandQueue{}{gpu_wait=true;device=d;context=context_new();}
+struct Queue:AgxD3d12CommandQueue{Queue(AgxD3d12Device*d):AgxD3d12CommandQueue{}{gpu_wait=true;device=d;context=context_new();QueueListed(this,true);}
  void gone(){DestroyCommandQueue(D3D12DDI_HDEVICE{device},D3D12DDI_HCOMMANDQUEUE{this});}
  void wait(D3DKMT_HANDLE f,UINT64 v){put(context,{0,f,v,0});} void signal(D3DKMT_HANDLE f,UINT64 v){put(context,{1,f,v,0});}
  HRESULT run(UINT n,const D3D12DDI_HCOMMANDLIST*l){
@@ -251,7 +251,7 @@ static HRESULT exec(Queue&q,AgxD3d12CommandList*l){D3D12DDI_HCOMMANDLIST h={l};r
 static HRESULT once(Queue&q,std::vector<int> w){auto*l=list(w);const HRESULT hr=exec(q,l);gone(l);return hr;}  /* freed at once */
 static bool until(D3DKMT_HANDLE f,UINT64 v){for(int i=0;i<2000;++i){if(reached(f)>=v)return true;Sleep(1);}return false;}
 static std::vector<int> done(){std::lock_guard<std::mutex> l(big);auto g=gpu;gpu.clear();return g;}
-static AgxD3d12Device device(AGX_D3D12_OWNER*o){return AgxD3d12Device{&kernel,{RT},1,o,&callbacks,0};}
+static AgxD3d12Device device(AGX_D3D12_OWNER*o){return AgxD3d12Device{&kernel,{RT},1,o,&callbacks,0,0,{},nullptr};}
 using V=std::vector<int>;
 static const D3D12DDI_HRESOURCE res(AgxD3d12Resource*r){return {r};}
 static void map(Queue&q,AgxD3d12Resource*r,AgxD3d12Heap*h,UINT tile,UINT to){ /* the arguments go when the call returns */
@@ -386,8 +386,9 @@ def bridge():
     end = text.index('#endif\n/* EXP1822: one replay and its submission', start)
     free = re.search(r'static void FreeViewportSets\(.*?\n\}\n', text, re.S).group(0)
     tiles = text[text.index('struct AgxTileEmit {'):text.index("/* C53 T2D: D3D12_PACKED_MIP_INFO's")]
+    listed = re.search(r'static void QueueListed\(.*?\n\}\n', text, re.S).group(0)
     destroy = re.search(r'static VOID APIENTRY DestroyCommandQueue\(.*?\n\}\n', text, re.S).group(0)
-    return heap_ranges.lists(text) + free + tiles + destroy + text[start:end]
+    return heap_ranges.lists(text) + free + tiles + listed + destroy + text[start:end]
 
 
 def device_error():

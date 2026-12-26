@@ -780,6 +780,9 @@ struct AgxD3d12Device {
     AGX_D3D12_LIVE_HEAPS live;
     volatile LONG live_epoch;
     volatile LONG worker_error; /* C84: SetDeviceError on a queue's worker */
+    volatile LONG blt_presented; /* GDI-2: presents by blt with Wom1GdiAccel=1 (IngressSettle); never goes back to 0 */
+    SRWLOCK queues_lock; /* the list only */
+    struct AgxD3d12CommandQueue *queues;
     /* EXP1868: the kernel callbacks the owner uses, with the allocation
      * entries an R2+ runtime leaves empty bridged to its core-layer
      * pfnAllocateCb/pfnDeallocateCb (KernelAllocationBridge) */
@@ -4258,13 +4261,28 @@ struct AgxD3d12CommandQueue {
     SRWLOCK ingress_admission; /* zeroed = initialised */
     bool ingress_tried;
     volatile LONG blt_thread; /* GDI-2: the thread whose blt present is under way (IngressGate) */
+    AgxD3d12CommandQueue *next; /* of the device */
 };
+static void QueueListed(AgxD3d12CommandQueue *queue, bool listed) {
+    AgxD3d12Device *device = queue->device;
+    AcquireSRWLockExclusive(&device->queues_lock);
+    if (listed) {
+        queue->next = device->queues;
+        device->queues = queue;
+    } else {
+        for (AgxD3d12CommandQueue **at = &device->queues; *at; at = &(*at)->next)
+            if (*at == queue) {
+                *at = queue->next;
+                break;
+            }
+    }
+    ReleaseSRWLockExclusive(&device->queues_lock);
+}
 #if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS)
 static bool IngressWanted(const AgxD3d12CommandQueue *queue);
 static HRESULT IngressGate(AgxD3d12CommandQueue *queue, UINT kind, UINT count, const D3D12DDI_HCOMMANDLIST *lists,
                            void *payload);
 static void IngressStop(AgxD3d12CommandQueue *queue);
-static void IngressDrained(AgxD3d12CommandQueue *queue);
 static void IngressFree(AgxD3d12Device *device, struct AgxD3d12Ingress *in);
 #endif
 static void ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE handle, HRESULT error, UINT line) {
@@ -4540,6 +4558,7 @@ static HRESULT APIENTRY CreateCommandQueue(D3D12DDI_HDEVICE handle, const D3D12D
     const UINT context_us[] = {hz.QuadPart ? static_cast<UINT>((made.QuadPart - entered.QuadPart) * 1000000 / hz.QuadPart) : 0u};
     AdmissionUmdDiagnostic("measure-d3d12-queue-context", hr, context_us, 1);
     queue->context = SUCCEEDED(hr) ? context.hContext : nullptr;
+    if (queue->context) QueueListed(queue, true);
 #if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS)
     if (SUCCEEDED(hr)) {
         char option[2] = {};
@@ -4561,6 +4580,7 @@ static VOID APIENTRY DestroyCommandQueue(D3D12DDI_HDEVICE handle, D3D12DDI_HCOMM
     AgxD3d12Device *device = DeviceOf(handle);
     auto *queue = static_cast<AgxD3d12CommandQueue *>(queue_handle.pDrvPrivate);
     if (!device || !queue || !queue->context || !device->callbacks || !device->callbacks->pfnDestroyContextCb) return;
+    QueueListed(queue, false);
 #if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS)
     /* GDI-2: the kernel's copies of blt presents end with their queue; the bridge still lets it come to them */
     if (device->owner) AgxD3d12OwnerPresentsEnd(static_cast<AGX_D3D12_OWNER *>(device->owner), nullptr, queue->context);
@@ -5511,7 +5531,9 @@ static VOID APIENTRY Present(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMANDQUEU
         if (AsyncPsoEnabled()) InterlockedExchange(&list->device->present_thread, static_cast<LONG>(GetCurrentThreadId()));
         AGX_D3D12_OWNER *owner = static_cast<AGX_D3D12_OWNER *>(list->device->owner);
         HRESULT gate = S_FALSE;
+        const bool blt = owner && (arg->Flags.Value & 1u) && AgxD3d12OwnerGdiAccel(owner);
 #ifdef APPLE_AGX_GPUVA_WINSYS
+        if (blt) InterlockedExchange(&queue->device->blt_presented, 1); /* before the gate: this call is the first */
         /* C84: behind the queue's deferred work; the runtime's present waits for it on the queue context */
         if (owner && IngressWanted(queue)) gate = IngressGate(queue, AGX_C2_KIND_PRESENT, 0, nullptr, source->heap->presentation);
 #endif
@@ -5521,7 +5543,7 @@ static VOID APIENTRY Present(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMANDQUEU
             hr = gate;
             allocation = source->heap->allocation; /* what PreparePresent answers */
         }
-        if (SUCCEEDED(hr) && (arg->Flags.Value & 1u) && AgxD3d12OwnerGdiAccel(owner)) {
+        if (SUCCEEDED(hr) && blt) {
             /* GDI-2: a blt names the window's shared surface and dxgkrnl copies into it. The kernel's present comes after
              * the runtime's next Execute, from this thread, and may wait for the queue: IngressGate. */
             const auto *target = static_cast<const AgxD3d12Resource *>(arg->hDstResource.pDrvPrivate);
@@ -10059,6 +10081,73 @@ static void IngressArm(AgxD3d12Device *device, const AgxD3d12Ingress *in, AgxC2E
     if (event) CloseHandle(event);
     e->flags |= AGX_C2_ENTRY_ARM_FAILED;
 }
+/* GDI-2: what is pending now has been replayed and its egress signalled, or was dropped after a removal. The worker may
+ * sleep on an event that a removed device never signals, and no other call of the application comes to wake it while this
+ * one waits: so it is woken here after each look, and a fence that says "removed" ends the wait. False: still pending. */
+constexpr DWORD kIngressLook = 1000;
+static bool IngressDrained(AgxD3d12CommandQueue *queue, DWORD look) {
+    AgxD3d12Ingress *in = queue->ingress;
+    bool drained = true;
+    AcquireSRWLockExclusive(&in->lock);
+    const unsigned long long until = in->gate.replayed + in->gate.dropped + in->gate.count;
+    while (in->gate.replayed + in->gate.dropped < until) {
+        if (SleepConditionVariableSRW(&in->left, &in->lock, look, 0)) continue;
+        SetEvent(in->wake);
+        drained = in->gate.replayed + in->gate.dropped >= until || *in->ingress_value == AGX_C2_COMPLETED_REMOVED;
+        break;
+    }
+    ReleaseSRWLockExclusive(&in->lock);
+    return drained;
+}
+/* GDI-2: on a device that presents by blt nothing is deferred. dxgkrnl's present flushes the device, with the device
+ * lock held, when any of its queues has a wait whose signal nobody has submitted ("unordered"); the bridge's egress wait
+ * is such a one until the worker has signalled, and the worker needs that lock. So the calling thread waits here for the
+ * ingress and then runs the work itself, whose wait has its signal submitted already. Not longer than a look: the
+ * application may signal, from this thread and after this call, the fence that the queue waits for. Then the work is
+ * deferred as on any other device (receipt {us, 0}). */
+static void IngressSettle(AgxD3d12CommandQueue *queue, UINT64 value) {
+    AgxD3d12Ingress *in = queue->ingress;
+    LARGE_INTEGER start = {}, end = {}, hz = {};
+    QueryPerformanceFrequency(&hz);
+    QueryPerformanceCounter(&start);
+    AcquireSRWLockExclusive(&in->lock);
+    const bool pending = in->gate.count != 0;
+    ReleaseSRWLockExclusive(&in->lock);
+    if (!pending && agx_c2_passed(*in->ingress_value, value)) return;
+    bool settled = !pending || IngressDrained(queue, kIngressLook);
+    if (settled && !agx_c2_passed(*in->ingress_value, value)) {
+        AgxC2Entry e = {};
+        e.ingress = value;
+        IngressArm(queue->device, in, &e);
+        if (e.event) {
+            (void)WaitForSingleObject(static_cast<HANDLE>(e.event), kIngressLook);
+            CloseHandle(static_cast<HANDLE>(e.event));
+        }
+        settled = agx_c2_passed(*in->ingress_value, value) != 0;
+    }
+    QueryPerformanceCounter(&end);
+    /* {us waited, 1: the caller goes on itself} */
+    const UINT values[] = {static_cast<UINT>((end.QuadPart - start.QuadPart) * 1000000 / (hz.QuadPart ? hz.QuadPart : 1)),
+                           settled ? 1u : 0u};
+    AdmissionUmdDiagnostic("measure-present-bridge-wait", settled ? S_OK : S_FALSE, values, 2);
+}
+/* Before the kernel's present of a blt: no queue of the device has deferred work any more, be it from before the first
+ * blt or from a wait that was cut short. A call that is on its way into a queue ends first (ingress_admission). The
+ * list is let go after each look, so that other threads may make and destroy queues meanwhile. Not bounded: the kernel
+ * would wait for the same work, with the device lock held; here the process can still be ended. */
+static void IngressSettleDevice(AgxD3d12Device *device) {
+    for (bool pending = true; pending;) {
+        pending = false;
+        AcquireSRWLockShared(&device->queues_lock);
+        for (AgxD3d12CommandQueue *queue = device->queues; queue; queue = queue->next) {
+            AcquireSRWLockExclusive(&queue->ingress_admission);
+            const bool bridged = queue->ingress != nullptr;
+            ReleaseSRWLockExclusive(&queue->ingress_admission);
+            if (bridged && !IngressDrained(queue, kIngressLook)) pending = true;
+        }
+        ReleaseSRWLockShared(&device->queues_lock);
+    }
+}
 /* S_FALSE: the caller runs the work now. S_OK: deferred. Otherwise the error.
  * payload: a Present's presentation record, or an AgxTileWork, which is the bridge's unless the answer is S_FALSE. */
 static HRESULT IngressAdmit(AgxD3d12CommandQueue *queue, UINT kind, UINT count, const D3D12DDI_HCOMMANDLIST *lists,
@@ -10081,6 +10170,7 @@ static HRESULT IngressAdmit(AgxD3d12CommandQueue *queue, UINT kind, UINT count, 
         e.ingress = in->ingress;
         e.flags |= AGX_C2_ENTRY_NO_INGRESS;
     }
+    if (device->blt_presented) IngressSettle(queue, in->ingress);
     const UINT64 completed = *in->ingress_value;
     AcquireSRWLockExclusive(&in->lock);
     /* a refused signal tells nothing: at once when nothing is pending, else behind it */
@@ -10139,21 +10229,6 @@ static HRESULT IngressAdmit(AgxD3d12CommandQueue *queue, UINT kind, UINT count, 
     if (reason) IngressFail(reason, e, state, hr);
     return hr;
 }
-/* GDI-2: what is pending now has been replayed and its egress signalled, or was dropped after a removal. The worker may
- * sleep on an event that a removed device never signals, and no other call of the application comes to wake it while this
- * one waits: so once a second it is woken here, and a fence that says "removed" ends the wait. */
-constexpr DWORD kIngressLook = 1000;
-static void IngressDrained(AgxD3d12CommandQueue *queue) {
-    AgxD3d12Ingress *in = queue->ingress;
-    AcquireSRWLockExclusive(&in->lock);
-    const unsigned long long until = in->gate.replayed + in->gate.dropped + in->gate.count;
-    while (in->gate.replayed + in->gate.dropped < until) {
-        if (SleepConditionVariableSRW(&in->left, &in->lock, kIngressLook, 0)) continue;
-        SetEvent(in->wake);
-        if (*in->ingress_value == AGX_C2_COMPLETED_REMOVED) break;
-    }
-    ReleaseSRWLockExclusive(&in->lock);
-}
 /* The one test in Execute and Present of every other process. */
 static bool IngressWanted(const AgxD3d12CommandQueue *queue) {
     return queue->ingress || queue->device->worker_error || (!queue->ingress_tried && IngressMode() && (g_foreign_textures || IngressMode() == 2u));
@@ -10172,22 +10247,10 @@ static HRESULT IngressGate(AgxD3d12CommandQueue *queue, UINT kind, UINT count, c
     ReleaseSRWLockExclusive(&queue->ingress_admission);
     if (FAILED(hr)) ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE{queue}, hr);
     /* GDI-2: the runtime executes the list of a present after the Present call, on the same thread, and then enters the
-     * kernel's present. For a blt that call holds the device lock and waits for the whole device when a queue has a wait
-     * whose signal nobody has submitted yet (dxgkrnl's "unordered wait"), or when it copies to staging. The bridge's
-     * wait is such a one until its worker has signalled, and the worker needs the device lock for that. So the worker
-     * finishes first, and the wait is here, where the process can still be ended. */
+     * kernel's present. */
     if (kind == AGX_C2_KIND_EXECUTE && queue->blt_thread) {
         const LONG thread = static_cast<LONG>(GetCurrentThreadId());
-        if (InterlockedCompareExchange(&queue->blt_thread, 0, thread) == thread && hr == S_OK) {
-            LARGE_INTEGER start = {}, end = {}, hz = {};
-            QueryPerformanceFrequency(&hz);
-            QueryPerformanceCounter(&start);
-            IngressDrained(queue);
-            QueryPerformanceCounter(&end);
-            /* {us waited} */
-            const UINT values[] = {static_cast<UINT>((end.QuadPart - start.QuadPart) * 1000000 / (hz.QuadPart ? hz.QuadPart : 1))};
-            AdmissionUmdDiagnostic("measure-present-bridge-wait", S_OK, values, 1);
-        }
+        if (InterlockedCompareExchange(&queue->blt_thread, 0, thread) == thread && SUCCEEDED(hr)) IngressSettleDevice(queue->device);
     }
     return hr;
 }
