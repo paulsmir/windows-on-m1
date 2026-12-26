@@ -114005,3 +114005,11 @@ EXP3375 HARDWARE BEFORE 2026-12-26T15:21:49Z: two suites at once, 30.0.3134.0, s
 EXP3375 HARDWARE ACTUAL 2026-12-26 (two suites at once, output through cmd.exe redirection, 30.0.3134.0, boot EXP3365-vis)
 - Both suites ended after 6.2 and 6.3 s, 126 PASS and 0 FAIL each. The same pair needed 260.7 to 311.9 s with the redirection of Start-Process (EXP3369, EXP3374). Refusals NONE, dwm 1316, 0 resets, 0 bugchecks.
 Verdict: confirmed. The slowness came from the test harness, not from the driver, the disk cache or LOCK2. It also explains the 130 to 178 s of EXP3363 and leaves nothing open between 3133 and 3134 there. One suite alone took 15.3 s with the old redirection (EXP3369), so older suite times include it.
+
+EXP3371 HARDWARE BEFORE 2026-12-26T15:24:51Z:
+Brightness block, boot 1 of 3 (order of the architect 2026-12-26, unattended part): m1n1 49f13cc9-bright (sha256 76557cf1) + Mu 170a91b4, every switch absent. GPU package 30.0.3134.0 (69024fdb0) stays bound as the working package; the STANDING package is 3133, way back 3133, then 3132, then 3119. Started from the Mac only, nothing is written to the boot partition.
+SINGLE VARIABLE against EXP3365: the m1n1 image, which is the standing 750619fa source plus a1623da3 and 49f13cc9 with AGX_SCANOUT_BRIGHTNESS=1.
+HYPOTHESIS: with the switches absent the image behaves like the standing one. WHY THIS HYPOTHESIS: 1. the build records show the same flags, the same broker header and the same segments; 2. the driver refuses the brightness interface while Wom1Brightness is absent (EXP3365: c00000bb).
+EXPECTED: log line CAP_BRIGHTNESS advertised, no A422 line, launch contract as standing, desktop, 3134 bound, smoke set 18 of 18, one short GravityMark run within 1 percent of 62.63 to 62.84.
+STOP: Faulted scan-out, a DCP crash line, a bugcheck, a GPU reset, no network, a changed smoke case. RECOVERY: ordered end and start on the standing pair 750619fa + 170a91b4.
+- Launcher launch-kbd3371.sh sha256 82f064bb22d92942 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 76557cf142bc0fbf1e06833cb381e3fd0ef3b33c46526423517352fef68e5d1c; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD f66556c73.
