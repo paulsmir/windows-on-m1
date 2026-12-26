@@ -114183,3 +114183,8 @@ EXPECTED: MacSource 1, CalSource 1, nothing staged; timer proof with result 0 an
 STOP: SError, bugcheck, reset; no proof of the timer = no switch-off. RECOVERY: the adapter comes back 12 minutes after the switch-off; next boot the standing Mu 170a91b4 with staging.
 Sheet: .local/handoff/wifi-bt/WIFI-FREE-SHEET.md.
 - Launcher launch-kbd3384.sh sha256 4c8b46fda5e9d0f4 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 40684cbee.
+
+EXP3384 HARDWARE ACTUAL 2026-12-26 (Wi-Fi without the cable, boot B again)
+- Launcher READY, guest boot 19:44:57Z. MacSource 1, MacAcpiResult 0, CalSource 1, CalLen 2112, nothing staged, device OK, Bluetooth OK, Wi-Fi Disconnected with the cable in (rule of Windows). HV_ERRORS 0, PACED=0 STORM=0 BUGCHECK=0 DART=0. WIFIFREE_END step=read verdict=PASS, chain rc=0, 19:46:50Z.
+- Timer proof NOT PASSED, a script error: wired.ps1 keep 12 answered REFUSED with an empty number of adapters. Measured on the guest: (A).Count is empty for one adapter, @(A).Count is 1 (PowerShell 5.1 unrolls the array). No task was made and the adapter stayed Up. The rehearsal was not started.
+Verdict: hypothesis for the boot confirmed again. Rehearsal and boot C wait for a corrected script.
