@@ -264,8 +264,8 @@ Pavel change it in words.
 
 **New evidence: one main record for the machine, separate lockers below it.** In all three 15.7.8
 runs every saved SEP xART record has type 2 and an all-zero UUID; the saved lockers have type 4 and
-their own UUIDs [H]. `gl_rec_write` (`0a04c498`) handles type 2 separately and tests for a zero
-UUID [B].
+their own UUIDs [H]. `gl_rec_write` (`0a04c498`) accepts a UUID only for types 3 and 4; types
+1 and 2 must have a zero UUID [B]. The full format is in `S2_DESIGN.md`, section 2.2.
 
 Consequences:
 
