@@ -9,7 +9,7 @@ Class       = USB
 ClassGuid   = {36FC9E60-C465-11CF-8056-444553540000}
 Provider    = %ProviderName%
 CatalogFile = AppleTypeCPort.cat
-DriverVer   = 11/19/2026,0.1.2.0
+DriverVer   = 12/26/2026,0.2.0.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -43,6 +43,16 @@ ServiceType   = 1
 StartType     = 3
 ErrorControl  = 1
 ServiceBinary = %13%\AppleTypeCPort.sys
+AddReg        = AppleTypeCPort_Switches
+
+; 0 = off.  A value that exists stays (FLG_ADDREG_NOCLOBBER).  They take effect only if the
+; machine table of the firmware (APPT) names Windows as the owner of the port as well.
+; PortOwner: this driver owns the port's hardware; it needs UsbDartOwner too.
+; DpAltMode: DisplayPort lanes are offered to the display driver.
+[AppleTypeCPort_Switches]
+HKR, Parameters, PortOwner,    0x00010003, 0
+HKR, Parameters, UsbDartOwner, 0x00010003, 0
+HKR, Parameters, DpAltMode,    0x00010003, 0
 
 [AppleTypeCPort_Install.NT.Wdf]
 KmdfService = AppleTypeCPort, AppleTypeCPort_WdfSection

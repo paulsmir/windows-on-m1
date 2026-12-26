@@ -2,24 +2,28 @@
 /*
  * AppleTypeCPort: UrsCx client for one Apple USB-C port (ACPI\APPL0007).
  *
- * Design: docs/drivers/usb/DESIGN.md sections 4.1 and 5.4.  m1n1 (EL2) owns the port
- * controller, the ATC PHY and DWC3 bring-up; this driver owns the lifetime of the xHCI
- * function: UrsCx enumerates the host child (URS\APPL0007&HOST, inbox usbxhci) when the
- * port is host-ready and removes it on Detach.  Stage P4 runs in EL2-managed mode
- * (DRIVER_PRESENT stays 0): EL2 decides the PHY mode, this driver only follows PORT_STATE
- * and reports the host role release through GUEST_ROLE.
+ * UrsCx enumerates the host child (URS\APPL0007&HOST, inbox usbxhci) when the port is a
+ * USB host and removes it on Detach.  Two modes, chosen per port and boot (atc_choose_mode):
+ *  - ATC_MODE_OWN: this driver owns port controller, PHY, USB controller core, its DARTs and
+ *    the display crossbar.  own_port.c; docs/drivers/tb-extdisplay/E3_PORT.md.
+ *  - ATC_MODE_FOLLOW: m1n1 (EL2) owns them; this driver only follows PORT_STATE of the
+ *    mailbox and reports the host role release through GUEST_ROLE.  This file;
+ *    docs/drivers/usb/DESIGN.md sections 4.1 and 5.4.
  *
- * Built on the builder 2026-11-17 (scripts/build-driver.ps1, Release ARM64 /W4 /WX).
  * KMDF/UrsCx calls follow the WDK 26100 headers km/urs/1.0/UrsDevice.h.
  */
+#include <initguid.h>
 #include <ntddk.h>
 #include <wdf.h>
 #include <UrsCx.h>
 
 #include "apple_typec_logic.h"
+#include "own_port.h"
 #include "../../shared/include/apple_typec_mailbox.h"
 
 typedef struct {
+    atc_mode mode;             /* set by the resource filter, before the hardware */
+    OWN_PORT own;
     volatile ULONG *mbox;      /* mapped mailbox window (this port) */
     SIZE_T mbox_len;
     WDFINTERRUPT interrupt;
@@ -32,7 +36,11 @@ EVT_WDF_DRIVER_DEVICE_ADD AtcEvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE AtcEvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE AtcEvtReleaseHardware;
 EVT_WDF_DEVICE_D0_ENTRY AtcEvtD0Entry;
+EVT_WDF_DEVICE_D0_EXIT AtcEvtD0Exit;
+EVT_WDF_DRIVER_UNLOAD AtcEvtDriverUnload;
 EVT_WDF_INTERRUPT_ISR AtcEvtIsr;
+EVT_WDF_INTERRUPT_ENABLE AtcEvtInterruptEnable;
+EVT_WDF_INTERRUPT_DISABLE AtcEvtInterruptDisable;
 EVT_WDF_INTERRUPT_DPC AtcEvtDpc;
 EVT_URS_DEVICE_FILTER_RESOURCE_REQUIREMENTS AtcEvtFilterResources;
 EVT_URS_SET_ROLE AtcEvtSetRole;
@@ -59,9 +67,22 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     WDF_DRIVER_CONFIG config;
 
+    WDFDRIVER driver;
+    NTSTATUS status;
+
     WDF_DRIVER_CONFIG_INIT(&config, AtcEvtDeviceAdd);
-    return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config,
-                           WDF_NO_HANDLE);
+    config.EvtDriverUnload = AtcEvtDriverUnload;
+    status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config,
+                             &driver);
+    if (!NT_SUCCESS(status))
+        return status;
+    return OwnDriverLoad(driver); /* on failure it leaves nothing behind */
+}
+
+VOID AtcEvtDriverUnload(WDFDRIVER Driver)
+{
+    UNREFERENCED_PARAMETER(Driver);
+    OwnDriverUnload();
 }
 
 NTSTATUS AtcEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
@@ -83,6 +104,7 @@ NTSTATUS AtcEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     pnp.EvtDevicePrepareHardware = AtcEvtPrepareHardware;
     pnp.EvtDeviceReleaseHardware = AtcEvtReleaseHardware;
     pnp.EvtDeviceD0Entry = AtcEvtD0Entry;
+    pnp.EvtDeviceD0Exit = AtcEvtD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, ATC_CONTEXT);
@@ -98,39 +120,66 @@ NTSTATUS AtcEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     /* Role events come from this driver (port state), not from ID-pin GPIOs. */
     UrsSetHardwareEventSupport(device, TRUE);
 
-    /* The mailbox interrupt is the only interrupt left to this device after the
-     * resource filter; KMDF binds it to the interrupt resource it receives. */
+    status = OwnPortCreate(device, &AtcGetContext(device)->own);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    /* One interrupt is left to this device after the resource filter: of the mailbox, or
+     * of the port controllers.  KMDF binds it to the interrupt resource it receives. */
     WDF_INTERRUPT_CONFIG_INIT(&icfg, AtcEvtIsr, AtcEvtDpc);
+    icfg.EvtInterruptEnable = AtcEvtInterruptEnable;
+    icfg.EvtInterruptDisable = AtcEvtInterruptDisable;
     return WdfInterruptCreate(device, &icfg, WDF_NO_OBJECT_ATTRIBUTES,
                               &AtcGetContext(device)->interrupt);
 }
 
-/* Moves the xHCI window and the xHCI interrupt to the host role; keeps the mailbox
- * window and its interrupt (contract with the generated ACPI, atc_resource_goes_to_host). */
+/* Moves the xHCI window and the xHCI interrupt to the host role; keeps the rest (contracts
+ * with the generated ACPI: atc_resource_goes_to_host, atc_owned_resource_goes_to_host). */
 NTSTATUS AtcEvtFilterResources(WDFDEVICE Device, WDFIORESREQLIST IoResourceRequirementsList,
                                URSIORESLIST HostRoleResources, URSIORESLIST FunctionRoleResources)
 {
+    ATC_CONTEXT *ctx = AtcGetContext(Device);
     ULONG configs, c;
     NTSTATUS status;
 
-    UNREFERENCED_PARAMETER(Device);
+    ctx->mode = ATC_MODE_REFUSE;
+    ctx->own.Row = NULL;
     UNREFERENCED_PARAMETER(FunctionRoleResources); /* no function role on this platform */
 
-    /* Each logical configuration carries the same four descriptors (ACPI _CRS). The host
-     * role lists are filled from the first configuration only. */
+    /* Each logical configuration carries the same descriptors (ACPI _CRS). The host role
+     * lists are filled from the first configuration only. */
     configs = WdfIoResourceRequirementsListGetCount(IoResourceRequirementsList);
     for (c = 0; c < configs; c++) {
         WDFIORESLIST list = WdfIoResourceRequirementsListGetIoResList(IoResourceRequirementsList, c);
         ULONG count = WdfIoResourceListGetCount(list);
         ULONG i, pos = 0;
 
+        if (c == 0) {
+            PIO_RESOURCE_DESCRIPTOR xhci = WdfIoResourceListGetDescriptor(list, 0);
+            const ATC_TABLE_PORT *row;
+
+            if (!xhci || xhci->Type != CmResourceTypeMemory)
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            ctx->own.Host.base = (ULONG64)xhci->u.Memory.MinimumAddress.QuadPart;
+            ctx->own.Host.size = xhci->u.Memory.Length;
+            ctx->mode = OwnChooseMode(ctx->own.Host.base, &row);
+            if (ctx->mode == ATC_MODE_REFUSE)
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            if (ctx->mode == ATC_MODE_OWN)
+                ctx->own.Row = row;
+        }
         for (i = 0; i < count; i++) {
             PIO_RESOURCE_DESCRIPTOR d = WdfIoResourceListGetDescriptor(list, pos);
-            int to_host;
+            int to_host, interrupt;
 
             if (!d)
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
-            to_host = atc_resource_goes_to_host(i, d->Type == CmResourceTypeInterrupt, count);
+            interrupt = d->Type == CmResourceTypeInterrupt;
+            if (!interrupt && d->Type != CmResourceTypeMemory)
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            to_host = ctx->mode == ATC_MODE_OWN
+                          ? atc_owned_resource_goes_to_host(i, interrupt, count)
+                          : atc_resource_goes_to_host(i, interrupt, count);
             if (to_host < 0)
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
             if (!to_host) {
@@ -154,6 +203,10 @@ NTSTATUS AtcEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST 
     ULONG i, n = WdfCmResourceListGetCount(Translated);
 
     UNREFERENCED_PARAMETER(Raw);
+    if (ctx->mode == ATC_MODE_OWN)
+        return OwnPrepare(&ctx->own, Translated);
+    if (ctx->mode != ATC_MODE_FOLLOW)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     for (i = 0; i < n; i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR d = WdfCmResourceListGetDescriptor(Translated, i);
         if (d && d->Type == CmResourceTypeMemory && !ctx->mbox) {
@@ -176,6 +229,8 @@ NTSTATUS AtcEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     ATC_CONTEXT *ctx = AtcGetContext(Device);
 
     UNREFERENCED_PARAMETER(Translated);
+    if (ctx->mode == ATC_MODE_OWN)
+        OwnRelease(&ctx->own);
     if (ctx->mbox) {
         AtcWrite(ctx, ATC_MBOX_GUEST_ROLE, 0);
         MmUnmapIoSpace((PVOID)ctx->mbox, ctx->mbox_len);
@@ -189,8 +244,40 @@ NTSTATUS AtcEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
     ATC_CONTEXT *ctx = AtcGetContext(Device);
 
     UNREFERENCED_PARAMETER(PreviousState);
+    if (ctx->mode == ATC_MODE_OWN)
+        return OwnD0Entry(&ctx->own);
     /* Report the boot state once (cold plug, including a reason-4 boot plan). */
     AtcReport(Device, atc_track_port_state(&ctx->tracker, AtcRead(ctx, ATC_MBOX_PORT_STATE)));
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AtcEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
+{
+    ATC_CONTEXT *ctx = AtcGetContext(Device);
+
+    UNREFERENCED_PARAMETER(TargetState);
+    if (ctx->mode == ATC_MODE_OWN)
+        OwnD0Exit(&ctx->own);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AtcEvtInterruptEnable(WDFINTERRUPT Interrupt, WDFDEVICE AssociatedDevice)
+{
+    ATC_CONTEXT *ctx = AtcGetContext(AssociatedDevice);
+
+    UNREFERENCED_PARAMETER(Interrupt);
+    if (ctx->mode == ATC_MODE_OWN)
+        OwnInterruptEnable(&ctx->own, TRUE);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AtcEvtInterruptDisable(WDFINTERRUPT Interrupt, WDFDEVICE AssociatedDevice)
+{
+    ATC_CONTEXT *ctx = AtcGetContext(AssociatedDevice);
+
+    UNREFERENCED_PARAMETER(Interrupt);
+    if (ctx->mode == ATC_MODE_OWN)
+        OwnInterruptEnable(&ctx->own, FALSE);
     return STATUS_SUCCESS;
 }
 
@@ -200,6 +287,8 @@ BOOLEAN AtcEvtIsr(WDFINTERRUPT Interrupt, ULONG MessageID)
     ULONG seq;
 
     UNREFERENCED_PARAMETER(MessageID);
+    if (ctx->mode == ATC_MODE_OWN)
+        return OwnIsr(&ctx->own);
     if (!ctx->mbox)
         return FALSE;
     seq = AtcRead(ctx, ATC_MBOX_EVENT_SEQ);
@@ -219,15 +308,20 @@ VOID AtcEvtDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject)
     AtcReport(device, atc_track_port_state(&ctx->tracker, AtcRead(ctx, ATC_MBOX_PORT_STATE)));
 }
 
-/* UrsCx calls this after it created (Host) or removed (None) the host child: tell EL2. */
+/* UrsCx created (Host) or removed (None) the host child, or is about to: the documentation
+ * does not say which. */
 NTSTATUS AtcEvtSetRole(WDFDEVICE Device, URS_ROLE Role)
 {
     ATC_CONTEXT *ctx = AtcGetContext(Device);
 
-    if (!ctx->mbox)
-        return STATUS_DEVICE_NOT_READY;
     if (Role == UrsRoleFunction)
         return STATUS_NOT_SUPPORTED;
+    if (ctx->mode == ATC_MODE_OWN) {
+        OwnSetRole(&ctx->own, Role == UrsRoleHost);
+        return STATUS_SUCCESS;
+    }
+    if (!ctx->mbox)
+        return STATUS_DEVICE_NOT_READY;
     AtcWrite(ctx, ATC_MBOX_GUEST_ROLE, atc_guest_role_for(Role == UrsRoleHost));
     return STATUS_SUCCESS;
 }

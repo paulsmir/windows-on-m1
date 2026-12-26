@@ -84,6 +84,37 @@ int main(void)
 
     /* ISR claim on the level line, including sequence wrap. */
     assert(!atc_isr_claim(5, 5) && atc_isr_claim(6, 5) && atc_isr_claim(0, 0xffffffffu));
+    /* Port owned by Windows: memory, interrupt, interrupt, memory... */
+    assert(atc_owned_resource_goes_to_host(0, 0, 9) == 1 && atc_owned_resource_goes_to_host(1, 1, 9) == 1);
+    assert(atc_owned_resource_goes_to_host(2, 1, 9) == 0 && atc_owned_resource_goes_to_host(3, 0, 9) == 0);
+    assert(atc_owned_resource_goes_to_host(8, 0, 9) == 0 && atc_owned_resource_goes_to_host(9, 0, 9) == -1);
+    assert(atc_owned_resource_goes_to_host(0, 1, 9) == -1 && atc_owned_resource_goes_to_host(2, 0, 9) == -1);
+    assert(atc_owned_resource_goes_to_host(3, 1, 9) == -1 && atc_owned_resource_goes_to_host(0, 0, 3) == -1);
+    /* The mailbox layout is not taken for it. */
+    assert(atc_owned_resource_goes_to_host(2, 0, 4) == -1);
+
+    {
+        const atc_area areas[] = {{0x5000, 0x1000}, {0x1000, 0xc00}, {0x1c00, 0x400},
+                                  {0x1800, 0x1000}, {~0ull, 0x10}};
+        assert(atc_area_covered(areas, 5, 0x1000, 0x1800));
+        assert(atc_area_covered(areas, 5, 0x5fff, 1));
+        assert(!atc_area_covered(areas, 5, 0x1000, 0x1801));
+        assert(!atc_area_covered(areas, 5, 0xfff, 2) && !atc_area_covered(areas, 5, 0x3000, 0x2001));
+        assert(!atc_area_covered(areas, 5, 0x1000, 0) && !atc_area_covered(areas, 5, 0x1000, ~0ull));
+        assert(!atc_area_covered(areas, 0, 0x1000, 1));
+    }
+
+    /* Never two owners, never none. */
+    for (unsigned port = 0; port < 3; port++)
+        for (unsigned dart = 0; dart < 3; dart++) {
+            for (unsigned owner = 0; owner < 4; owner++)
+                assert(atc_choose_mode(1, owner, port, dart) == ATC_MODE_REFUSE);
+            assert(atc_choose_mode(0, 0, port, dart) == ATC_MODE_FOLLOW);
+            assert(atc_choose_mode(0, 1, port, dart) == ATC_MODE_FOLLOW);
+            assert(atc_choose_mode(0, 2, port, dart) ==
+                   (port == 1 && dart == 1 ? ATC_MODE_OWN : ATC_MODE_REFUSE));
+            assert(atc_choose_mode(0, 3, port, dart) == ATC_MODE_REFUSE);
+        }
     puts("apple_typec_logic_test: ok");
     return 0;
 }

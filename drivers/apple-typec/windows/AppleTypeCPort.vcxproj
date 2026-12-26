@@ -23,20 +23,34 @@
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
-      <AdditionalIncludeDirectories>include;$(WindowsSdkDir)Include\$(WindowsTargetPlatformVersion)\km\urs\1.0;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>include;include\crt;..\core;..\hw;..\phy;..\..\apple-dcp\core\include;..\..\apple-dcp\hw;..\..\apple-extdisplay\common\include;$(WindowsSdkDir)Include\$(WindowsTargetPlatformVersion)\km\urs\1.0;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>ATC_KERNEL_MODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <TreatWarningAsError>true</TreatWarningAsError>
       <WarningLevel>Level4</WarningLevel>
       <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <!-- The kernel toolset ignores the line above.  wdm.h needs the old preprocessor. -->
+      <AdditionalOptions>/std:c11 /Zc:preprocessor- %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
-    <Link><AdditionalDependencies>$(WindowsSdkDir)Lib\$(WindowsTargetPlatformVersion)\km\arm64\urs\1.0\UrsCxStub.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
+    <Link><AdditionalDependencies>$(WindowsSdkDir)Lib\$(WindowsTargetPlatformVersion)\km\arm64\urs\1.0\UrsCxStub.lib;aux_klib.lib;ntstrsafe.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
     <!-- One version number = one source (docs/drivers/usb/PACKAGES.md): stampinf writes this
          version, not a build time.  Bump it with every package source change. -->
-    <Inf><TimeStamp>0.1.2.0</TimeStamp></Inf>
+    <Inf><TimeStamp>0.2.0.0</TimeStamp></Inf>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="src\driver.c" />
     <ClCompile Include="src\apple_typec_logic.c" />
+    <ClCompile Include="src\own_port.c" />
+    <ClCompile Include="..\core\atc_port.c" />
+    <ClCompile Include="..\hw\atc_hw.c" />
+    <ClCompile Include="..\hw\atc_table.c" />
+    <ClCompile Include="..\hw\atc_backend.c" />
+    <!-- 5287: it compares its two mode enums on purpose, with casts. -->
+    <ClCompile Include="..\phy\atcphy.c"><DisableSpecificWarnings>5287;%(DisableSpecificWarnings)</DisableSpecificWarnings></ClCompile>
+    <ClCompile Include="..\..\apple-dcp\core\src\dcp_dart.c" />
+    <ClCompile Include="..\..\apple-dcp\hw\dcp_hw.c" />
+    <ClCompile Include="..\..\apple-extdisplay\common\src\axd_hpm.c" />
+    <ClCompile Include="..\..\apple-extdisplay\common\src\axd_altmode.c" />
+    <ClCompile Include="..\..\apple-extdisplay\common\src\axd_dptx.c" />
   </ItemGroup>
   <ItemGroup><FilesToPackage Include="$(TargetPath)" /><Inf Include="AppleTypeCPort.inf" /></ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

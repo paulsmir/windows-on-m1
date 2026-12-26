@@ -41,6 +41,49 @@ int atc_resource_goes_to_host(atc_u32 index, int is_interrupt, atc_u32 count)
     return index < 2 ? 1 : 0;
 }
 
+int atc_owned_resource_goes_to_host(atc_u32 index, int is_interrupt, atc_u32 count)
+{
+    if (count < 4 || index >= count || !is_interrupt != !(index == 1 || index == 2))
+        return -1;
+    return index < 2 ? 1 : 0;
+}
+
+int atc_area_covered(const atc_area *areas, atc_u32 count, unsigned long long base,
+                     unsigned long long size)
+{
+    unsigned long long end = base + size;
+    atc_u32 i;
+
+    if (size == 0 || end < base)
+        return 0;
+    while (base < end) {
+        unsigned long long next = base;
+
+        for (i = 0; i < count; i++) {
+            unsigned long long stop = areas[i].base + areas[i].size;
+
+            if (stop > areas[i].base && areas[i].base <= base && stop > next)
+                next = stop;
+        }
+        if (next == base)
+            return 0;
+        base = next;
+    }
+    return 1;
+}
+
+atc_mode atc_choose_mode(int table_broken, atc_u32 row_owner, atc_u32 port_owner_switch,
+                         atc_u32 dart_owner_switch)
+{
+    if (table_broken)
+        return ATC_MODE_REFUSE;
+    if (row_owner <= 1)
+        return ATC_MODE_FOLLOW;
+    /* Nobody else sets the port up in this boot. */
+    return row_owner == 2 && port_owner_switch == 1 && dart_owner_switch == 1 ? ATC_MODE_OWN
+                                                                             : ATC_MODE_REFUSE;
+}
+
 void atc_decode_partner(atc_u32 pc_status, atc_u32 pc_data, atc_partner *out)
 {
     /* spec letter index = (bits 11:10 << 1) | USB3 bit 5 (tipd; tbx_cp_plan_port) */
