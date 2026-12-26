@@ -197,6 +197,11 @@ int main(void) {
   setup(1); halt_now(); assert(send(FAULT, 0u) == OK); consume_resume(); fw[8] = 1u;
   assert(send(FAULT, 0u) == OK && reads == 1 && fw[8] == 0u && fw[12] == 1u);
   assert(LAST.InfoSkip == ADMISSION_GPU_FAULT_SKIP_RESUME_GIVEN);
+  /* A new halt whose count is not stored yet is not a resumed one: its event
+   * must not be dropped, the firmware still waits for a resume. */
+  setup(1); halt_now(); assert(send(FAULT, 0u) == OK); consume_resume();
+  assert(AdmissionTransportHaltResumed(&rt)); fw[8] = 1u;
+  assert(!AdmissionTransportHaltResumed(&rt));
   /* Halted with a resume word still set: no read. */
   setup(1); halt_now(); fw[12] = 1u; assert(send(FAULT, 0u) == OK && reads == 0);
   assert(LAST.InfoSkip == ADMISSION_GPU_FAULT_SKIP_RESUME_GIVEN);

@@ -4375,13 +4375,13 @@ static APPLE_AGX_BACKEND_BOOL AdmissionTransportRecover(
                                ADMISSION_REGIONC_PENDING_STAMPS_OFFSET);
   /* Asahi recover(): up to 100 ms for halted. The driver's own resume writes
    * halted = 0, so halted != 0 is a halt it has not resumed; halt_count may
-   * be stored after halted, so the same bound also waits for a new count
-   * (without one the halt is resumed as before, but FAULT_INFO is not read). */
+   * be stored after halted, so the same bound also waits for a new count (0
+   * before the first halt: EXP2340 acknowledged N = 0). Without one the halt
+   * is resumed as before, but FAULT_INFO is not read. */
   deadline = AdmissionPlatformNowMs() + 100u;
   KeMemoryBarrier();
   while (status[0x20u / 4u] == 0u ||
-         (runtime->HaltResumed &&
-          status[0x10u / 4u] == runtime->ResumedHaltCount)) {
+         status[0x10u / 4u] == runtime->ResumedHaltCount) {
     if (AdmissionPlatformNowMs() >= deadline)
       break;
     KeStallExecutionProcessor(50u);
