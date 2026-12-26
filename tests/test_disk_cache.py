@@ -154,7 +154,7 @@ class DiskCache(unittest.TestCase):
         self.assertEqual({n for n in read if not n.startswith(tuple(prefixes))}, set())
 
     def test_no_key_is_built_without_a_scope(self):
-        """The switch is off by default: the memory store then does no work for the disk, in no library."""
+        """Switched off, refused, or in another library: the memory store then does no work for the disk."""
         source = (ROOT / 'drivers/apple-agx/mesa/dxbc/dxbc_translation_cache.c').read_text()
         for name in ('from_disk(', 'dxbc_translation_cache_put('):
             body = block(source, '\n' + name)

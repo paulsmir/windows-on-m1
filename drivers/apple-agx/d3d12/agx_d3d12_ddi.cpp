@@ -6778,8 +6778,8 @@ static UINT DiskProcessRefusal() {
 }
 /* EXP3286: finished shaders across process runs (agx_win32_disk_cache.h), in
  * the runtime's cache: D3D12DDI_FEATURE_0021_SHADERCACHING. Read once per
- * process: APPLE_AGX_D3D12_DISK_CACHE=1 offers the feature where
- * DiskProcessRefusal allows it, anything else offers none and changes nothing.
+ * process: the feature is offered where DiskProcessRefusal allows it;
+ * APPLE_AGX_D3D12_DISK_CACHE=0 offers none and changes nothing.
  * Receipts: measure-d3d12-disk-feature {1 asked | 2 versions asked | 3 enabled
  * | 4 callbacks, detail | 5 refused, DiskProcessRefusal's reason, or 7: no
  * kind of entry is chosen};
@@ -6790,15 +6790,16 @@ static UINT DiskProcessRefusal() {
  * longest get, stores, refused, bytes written, us in stores}, where a get with
  * a hit is two calls; measure-d3d12-disk-identity.
  * APPLE_AGX_D3D12_DISK_CACHE_KINDS=<sum>, read once: 1 translated NIR, 2 pass
- * records, 4 native code; unset: all. 6 leaves out every kind that Mesa's
- * NIR reader would read. Any other value chooses none and refuses the cache. */
+ * records, 4 native code; unset: 6, no kind that Mesa's NIR reader would read
+ * (AGX_WIN32_DISK_WITHOUT_NIR); the translations saved a game 0.24 s in a whole
+ * run (EXP3357). Any other value chooses none and refuses the cache. */
 static uint32_t DiskCacheKinds() {
     static volatile LONG state; /* 0 unread, 1 + the kinds */
     LONG value = state;
     if (!value) {
         char digit[2] = {};
         const DWORD length = GetEnvironmentVariableA("APPLE_AGX_D3D12_DISK_CACHE_KINDS", digit, sizeof(digit));
-        value = 1 + (!length ? static_cast<LONG>(AGX_WIN32_DISK_ALL)
+        value = 1 + (!length ? static_cast<LONG>(AGX_WIN32_DISK_WITHOUT_NIR)
                              : length == 1 && digit[0] >= '1' && digit[0] <= '7' ? digit[0] - '0' : 0);
         InterlockedExchange(&state, value);
     }
@@ -6809,7 +6810,7 @@ static bool DiskCacheEnabled() {
     LONG value = state;
     if (!value) {
         char flag[2] = {};
-        value = GetEnvironmentVariableA("APPLE_AGX_D3D12_DISK_CACHE", flag, sizeof(flag)) == 1 && flag[0] == '1' ? 1 : 2;
+        value = GetEnvironmentVariableA("APPLE_AGX_D3D12_DISK_CACHE", flag, sizeof(flag)) == 1 && flag[0] == '0' ? 2 : 1;
         UINT refused[2] = {5u, value == 1 ? DiskProcessRefusal() : 0u};
         if (value == 1 && !refused[1] && !DiskCacheKinds()) refused[1] = 7u;
         if (refused[1]) {
@@ -11683,8 +11684,8 @@ static void FillD3D12DDI_DEVICE_FUNCS_CORE_0088(D3D12DDI_DEVICE_FUNCS_CORE_0088 
  * D3D12DDI_TABLE_TYPE_0020_EXTENDED_FEATURES (0x20 bytes, the _0021 table)
  * although GetOptionalDDITables lists nothing, and failed device creation
  * when it was refused. No extended feature (video, content protection, render
- * passes, downlevel support) is offered, except shader caching with
- * APPLE_AGX_D3D12_DISK_CACHE=1 (AgxD3d12DiskScope). */
+ * passes, downlevel support) is offered, except shader caching
+ * (DiskCacheEnabled, AgxD3d12DiskScope). */
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
 static void DiskFeatureReceipt(UINT step, UINT detail) {
     const UINT receipt[] = {step, detail};

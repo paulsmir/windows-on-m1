@@ -26,7 +26,7 @@ static const char *setting, *kinds;
 static unsigned GetEnvironmentVariableA(const char *n, char *o, size_t c) {
     const bool which = !strcmp(n, "APPLE_AGX_D3D12_DISK_CACHE_KINDS");
     assert(which || !strcmp(n, "APPLE_AGX_D3D12_DISK_CACHE"));
-    assert(!which || (setting && !strcmp(setting, "1"))); // the cache off: the kinds are not even read
+    assert(!which || (!setting || strcmp(setting, "0"))); // the cache off: the kinds are not even read
     const char *s = which ? kinds : setting;
     if (!s) return 0;
     if (strlen(s) >= c) return (unsigned)strlen(s) + 1;
@@ -147,8 +147,8 @@ int main(int argc, char **argv) {
     if (argc > 2) process = argv[2];
     const UINT reason = argc > 3 ? (UINT)atoi(argv[3]) : 0u;
     kinds = argc > 4 ? argv[4] : nullptr;
-    const UINT chosen = kinds ? (UINT)atoi(kinds) : 7u; // with reason 7: anything
-    const bool on = setting && !strcmp(setting, "1") && !reason;
+    const UINT chosen = kinds ? (UINT)atoi(kinds) : 6u; // unset: no translations; with reason 7: anything
+    const bool on = (!setting || strcmp(setting, "0")) && !reason; // on by default, exactly 0 turns it off
     AGX_D3D12_OWNER owner;
     AgxD3d12Device device = {{&rt_device}, nullptr, nullptr, &owner};
     AgxD3d12PipelineState pso = {&rt_pso}, internal = {nullptr};

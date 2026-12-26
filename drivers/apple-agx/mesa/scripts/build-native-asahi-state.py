@@ -178,7 +178,7 @@ VARIANT_CACHE_KEY = r'''
 /* Windows: a process-lifetime, in-memory variant store
  * (winsys/agx_win32_variant_cache.h) stands in for Mesa's disk cache, which
  * this build does not have (no ENABLE_SHADER_CACHE; agx_disk_cache_init is
- * removed, screen->disk_cache is NULL). With APPLE_AGX_D3D12_DISK_CACHE=1 the
+ * removed, screen->disk_cache is NULL). Unless APPLE_AGX_D3D12_DISK_CACHE=0 the
  * same entries also go to the D3D12 runtime's cache (agx_win32_disk_cache.h),
  * whose own key adds the driver build, the GPU and every environment switch.
  *
