@@ -109,7 +109,16 @@ typedef const void VOID_CONST;
 #define ADMISSION_PATCH_LIST_SIZE 64u
 #define UNREFERENCED_PARAMETER(x) (void)(x)
 #define RtlZeroMemory(p,n) memset((p),0,(n))
-#define RtlCopyMemory(d,s,n) memcpy((d),(s),(n))
+/* Tables the test names are device memory: only whole aligned 64-byte blocks. */
+static const char *replay_device_page[4];
+static void replay_copy(void *d,const void *s,size_t n) {
+  for(int i=0;i<4;++i)
+    if(replay_device_page[i] && (const char *)s>=replay_device_page[i] &&
+       (const char *)s<replay_device_page[i]+0x4000)
+      assert(((((uintptr_t)s)|((uintptr_t)d)|n)&63u)==0u);
+  memcpy(d,s,n);
+}
+#define RtlCopyMemory(d,s,n) replay_copy((d),(s),(n))
 #define RtlMoveMemory(d,s,n) memmove((d),(s),(n))
 #define RtlCompareMemory(a,b,n) ((SIZE_T)(memcmp((a),(b),(n))==0 ? (n) : 0))
 #define KeMemoryBarrier() __sync_synchronize()

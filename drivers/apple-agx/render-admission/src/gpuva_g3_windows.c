@@ -765,7 +765,8 @@ Invalid:
 
 /* Copies the broker's table back to VidMm's page: its entries [first, first +
  * count) if that is all that can differ, else the whole page. The source is
- * not cached, so every byte counts (EXP3334: 64 us for a whole page). */
+ * not cached, so every byte counts (EXP3334: 64 us for a whole page), and
+ * device memory: whole aligned blocks of 64 bytes, for no unaligned access. */
 NTSTATUS AdmissionGpuvaG3MirrorTable(
     ADMISSION_G3_PROCESS *process, ULONGLONG original_ipa,
     PVOID original_cpu_address, UINT first, UINT count) {
@@ -783,6 +784,8 @@ NTSTATUS AdmissionGpuvaG3MirrorTable(
         first = 0u;
         count = 2048u;
       }
+      count = ((first + count + 7u) & ~7u) - (first & ~7u);
+      first &= ~7u;
       ++process->State->LeafWork.Copies[count == 2048u ? 0u : 1u];
       RtlCopyMemory((PUCHAR)original_cpu_address + first * sizeof(ULONGLONG),
                     (PUCHAR)entry->Memory.CpuAddress + first * sizeof(ULONGLONG),

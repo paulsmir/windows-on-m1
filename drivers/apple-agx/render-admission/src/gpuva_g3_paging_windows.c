@@ -178,6 +178,8 @@ static BOOLEAN AdmissionG3RegisterTable(ADMISSION_G3_PROCESS *process,
     if (table->Ipa == table_ipa) break;
   reused = table && table->Level != level;
   if (reused) {
+    /* The broker's table is emptied here; VidMm's page is not. */
+    InterlockedIncrement64(&process->State->LeafWork.CopyEpoch);
     for (edge = process->Graph.Parents; edge; edge = edge->Next)
       if (edge->Ipa == table_ipa) ++count;
     if (count) {

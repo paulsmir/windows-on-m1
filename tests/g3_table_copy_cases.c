@@ -74,6 +74,7 @@ static void table_copy_cases(void) {
   ADMISSION_G3_PROCESS *p=sys_process(&a,0x20000,0);
   tc_link(&a,p,0x24000,1,leaves[1]);
   p->Graph.Allocate=tc_nodes;
+  for(i=0;i<2;++i) replay_device_page[i]=tc_shadow(p,leaves[i])->Memory.CpuAddress;
   for(i=0;i<4;++i) {ptes[i].Flags=0x41;ptes[i].PageAddress=0x100+i;}
 
   /* Only the update's own entries are read and written. */
@@ -99,6 +100,18 @@ static void table_copy_cases(void) {
   assert(tc_entries(leaves[1])>250);
   expect_ok("table copy after fill",sys_update(&a,p,local_cpu+leaves[1],0,16,4,ptes,0,0));
   tc_same(p,leaves[1]);
+  /* Leaf, middle, leaf again through links alone; the root moves in between.
+   * The broker's table was emptied twice, VidMm's page still has the leaves. */
+  { DXGK_PTE none={0};
+    expect_ok("table copy level middle",sys_update(&a,p,local_cpu+0x4c000,1,0,1,&none,0,0));
+    expect_ok("table copy level root",sys_update(&a,p,local_cpu+0x50000,2,0,1,&none,0,0));
+    expect_ok("table copy level leaf",sys_update(&a,p,local_cpu+0x48000,0,8,4,ptes,0,0));
+    none.Flags=0x41;none.PageTableAddress=0x48000>>12;
+    expect_ok("table copy as middle",sys_update(&a,p,local_cpu+0x50000,2,3,1,&none,0,0));
+    assert(AppleAgxGpuvaG3GraphBindRoot(&p->Graph,tc_shadow(p,0x20000)->BrokerIpa));
+    expect_ok("table copy as leaf",sys_update(&a,p,local_cpu+0x4c000,1,5,1,&none,0,0));
+    expect_ok("table copy level again",sys_update(&a,p,local_cpu+0x48000,0,80,4,ptes,0,0));
+    tc_same(p,0x48000); }
   /* The page held something else; VidMm initializes it again, in parts. */
   memset(local_cpu+leaves[0],0x5a,0x4000);
   expect_ok("table copy reuse",tc_initial(&a,p,leaves[0],256));
@@ -147,5 +160,6 @@ static void table_copy_cases(void) {
     else {++failed;assert(!memcmp(old,local_cpu+leaf,sizeof(old)));}
   }
   assert(failed>50 && rolled>20 && retired>5);
+  replay_device_page[0]=replay_device_page[1]=NULL;
   printf("table copy: PASS failed=%u rolled=%u retired=%u\n",failed,rolled,retired);
 }
