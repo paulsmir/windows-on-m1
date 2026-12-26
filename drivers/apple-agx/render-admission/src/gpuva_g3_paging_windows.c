@@ -86,6 +86,27 @@ static VOID AdmissionG3PoolPagingRefs(ADMISSION_CONTEXT *adapter,
   AdmissionMemoryPoolUnlock(adapter);
 }
 
+/* Eviction tracking: a user process's entries [first, first + count) are about
+ * to be published (+1) or have ended (-1). Exactly the arrays that become or
+ * were ResidentPtes, once each. The paging process has none. */
+VOID AdmissionG3PoolUserRefs(ADMISSION_G3_PROCESS *process,
+    const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *ptes, UINT first, UINT count,
+    const ADMISSION_POOL_PLACEMENT *owner, int delta) {
+  ADMISSION_CONTEXT *adapter = process->State->Adapter;
+  ADMISSION_POOL_DEMAND *demand = NULL;
+  UINT i;
+  if (ptes == NULL || adapter == NULL || !adapter->PoolEvictTrack) return;
+  for (i = first; i < first + count; ++i) {
+    if (!ptes[i].Flags || ptes[i].SegmentId != ADMISSION_MEMORY_POOL_SEGMENT)
+      continue;
+    if (demand == NULL && (demand = AdmissionMemoryPoolLock(adapter)) == NULL)
+      return;
+    AdmissionPoolEvictUserRef(demand, ptes[i].GuestIpa - adapter->PoolIpa,
+                              owner, process->Graph.ProcessId, delta);
+  }
+  if (demand != NULL) AdmissionMemoryPoolUnlock(adapter);
+}
+
 static BOOLEAN AdmissionG3RetireSystemSubtree(ADMISSION_G3_PROCESS *process,
     ULONGLONG table_ipa, ULONGLONG retired_parent, UINT depth) {
   APPLE_AGX_GPUVA_G3_NODE *edge;
@@ -115,6 +136,7 @@ static BOOLEAN AdmissionG3RetireSystemSubtree(ADMISSION_G3_PROCESS *process,
   for (shadow = process->TableShadows; shadow; shadow = shadow->Next) {
     if (shadow->BrokerIpa != table_ipa) continue;
     AdmissionG3NativeInvalidatePtes(process, shadow->ResidentPtes, 0u, 8192u);
+    AdmissionG3PoolUserRefs(process, shadow->ResidentPtes, 0u, 8192u, NULL, -1);
     if (process->CpuOnlyMappings)
       AdmissionG3PoolPagingRefs(process->State->Adapter, shadow->LogicalPtes,
                                 NULL, 0u, 8192u);
@@ -151,6 +173,7 @@ static void AdmissionG3ResetTableShadow(ADMISSION_G3_PROCESS *process,
   for (s = process->TableShadows; s; s = s->Next) {
     if (s->BrokerIpa != table_ipa) continue;
     AdmissionG3NativeInvalidatePtes(process, s->ResidentPtes, 0u, 8192u);
+    AdmissionG3PoolUserRefs(process, s->ResidentPtes, 0u, 8192u, NULL, -1);
     if (s->ResidentPtes) {
       for (UINT i = 0u; i < 8192u; ++i)
         if (s->ResidentPtes[i].Flags &&
@@ -521,6 +544,9 @@ static NTSTATUS AdmissionG3PoolPlace(ADMISSION_CONTEXT *adapter,
                                     0x1000ULL))
           status = STATUS_INSUFFICIENT_RESOURCES;
     }
+    if (placed == AdmissionPoolPlaced)
+      AdmissionPoolEvictPlaced(demand, &handle->PoolPlacement,
+                               handle->Object.Description.Size);
   }
   AdmissionMemoryPoolUnlock(adapter);
   return status;
@@ -940,6 +966,7 @@ static NTSTATUS AdmissionG3UpdateLeaf(
   UINT i, j, first, count, first_group, groups, acquired = 0u, published = 0u;
   UINT valid = 0u;
   UINT run_end = 0u; /* groups below it are mapped or were offered to a run */
+  BOOLEAN referenced = FALSE; /* candidate counts in the eviction tracking */
   APPLE_AGX_GPUVA_G3_LEAF_WORK *work = &process->State->LeafWork;
   /* With the kept table: a first resident record, installed on success. */
   APPLE_AGX_GPUVA_G3_LOGICAL_PTE *resident = NULL;
@@ -1120,6 +1147,13 @@ static NTSTATUS AdmissionG3UpdateLeaf(
     }
     ++acquired;
   }
+  {
+    /* Before the first of them is published. */
+    const ADMISSION_ALLOCATION_HANDLE *handle = AdmissionG3LeafHandle(update);
+    AdmissionG3PoolUserRefs(process, candidate, first, count,
+                            handle ? &handle->PoolPlacement : NULL, 1);
+    referenced = TRUE;
+  }
   started = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
   work->Phase[APPLE_AGX_GPUVA_G3_PHASE_FRAMES] += started - phase;
   phase = started;
@@ -1204,6 +1238,15 @@ static NTSTATUS AdmissionG3UpdateLeaf(
         if (kept) work->Buffer = NULL; /* the shadow owns it now */
         candidate = NULL;
         acquired = 0u;
+        /* Both sets stay counted: either may still be in use. */
+        referenced = FALSE;
+        if (adapter->PoolEvictTrack) {
+          ADMISSION_POOL_DEMAND *demand = AdmissionMemoryPoolLock(adapter);
+          if (demand != NULL) {
+            ++demand->EvictStats.UncertainLeaves;
+            AdmissionMemoryPoolUnlock(adapter);
+          }
+        }
       }
       goto Done;
     }
@@ -1260,6 +1303,8 @@ static NTSTATUS AdmissionG3UpdateLeaf(
   work->Phase[APPLE_AGX_GPUVA_G3_PHASE_PUBLISH] += started - phase;
   phase = started;
   /* Publication and TLB acknowledgement precede release of the old lifetime. */
+  AdmissionG3PoolUserRefs(process, shadow->ResidentPtes, first, count, NULL, -1);
+  referenced = FALSE; /* the new ones stay with the shadow */
   AdmissionG3NativeInvalidatePtes(process, shadow->ResidentPtes,
       first_group * 4u, groups * 4u);
   AdmissionG3NativeInvalidatePtes(process, candidate,
@@ -1301,6 +1346,8 @@ static NTSTATUS AdmissionG3UpdateLeaf(
   work->Phase[APPLE_AGX_GPUVA_G3_PHASE_RECORD] +=
       (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart - phase;
 Done:
+  if (referenced)
+    AdmissionG3PoolUserRefs(process, candidate, first, count, NULL, -1);
   for (i = 0u; i < acquired; ++i)
     if (candidate[first + i].Flags &&
         ADMISSION_G3_FRAME_SEGMENT(candidate[first + i].SegmentId))

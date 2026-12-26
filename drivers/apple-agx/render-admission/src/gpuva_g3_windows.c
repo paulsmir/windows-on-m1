@@ -4058,6 +4058,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiDestroyProcess(
       if (*link == entry) *link = entry->NextBroker;
     }
     if (entry->ResidentPtes != NULL) {
+      AdmissionG3PoolUserRefs(process, entry->ResidentPtes, 0u, 8192u, NULL, -1);
       for (UINT i = 0u; i < 8192u; ++i)
         if (entry->ResidentPtes[i].Flags &&
             ADMISSION_G3_FRAME_SEGMENT(entry->ResidentPtes[i].SegmentId))

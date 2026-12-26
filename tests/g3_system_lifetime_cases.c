@@ -197,6 +197,93 @@ static void m2f3_demand_pool_cases(ADMISSION_CONTEXT *a, ADMISSION_G3_STATE *sta
   replay_pool_ipa=replay_pool_bytes=0;
   puts("M2-f3 demand pool: PASS");
 }
+/* Eviction tracking: a granule's UserRefs must equal the valid segment-3 PTEs
+ * that user processes' records hold (pending ones included), after every way
+ * an entry can end. One lost decrement keeps memory for good; one lost
+ * increment calls a mapped granule free. */
+static void evict_refs_agree_at(ADMISSION_G3_STATE *state,const ADMISSION_POOL_EVICT *track,UINT total,int line) {
+  UINT refs[16]={0},sum=0;
+  for(PLIST_ENTRY l=state->Processes.Flink;l!=&state->Processes;l=l->Flink) {
+    ADMISSION_G3_PROCESS *p=CONTAINING_RECORD(l,ADMISSION_G3_PROCESS,Link);
+    for(ADMISSION_G3_TABLE_SHADOW *s=p->TableShadows;s;s=s->Next) for(UINT set=0;set<2;++set) {
+      const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *e=set?s->PendingPtes:s->ResidentPtes;
+      for(UINT i=0;e && i<8192u;++i)
+        if(e[i].Flags && e[i].SegmentId==ADMISSION_MEMORY_POOL_SEGMENT) ++refs[(e[i].GuestIpa-m2f3_pool_ipa)>>16];
+    }
+  }
+  for(UINT i=0;i<16;++i) {
+    if(track[i].UserRefs!=refs[i]) fprintf(stderr,"line %d granule %u: counted %u, in tables %u\n",line,i,track[i].UserRefs,refs[i]);
+    assert(track[i].UserRefs==refs[i]);sum+=refs[i];}
+  if(sum!=total) fprintf(stderr,"line %d: %u entries, expected %u\n",line,sum,total);
+  assert(sum==total);
+}
+#define evict_refs_agree(s,t,n) evict_refs_agree_at(s,t,n,__LINE__)
+static void evict_user_ref_cases(ADMISSION_CONTEXT *a,ADMISSION_G3_STATE *state,ADMISSION_G3_PROCESS *p,
+                                 void *leaf,REPLAY_BROKER *b) {
+  static ADMISSION_POOL_GRANULE granules[16];
+  static unsigned long long candidates[16];
+  static ADMISSION_POOL_EVICT track[16];
+  const ADMISSION_POOL_DEMAND_OPS ops={0,m2f3_commit,m2f3_release};
+  ADMISSION_POOL_DEMAND demand;
+  ADMISSION_ALLOCATION_HANDLE bo={0};
+  ADMISSION_ALLOCATION_DESCRIPTION shape;
+  DXGK_PTE four[8]={0},zero={0},parent={0};
+  assert(AdmissionPoolDemandInit(&demand,granules,candidates,16u,&ops));
+  /* The cases before left entries; the driver tracks from its start. */
+  expect_ok("evict clean table",sys_update(a,p,leaf,0,0,8192,&zero,0,1));
+  AdmissionPoolEvictStart(&demand,track);
+  m2f3_state=state;m2f3_pool_ipa=system_ipa+0x1000000ULL;
+  replay_pool_ipa=m2f3_pool_ipa;replay_pool_bytes=0x100000ULL;
+  a->PoolDemand=&demand;a->PoolIpa=m2f3_pool_ipa;replay_pool_demand=&demand;a->PoolEvictTrack=TRUE;
+  assert(AdmissionAllocationDescribe(0x20000u,1u,1u,2u,28u,1u,&shape));
+  assert(AdmissionAllocationCreate(&shape,&bo.Object));
+  sys_allocation=&bo;sys_allocation_offset=0;
+  for(UINT i=0;i<8;++i){four[i].Valid=1;four[i].Segment=ADMISSION_MEMORY_POOL_SEGMENT;four[i].PageAddress=(0x40000ULL>>12)+i;}
+  /* Success: new, the same again, 64K over 4K, part of it, all of it. */
+  expect_ok("evict map",sys_update(a,p,leaf,0,64,8,four,0,0)); evict_refs_agree(state,track,8);
+  assert(bo.PoolPlacement.Id && track[4].Id==bo.PoolPlacement.Id);
+  expect_ok("evict map again",sys_update(a,p,leaf,0,64,8,four,0,0)); evict_refs_agree(state,track,8);
+  expect_ok("evict map 64K",sys_update(a,p,leaf,0,4,1,four,1,0)); evict_refs_agree(state,track,16);
+  expect_ok("evict unmap part",sys_update(a,p,leaf,0,66,3,&zero,0,1)); evict_refs_agree(state,track,13);
+  expect_ok("evict unmap",sys_update(a,p,leaf,0,64,16,&zero,0,1)); evict_refs_agree(state,track,0);
+  /* Failure: the second group is refused after the first was published. */
+  expect_ok("evict map grant",sys_update(a,p,leaf,0,64,8,four,0,0));
+  b->bad_subpage=m2f3_pool_ipa+0x44000ULL;
+  assert(!NT_SUCCESS(sys_update(a,p,leaf,0,96,8,four,0,0)) && !p->Graph.Uncertain);
+  b->bad_subpage=0; evict_refs_agree(state,track,8);
+  /* The paging process is not a user. */
+  { ADMISSION_G3_PROCESS *pp=sys_process(a,0x20000,1);
+    expect_ok("evict paging",sys_update(a,pp,local_cpu+0x28000,0,64,8,four,0,0));
+    evict_refs_agree(state,track,8);
+    expect_ok("evict paging destroy",AdmissionDdiDestroyProcess(a,pp)); }
+  /* The branch above the table is detached, then linked again. */
+  expect_ok("evict detach",sys_update(a,p,local_cpu+0x14000,1,0,1,&zero,0,0)); evict_refs_agree(state,track,0);
+  parent.Flags=0x41;parent.PageAddress=0x18;
+  expect_ok("evict attach",sys_update(a,p,local_cpu+0x14000,1,0,1,&parent,0,0));
+  expect_ok("evict map after attach",sys_update(a,p,leaf,0,64,8,four,0,0)); evict_refs_agree(state,track,8);
+  /* A table with entries that nothing links becomes a table of another level. */
+  { ADMISSION_G3_PROCESS *q=sys_process(a,0x30000,0);void *loose=local_cpu+0x38000;
+    expect_ok("evict unlink",sys_update(a,q,local_cpu+0x34000,1,0,1,&zero,0,0));
+    expect_ok("evict loose map",sys_update(a,q,loose,0,64,8,four,0,0)); evict_refs_agree(state,track,16);
+    expect_ok("evict table reuse",sys_update(a,q,loose,1,0,1,&zero,0,0)); evict_refs_agree(state,track,8);
+    expect_ok("evict loose map 2",sys_update(a,q,loose,0,64,8,four,0,0)); evict_refs_agree(state,track,16);
+    /* A process ends with entries. */
+    expect_ok("evict destroy",AdmissionDdiDestroyProcess(a,q)); evict_refs_agree(state,track,8); }
+  assert(demand.EvictStats.UserRefUnderflows==0u && demand.EvictStats.ReturnedNoIn==0u &&
+         demand.EvictStats.UncertainLeaves==0u);
+  /* The table write is not acknowledged: old and new entries both stay. */
+  { ADMISSION_G3_PROCESS *q=sys_process(a,0x40000,0);void *lost=local_cpu+0x48000;
+    expect_ok("evict before loss",sys_update(a,q,lost,0,64,4,four,0,0)); evict_refs_agree(state,track,12);
+    b->sync_failures=1u;sys_allocation_offset=0x4000ULL;
+    assert(!NT_SUCCESS(sys_update(a,q,lost,0,68,4,four+4,0,0)) && q->Graph.Uncertain);
+    b->sync_failures=0u;sys_allocation_offset=0;
+    evict_refs_agree(state,track,16); assert(demand.EvictStats.UncertainLeaves==1u);
+    RemoveEntryList(&q->Link); }
+  expect_ok("evict end",sys_update(a,p,leaf,0,64,8,&zero,0,1));
+  sys_allocation=NULL;a->PoolEvictTrack=FALSE;
+  a->PoolDemand=NULL;a->PoolIpa=0;replay_pool_demand=NULL;replay_pool_ipa=replay_pool_bytes=0;
+  puts("evict user refs: PASS");
+}
 static void r134_system_64k_cases(void) {
   ADMISSION_CONTEXT a={0}; ADMISSION_G3_STATE state={0}; REPLAY_BROKER b={0};
   APPLE_AGX_GPUVA_V5_IO io={&b,ReplayWrite64,ReplayRead64,ReplayWrite32,ReplayBarrier, 0};
@@ -275,6 +362,7 @@ static void r134_system_64k_cases(void) {
   for(UINT j=16;j<32;++j) assert(!s->LogicalPtes[j].Flags);
   m2f2_pool_segment_cases(&a,&state,p,leaf);
   m2f3_demand_pool_cases(&a,&state,p,leaf);
+  evict_user_ref_cases(&a,&state,p,leaf,&b);
   expect_ok("R134 destroy",AdmissionDdiDestroyProcess(&a,p));
   free(local_cpu);local_cpu=NULL;
   puts("R134 system 64K outer DDI: PASS");

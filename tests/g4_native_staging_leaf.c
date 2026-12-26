@@ -22,6 +22,7 @@
 #include "apple_agx_gpuva_g3_translation.h"
 #include "apple_agx_g3_native_cache.h"
 #include "render_omitted_leaves.h"
+#include "render_pool_demand.h"
 #include "render_native_staging_receipt.h"
 #define APPLE_AGX_NATIVE_STAGING 1
 #define VOID void
@@ -56,7 +57,7 @@ typedef long LONG;
 typedef struct {long long QuadPart;} QPC;
 static QPC KeQueryPerformanceCounter(void *p) {(void)p;return (QPC){123};}
 
-typedef struct _ADMISSION_CONTEXT {int Id;} ADMISSION_CONTEXT;
+typedef struct _ADMISSION_CONTEXT {int Id, PoolEvictTrack;} ADMISSION_CONTEXT;
 typedef struct { int unused; } ADMISSION_G3_PAGING_FAILURE;
 typedef struct { void *Owner; } *PEPROCESS;
 typedef struct { PFN_NUMBER *Pfn; } MDL, *PMDL;
@@ -66,6 +67,7 @@ typedef struct {
   struct { ULONG Magic; struct { ULONGLONG Size; } Description; } Object;
   PVOID NativeStagingBinding;
   ULONG GdiType;
+  ADMISSION_POOL_PLACEMENT PoolPlacement;
 } ADMISSION_ALLOCATION_HANDLE;
 #define ADMISSION_ALLOCATION_TYPE_GDI_STAGING_CPUVISIBLE 2u
 static void AdmissionNoteGdiGroup(int mapped) {(void)mapped;abort();}
@@ -146,6 +148,13 @@ static void AdmissionG3NoteLocalPlacement(ADMISSION_CONTEXT *a,
 static void AdmissionG3PoolPagingRefs(ADMISSION_CONTEXT *a,
     APPLE_AGX_GPUVA_G3_LOGICAL_PTE *old, APPLE_AGX_GPUVA_G3_LOGICAL_PTE *next,
     UINT first, UINT count) { (void)a;(void)old;(void)next;(void)first;(void)count; }
+static void AdmissionG3PoolUserRefs(ADMISSION_G3_PROCESS *p,
+    const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *ptes, UINT first, UINT count,
+    const ADMISSION_POOL_PLACEMENT *owner, int delta) {
+  (void)p; (void)ptes; (void)first; (void)count; (void)owner; (void)delta;
+}
+static ADMISSION_POOL_DEMAND *AdmissionMemoryPoolLock(ADMISSION_CONTEXT *a) {(void)a;return NULL;}
+static void AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *a) {(void)a;}
 static void AdmissionG3CountLeaf64K(STATE *s,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *u) { (void)s;(void)u; }
 static int AppleAgxGpuvaG3MappingAcquire(GRAPH *g, ULONGLONG ipa) {

@@ -10,9 +10,10 @@
 #include "apple_agx_gpuva_g3_translation.h"
 #include "apple_agx_g3_native_cache.h"
 #include "render_omitted_leaves.h"
+#include "render_pool_demand.h"
 #define VOID void
 #define ADMISSION_ALLOCATION_OBJECT_MAGIC 42
-typedef struct { struct { unsigned Magic; struct {uint64_t Size;} Description;} Object;unsigned GdiType;} ADMISSION_ALLOCATION_HANDLE;
+typedef struct { struct { unsigned Magic; struct {uint64_t Size;} Description;} Object;unsigned GdiType;ADMISSION_POOL_PLACEMENT PoolPlacement;} ADMISSION_ALLOCATION_HANDLE;
 #define ADMISSION_ALLOCATION_TYPE_GDI_STAGING_CPUVISIBLE 2u
 static unsigned gdi_groups[2];
 static void AdmissionNoteGdiGroup(int mapped) {++gdi_groups[mapped?0:1];}
@@ -42,7 +43,7 @@ typedef uintptr_t ULONG_PTR;
 #define RtlZeroMemory(p,n) memset(p,0,n)
 #define RtlCopyMemory(d,s,n) memcpy(d,s,n)
 typedef struct { ULONGLONG GuestIpaAddress, Bytes; } ADMISSION_SCANOUT_MEMORY_VIEW;
-typedef struct { int unused; } ADMISSION_CONTEXT, ADMISSION_G3_PAGING_FAILURE;
+typedef struct { int PoolEvictTrack; } ADMISSION_CONTEXT, ADMISSION_G3_PAGING_FAILURE;
 typedef struct {
   UINT Valid, Zero, CacheCoherent, NoExecute, LargePage, PhysicalAdapterIndex;
   UINT PageTablePageSize, SystemReserved0, Reserved, Segment, ReadOnly;
@@ -104,6 +105,13 @@ static void AdmissionG3NoteLocalPlacement(ADMISSION_CONTEXT *a,
 static void AdmissionG3PoolPagingRefs(ADMISSION_CONTEXT *a,
     APPLE_AGX_GPUVA_G3_LOGICAL_PTE *old, APPLE_AGX_GPUVA_G3_LOGICAL_PTE *next,
     UINT first, UINT count) { (void)a;(void)old;(void)next;(void)first;(void)count; }
+static void AdmissionG3PoolUserRefs(ADMISSION_G3_PROCESS *p,
+    const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *ptes, UINT first, UINT count,
+    const ADMISSION_POOL_PLACEMENT *owner, int delta) {
+  (void)p; (void)ptes; (void)first; (void)count; (void)owner; (void)delta;
+}
+static ADMISSION_POOL_DEMAND *AdmissionMemoryPoolLock(ADMISSION_CONTEXT *a) {(void)a;return NULL;}
+static void AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *a) {(void)a;}
 static void AdmissionG3CountLeaf64K(STATE *s,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *u) { (void)s;(void)u; }
 static int AppleAgxGpuvaG3MappingAcquire(GRAPH *g, ULONGLONG ipa) {

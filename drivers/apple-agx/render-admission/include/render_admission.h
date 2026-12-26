@@ -1118,6 +1118,8 @@ typedef struct _ADMISSION_CONTEXT {
   ADMISSION_LOCAL_CHARGE_TABLE LocalCharge;
   /* Sequence number of the last encoded paging record. */
   volatile LONG64 PagingRecordSeq;
+  BOOLEAN PoolEvictTrack; /* set at start (Wom1PoolEvictTrack) */
+  volatile LONG64 PoisonedProcesses; /* G3 processes, counted once each */
   PVOID PlatformRuntime;
   PVOID ScanoutRuntime;
   APPLE_AGX_SOFTWARE_APERTURE_ENTRY *ApertureEntries;
@@ -2326,6 +2328,15 @@ _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionMemoryPoolExecuted(_In_opt_ ADMISSION_CONTEXT *Context,
                                  ULONGLONG Seq, ULONGLONG PagedOut,
                                  ULONGLONG PagedIn);
+/* Eviction tracking; both do nothing while it is off. The first Count records
+ * have each executed with success. */
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionMemoryPoolRecordsExecuted(_In_opt_ ADMISSION_CONTEXT *Context,
+                                        _In_reads_(Count) const ADMISSION_PAGING_RECORD *Records,
+                                        ULONG Count);
+/* A physical paging operation named segment 3: no record covers it. */
+VOID AdmissionMemoryPoolNotePhysical(_In_opt_ ADMISSION_CONTEXT *Context,
+                                     BOOLEAN Discard);
 /* DestroyAllocation: the placement ends. */
 VOID AdmissionMemoryPoolForget(_In_opt_ ADMISSION_CONTEXT *Context,
                                _Inout_ ADMISSION_POOL_PLACEMENT *Placement);

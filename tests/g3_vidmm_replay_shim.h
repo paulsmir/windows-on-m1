@@ -539,6 +539,7 @@ struct _ADMISSION_CONTEXT { REPLAY_PACKET RenderPacket;
   struct { REPLAY_APERTURE Aperture; } Memory;
   /* M2-f3 demand pool. */
   void *PoolDemand;
+  BOOLEAN PoolEvictTrack; volatile LONG64 PoisonedProcesses;
   ULONGLONG PoolIpa;
   volatile long long PagingRecordSeq;
 #ifdef G3_REPLAY_ALL_DDI
@@ -716,6 +717,7 @@ static BOOLEAN AdmissionMemoryPoolTvbGive(ADMISSION_CONTEXT *a,ADMISSION_POOL_PR
   (void)a;if(!l->Slab)return TRUE;l->Slab=NULL;l->Slot=0u;--replay_tvb_live;return TRUE;}
 static ADMISSION_POOL_DEMAND *AdmissionMemoryPoolLock(ADMISSION_CONTEXT *a) {return a&&a->PoolDemand?replay_pool_demand:NULL;}
 static VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *a) {(void)a;}
+VOID AdmissionG3PoolUserRefs(ADMISSION_G3_PROCESS *,const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *,UINT,UINT,const ADMISSION_POOL_PLACEMENT *,int);
 static VOID AdmissionMemoryPoolNoteRecord(ADMISSION_CONTEXT *a,ADMISSION_PAGING_RECORD *r) {
   ADMISSION_POOL_DEMAND *d;
   if(!a||!r)return;

@@ -422,8 +422,13 @@ static inline UINT AdmissionG3PrivateLeafSet(const ADMISSION_G3_PROCESS *p,
     if (!(Process)->PoisonSite) { \
       (Process)->PoisonSite = ((ULONG)(File) << 16) | (ULONG)__LINE__; \
       (Process)->PoisonBrokerStatus = (Process)->Graph.LastStatus; \
+      InterlockedIncrement64(&(Process)->State->Adapter->PoisonedProcesses); \
     } \
   } while (0)
+
+VOID AdmissionG3PoolUserRefs(ADMISSION_G3_PROCESS *process,
+    const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *ptes, UINT first, UINT count,
+    const ADMISSION_POOL_PLACEMENT *owner, int delta);
 
 NTSTATUS AdmissionG3PreparePrivateStorage(
     ADMISSION_G3_PROCESS *Process, const APPLE_AGX_G4_NATIVE_RENDER *Render,

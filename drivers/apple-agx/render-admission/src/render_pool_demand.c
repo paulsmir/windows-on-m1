@@ -21,7 +21,221 @@ int AdmissionPoolDemandInit(ADMISSION_POOL_DEMAND *Pool,
   Pool->ReleaseDelay = 0u;
   Pool->MaxRun = 0u;
   Pool->Stats = zero;
+  Pool->Evict = 0;
   return 1;
+}
+
+#define ALL_PAGES 0xffffu
+#define PAGE 0x1000ull
+
+void AdmissionPoolEvictStart(ADMISSION_POOL_DEMAND *Pool, ADMISSION_POOL_EVICT *Track) {
+  ADMISSION_POOL_EVICT_STATS zero = {0};
+  if (Pool == 0 || Track == 0) return;
+  Pool->BuiltSeq = Pool->NowMs = Pool->NextId = 0u;
+  Pool->ScanAt = Pool->ScanNoCopy = Pool->ScanPartial = Pool->ScanMsMax = 0u;
+  Pool->EvictStats = zero;
+  Pool->EvictStats.Mode = ADMISSION_POOL_EVICT_OBSERVE;
+  Pool->Evict = Track;
+}
+
+static void NoteHeld(ADMISSION_POOL_DEMAND *Pool, const ADMISSION_POOL_EVICT *Track) {
+  unsigned long long ms = Pool->NowMs + 1u - Track->GoneAt;
+  if (ms > Pool->EvictStats.HeldMsMax) Pool->EvictStats.HeldMsMax = ms;
+}
+
+static void Hold(ADMISSION_POOL_DEMAND *Pool) {
+  if (++Pool->EvictStats.Held > Pool->EvictStats.HeldPeak)
+    Pool->EvictStats.HeldPeak = Pool->EvictStats.Held;
+}
+
+static void LeaveGone(ADMISSION_POOL_DEMAND *Pool, unsigned long long Index) {
+  ADMISSION_POOL_EVICT *e = &Pool->Evict[Index];
+  if (!e->Gone) return;
+  if (Pool->Granules[Index].PagingRefs != 0u) {
+    NoteHeld(Pool, e);
+    --Pool->EvictStats.Held;
+  }
+  e->Gone = 0u;
+  --Pool->EvictStats.Gone;
+}
+
+/* The page-out proof starts again with the next record. */
+static void ContentMayChange(ADMISSION_POOL_DEMAND *Pool, unsigned long long Index) {
+  ADMISSION_POOL_EVICT *e = &Pool->Evict[Index];
+  LeaveGone(Pool, Index);
+  e->OutMask = 0u;
+  if (e->OutAfter < Pool->BuiltSeq) e->OutAfter = Pool->BuiltSeq;
+}
+
+/* The owner is gone or another one came: reports still to come are about the
+ * older content. Id stays, so that a return of the same allocation is known. */
+static void ContentEnds(ADMISSION_POOL_DEMAND *Pool, unsigned long long Index) {
+  ADMISSION_POOL_EVICT *e = &Pool->Evict[Index];
+  ContentMayChange(Pool, Index);
+  if (e->Epoch < Pool->BuiltSeq) e->Epoch = Pool->BuiltSeq;
+  e->InBuilt = e->InDone = 0u;
+  e->UnmappedAt = 0u;
+  e->New = 1u;
+}
+
+static void Evaluate(ADMISSION_POOL_DEMAND *Pool, unsigned long long Index, int ByOut) {
+  ADMISSION_POOL_GRANULE *g = &Pool->Granules[Index];
+  ADMISSION_POOL_EVICT *e = &Pool->Evict[Index];
+  if (e->Gone || g->Owner == 0 || e->OutMask == 0u) return;
+  if ((e->OutMask | e->Unused) != ALL_PAGES) return;
+  if (e->UserRefs != 0u) return;
+  if (g->Recorded && g->RecordSeq > e->OutSeq) return;
+  if (!e->Owed) ++g->Owner->Away;
+  e->Gone = e->Owed = 1u;
+  e->GoneAt = Pool->NowMs + 1u;
+  e->InBuilt = e->InDone = 0u;
+  if (ByOut) ++Pool->EvictStats.GoneByOut;
+  else ++Pool->EvictStats.GoneByPte;
+  ++Pool->EvictStats.GoneTotal;
+  if (++Pool->EvictStats.Gone > Pool->EvictStats.GonePeak)
+    Pool->EvictStats.GonePeak = Pool->EvictStats.Gone;
+  if (g->PagingRefs != 0u) Hold(Pool);
+}
+
+/* The pages of granule Index that [Offset, End) covers completely (Whole) or
+ * touches. */
+static unsigned int PagesOf(unsigned long long Index, unsigned long long Offset,
+                            unsigned long long End, int Whole) {
+  unsigned int i, mask = 0u;
+  for (i = 0u; i < 16u; ++i) {
+    unsigned long long page = Index * G + i * PAGE;
+    if (Whole ? Offset <= page && End >= page + PAGE : Offset < page + PAGE && End > page)
+      mask |= 1u << i;
+  }
+  return mask;
+}
+
+/* The granules of [Offset, *End); *End is cut to the segment. */
+static int RangeOf(const ADMISSION_POOL_DEMAND *Pool, unsigned long long Offset,
+                   unsigned long long Bytes, unsigned long long *End) {
+  if (Pool == 0 || Pool->Evict == 0 || Bytes == 0u || Offset > ~0ULL - Bytes ||
+      Offset >= Pool->Count * G)
+    return 0;
+  *End = Offset + Bytes < Pool->Count * G ? Offset + Bytes : Pool->Count * G;
+  return 1;
+}
+
+void AdmissionPoolEvictPlaced(ADMISSION_POOL_DEMAND *Pool,
+                              const ADMISSION_POOL_PLACEMENT *Owner,
+                              unsigned long long Size) {
+  unsigned long long i, end;
+  if (Pool == 0 || Pool->Evict == 0 || Owner == 0 || Owner->Bytes == 0u) return;
+  end = (Owner->Base + Owner->Bytes) / G;
+  for (i = Owner->Base / G; i < end; ++i) {
+    ADMISSION_POOL_EVICT *e = &Pool->Evict[i];
+    if (e->Id != Owner->Id) {
+      ContentEnds(Pool, i);
+      e->Id = Owner->Id;
+      e->Owed = 0u;
+    }
+    e->Unused = (unsigned short)(ALL_PAGES &
+                                 ~PagesOf(i, Owner->Base, Owner->Base + Size, 0));
+  }
+}
+
+void AdmissionPoolEvictUserRef(ADMISSION_POOL_DEMAND *Pool, unsigned long long Offset,
+                               const ADMISSION_POOL_PLACEMENT *Owner,
+                               unsigned long long Process, int Delta) {
+  ADMISSION_POOL_EVICT *e;
+  ADMISSION_POOL_EVICT_STATS *stats;
+  ADMISSION_POOL_PLACEMENT *own;
+  unsigned long long index = Offset / G;
+  if (Pool == 0 || Pool->Evict == 0 || index >= Pool->Count || Delta == 0) return;
+  e = &Pool->Evict[index];
+  stats = &Pool->EvictStats;
+  if (Delta < 0) {
+    if (e->UserRefs == 0u) {
+      ++stats->UserRefUnderflows;
+      return;
+    }
+    if (--e->UserRefs != 0u) return;
+    e->UnmappedAt = Pool->NowMs + 1u;
+    Evaluate(Pool, index, 0);
+    return;
+  }
+  own = Pool->Granules[index].Owner;
+  if (own != Owner || own == 0 || own->Id != e->Id) own = 0;
+  if (e->Owed && Owner != 0 && Owner->Id == e->Id) {
+    if (own != 0 && own->Away != 0u) --own->Away;
+    else if (own != 0 && own->Left != 0u) --own->Left;
+    if (((e->InDone | e->Unused) & ALL_PAGES) == ALL_PAGES) {
+      ++stats->ReturnedInDone;
+    } else if (((e->InBuilt | e->Unused) & ALL_PAGES) == ALL_PAGES) {
+      ++stats->ReturnedInBuilt;
+    } else if (stats->ReturnedNoIn++ == 0u) {
+      stats->FirstReturn = Offset + 1u;
+      stats->FirstReturnSeq = Pool->BuiltSeq;
+      stats->FirstReturnProcess = Process;
+    }
+    e->Owed = 0u;
+  } else if (own != 0 && e->New && own->Left != 0u) {
+    --own->Left;
+    ++stats->ReturnedElsewhere;
+  }
+  e->New = 0u;
+  ContentMayChange(Pool, index);
+  e->UnmappedAt = 0u;
+  ++e->UserRefs;
+}
+
+void AdmissionPoolEvictWriteBuilt(ADMISSION_POOL_DEMAND *Pool, unsigned long long Offset,
+                                  unsigned long long Bytes, unsigned long long Seq) {
+  unsigned long long i, end;
+  if (!RangeOf(Pool, Offset, Bytes, &end)) return;
+  if (Seq > Pool->BuiltSeq) Pool->BuiltSeq = Seq;
+  for (i = Offset / G; i * G < end; ++i) {
+    ContentMayChange(Pool, i);
+    Pool->Evict[i].InBuilt |= (unsigned short)PagesOf(i, Offset, end, 1);
+  }
+}
+
+void AdmissionPoolEvictExecuted(ADMISSION_POOL_DEMAND *Pool, unsigned long long Offset,
+                                unsigned long long Bytes, unsigned long long Seq, int Out) {
+  unsigned long long i, end;
+  if (!RangeOf(Pool, Offset, Bytes, &end)) return;
+  for (i = Offset / G; i * G < end; ++i) {
+    ADMISSION_POOL_EVICT *e = &Pool->Evict[i];
+    unsigned short pages = (unsigned short)PagesOf(i, Offset, end, 1);
+    if (!Out) {
+      if (Seq > e->Epoch) e->InDone |= pages;
+      continue;
+    }
+    if (e->UserRefs != 0u) ++Pool->EvictStats.OutMapped;
+    else ++Pool->EvictStats.OutUnmapped;
+    if (Seq <= e->OutAfter) {
+      ++Pool->EvictStats.LateOuts;
+      continue;
+    }
+    e->OutMask |= pages;
+    if (Seq > e->OutSeq) e->OutSeq = Seq;
+    Evaluate(Pool, i, 1);
+  }
+}
+
+void AdmissionPoolEvictScan(ADMISSION_POOL_DEMAND *Pool, unsigned long long Max) {
+  if (Pool == 0 || Pool->Evict == 0) return;
+  for (; Max != 0u; --Max) {
+    const ADMISSION_POOL_EVICT *e = &Pool->Evict[Pool->ScanAt];
+    const ADMISSION_POOL_GRANULE *g = &Pool->Granules[Pool->ScanAt];
+    if (e->Gone && g->PagingRefs != 0u) NoteHeld(Pool, e);
+    if (g->Owner != 0 && !e->Gone && e->UserRefs == 0u && e->UnmappedAt != 0u) {
+      unsigned long long ms = Pool->NowMs + 1u - e->UnmappedAt;
+      ++Pool->ScanNoCopy;
+      if (e->OutMask != 0u) ++Pool->ScanPartial;
+      if (ms > Pool->ScanMsMax) Pool->ScanMsMax = ms;
+    }
+    if (++Pool->ScanAt < Pool->Count) continue;
+    Pool->EvictStats.NoCopy = Pool->ScanNoCopy;
+    Pool->EvictStats.Partial = Pool->ScanPartial;
+    Pool->EvictStats.NoCopyMsMax = Pool->ScanMsMax;
+    Pool->ScanAt = Pool->ScanNoCopy = Pool->ScanPartial = Pool->ScanMsMax = 0u;
+    return;
+  }
 }
 
 /* A granule that may have become releasable joins the reclaim list once. */
@@ -67,8 +281,11 @@ static void Disown(ADMISSION_POOL_DEMAND *Pool, ADMISSION_POOL_PLACEMENT *Owner)
   for (i = first; i < end; ++i)
     if (Pool->Granules[i].Owner == Owner) {
       Pool->Granules[i].Owner = 0;
+      if (Pool->Evict != 0) ContentEnds(Pool, i);
       Consider(Pool, i);
     }
+  Owner->Left += Owner->Away;
+  Owner->Away = 0u;
   Owner->Base = Owner->Bytes = 0u;
 }
 
@@ -119,6 +336,7 @@ ADMISSION_POOL_PLACE AdmissionPoolDemandPlace(ADMISSION_POOL_DEMAND *Pool,
   }
   Owner->Base = Base;
   Owner->Bytes = Bytes;
+  if (Owner->Id == 0u) Owner->Id = ++Pool->NextId;
   ++Pool->Stats.Places;
   return AdmissionPoolPlaced;
 }
@@ -153,14 +371,22 @@ void AdmissionPoolDemandPagingRef(ADMISSION_POOL_DEMAND *Pool,
   if (Pool == 0 || Offset / G >= Pool->Count) return;
   g = &Pool->Granules[Offset / G];
   if (Delta > 0) {
-    ++g->PagingRefs;
+    if (g->PagingRefs++ == 0u && Pool->Evict != 0 && Pool->Evict[Offset / G].Gone) {
+      Hold(Pool);
+    }
     g->IdleSince = 0u;
   } else if (Delta < 0) {
     if (g->PagingRefs == 0u) {
       ++Pool->Stats.RefUnderflows;
       return;
     }
-    if (--g->PagingRefs == 0u) Consider(Pool, Offset / G);
+    if (--g->PagingRefs == 0u) {
+      if (Pool->Evict != 0 && Pool->Evict[Offset / G].Gone) {
+        NoteHeld(Pool, &Pool->Evict[Offset / G]);
+        --Pool->EvictStats.Held;
+      }
+      Consider(Pool, Offset / G);
+    }
   }
 }
 
