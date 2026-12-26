@@ -113444,3 +113444,21 @@ EXP3339 NOTE 2026-12-26T05:32:00Z (D1, hand mute, D2a, D2b passed; third stop by
 - D2b: spk_watch.py killed with -9 at 20.0 s after the start: NO_BEAT, played_ms=29984, limit 31000. After each drill muted=1 confirmed=1 amps_down=1.
 - Before D3 the script stopped at 05:31:24Z: its small helper for the default output had the same file name as the task that calls it and was overwritten. D3 had not started. The stop ran as planned, guard violations=0 link_faults=0 expiries=0.
 - Changed: the task has another name. D3 and D4 go on from step 1. Kit SHA256SUMS dbd89fdc7acbab44.
+
+EXP3339 HARDWARE ACTUAL 2026-12-26 (silent S0 and drills D1 to D4 with spk.exe e0e0a21f2, boot EXP3337-vis, 05:22Z to 05:35:35Z)
+- Beat gate over the real ssh connection: BEAT CHECK bad=0, all lines arrive, nothing left behind.
+- S0 PASS, values in the NOTE above. D1, the mute from the desktop session, D2a and D2b PASS, values in the NOTE above.
+- D3 PASS: speakers were the default output, jack empty; a system sound started at 20.1 s, run.log names process powershell, FOREIGN_SOUND, played_ms=21851, muted_after=1 amps_down=1.
+- D4 PASS: only the tone process killed at 20.2 s; 15 s later no tone process and no player left, only the beat of the watch; the watch ended with no result 70 s after the start, MUTE CONFIRMED.
+- After every drill status said muted=1 confirmed=1 amps_down=1. Every volume code read was 0xc8 on both sides.
+- End: SpeakerProtection 0, device restarted, Speakers endpoint gone, guard gen=6 violations=0 link_faults=0 expiries=0. 0 bugchecks, 0 DART faults, 0 PACED, 0 STORM.
+- Bench errors, none in a run: three stops by silent.sh (old build constant, judge started with -I, one file name used twice), each recorded in a NOTE. The parts were therefore run in three starts of the same boot; nothing was repeated.
+- Raw files of S0: evidence/spk3339 raw-S0.txt, player-S0.log, judge-S0.txt, dec-S0.txt, SHA256SUMS.
+Verdict: S0 and D1 to D4 confirmed on this machine. Nothing audible was played or allowed. D5 to D7 and run 1 stay closed.
+
+EXP3340 HARDWARE BEFORE 2026-12-26T05:35:56Z (read-only dump of the GPU firmware that iBoot has loaded, at the resident proxy, inside the way back EXP3338)
+- Order: architect 2026-12-26, sheet .local/handoff/gpu-recovery/SHEET-gfx-fw-dump.md, tool dump_gfx_fw.py sha256 6576704deb6473eb2235323778ad09a87018aa0edd48e0bd1e55c1b25f452ae7, read by me: memory reads inside the range named in /chosen, no register, no write, stop at the first failed read.
+- HYPOTHESIS: both segments of /arm-io/gfx-asc can be read from ordinary memory at the proxy. WHY THIS HYPOTHESIS: 1. the ADT of EXP3003 says pre-loaded = 1 and names both segments; 2. the same method read the PMP firmware in EXP2928.
+- SINGLE VARIABLE: the dump itself; one run, no second try. Moment: after the ordered end of EXP3337, fresh start through iBoot, before any chainload. Environment as EXP2928: resident m1n1, client LCV2-pc-81c450e2. Kit KIT-BACKSTD-3132/chain3338.sh.
+- EXPECTED: two sha256, uuid matches the ADT, zero=False. FAILURE: STOP line, zero=True or no answer for 60 s; then no launch until the proxy state is known.
+- Evidence: EXP3340-gfxfwdump, only local; the ledger gets hashes and sizes. RECOVERY: nothing is changed; a normal restart of the machine.
