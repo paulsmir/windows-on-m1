@@ -1,6 +1,7 @@
 # S1: Secure Enclave and Touch ID on J313 (T8103), findings
 
-Status: research, 2026-12-26. Reading only. No message was sent to any SEP, and no guest,
+Status: research, 2026-12-26. Verdicts accepted by the architect the same day; the line stops here,
+with no S2 and no S3. Reading only. No message was sent to any SEP, and no guest,
 proxy or boot was used.
 
 ## Verdict
@@ -134,7 +135,7 @@ This leaves Windows four choices:
 The last two are the danger. No public source or binary evidence shows them to be safe. The SEP
 side is encrypted, and we do not try to open it.
 
-**What is known to be harmless:** starting sepOS without serving xART. After three such
+**No harm seen in six runs (macOS 13.5):** starting sepOS without serving xART. After three such
 13.5 runs (EXP2908, 2909, 2911) macOS 15.7.8 started, accepted the login and unlocked normally
 (EXP2915). The same holds after three more (EXP2916, 2918, 2964, then EXP2965) [H].
 
@@ -177,8 +178,16 @@ So even a success would bring Windows little, against a risk to the macOS volume
 
 ## 5. Operations that must never be sent
 
-The rule for any future code is an **allow list**. Everything not listed as allowed is refused.
-This list explains the known dangers and is not complete: sbio commands below 0x54 and several
+**Project rule (architect, 2026-12-26): the allow list is EMPTY.** Nothing in Windows, Mu or a tool
+sends anything to the SEP.
+
+- The one existing exception is what m1n1 does today: random numbers from the boot ROM (opcode 0x10).
+- Starting sepOS without serving xART is not allowed yet either. It would need its own review and
+  Pavel's word, and only if the microphones prove to need it.
+- `get_capabilities` (0x4d) and `get_device_state` (0x19) are also forbidden: they are read-only
+  only by name.
+
+The table explains the known dangers and is not complete: sbio commands below 0x54 and several
 endpoints were not decoded.
 
 | Endpoint | Operations | Could change |
@@ -219,7 +228,7 @@ restart, and use it again. Then check that macOS still unlocks its volume.
 - **It must not run on this J313.** A failure could cost the macOS data, and there is no proven way
   back.
 - No test on this Mac both answers the question and stays within the limits. Starting sepOS and
-  staying silent is safe, but section 2.3 already shows its result.
+  staying silent showed no harm in six runs, but section 2.3 already shows its result.
 
 ## 8. Sources
 
@@ -244,4 +253,4 @@ restart, and use it again. Then check that macOS still unlocks its volume.
 
 Asahi's 6.14 report says the SEP controls the microphone switch, and that this is why a contributor
 wrote the driver that starts sepOS [P]. If the built-in microphones stay silent in Windows, starting
-sepOS without serving xART may be needed. That belongs to the audio line and needs its own review.
+sepOS without serving xART may be needed. That belongs to the audio line; see the rule in section 5.
