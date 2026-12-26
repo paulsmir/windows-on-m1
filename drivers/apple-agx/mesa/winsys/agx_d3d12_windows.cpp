@@ -2344,6 +2344,14 @@ extern "C" HRESULT AgxD3d12OwnerCreate(const AGX_D3D12_OWNER_ARGS *args, AGX_D3D
 #endif
     owner->Runtime.CreateOutside = owner_create_outside;
     owner->Runtime.WaitOutside = owner_wait_outside;
+    owner->Runtime.OwnerLock = &owner->Lock;
+#ifdef APPLE_AGX_GPUVA_WINSYS
+    char lock2[2] = {};
+    /* umd_lock2.h: exact 1 or 2; anything else is 0 */
+    owner->Runtime.Lock2Mode =
+        GetEnvironmentVariableA("APPLE_AGX_D3D12_LOCK2", lock2, sizeof(lock2)) == 1 &&
+                (lock2[0] == '1' || lock2[0] == '2') ? static_cast<UINT>(lock2[0] - '0') : ADMISSION_UMD_LOCK2_OFF;
+#endif
     owner->Runtime.NativeBoLabel = AgxWin32AsahiBoLabel;
     owner->Owner.Device = &owner->Runtime;
     owner->Owner.Backend = &owner->Backend;
@@ -7946,6 +7954,18 @@ static HRESULT submit_owner(AGX_D3D12_OWNER *owner, HANDLE context) {
 extern "C" HRESULT AgxD3d12OwnerSubmitAndWait(AGX_D3D12_OWNER *owner) {
   OwnerLock lock(owner);
   return submit_owner(owner, NULL);
+}
+/* Before the first signal behind a queue's wait: from here on the buffers of
+ * this device are locked with pfnLock2Cb (umd_lock2.h). Under the owner's lock, so that
+ * no such call of a thread that has it is still in the kernel. */
+extern "C" void AgxD3d12OwnerDeferredWork(AGX_D3D12_OWNER *owner) {
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  if (!owner || owner->Runtime.Lock2Ingress) return;
+  OwnerLock lock(owner);
+  (void)InterlockedExchange(&owner->Runtime.Lock2Ingress, 1);
+#else
+  (void)owner;
+#endif
 }
 extern "C" HRESULT AgxD3d12OwnerSubmitForQueue(AGX_D3D12_OWNER *owner, HANDLE context) {
   OwnerLock lock(owner);

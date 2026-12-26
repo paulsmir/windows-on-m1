@@ -595,6 +595,13 @@ class D3d12AbiGate(unittest.TestCase):
                 self.assertEqual(re.findall(r'owner->[\w.]+', text), ['owner->Runtime.Screen.Info'])
                 self.assertIn('const AGX_WIN32_DEVICE_INFO &gpu = owner->Runtime.Screen.Info;', text)
                 continue
+            # DeferredWork: read once without the lock, or every Execute of a
+            # queue with a bridge would wait for the replay of its worker
+            if m.group(1) == 'DeferredWork':
+                text = owner[m.start():owner.index('\n}\n', m.start())]
+                self.assertIn('if (!owner || owner->Runtime.Lock2Ingress) return;\n  OwnerLock lock(owner);', text)
+                self.assertNotIn('->Context', text)
+                continue
             first = m.group(2).strip()
             # a forwarder: the function it only calls takes the lock itself
             forward = re.fullmatch(r'return (owner_\w+)\(owner, .*\);', first)

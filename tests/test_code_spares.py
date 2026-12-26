@@ -186,7 +186,13 @@ class CodeSpares(unittest.TestCase):
         return tmp / 'spares'
 
     def run_case(self, exe, number):
-        return bounded_run([str(exe), str(number)], 60, capture_output=True, text=True)
+        # Case 5 without its wait frees the device under a running thread, and the
+        # sanitizer can then spin with its signals held back: the CPU limit does
+        # not end it (three such runs stood 7 to 11 minutes on 2026-12-26).
+        try:
+            return bounded_run([str(exe), str(number)], 60, capture_output=True, text=True, timeout=25)
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess([], -9, '', 'case %d line 0: did not end' % number)
 
     def test_each_case_with_real_threads(self):
         for sanitizer in ('thread', 'address,undefined'):

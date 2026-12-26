@@ -3221,7 +3221,14 @@ static HRESULT APIENTRY MapHeap(D3D12DDI_HDEVICE handle, D3D12DDI_HHEAP heap_han
         HRESULT hr;
         {
             AgxUmdKernelScope scope(AgxUmdKernelHeapLock);
+#ifdef APPLE_AGX_GPUVA_WINSYS
+            AgxUmdLockRecord record;
+            AdmissionUmdLockBegin(&record, nullptr, nullptr, AgxUmdKernelHeapLock, lock.hAllocation, lock.Flags.Value);
+#endif
             hr = device->kernel->pfnLockCb(device->runtime.handle, &lock);
+#ifdef APPLE_AGX_GPUVA_WINSYS
+            AdmissionUmdLockEnd(&record, nullptr, hr);
+#endif
         }
         if (FAILED(hr) || !lock.pData) return FAILED(hr) ? hr : E_FAIL;
         heap->cpu = lock.pData;
@@ -9981,6 +9988,7 @@ static HRESULT IngressAdmit(AgxD3d12CommandQueue *queue, UINT kind, UINT count, 
                             void *payload) {
     AgxD3d12Device *device = queue->device;
     AgxD3d12Ingress *in = queue->ingress;
+    AgxD3d12OwnerDeferredWork(static_cast<AGX_D3D12_OWNER *>(device->owner));
     LARGE_INTEGER now = {};
     QueryPerformanceCounter(&now);
     AgxC2Entry e = {};

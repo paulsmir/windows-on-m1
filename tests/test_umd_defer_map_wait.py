@@ -387,7 +387,7 @@ class DeferMapWait(unittest.TestCase):
             'AdmissionUmdGpuvaFrameArm': None, 'private_escape': None,
             'AdmissionUmdGpuCompletionDrain': None, 'gpu_timestamps': None,
             # CPU staging allocation, which has no GPU VA; transfer_slot's copies settle
-            'staging_unchanged': None, 'transfer_slot': None,
+            'staging_lock': None,
         }
         call = re.compile(r'pfn(?:Escape|SubmitCommand|FreeGpuVirtualAddress|Evict|Deallocate|Lock)Cb\(')
         settle = re.compile(r'if ?\(!(?:AdmissionUmdGpuvaSettlePaging|settle_paging)\(')

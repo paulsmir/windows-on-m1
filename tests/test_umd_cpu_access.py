@@ -50,7 +50,8 @@ typedef void VOID; typedef void *PVOID;
 #define ADMISSION_UMD_SCREEN_BUFFER_SCAN(d) 80u
 struct D3DDDICB_LOCK { UINT hAllocation; struct { UINT LockEntire, Value; } Flags; void *pData; };
 struct D3DDDICB_UNLOCK { UINT NumAllocations; UINT *phAllocations; };
-struct CB { HRESULT (*pfnLockCb)(void *,D3DDDICB_LOCK *); HRESULT (*pfnUnlockCb)(void *,D3DDDICB_UNLOCK *); };
+struct D3DDDICB_UNLOCK2 { UINT hAllocation; };
+struct CB { HRESULT (*pfnLockCb)(void *,D3DDDICB_LOCK *); HRESULT (*pfnUnlockCb)(void *,D3DDDICB_UNLOCK *); HRESULT (*pfnUnlock2Cb)(void *,D3DDDICB_UNLOCK2 *); };
 struct AGX_WIN32_RELOC_ALLOCATION { uint64_t Token,Serial,Bytes; };
 struct ADMISSION_UMD_DRAW_SUBMISSION {
   UINT Phase,Count; AGX_WIN32_RELOC_ALLOCATION Identities[4];
@@ -58,14 +59,17 @@ struct ADMISSION_UMD_DRAW_SUBMISSION {
 };
 struct ADMISSION_UMD_SCREEN_BUFFER {
   BOOL Active, Mapped, Borrowed, Transition, Direct, SystemDirect;
-  uint64_t Serial; UINT LockedAccess, StagingAllocation, FailedCpuLock; int Sync;
+  uint64_t Serial; UINT LockedAccess, StagingAllocation, FailedCpuLock; int Sync; BOOL Lock2Held;
   int (*NativeMapRelease)(const void *,const void *,int);
   void *LockedBase, *NativeBo, *PrivateStaging;
   APPLE_AGX_U64 Token, Bytes, CanonicalGpuVa;
   D3DKMT_HANDLE KernelAllocation;
   ADMISSION_UMD_CPU_ACCESS CpuAccess;
 };
-enum { AgxUmdKernelHeapLock }; struct AgxUmdKernelScope { explicit AgxUmdKernelScope(int) {} };
+enum { AgxUmdKernelHeapLock, AgxUmdKernelUnlock }; struct AgxUmdKernelScope { explicit AgxUmdKernelScope(int) {} };
+struct AgxUmdLockRecord {}; static void AdmissionUmdLockBegin(AgxUmdLockRecord *,const void *,const void *,unsigned,unsigned,unsigned) {}
+static void AdmissionUmdLockEnd(AgxUmdLockRecord *,const void *,long) {}
+static void AdmissionUmdKernelEnter(unsigned) {} static void AdmissionUmdKernelLeave() {}
 #include "umd_slot_array.h"
 struct ADMISSION_UMD_DEVICE {
   UINT Magic; CB *KernelCallbacks; struct {void *handle;} RuntimeDevice;
@@ -109,11 +113,30 @@ struct D3D12DDI_HHEAP { void *pDrvPrivate; };
 static AgxD3d12Device *DeviceOf(D3D12DDI_HDEVICE h) { return (AgxD3d12Device *)h.pDrvPrivate; }
 @@DDI@@
 static int release_map(const void *bo,const void *,int commit) {return !commit || bo!=(void *)1;}
+static unsigned un1,un2,fail_at; /* the call that is refused, 0: none */
+static HRESULT mixed_unlock(void *,D3DDDICB_UNLOCK *u) {for(UINT i=0;i<u->NumAllocations;++i) assert(u->phAllocations[i]!=101);
+  if(fail_at && un1+un2+1==fail_at) return E_FAIL; ++un1;assert(u->NumAllocations==2);return S_OK;}
+static HRESULT mixed_unlock2(void *,D3DDDICB_UNLOCK2 *u) {assert(u->hAllocation==101);if(fail_at && un1+un2+1==fail_at) return E_FAIL;++un2;return S_OK;}
+/* three mapped buffers, the middle one locked with pfnLock2Cb */
+static void mixed_batch() {
+  for(fail_at=0;fail_at<3;++fail_at) {
+    ADMISSION_UMD_DEVICE d={};ADMISSION_UMD_DRAW_SUBMISSION q={};CB cb={nullptr,mixed_unlock,mixed_unlock2};un1=un2=0;
+    d.Magic=ADMISSION_UMD_DEVICE_MAGIC;d.KernelCallbacks=&cb;d.DrawSubmission=&q;q.Phase=AdmissionDrawSealed;q.Count=3;
+    for(unsigned i=0;i<3;++i) { auto &s=d.ScreenBuffers[i];s.Active=s.Mapped=s.SystemDirect=1;s.Token=i+1;s.Serial=9;s.Bytes=4096;
+      s.KernelAllocation=i+100;s.NativeBo=(void *)2;s.LockedBase=(void *)0x1000;s.NativeMapRelease=release_map;s.Lock2Held=i==1;
+      q.Identities[i]={s.Token,s.Serial,s.Bytes};q.Allocations[i].hAllocation=s.KernelAllocation; }
+    assert((AdmissionUmdScreenPrepareSubmissionMaps(&d,&q)==S_OK)==!fail_at && un1==(fail_at==0) && un2==(fail_at!=1));
+    /* refused before anything was unlocked: it can be tried again; after: nobody can tell */
+    assert(d.DrawTerminal==(fail_at==2));
+    for(unsigned i=0;i<3;++i) assert(d.ScreenBuffers[i].Mapped==(fail_at!=0) && !d.ScreenBuffers[i].Transition && d.ScreenBuffers[i].Lock2Held==(fail_at && i==1));
+  }
+}
 static HRESULT batch_unlock(void *,D3DDDICB_UNLOCK *u) {assert(u->NumAllocations==2);return S_OK;}
 int main() {
+  mixed_batch();
   /* A successful batch UnlockCb retires every lock even if native map
    * publication then fails on the first BO. */
-  ADMISSION_UMD_DEVICE batch={};ADMISSION_UMD_DRAW_SUBMISSION submission={};CB callbacks={nullptr,batch_unlock};
+  ADMISSION_UMD_DEVICE batch={};ADMISSION_UMD_DRAW_SUBMISSION submission={};CB callbacks={nullptr,batch_unlock,nullptr};
   batch.Magic=ADMISSION_UMD_DEVICE_MAGIC;batch.KernelCallbacks=&callbacks;batch.DrawSubmission=&submission;
   submission.Phase=AdmissionDrawSealed;submission.Count=2;
   for(unsigned i=0;i<2;++i) {
@@ -185,7 +208,7 @@ class CpuAccess(unittest.TestCase):
         """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? Cached MapHeap must not invent locks; failure receipts must include every large BO with intact identity and counters, including batch-unlock failure tails."""
         screen = (UMD / 'src/umd_win32_screen.c').read_text()
         funcs = '\n'.join(function(screen, n) for n in (
-            'AdmissionUmdScreenFind', 'AdmissionUmdScreenCpuAllocation',
+            'AdmissionUmdScreenUnlock', 'AdmissionUmdScreenFind', 'AdmissionUmdScreenCpuAllocation',
             'AdmissionUmdScreenPrepareSubmissionMaps', 'AdmissionUmdScreenCpuAccessReceipt',
             'AdmissionUmdScreenCpuAccessEvent', 'AdmissionUmdScreenCpuAccessSnapshot'))
         owner = OWNER.read_text().replace('extern "C" ', '')

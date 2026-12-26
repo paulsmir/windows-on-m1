@@ -13,7 +13,9 @@ nothing at all happens in a process that opened no foreign texture. A tile
 mapping update stays behind the queue's deferred Executes; work dropped with
 its queue never lets the application's fence pass; the worker never enters the
 runtime's error callback, whose lock the thread destroying the queue may hold.
-A replay that fails does not let the queue pass work still on the GPU.
+A replay that fails does not let the queue pass work still on the GPU. Before the
+first wait of a queue for its worker the owner is told, without its lock held by
+the caller, so that no CPU lock waits for the whole device.
 """
 from pathlib import Path
 import os
@@ -145,7 +147,7 @@ struct D3DDDI_DEVICECALLBACKS{
 static const D3DDDI_DEVICECALLBACKS kernel={k_context,k_context_gone,k_fence,k_fence_gone,k_signal,k_signal_cpu,k_wait_cpu,k_wait};
 
 /* the driver's types the bridge uses */
-struct AGX_D3D12_OWNER{std::recursive_mutex lock;HANDLE context=context_new();D3DKMT_HANDLE fence=fence_new();UINT64 value=0;HRESULT result=S_OK;};
+struct AGX_D3D12_OWNER{std::recursive_mutex lock;HANDLE context=context_new();D3DKMT_HANDLE fence=fence_new();UINT64 value=0;HRESULT result=S_OK;std::atomic<bool> deferred{false};};
 struct D3D12DDI_HCOMMANDLIST{void*pDrvPrivate;}; struct D3D12DDI_HCOMMANDQUEUE{void*pDrvPrivate;};
 using LONG_=int; static LONG InterlockedExchange(volatile LONG*p,LONG v){return __atomic_exchange_n(p,v,__ATOMIC_SEQ_CST);}
 static LONG InterlockedIncrement(volatile LONG*p){return __atomic_add_fetch(p,1,__ATOMIC_SEQ_CST);}
@@ -176,6 +178,7 @@ static void AgxD3d12OwnerLock(AGX_D3D12_OWNER*o){o->lock.lock();} static void Ag
 static void AgxD3d12OwnerMeasureHeapStaging(AGX_D3D12_OWNER*,BOOL){} static void AgxD3d12OwnerStageUploads(AGX_D3D12_OWNER*){}
 static HRESULT AgxD3d12QueueWaitForOwner(const D3DDDI_DEVICECALLBACKS*k,HANDLE d,HANDLE c,D3DKMT_HANDLE f,UINT64 v){D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU w={c,1,&f,&v};return k->pfnWaitForSynchronizationObjectFromGpuCb(d,&w);}
 static HRESULT AgxD3d12OwnerSubmitForQueue(AGX_D3D12_OWNER*o,HANDLE c){put(o->context,{1,o->fence,++o->value,0});return AgxD3d12QueueWaitForOwner(&kernel,RT,c,o->fence,o->value);}
+static void AgxD3d12OwnerDeferredWork(AGX_D3D12_OWNER*o){std::lock_guard<std::recursive_mutex> l(o->lock);o->deferred=true;}
 static HRESULT AgxD3d12OwnerSubmitAndWait(AGX_D3D12_OWNER*){abort();}
 static HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER*o,void*record,UINT*){put(o->context,{2,0,0,*(int*)record});return S_OK;}
 static void ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE q,HRESULT e){SetDeviceError(((AgxD3d12CommandQueue*)q.pDrvPrivate)->device,e);}
@@ -221,7 +224,7 @@ struct Queue:AgxD3d12CommandQueue{Queue(AgxD3d12Device*d):AgxD3d12CommandQueue{}
  void gone(){DestroyCommandQueue(D3D12DDI_HDEVICE{device},D3D12DDI_HCOMMANDQUEUE{this});}
  void wait(D3DKMT_HANDLE f,UINT64 v){put(context,{0,f,v,0});} void signal(D3DKMT_HANDLE f,UINT64 v){put(context,{1,f,v,0});}
  HRESULT run(UINT n,const D3D12DDI_HCOMMANDLIST*l){
-  if(IngressWanted(this)){const HRESULT hr=IngressGate(this,AGX_C2_KIND_EXECUTE,n,l,nullptr);if(hr!=S_FALSE)return hr;}
+  if(IngressWanted(this)){const HRESULT hr=IngressGate(this,AGX_C2_KIND_EXECUTE,n,l,nullptr);assert(hr!=S_OK||((AGX_D3D12_OWNER*)device->owner)->deferred);if(hr!=S_FALSE)return hr;}
   auto*o=(AGX_D3D12_OWNER*)device->owner;AgxD3d12OwnerLock(o);const HRESULT hr=ReplayAndSubmit(this,n,l);AgxD3d12OwnerUnlock(o);return hr==S_OK?S_FALSE:hr;}};
 static AgxD3d12CommandList *list(std::vector<int> work){auto*l=(AgxD3d12CommandList*)HeapAlloc(0,0,sizeof(AgxD3d12CommandList));l->commands=(UINT)work.size();
  l->command=(AgxD3d12Command*)HeapAlloc(0,0,sizeof(AgxD3d12Command)*work.size());for(size_t i=0;i<work.size();++i){l->command[i].kind=kCommandCopy;l->command[i].work=work[i];}return l;}
@@ -412,6 +415,8 @@ class QueueIngress(unittest.TestCase):
                         present.index('AgxD3d12OwnerPreparePresent('))
         opened = body('static HRESULT APIENTRY OpenHeapAndResource(')
         self.assertLess(opened.index('if (FAILED(hr)) return hr;'), opened.index('InterlockedIncrement(&g_foreign_textures);'))
+        admit = body('static HRESULT IngressAdmit(')
+        self.assertLess(admit.index('AgxD3d12OwnerDeferredWork('), admit.index('IngressSignalGpu('))
         # the one call of the runtime's error callback is SetDeviceError's
         self.assertEqual(text.count('->pfnSetErrorCb('), 1)
 

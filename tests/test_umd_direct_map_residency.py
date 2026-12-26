@@ -271,20 +271,29 @@ int main() {
         prefix = prefix.replace('static HRESULT mk(', 'static HRESULT residency_status=E_PENDING;\nstatic ULONGLONG returned_fence=7;\nstatic UINT accepted_count=1;\nstatic HRESULT mk(')
         prefix = prefix.replace('r->PagingFenceValue=7;return E_PENDING;', 'r->NumAllocations=accepted_count;r->PagingFenceValue=returned_fence;return residency_status;')
         prefix = prefix.replace('uint64_t CanonicalGpuVa,Bytes,LastUseFence;',
-                                'uint64_t CanonicalGpuVa,Bytes,LastUseFence; void *LockedBase; UINT LockedAccess,MapEpoch,Flags,FailedCpuLock; int Sync;')
+                                'uint64_t CanonicalGpuVa,Bytes,LastUseFence; void *LockedBase; UINT LockedAccess,MapEpoch,Flags,FailedCpuLock; int Sync; BOOL Lock2Held,ProofDeferred;')
         prefix = prefix.replace('struct CB {', '''struct D3DDDICB_LOCK { D3DKMT_HANDLE hAllocation; struct { UINT LockEntire,ReadOnly,WriteOnly,Value; } Flags; void *pData; };
 struct D3DDDICB_UNLOCK { UINT NumAllocations; D3DKMT_HANDLE *phAllocations; };
+struct D3DDDICB_LOCK2 { D3DKMT_HANDLE hAllocation; struct { UINT Value; } Flags; void *pData; };
+struct D3DDDICB_UNLOCK2 { D3DKMT_HANDLE hAllocation; };
+#include "umd_lock2.h"
+static inline int InterlockedExchange(volatile int *v, int n) { return __atomic_exchange_n(v, n, __ATOMIC_SEQ_CST); }
+static inline int AdmissionUmdMeasureEnabled() { return 1; }
+static inline int InterlockedIncrement(volatile int *v) { return __sync_add_and_fetch(v, 1); }
 struct CB {''')
         prefix = prefix.replace('HRESULT(*pfnEvictCb)(HANDLE,const D3DDDICB_EVICT*);',
                                 'HRESULT(*pfnEvictCb)(HANDLE,const D3DDDICB_EVICT*); HRESULT(*pfnLockCb)(HANDLE,D3DDDICB_LOCK*); HRESULT(*pfnUnlockCb)(HANDLE,D3DDDICB_UNLOCK*);')
-        prefix = prefix.replace('UINT Magic; ADMISSION_UMD_SLOT_ARRAY<SLOT,16> ScreenBuffers', 'HRESULT LastScreenError; BOOL DirectCpuPool; ADAPTER *Adapter; HANDLE KernelContext; UINT Magic; ADMISSION_UMD_SLOT_ARRAY<SLOT,16> ScreenBuffers')
+        prefix = prefix.replace('UINT Magic; ADMISSION_UMD_SLOT_ARRAY<SLOT,16> ScreenBuffers', 'HRESULT LastScreenError; UINT Lock2Mode; volatile int Lock2Refused, Lock2RefusedTotal, Lock2Ingress; volatile unsigned long long *RenderFenceAddress; volatile long long RenderCompletedFence; BOOL DirectCpuPool; ADAPTER *Adapter; HANDLE KernelContext; UINT Magic; ADMISSION_UMD_SLOT_ARRAY<SLOT,16> ScreenBuffers')
         prefix = prefix.replace('struct CB {', 'struct ADAPTER { UINT Magic; struct { HANDLE handle; } RuntimeAdapter; };\nstruct D3DDDICB_ESCAPE { HANDLE hDevice,hContext; void *pPrivateDriverData; UINT PrivateDriverDataSize; };\nstruct CB {')
-        prefix = prefix.replace('HRESULT(*pfnUnlockCb)(HANDLE,D3DDDICB_UNLOCK*);', 'HRESULT(*pfnUnlockCb)(HANDLE,D3DDDICB_UNLOCK*); HRESULT(*pfnEscapeCb)(HANDLE,D3DDDICB_ESCAPE*);')
+        prefix = prefix.replace('HRESULT(*pfnUnlockCb)(HANDLE,D3DDDICB_UNLOCK*);', 'HRESULT(*pfnUnlockCb)(HANDLE,D3DDDICB_UNLOCK*); HRESULT(*pfnEscapeCb)(HANDLE,D3DDDICB_ESCAPE*); HRESULT(*pfnLock2Cb)(HANDLE,D3DDDICB_LOCK2*); HRESULT(*pfnUnlock2Cb)(HANDLE,D3DDDICB_UNLOCK2*);')
         prefix += '#include "apple_agx_g3_copy_abi.h"\n#define ADMISSION_UMD_ADAPTER_MAGIC 0x66u\n#define AppleAgxG3WalkLeafAbsent 1u\n#define AppleAgxG3WalkLeafNotPublished 2u\n'
         # rc107: the placement repair has its own replay (test_umd_cpu_pool_rehome).
         prefix += ('#include "umd_cpu_pool_rehome.h"\nstatic unsigned rehome_requests;\n'
                    'static int rehome_cpu_pool(ADMISSION_UMD_DEVICE *,uint64_t,uint64_t,UINT,UINT)'
                    ' {++rehome_requests;return 0;}\n')
+        prefix += 'static int AdmissionUmdGpuvaWaitLastUse(ADMISSION_UMD_DEVICE *,uint64_t);\n'
+        if 'AdmissionUmdGpuvaWaitLastUse' not in extra:
+            extra += '\nstatic int AdmissionUmdGpuvaWaitLastUse(ADMISSION_UMD_DEVICE *,uint64_t) {abort();}\n'
         if native:
             prefix = '#define APPLE_AGX_NATIVE_STAGING 1\n' + prefix
             prefix = prefix.replace('struct SLOT {', 'struct SLOT { unsigned char *NativeStagingAddress;')
@@ -293,8 +302,9 @@ struct CB {''')
         screen = (SRC.parent/'umd_win32_screen.c').read_text()
         funcs = '\n'.join(function(gpu,n) for n in ('watch_slots','find_slot','release_copies','allocation_handle','translate_handles','evict','trim_residency_with','trim_residency','residency_request','make_resident','restore_residency'))
         funcs += '\n' + function(gpu,'AdmissionUmdGpuvaRestoreCpuMapResidency',required=False)
+        funcs += '\n' + function(gpu,'placement_query') + '\n' + function(gpu,'AdmissionUmdGpuvaDeferCpuPoolMap')
         funcs += '\n' + function(gpu,'AdmissionUmdGpuvaValidateCpuPoolMap',required=False)
-        funcs += '\n' + '\n'.join(function(screen,n) for n in ('AdmissionUmdScreenCpuAllocation','AdmissionUmdScreenFind','AdmissionUmdScreenMapBuffer','AdmissionUmdScreenUnmapBuffer'))
+        funcs += '\n' + '\n'.join(function(screen,n) for n in ('AdmissionUmdScreenUnlock','AdmissionUmdScreenLock2Way','AdmissionUmdScreenLock2','AdmissionUmdScreenLock2Shared','AdmissionUmdScreenCpuAllocation','AdmissionUmdScreenFind','AdmissionUmdScreenMapBuffer','AdmissionUmdScreenUnmapBuffer'))
         with tempfile.TemporaryDirectory(prefix='t6b-residency-') as tmp:
             src,exe=Path(tmp)/'test.cpp',Path(tmp)/'test'
             src.write_text(prefix+extra.replace('@@PRODUCTION@@',funcs))
