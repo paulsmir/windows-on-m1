@@ -113852,3 +113852,13 @@ EXP3362 HARDWARE BEFORE 2026-12-26T12:14:42Z: dry run of the lock2 replay tool o
 - Tool .local/bench-tools/p2lock2, SHA256SUMS sha256 6e6aa75a03ebf1f8fada39592238b1cbafff999210ea6a0d58861bb7d6e2f5c9. Evidence .local/experiments/EXP3362-p2lock2dry/.
 
 EXP3362 HARDWARE ACTUAL 2026-12-26 (dry run of the lock2 replay tool on 30.0.3133.0, boot EXP3359-vis, end 12:19:50Z): PASS. The word reached the game's environment, the log and 3 of 3 pictures were copied, check.py CHECK_OK with 0 private refusals, no new or changed receipt, no reset, no bugcheck, dwm 1364, saves unchanged. The readers work on the run. Base values of 3133 for the later comparison (information only, single run): 46.2 fps, longest gap 891 ms, gaps over 100 / 300 / 700 ms 26 / 4 / 1; waits of the presenting thread with first word 1: Executable 6519 ms in 376, Linked executable 1484 ms in 390. VERDICT: the tool is ready for 3134.
+
+EXP3363 HARDWARE BEFORE 2026-12-26T12:20:33Z: checks of the shader cache on disk before it may be on by default, STANDING 30.0.3133.0 (3c80239f3), boot EXP3359-vis, pair 750619fa + 170a91b4, no install (order of the architect).
+- Existing program only: dx-visible of dxv-cases12 (arm64, x64), started in the desktop session. APPLE_AGX_D3D12_DISK_CACHE=1 is set for its process tree only; this labelled run is the exception to the rule that the switch is absent. It is never put in the user environment.
+- STEPS, each a start of its own: 1 rights and integrity label of the cache folder, and one write try by a low-integrity copy of a program; 2 one elevated start; 3 file of this test program cut in half, filled with garbage, removed; 4 two processes at once with an empty cache, one ended hard after its first store; 5 x64 with a filled cache.
+- HYPOTHESIS: an elevated process gets no cache (feature 5, 2) and writes nothing; a damaged or missing file gives misses, a right picture and no crash; the next start hits with 0 bad.
+- WHY THIS HYPOTHESIS: 1. the driver refuses an elevated token by source; 2. each entry carries its key, size and checksum; 3. EXP3357 C and EXP3358 F2 had hits with 0 bad in a normal process.
+- LIMIT: the cache receipt is written at the first call and every 32, so a small program may show only its first call.
+- Portal's and other programs' cache files are not touched: hashes of all files are read before and after each step. The test program's own file is copied first and put back at the end.
+- STOP: reset, bugcheck, dwm restarted, wrong picture, crash, or the package 3134 arrives. RECOVERY: put the copy back; 3132, then 3119.
+- Tool .local/experiments/KIT-DISKC. Evidence .local/experiments/EXP3363-diskc/.
