@@ -114013,3 +114013,9 @@ HYPOTHESIS: with the switches absent the image behaves like the standing one. WH
 EXPECTED: log line CAP_BRIGHTNESS advertised, no A422 line, launch contract as standing, desktop, 3134 bound, smoke set 18 of 18, one short GravityMark run within 1 percent of 62.63 to 62.84.
 STOP: Faulted scan-out, a DCP crash line, a bugcheck, a GPU reset, no network, a changed smoke case. RECOVERY: ordered end and start on the standing pair 750619fa + 170a91b4.
 - Launcher launch-kbd3371.sh sha256 82f064bb22d92942 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 76557cf142bc0fbf1e06833cb381e3fd0ef3b33c46526423517352fef68e5d1c; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD f66556c73.
+
+EXP3371 HARDWARE ACTUAL 2026-12-26 (m1n1 49f13cc9 bright image, Mu 170a91b4, 30.0.3134.0, every brightness, colour and GDI switch absent)
+- Launch 15:24:10Z, chain end 15:27:42Z rc=0. m1n1 advertised CAP_BRIGHTNESS. Windows asked for the brightness interface three times and was refused, as intended with the switch absent: BindRefusals 3, Exposed 0, Failed 0, SwapFailures 0. No WMI brightness instance.
+- Smoke 18 of 18 equal to EXP3365, refusals NONE, dwm 1368 unchanged, 0 resets, 0 bugchecks.
+- GravityMark short: 62.803 fps (EXP3365: 62.842, 62.694, 62.630). Settle 889 s, wall 207 s. USB network, SSH and Wi-Fi alive.
+Verdict: confirmed. The image with the switches absent changes nothing that was measured. Not tested here: brightness itself (EXP3372).
