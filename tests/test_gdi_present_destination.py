@@ -61,7 +61,7 @@ struct D3D12DDI_ARG_PRESENTSURFACE{D3D12DDI_HRESOURCE hSurface;UINT SubResourceI
 struct D3D12DDIARG_PRESENT_0001{const D3D12DDI_ARG_PRESENTSURFACE*phSurfacesToPresent;UINT SurfacesToPresent;D3D12DDI_HRESOURCE hDstResource;UINT DstSubResourceIndex;DXGI_DDI_PRESENT_FLAGS Flags;int FlipInterval;};
 struct D3D12DDI_PRESENT_0003{D3DKMT_HANDLE hSrcAllocation,hDstAllocation;HANDLE hContext;UINT BroadcastContextCount;BOOL AddedGpuWork;UINT BackBufferMultiplicity;};
 struct AGX_D3D12_PRESENTATION{int work;struct{UINT KernelAllocation;}Resource;struct{struct{uint64_t Token;}Transport;}RenderBuffer;};
-static bool AsyncPsoEnabled(){return false;} static DWORD GetCurrentThreadId(){return 1;}
+static bool AsyncPsoEnabled(){return false;}
 static HRESULT list_error; static void ListError(AgxD3d12CommandList*,HRESULT e){list_error=e;}
 struct OwnerLock{AGX_D3D12_OWNER*o;OwnerLock(AGX_D3D12_OWNER*p):o(p){o->lock.lock();}~OwnerLock(){o->lock.unlock();}};
 static std::vector<uint64_t> settled; static int settle_answer=1;
@@ -78,11 +78,15 @@ static void AgxD3d12OwnerDestroyPresentationTexture(AGX_D3D12_OWNER*,void*p){std
 '''
 
 D3D12_MAIN = r'''
-/* dxgkrnl: the present's packet goes on the context it was given. Without a destination it is a copy to staging, and the
- * thread waits for it with the device lock held. False: still waiting after two seconds. */
-static bool windows(const D3D12DDI_PRESENT_0003&o,int work){
- std::unique_lock<std::mutex> device(device_lock,std::defer_lock);if(!o.hDstAllocation)device.lock();
- put(o.hContext,{2,0,0,work});if(o.hDstAllocation)return true;
+/* The runtime executes the list of the present (21); then dxgkrnl's present, with the device lock held: the packet goes on
+ * the context it was given, and the thread waits for it when it is a copy to staging (no destination), or when a wait of
+ * the device is "unordered", that is not passed and its signal in no queue. False: still waiting after two seconds. */
+static void runtime_list(Queue&q){const HRESULT hr=once(q,{21});assert(SUCCEEDED(hr));}
+static bool kernel_present(const D3D12DDI_PRESENT_0003&o,int work){
+ std::lock_guard<std::mutex> device(device_lock);bool flush=!o.hDstAllocation;
+ {std::lock_guard<std::mutex> l(big);for(auto&c:contexts)for(auto&p:c.second)if(!p.kind&&*fences[p.fence]<p.value){
+  bool ordered=false;for(auto&e:contexts)for(auto&s:e.second)ordered|=s.kind==1&&s.fence==p.fence&&s.value>=p.value;flush|=!ordered;}}
+ put(o.hContext,{2,0,0,work});if(!flush)return true;
  for(int i=0;i<2000;++i){{std::lock_guard<std::mutex> l(big);for(int w:gpu)if(w==work)return true;}Sleep(1);}
  return false;}
 int main(int,char**argv){
@@ -105,46 +109,50 @@ int main(int,char**argv){
   assert(!present(q,nullptr,1).hDstAllocation&&!present(q,&x,1).hDstAllocation&&!present(q,&b,1).hDstAllocation&&!present(q,&w,1,1).hDstAllocation&&settled.empty());
   if(on){settle_answer=0;assert(!present(q,&w,1).hDstAllocation);settle_answer=1;settled.clear();}
   assert(on||!got("measure-present-destination"));done();receipts.clear();q.gone();}
- {/* behind the application's own wait: the copy into the window comes after the rendering, nobody waits */
-  Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{31})==S_OK);
-  if(on){auto o=present(q,&w,1);assert(o.hDstAllocation==601&&windows(o,90)&&done().empty());}
-  cpu_signal(f,1);if(on){for(int i=0;i<2000&&gpu_count()<3;++i)Sleep(1);assert(done()==V({31,32,90}));}
-  q.gone();done();}
- {/* no destination: Windows copies to staging under the device lock. The bridge must have let the queue go before */
+ if(on)for(int named=0;named<2;++named){/* the bridge defers the list too, and only its worker ends the queue's wait (EXP3373) */
+  receipts.clear();Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{31})==S_OK);
+  std::thread later([&]{Sleep(50);cpu_signal(f,1);});
+  auto o=present(q,named?&w:nullptr,1);assert(o.hDstAllocation==(named?601u:0u));runtime_list(q);
+  assert(got("measure-present-bridge-wait")==1);assert(kernel_present(o,90));later.join();
+  for(int i=0;i<2000&&gpu_count()<4;++i)Sleep(1);assert(done()==V({31,32,21,90}));
+  /* only the list of the present waits, and only on its own thread; a flip never does */
+  auto h=fence_new();q.wait(h,1);assert(once(q,{33})==S_OK);present(q,&w,2);assert(once(q,{34})==S_OK);
+  present(q,&w,1);std::thread other([&]{assert(once(q,{35})==S_OK);});other.join();assert(done().empty());
+  cpu_signal(h,1);runtime_list(q);for(int i=0;i<2000&&gpu_count()<6;++i)Sleep(1);assert(done()==V({33,32,34,32,35,21}));q.gone();}
+ receipts.clear();
+ {/* off: Present and its list come back at once, as before the switch */
   Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{41})==S_OK);
-  if(on){std::thread later([&]{Sleep(50);cpu_signal(f,1);});
-   auto o=present(q,nullptr,1);assert(!o.hDstAllocation&&windows(o,91));later.join();assert(done()==V({41,32,91}));}
-  else{/* off: the call comes back at once, as before the switch */
-   present(q,nullptr,1);assert(done().empty());cpu_signal(f,1);}
+  if(!on){present(q,&w,1);runtime_list(q);present(q,nullptr,1);runtime_list(q);assert(done().empty()&&!got("measure-present-bridge-wait"));}
+  cpu_signal(f,1);
   q.gone();done();}
  if(on){/* the device is lost while the application waits for the bridge: the wait ends */
   Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{51})==S_OK);
   std::thread later([&]{Sleep(50);{std::lock_guard<std::recursive_mutex> o(owner.lock);owner.result=DXGI_ERROR_DEVICE_HUNG;}cpu_signal(f,1);});
-  present(q,nullptr,1);later.join();q.gone();owner.result=S_OK;done();}
+  present(q,nullptr,1);once(q,{21});later.join();q.gone();owner.result=S_OK;done();}
  if(on){/* removed, and nobody signals the event the worker sleeps on: the wait ends all the same, and the worker lets the queue go */
   Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{61})==S_OK);
   std::thread later([&]{Sleep(50);std::lock_guard<std::mutex> l(big);*fences[q.ingress->ingress_fence]=~0ull;});
-  present(q,nullptr,1);later.join();
+  present(q,nullptr,1);once(q,{21});later.join();
   for(int i=0;i<2000;++i){AcquireSRWLockExclusive(&q.ingress->lock);const bool empty=!q.ingress->gate.count;ReleaseSRWLockExclusive(&q.ingress->lock);if(empty)break;Sleep(1);}
-  assert(q.ingress->gate.dropped==2&&done().empty());q.gone();}
+  assert(q.ingress->gate.dropped==3&&done().empty());q.gone();}
  if(on){/* removed while the worker is held up in its replay: it can answer nobody, the fence does */
   Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{65})==S_OK);
   owner.lock.lock();cpu_signal(f,1);Sleep(50); /* this thread has the owner lock, the worker wants it */
   std::thread later([&]{Sleep(50);std::lock_guard<std::mutex> l(big);*fences[q.ingress->ingress_fence]=~0ull;});
-  present(q,nullptr,1);later.join();assert(!q.ingress->gate.replayed&&!q.ingress->gate.dropped);owner.lock.unlock();q.gone();done();}
+  present(q,nullptr,1);once(q,{21});later.join();assert(!q.ingress->gate.replayed&&!q.ingress->gate.dropped);owner.lock.unlock();q.gone();done();}
  if(on){/* a wait of more than one look: still behind the rendering */
   Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{71})==S_OK);
-  std::thread later([&]{Sleep(1300);cpu_signal(f,1);});auto o=present(q,nullptr,1);assert(windows(o,92));later.join();assert(done()==V({71,32,92}));q.gone();}
+  std::thread later([&]{Sleep(1300);cpu_signal(f,1);});auto o=present(q,nullptr,1);runtime_list(q);assert(kernel_present(o,92));later.join();assert(done()==V({71,32,21,92}));q.gone();}
  /* the kernel's copy is queued behind our back: neither side is released before it has ended */
  auto busy=[](bool b){std::lock_guard<std::mutex> l(big);gpu_busy=b;if(!b)run_locked();};
  using R=std::vector<int>;
  const std::string end="measure-present-end";
  for(int side=0;side<2;++side)for(int bridged=0;bridged<2;++bridged){
   Queue q(&d);auto f=fence_new();released.clear();receipts.clear();AgxD3d12Heap mine=side?hw:hb,other=side?hb:hw;int native;mine.native=other.native=&native;
-  if(bridged){q.wait(f,1);assert(once(q,{81})==S_OK);} /* the bridge's worker needs the owner lock to let the queue come to the copy */
-  else busy(true);
-  if(on){auto o=present(q,&w,1);assert(windows(o,93));present(q,&w,1);
-   std::thread later([&]{Sleep(150);if(bridged)cpu_signal(f,1);else busy(false);});
+  if(on){auto o=present(q,&w,1);runtime_list(q);busy(true);assert(kernel_present(o,93));
+   if(bridged){q.wait(f,1);assert(once(q,{81})==S_OK);} /* the bridge's worker needs the owner lock to let the queue come to the second */
+   present(q,&w,1);
+   std::thread later([&]{Sleep(150);busy(false);cpu_signal(f,1);});
    ReleaseHeap(&d,&mine);later.join();assert(got(end.c_str())==1);
    ReleaseHeap(&d,&other);assert(released==(side?R{0,32}:R{32,0})&&got(end.c_str())==2);
    ReleaseHeap(&d,&(mine=hw));}
@@ -153,23 +161,23 @@ int main(int,char**argv){
  if(on){int native;
   {/* the queue goes first: its copies end with it, and nobody asks its context afterwards */
    Queue q(&d);auto f=fence_new();released.clear();receipts.clear();AgxD3d12Heap s1=hb,d1=hw;s1.native=d1.native=&native;
-   q.wait(f,1);assert(once(q,{82})==S_OK);assert(windows(present(q,&w,1),94));
-   std::thread later([&]{Sleep(150);cpu_signal(f,1);});q.gone();later.join();assert(done()==V({82,32,94})&&got(end.c_str())==1);
+   {auto o=present(q,&w,1);runtime_list(q);busy(true);assert(kernel_present(o,94));}
+   std::thread later([&]{Sleep(150);busy(false);});q.gone();later.join();assert(done()==V({32,21,94})&&got(end.c_str())==1);
    ReleaseHeap(&d,&s1);ReleaseHeap(&d,&d1);assert(released==R({32,0})&&got(end.c_str())==1&&!owner.Blts);}
   {/* two queues presented it: both are waited for */
    Queue q(&d),r(&d);released.clear();receipts.clear();AgxD3d12Heap d1=hw,s1=hb;s1.native=d1.native=&native;busy(true);
-   assert(windows(present(q,&w,1),95)&&windows(present(r,&w,1),96));std::thread later([&]{Sleep(150);busy(false);});
+   assert(kernel_present(present(q,&w,1),95)&&kernel_present(present(r,&w,1),96));std::thread later([&]{Sleep(150);busy(false);});
    const int before=live;ReleaseHeap(&d,&d1);later.join();assert(got(end.c_str())==2&&live==before-2); /* both notes, no event left */
    ReleaseHeap(&d,&s1);q.gone();r.gone();done();}
   {/* the device is removed and signals no event: seen in the value */
-   Queue q(&d);released.clear();AgxD3d12Heap d1=hw,s1=hb;s1.native=d1.native=&native;busy(true);assert(windows(present(q,&w,1),97));
+   Queue q(&d);released.clear();AgxD3d12Heap d1=hw,s1=hb;s1.native=d1.native=&native;busy(true);assert(kernel_present(present(q,&w,1),97));
    std::thread later([&]{Sleep(150);std::lock_guard<std::mutex> l(big);for(auto&x:fences)*x.second=~0ull;});may_be_queued=true;
    const auto t=std::chrono::steady_clock::now();ReleaseHeap(&d,&d1);later.join();
    assert(std::chrono::steady_clock::now()-t<std::chrono::milliseconds(2000));
    {std::lock_guard<std::mutex> l(big);contexts[q.context].clear();}busy(false);ReleaseHeap(&d,&s1);q.gone();}
   {/* a queue the application stopped for good: the release comes back */
    AGX_D3D12_OWNER fresh;fresh.Runtime=owner.Runtime;AgxD3d12Device e=device(&fresh);l.device=&e;
-   Queue q(&e);released.clear();AgxD3d12Heap d1=hw;d1.native=&native;busy(true);assert(windows(present(q,&w,1),98));
+   Queue q(&e);released.clear();AgxD3d12Heap d1=hw;d1.native=&native;busy(true);assert(kernel_present(present(q,&w,1),98));
    ReleaseHeap(&e,&d1);assert(released==R({0}));busy(false);AgxD3d12Heap s1=hb;s1.native=&native;ReleaseHeap(&e,&s1);q.gone();assert(!fresh.Blts);}
  }
  return 0;}
