@@ -113794,3 +113794,13 @@ EXP3358 HARDWARE ACTUAL 2026-12-26 (captures with the disk cache off, on, off; 3
 - LIKELY, not proven: the counter is drawn by the Steam overlay after the game's last draw, and a state left by the game differs when no crosshair was drawn. Whether our driver, D3D9On12 or the overlay loses the state is open; no other GPU was compared.
 - F3: Wom1G3PrivateAcquireFailure changed, one reject-private-escape with one scene-wait line directly after it on the same thread. By the rule of the architect this is counted and no stop. Refusal receipts unchanged.
 - Information only, the Mac was busy: gaps over 100 / 300 / 700 ms F1 29/6/1, F2 14/2/0, F3 26/4/1; F2 691 hits of 705.
+
+EXP3360 HARDWARE BEFORE 2026-12-26T12:02:12Z: kernel trace of the first Portal 2 replay after a restart, STANDING 30.0.3133.0 (3c80239f3), boot EXP3359-vis, pair 750619fa + 170a91b4, no install, no switch (order of the architect, replay permission PAVEL-OK-P2REPLAY.txt).
+- SINGLE VARIABLE against EXP3356: the files of the game are not in memory yet, it is the first start in this boot.
+- HYPOTHESIS: the gaps of about 1.9 and 0.9 s at the level start (EXP3357 A2) are reads of game files from the SSD.
+- WHY THIS HYPOTHESIS: 1. these gaps held no compile and no wait line of the presenting thread; 2. the later replays of the same boot had 598 to 922 ms at the same place; 3. the restart is the difference between them.
+- READ: disk reads with file, size, queue and service time; hard and soft page faults; run and wait time of the game's threads; module by the sampler of EXP3356.
+- CHANGE of the tool: the trace starts about 7 s before the recording and stops 12 s after its start, so that the same 512 MB buffer does not overwrite the gaps. The first second of the trace must hold events, or the run does not count for the gaps.
+- EXPECTED if true: the presenting or main thread waits for reads in most of the gap. Failure: little disk time inside the gaps, then the split by processor and waits decides.
+- STOP: reset, bugcheck, dwm restarted, saves changed, refusal receipt changed, C: below 5 GB. RECOVERY: end the game; 3132, then 3119.
+- Tool .local/experiments/KIT-P2COLD, SHA256SUMS sha256 7943052b2eac74bd7a90a290e665ea609548f90136bf950dee953b0dc3ecc1da. Evidence .local/experiments/EXP3360-p2cold/.
