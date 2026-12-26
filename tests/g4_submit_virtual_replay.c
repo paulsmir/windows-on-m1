@@ -1478,6 +1478,25 @@ static void render_compute_cases(ADMISSION_CONTEXT *adapter,
       assert(q.ParseResult==AppleAgxG4ParseUnmapped && q.Failure.Kind==AppleAgxG4AccessCpuEnvelope);
       *pte=written;
       assert(adapter->G4PreflightRefusal.Count==1);
+      /* A program that keeps asking must not keep the registry busy. */
+      receipt_queues=0;
+      for (unsigned n=2u;n<=40u;++n) {
+        PREFLIGHT_INIT();
+        ((APPLE_AGX_G4_NATIVE_RENDER *)(void *)(q.Private+sizeof(v5)-sizeof(APPLE_AGX_G4_NATIVE_RENDER)))->IspDbiasBase+=32u;
+        assert(AdmissionGpuvaG4PreflightEscape(adapter,&e)==STATUS_SUCCESS && !q.Ready);
+        assert((unsigned)adapter->G4PreflightRefusal.Count==n);
+        assert(receipt_queues==(n<4u ? 1 : n<8u ? 2 : n<16u ? 3 : n<32u ? 4 : 5));
+      }
+      /* Two others counted while this one filled the record: their writes
+       * found nothing to write, so this one must ask for one at count 3. */
+      {
+        const APPLE_AGX_G4_FAILURE none={0};
+        memset(&adapter->G4PreflightRefusal,0,sizeof(adapter->G4PreflightRefusal));
+        adapter->G4PreflightRefusal.Count=2; receipt_queues=0;
+        AdmissionG4RecordRefusal(adapter,&adapter->G4PreflightRefusal,0u,0u,1u,5u,1u,&none);
+        assert(adapter->G4PreflightRefusal.Count==3 && receipt_queues==1);
+      }
+      adapter->G4PreflightRefusal.Count=1;
     }
     PREFLIGHT_INIT(); q.PrivateBytes=sizeof(q.Private)+1;
     assert(AdmissionGpuvaG4PreflightEscape(adapter,&e)==STATUS_INVALID_PARAMETER);

@@ -244,7 +244,10 @@ static void AdmissionG4RecordRefusal(ADMISSION_CONTEXT *adapter,
     struct _ADMISSION_G4_REFUSAL_SLOT *slot, ULONG refusal, ULONG fence,
     ULONG pid, ULONG envelope, ULONG parse,
     const APPLE_AGX_G4_FAILURE *failure) {
-  if (InterlockedCompareExchange(&slot->Claim, 1, 0) == 0) {
+  const BOOLEAN claimed =
+      InterlockedCompareExchange(&slot->Claim, 1, 0) == 0 ? TRUE : FALSE;
+  ULONG count;
+  if (claimed) {
     ADMISSION_G4_REFUSAL *first = &slot->First;
     RtlZeroMemory(first, sizeof(*first));
     first->Version = ADMISSION_G4_REFUSAL_VERSION;
@@ -263,10 +266,12 @@ static void AdmissionG4RecordRefusal(ADMISSION_CONTEXT *adapter,
     KeMemoryBarrier();
     InterlockedExchange(&slot->Claim, 2);
   }
-  /* After the claim: a writer that sees the count finds the record, or is
-   * started again by the call below. */
-  (void)InterlockedIncrement(&slot->Count);
-  AdmissionRenderCorrelationSubmitFailureWindows(adapter);
+  /* A program can ask again and again, and each write flushes the registry:
+   * write at 1, 2, 4, 8, ... The one that filled the record always writes; it
+   * may count after others whose write found the record not ready. */
+  count = (ULONG)InterlockedIncrement(&slot->Count);
+  if (claimed || (count & (count - 1u)) == 0u)
+    AdmissionRenderCorrelationSubmitFailureWindows(adapter);
 }
 
 /* EXP1901N receipt-only: the first prepared job whose backend-image bind
