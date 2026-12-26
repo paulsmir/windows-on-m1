@@ -113906,3 +113906,19 @@ EXP3364 NOTE 2026-12-26 (rule of the architect for the pair 3133 and 3134, writt
 - PASS: FULL mean of 3134 at least 10114 (3133 on its first boot in EXP3346: 10134.5, minus 0.2 percent) and worst short run at least 62.661 (62.849 minus 0.3 percent).
 - FAIL: FULL mean below 10065.8 or worst short run below 62.133.
 - In between: no verdict; one more control of 3133 on a fresh boot with the same preparation decides. The line KEEP_VERDICT of verdict.py uses only the lower limits and is not the verdict of this pair.
+
+EXP3365 HARDWARE ACTUAL 2026-12-26 (first boot of 30.0.3134.0 = 69024fdb0089730869bbfc37cec0165b278f7b93, boot EXP3365-vis, standing pair 750619fa + 170a91b4, 13:19Z to 14:13Z)
+- Boot and install PASS, 11 files read back, dwm 1316, all switches absent. Smoke set 18 of 18 equal to 3133.
+- Five GravityMark runs, all valid, on mains, shader set equal, Mac load mean 1.9: short 62.842, 62.694, 62.630; FULL 10126 and 10129, mean 10127.5. Settle took 890 s.
+- RULE of the EXP3364 NOTE: the FULL mean passes (10114 needed), the worst short run misses 62.661 by 0.031 and is above the fail limit 62.133. So NO VERDICT; a control of 3133 on a fresh boot with the same preparation decides. Rule of the architect for it, fixed before it runs: 3134 passes if its FULL mean is at least that control minus 0.2 percent and its worst short run at least the worst there minus 0.3 percent; 3134 is not repeated.
+- Page table times, totals of the first short run, 3133 of EXP3364 against 3134: copy_back 173214 to 45604 us, under_lock 2527430 to 2314199, publish 697980 to 693969, calls 2942 to 2435. Runs 2 to 5 of under_lock overlap (2193473 to 2332445 against 2188834 to 2268837): copy_back is about 0.1 s per run shorter, no overall gain. commit_us_max 21994 us (50166 in the used control boot). commit_failures 0, cleared slots proven, receipt version 20.
+- Shared texture with LOCK2 not set: C76A, QWAITX and 20 parallel C76A all PASS, no mismatch, no hang, no reject-lock2. Word 0 of the lock receipt is 2 in most lines of the single runs and 3 in all parallel ones. The kit demanded 3 or 7 only and stopped there; the architect read the source and ruled that 2 is private or native staging without a lock and no stop. No gap above 0.6 ms lies before any of the 2 lines.
+- 64-bit OpenGL started by hand after that ruling's question: all load and picture steps PASS for x64 and ARM64, x86 too.
+- Refusal receipts NONE after the smoke set, after each of the five runs, after the shared texture and the OpenGL steps. 0 resets, 0 bugchecks, dwm the same process.
+- Windows asks for the brightness interface in both versions (Wom1QueryInterface entries 13 and 14), needed for the next block.
+Verdict: function PASS, speed undecided. Next: replays EXP3366 and EXP3367, then EXP3368.
+
+EXP3366 HARDWARE BEFORE 2026-12-26T14:14:06Z: replay of the owner's Portal 2 recording on 30.0.3134.0, boot EXP3365-vis, all switches absent, order of the architect, the owner's word for replays of 2026-12-26. SINGLE VARIABLE against EXP3347: the package. Replay only: no level start, saves compared before and after.
+- WHY: page table copy, lock path and job refusal changed without a switch; a real game shows what short tests do not. EXPECTED: about 46 fps, first start of the game in this boot. STOP: new or changed refusal, submit failure, poison, reset, bugcheck, dwm restarted. A changed Wom1G3PrivateAcquireFailure with decision 3 is counted by the rule of the architect. RECOVERY: 3133.
+
+EXP3367 HARDWARE BEFORE 2026-12-26T14:14:06Z: the owner's CS 1.6 recording on 30.0.3134.0, same boot, after EXP3366 passed. Two runs: without a driver log (EXP3348 and EXP3336 for comparison), then with the log for the refusal check only. Same checks, stops and recovery as EXP3366.
