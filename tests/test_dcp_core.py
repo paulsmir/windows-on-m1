@@ -316,6 +316,12 @@ class DcpCoreTests(unittest.TestCase):
                 self.assertTrue(run.stdout.endswith("OK\n"), run.stdout)
                 sys.stderr.write(f"\n{name}\n{run.stdout}")
 
+    def test_table_of_the_pipes(self):
+        binary = self.dir / "table"
+        self.build(ROOT / "tests/dcp_table_test.c", binary)
+        run = subprocess.run([str(binary)], capture_output=True, text=True)
+        self.assertEqual((run.returncode, run.stdout), (0, "OK\n"), run.stderr[-3000:])
+
     def test_registers_tables_and_frames(self):
         # Fake registers with a DART walker of its own, and the frame message
         # byte for byte against m1n1's builder, which works on the panel.
