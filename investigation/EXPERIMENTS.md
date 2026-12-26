@@ -113226,3 +113226,9 @@ EXP3325 CORRECTION 2026-12-25 (load of the host Mac; the ACTUAL above took its n
 EXP3326 HARDWARE BEFORE 2026-12-25T23:47:05Z: two FULL GravityMark runs of 30.0.3131.0 (a2b540d0d5047f28b94c49cd4aa880c4f83f81e2) right before package 3132, order of the architect. Boot EXP3323-std, standing pair 750619fa + 170a91b4, no install. SINGLE VARIABLE for the comparison with EXP3327: the package.
 - Replaces the FULL control of EXP3325, whose second run was invalid. The run waits at most 20 minutes until the 1-minute load of the host Mac is below 5 and goes on in any case; the load is recorded for both pairs. Reset receipt of EXP3322 as in EXP3325.
 - EXPECTED: 10084 to 10133. STOP: reset, bugcheck, dwm restarted, a program opened by the owner. After it chain3327 starts at once. RECOVERY: standing pair, 3131.
+
+EXP3326 HARDWARE ACTUAL 2026-12-26 (FULL control of 30.0.3131.0 = a2b540d0d5047f28b94c49cd4aa880c4f83f81e2, boot EXP3323-std, standing pair 750619fa + 170a91b4)
+- Two FULL runs from 00:14:05Z: 10097 and 10131, both valid, mean 10114.0. Memory before them 4623 and 4636 MB, mean GPU clock 1251 and 1252 MHz. 0 resets counted, 0 bugchecks, dwm the same process. The boot was about 81 and 87 minutes old.
+- The host Mac did not calm down within 20 minutes (load 23), so the pair went on as ordered. 1-minute load, mean and highest: first run 9.2 and 21.2, second 11.8 and 18.8.
+- FULL limit for 3132 fixed from this pair before any 3132 number: mean at least 10093.8.
+Verdict: valid control for EXP3327 under this load. Next: EXP3327.
