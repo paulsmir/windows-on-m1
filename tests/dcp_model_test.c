@@ -53,6 +53,7 @@ static struct {
   bool LinkLate;
   bool LinkHold; /* the port driver does not answer */
   bool Flood;    /* the mailbox never gets empty */
+  bool SendShut; /* the firmware does not read its mailbox */
   bool BadList;  /* a part of the mode list is missing */
   uint64_t WorkerDelay; /* how late the passive run comes */
 } F;
@@ -1058,6 +1059,8 @@ static bool HwSend(void *context, uint8_t endpoint, uint64_t message) {
 
   (void)context;
   CHECK(Running);
+  if (F.SendShut)
+    return false;
   if (F.SendRefusals && ++n % F.SendRefusals == 0)
     return false;
   CHECK(ModelHead - ModelTail < QUEUE);
@@ -1161,7 +1164,7 @@ static const DCP_OS_OPS Os = {HwNow,      HwWallClock, HwAllocate, HwFree,
 static bool ModelFull(void) {
   static uint32_t n;
 
-  return F.SendRefusals && ++n % F.SendRefusals == 0;
+  return F.SendShut || (F.SendRefusals && ++n % F.SendRefusals == 0);
 }
 static void ModelPut(uint8_t endpoint, uint64_t message) {
   CHECK(Running && ModelHead - ModelTail < QUEUE);
@@ -1241,7 +1244,9 @@ static DCP_STATUS HwMap(void *context, DCP_SPACE space, uint64_t physical,
                         uint64_t size, uint64_t alignment, uint64_t *address) {
   (void)context;
   PASSIVE();
-  CHECK(size != 0 && size % 0x4000 == 0 && physical % 0x4000 == 0);
+  CHECK(size != 0 && size % 0x4000 == 0);
+  if (physical % 0x4000 != 0)
+    return DcpUnsupported;
   if (Fires(FaultMap, &F.Maps))
     return DcpInvalid;
   if (*address == 0) {
@@ -1850,6 +1855,204 @@ static void StalledHost(void) {
   Finish();
 }
 
+/* The mailbox to the firmware is full for a while: answers that wait behind other
+ * mail still count.  Then it is full for ever. */
+static void ShutMailbox(void) {
+  DCP_FRAME frame;
+  uint64_t start;
+
+  Where = "shut mailbox";
+  memset(&F, 0, sizeof(F));
+  Ready();
+  Ask(DcpCoreConnect(&Core, 1, 2, 0x1e));
+  Pump(3000 * MS);
+  Ask(DcpCorePowerOn(&Core));
+  Mode(0);
+  Pump(20000 * MS);
+  frame = FrameOf(++Cookie, Core.ScreenWidth, Core.ScreenHeight);
+  CHECK(DcpCorePresent(&Core, &frame, Cookie) == DcpOk);
+  H.Seen[Cookie] = 1;
+  H.Accepted++;
+  DcpCoreRun(&Core, true);
+  CHECK(Core.FrameState == DcpFrameStarting);
+  for (uint32_t i = 0; i < 40; i++)
+    Say(2, 5ull << 52 | 77);
+  ModelStep();
+  CHECK(DcpCoreInterrupt(&Core));
+  F.SendShut = true;
+  Clock += 700 * MS; /* the deadline of the frame has passed */
+  for (uint32_t i = 0; i < 100; i++) {
+    DcpCoreRun(&Core, true);
+    CHECK(Core.State == DcpCoreReady && Core.InTail != Core.InHead);
+    Clock += MS;
+  }
+  /* We were away for long: that is not the firmware's fault. */
+  Clock += 5000 * MS;
+  DcpCoreRun(&Core, true);
+  CHECK(Core.State == DcpCoreReady);
+  F.SendShut = false;
+  Pump(1000 * MS);
+  CHECK(Core.State == DcpCoreReady && H.Shown == 1);
+
+  /* For ever, and the inbox is full as well. */
+  F.SendShut = F.Flood = true;
+  Ask(DcpCorePowerOff(&Core));
+  start = Clock;
+  while (Clock < start + 5000 * MS && Core.State == DcpCoreReady) {
+    (void)DcpCoreInterrupt(&Core);
+    (void)DcpCoreRun(&Core, true);
+    Clock += MS;
+  }
+  F.SendShut = F.Flood = false;
+  F.Hit = true;
+  Events();
+  CHECK(Core.State == DcpCoreFailed && Clock > start + 900 * MS &&
+        Clock < start + 1100 * MS);
+  Finish();
+}
+
+/* What the firmware still says about the first monitor does not count when it is
+ * unplugged, nor when the next one is there already. */
+static void FastReplug(void) {
+  for (uint32_t story = 0; story < 4; story++) {
+    uint32_t hotPlugs, first, end;
+
+    Where = "fast replug";
+    memset(&F, 0, sizeof(F));
+    Ready();
+    Ask(DcpCoreConnect(&Core, 1, 2, 0x1e));
+    Pump(3000 * MS);
+    CHECK(Core.TimingCount != 0 && Core.Attributes.NativeWidth != 0);
+    first = M.QueueHead;
+    if (story != 3)
+      QueueProperty("TimingElements", TimingsSize);
+    if (story == 0 || story == 3)
+      QueueProperty("DisplayAttributes", AttributesSize);
+    if (story == 0)
+      QueueHotplug(1);
+    end = M.QueueHead;
+    /* It has said nothing yet, or the beginning, or all but the end. */
+    if (story == 1)
+      first++;
+    if (story == 2)
+      first = end - 1;
+    while (M.QueueTail != first) {
+      ModelStep();
+      CHECK(DcpCoreInterrupt(&Core));
+      DcpCoreRun(&Core, true);
+    }
+    Events();
+    hotPlugs = H.HotPlugs;
+    Ask(DcpCoreDisconnect(&Core));
+    if (story != 0)
+      Ask(DcpCoreConnect(&Core, 1, 2, 0x1e));
+    while ((int32_t)(M.QueueTail - end) < 0) {
+      CHECK(Core.TimingCount == 0 && Core.Attributes.NativeWidth == 0);
+      ModelStep();
+      CHECK(DcpCoreInterrupt(&Core));
+      DcpCoreRun(&Core, true);
+    }
+    CHECK(Core.TimingCount == 0 && Core.Attributes.NativeWidth == 0);
+    if (story == 0) {
+      Pump(100 * MS);
+      CHECK(H.HotPlugs == hotPlugs + 1); /* only "unplugged" */
+      Ask(DcpCoreConnect(&Core, 1, 2, 0x1e));
+    }
+    Pump(5000 * MS);
+    CHECK(Core.TimingCount != 0 && Core.Attributes.NativeWidth != 0);
+    Ask(DcpCoreStop(&Core));
+    Pump(20000 * MS);
+    Finish();
+  }
+}
+
+/* Plugged, unplugged and plugged before the first request has been handled: only
+ * the last one counts. */
+static void PluggedTwice(void) {
+  uint32_t first;
+
+  Where = "plugged twice";
+  memset(&F, 0, sizeof(F));
+  Ready();
+  first = M.QueueHead;
+  Ask(DcpCoreConnect(&Core, 1, 2, 0x1e));
+  Ask(DcpCoreDisconnect(&Core));
+  Ask(DcpCoreConnect(&Core, 1, 2, 0x1e));
+  /* The answer to the first request arrives while the second one is handled. */
+  while (Core.JobCount > 1 || M.QueueTail == first) {
+    CHECK(Core.TimingCount == 0 && Core.Attributes.NativeWidth == 0);
+    if (M.QueueHead == first)
+      CHECK(Core.JobCount > 1);
+    ModelStep();
+    CHECK(DcpCoreInterrupt(&Core));
+    if (DcpCoreRun(&Core, true) > Clock)
+      Clock += MS;
+  }
+  while (M.QueueTail - first < 3) { /* start, part and end of the attributes */
+    ModelStep();
+    CHECK(DcpCoreInterrupt(&Core));
+    DcpCoreRun(&Core, true);
+  }
+  CHECK(Core.Attributes.NativeWidth == 0);
+  Pump(5000 * MS);
+  CHECK(Core.TimingCount != 0 && Core.Attributes.NativeWidth != 0);
+  Ask(DcpCoreStop(&Core));
+  Pump(20000 * MS);
+  Finish();
+}
+
+/* A request that cannot be met is refused, and nothing else happens. */
+static void RefusedMap(void) {
+  CALLBACK *c;
+
+  Where = "refused map";
+  memset(&F, 0, sizeof(F));
+  Ready();
+  c = Queue(452, 0, 0x18, 0x14);
+  DcpPut64(c->In, REG_BASE + 0x1000);
+  DcpPut64(c->In + 8, 0x1000);
+  Pump(100 * MS);
+  CHECK(M.QueueTail == M.QueueHead && Core.State == DcpCoreReady);
+  Ask(DcpCoreStop(&Core));
+  Pump(20000 * MS);
+  Finish();
+}
+
+/* A frame waits for the channel, but the callback on it never ends, and no
+ * request is there whose time could run out. */
+static void EndlessCallback(void) {
+  uint64_t start;
+  DCP_FRAME frame;
+
+  Where = "endless callback";
+  memset(&F, 0, sizeof(F));
+  Ready();
+  Ask(DcpCoreConnect(&Core, 1, 2, 0x1e));
+  Pump(3000 * MS);
+  Ask(DcpCorePowerOn(&Core));
+  Mode(0);
+  Pump(20000 * MS);
+  M.DeepDelay = 9000 * MS;
+  M.Deep = 1;
+  DeepSay(3, "602D");
+  Pump(1);
+  CHECK(M.Deep == 3);
+  start = Clock;
+  frame = FrameOf(++Cookie, Core.ScreenWidth, Core.ScreenHeight);
+  CHECK(DcpCorePresent(&Core, &frame, Cookie) == DcpOk);
+  H.Seen[Cookie] = 1;
+  H.Accepted++;
+  while (Clock < start + 5000 * MS && Core.State == DcpCoreReady) {
+    (void)DcpCoreRun(&Core, true);
+    Clock += MS;
+  }
+  F.Hit = true;
+  Events();
+  CHECK(Core.State == DcpCoreFailed && Clock > start + 900 * MS &&
+        Clock < start + 1100 * MS);
+  Finish();
+}
+
 /* A call that is never answered must be noticed in a flood, too. */
 static void SilentFlood(void) {
   Where = "silent flood";
@@ -2029,6 +2232,11 @@ int main(int argc, char **argv) {
   TwoCallbacks();
   SilentFlood();
   StalledHost();
+  ShutMailbox();
+  FastReplug();
+  PluggedTwice();
+  RefusedMap();
+  EndlessCallback();
   PoisonWithFrames();
   PowerOffWithoutProof();
   Flood();

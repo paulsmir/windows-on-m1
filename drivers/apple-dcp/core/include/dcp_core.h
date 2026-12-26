@@ -290,6 +290,9 @@ typedef struct DCP_CORE {
   uint64_t HeldSince;   /* mail waits for a passive run since then, 0 = none */
   bool Judge;           /* all mail is handled: deadlines count now */
   uint32_t LimitedRuns; /* in a row that ended at the limit */
+  uint64_t PassTime;    /* one pass compares all deadlines with one time */
+  uint64_t SendTried;   /* the mailbox was full then, 0 = it is not */
+  uint64_t SendWaited;  /* for how long, without the times we did not look */
   uint32_t Boot; /* step */
   uint32_t BootEndpoint;
   uint64_t BootDeadline;
@@ -332,6 +335,8 @@ typedef struct DCP_CORE {
   AXD_DPTX_PORT Port;
   uint32_t LinkTarget;
   bool Connected; /* by the host: the cable is there */
+  bool MonitorAsked; /* the firmware has been told to look for this monitor */
+  bool PropertyOld;  /* the transfer under way is about an earlier monitor */
   uint32_t Epoch; /* grows whenever the picture is lost */
   bool Powered;
   bool MainDisplay;
@@ -352,6 +357,7 @@ typedef struct DCP_CORE {
   DCP_FRAME Frame;
   DCP_HELD Active; /* until it is submitted; then the last of Held */
   uint64_t FrameDeadline;
+  uint64_t WaitDeadline; /* a frame waits for the channel, 0 = none */
   bool EarlyDone; /* completed before its submit was acknowledged */
   bool ClearAll;
   uint32_t HeldCount;

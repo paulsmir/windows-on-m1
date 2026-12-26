@@ -279,11 +279,23 @@ static void DoRelease(DCP_CORE *core, const uint8_t *in, uint8_t *out) {
     DcpPut32(out, 1);
 }
 
+/* What the firmware says about a monitor before we asked for it is about the one
+ * before. */
+static bool OldMonitor(const DCP_CORE *core) {
+  return !core->MainDisplay && !core->MonitorAsked;
+}
+
 static void DoPropertyEnd(DCP_CORE *core, const DCP_IOMFB_EVENT *event) {
   char key[DCP_PROPERTY_KEY + 1];
+  DCP_STATUS status =
+      DcpPropertyEnd(&core->Property, event->Input, event->InputSize, key);
 
-  if (DcpPropertyEnd(&core->Property, event->Input, event->InputSize, key) !=
-      DcpOk) {
+  if (core->PropertyOld) {
+    if (status == DcpOk)
+      DcpPut32(event->Output, 1);
+    return;
+  }
+  if (status != DcpOk) {
     static const char list[] = "TimingElements";
 
     /* As below: a list that did not arrive whole is an empty list. */
@@ -319,7 +331,8 @@ static void DoHotPlug(DCP_CORE *core, const DCP_IOMFB_EVENT *event) {
   if (event->Input[0x50] == 0)
     memcpy(event->Output, event->Input + 4, event->OutputSize);
   /* During a mode set the firmware reports unplugs that are none. */
-  if (core->MainDisplay || DcpiModeSetRunning(core))
+  if (core->MainDisplay || DcpiModeSetRunning(core) ||
+      (connected && OldMonitor(core)))
     return;
   if (!connected)
     DcpiFramesOffline(core);
@@ -374,6 +387,7 @@ void DcpiCallback(DCP_CORE *core, const DCP_IOMFB_EVENT *event) {
     memcpy(out, in + 0x44, 32); /* defaults unchanged, "not found" */
     break;
   case DcpDoPropertyStart:
+    core->PropertyOld = OldMonitor(core);
     DcpPut32(out, DcpPropertyStart(&core->Property, in, event->InputSize) ==
                       DcpOk);
     break;

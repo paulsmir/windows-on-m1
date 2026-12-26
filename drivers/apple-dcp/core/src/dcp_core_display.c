@@ -141,6 +141,8 @@ void DcpiFrameRun(DCP_CORE *core) {
     }
     return;
   }
+  if (!core->HasNext || FramesBlocked(core))
+    core->WaitDeadline = 0;
   if (core->FrameState == DcpFrameIdle && core->HasNext &&
       !FramesBlocked(core)) {
     static const uint8_t zero[64];
@@ -150,8 +152,15 @@ void DcpiFrameRun(DCP_CORE *core) {
       return;
     }
     status = DcpiCall(core, DcpMethodSwapStart, zero, OWNER_FRAME);
-    if (status == DcpBusy)
+    if (status == DcpBusy) {
+      /* Nobody else watches a callback that never ends. */
+      if (core->WaitDeadline == 0)
+        core->WaitDeadline = now + CALL_LIMIT;
+      else if (DcpiExpired(core, core->WaitDeadline))
+        DcpiFail(core, DcpFailCallTimeout);
       return;
+    }
+    core->WaitDeadline = 0;
     if (status != DcpOk) {
       DcpiFail(core, DcpFailIomfb);
       return;
@@ -297,6 +306,15 @@ DCP_STATUS DcpCorePresent(DCP_CORE *core, const DCP_FRAME *frame,
 
 /* ---- jobs ---------------------------------------------------------------- */
 
+static bool Queued(const DCP_CORE *core, uint8_t kind) {
+  uint32_t i;
+
+  for (i = 0; i < core->JobCount; i++)
+    if (core->Jobs[i].Kind == kind)
+      return true;
+  return false;
+}
+
 static void Begin(DCP_CORE *core) {
   core->Step = 0;
   core->StepSent = false;
@@ -433,6 +451,9 @@ static STEP Connect(DCP_CORE *core, const DCP_JOB *job, DCP_STATUS *status) {
     }
     return step;
   case 1:
+    /* If it is unplugged again already, a later request will ask. */
+    if (!Queued(core, DcpJobDisconnect))
+      core->MonitorAsked = true;
     return Service(core, DcpRoleLink, 0, AXD_DPTX_CMD_REQUEST_DISPLAY, NULL, 0,
                    16, status);
   case 2:
@@ -693,15 +714,6 @@ static STEP Stop(DCP_CORE *core, DCP_STATUS *status) {
              : StepWait;
 }
 
-static bool Queued(const DCP_CORE *core, uint8_t kind) {
-  uint32_t i;
-
-  for (i = 0; i < core->JobCount; i++)
-    if (core->Jobs[i].Kind == kind)
-      return true;
-  return false;
-}
-
 void DcpiJobRun(DCP_CORE *core) {
   DCP_STATUS status = DcpOk;
   DCP_JOB job;
@@ -794,6 +806,8 @@ static DCP_STATUS Request(DCP_CORE *core, DCP_JOB_KIND kind, uint32_t a,
 static void ForgetMonitor(DCP_CORE *core) {
   core->TimingCount = 0;
   core->EdidSize = 0;
+  core->MonitorAsked = false;
+  core->PropertyOld = true; /* also a transfer that has already begun */
   memset(&core->TimingCounts, 0, sizeof(core->TimingCounts));
   memset(&core->Attributes, 0, sizeof(core->Attributes));
 }

@@ -21,7 +21,13 @@ undefined-behaviour checks):
   reset, refused link, start or swap, unplug. Every request and every frame
   ends once, and no memory is freed that a device may still reach;
 * single stories: late worker thread, two callbacks at once, message flood,
-  late answers, damaged mode list, refused reset with pictures on screen.
+  late answers, damaged mode list, refused reset with pictures on screen, a
+  mailbox that the firmware does not read (for a while, for ever), a new monitor
+  before the old one is forgotten, a callback that never ends.
+
+Each safeguard was also taken out of a copy of the code, one at a time; a test
+failed each time. One exception: the check of `HeldSince` in `DcpiExpired`,
+because another rule already covers the cases that the tests reach.
 
 ## What they do not prove
 
@@ -40,8 +46,20 @@ Two independent reviews read the code. The second one, after the first fixes,
 found an endless interrupt while the core is off, deadlines judged before the
 mail was read, a real unplug ignored before a mode set, the mode list of the
 previous monitor, and memory freed after an unconfirmed mapping. All findings
-are fixed, with a test each. The fixes of the second review were not reviewed
-again.
+are fixed, with a test each.
+
+A re-check of those fixes found four more defects and one older one, all fixed
+with a test each (one compile-time check instead of a rule that could not fire):
+
+* a full outgoing mailbox made the core judge a deadline with the answer unread;
+* a firmware that never reads its mailbox was never noticed;
+* a list of the previous monitor that arrived late was taken for the new one;
+* a refused mapping of a register block failed the core;
+* a frame that waits behind an endless callback had no time limit (older).
+
+Frames can no longer be mapped before the first reset; that wrote to a DART that
+may have no power. All deadlines of one pass are compared with one clock value.
+These last changes were not reviewed again.
 
 ## Open until hardware
 
@@ -49,6 +67,9 @@ again.
   not judged.
 * `ClockHz` is 0, as in Asahi. Limits of the pipe: 16384 x 16384 is a guard, not a
   measured value.
+* When the firmware reads the data of a new monitor. The core takes it from
+  the request for the display on (`REQUEST_DISPLAY`); if a list of the old
+  monitor starts even later, it is taken for the new one until the next list.
 * Register access while the reset is held is unproven. The design avoids it.
 * Bit 2 of the page table entries: m1n1 sets it only for the firmware's first
   segment; no source says what it means.

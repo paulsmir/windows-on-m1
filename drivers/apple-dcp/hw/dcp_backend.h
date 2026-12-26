@@ -79,7 +79,8 @@ DCP_STATUS DcpBackendInit(DCP_BACKEND *backend,
 /* After Init, or after a confirmed reset with all frames unmapped. */
 DCP_STATUS DcpBackendFree(DCP_BACKEND *backend);
 
-/* Mapping of a frame for the scanout.  pages: 16 KiB each. */
+/* Mapping of a frame for the scanout.  pages: 16 KiB each.  DcpBusy before
+ * the first reset. */
 DCP_STATUS DcpBackendMapFrame(DCP_BACKEND *backend, const uint64_t *pages,
                               uint32_t count, uint64_t *address);
 /* After FrameRetired, and before the memory is given back.  Anything but

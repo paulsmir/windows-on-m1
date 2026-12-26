@@ -307,7 +307,7 @@ static DCP_STATUS MapMemory(void *context, DCP_SPACE space, uint64_t physical,
 
   if (*address == 0) {
     if (space == DcpSpacePiodma)
-      return DcpInvalid; /* always given: the address of the firmware side */
+      return DcpUnsupported; /* always given: the address of the firmware side */
     status = DcpDartFind(dart, size, alignment, &at);
     if (status != DcpOk)
       return status;
@@ -315,6 +315,8 @@ static DCP_STATUS MapMemory(void *context, DCP_SPACE space, uint64_t physical,
     at = *address; /* the register DMA uses the number as it is */
   }
   status = DcpDartMap(dart, at, physical, size, false);
+  if (status == DcpInvalid && !dart->Stale)
+    return DcpUnsupported; /* refused, nothing was written */
   if (status == DcpOk && space != DcpSpacePiodma)
     *address = at | base;
   return status;
@@ -386,6 +388,8 @@ DCP_STATUS DcpBackendMapFrame(DCP_BACKEND *b, const uint64_t *pages,
   DCP_STATUS status;
 
   *address = 0;
+  if (!b->Touched)
+    return DcpBusy; /* the DART may be without power and holds foreign tables */
   status = DcpDartFind(&b->Frames, (uint64_t)count * DCP_DART_PAGE,
                        DCP_DART_PAGE, address);
   if (status == DcpOk)

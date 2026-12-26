@@ -23,8 +23,14 @@
 /* Limits of one DcpCoreRun: it may be a DPC, and the firmware may flood us. */
 #define PASSES_PER_RUN 16u
 #define MAIL_PER_PASS 16u
+/* A full inbox always ends at the limit: more mail may wait in the mailbox. */
+_Static_assert(PASSES_PER_RUN * MAIL_PER_PASS <= DCP_INBOX, "inbox");
 /* A flood must not hide a call that is never answered. */
 #define FLOODED_RUNS 8u
+/* The firmware does not read its mailbox.  It may have had to wait for us, so
+ * time without a look at the mailbox counts only up to SEND_LOOK. */
+#define SEND_TIMEOUT (1000 * MS)
+#define SEND_LOOK (10 * MS)
 #define OUT_RESERVE 32u /* room for what one pass can send */
 
 enum {
@@ -130,8 +136,18 @@ static void Flush(DCP_CORE *core) {
   while (core->OutCount != 0) {
     const DCP_MAIL *mail = &core->Out[core->OutHead];
 
-    if (!core->Ops->Send(core->Context, mail->Endpoint, mail->Message))
+    if (!core->Ops->Send(core->Context, mail->Endpoint, mail->Message)) {
+      uint64_t now = DcpiNow(core), waited = now - core->SendTried;
+
+      if (core->SendTried != 0 && core->HeldSince == 0)
+        core->SendWaited += waited < SEND_LOOK ? waited : SEND_LOOK;
+      core->SendTried = now ? now : 1u;
+      if (core->SendWaited >= SEND_TIMEOUT)
+        DcpiFail(core, DcpFailCallTimeout);
       return;
+    }
+    core->SendTried = 0;
+    core->SendWaited = 0;
     core->OutHead = (core->OutHead + 1u) % DCP_MAX_OUT;
     core->OutCount--;
   }
@@ -563,6 +579,8 @@ static void EndHold(DCP_CORE *core) {
   if (core->StepDeadline != 0)
     core->StepDeadline += late;
   core->FrameDeadline += late;
+  if (core->WaitDeadline != 0)
+    core->WaitDeadline += late;
   core->HeldSince = 0;
 }
 
@@ -570,12 +588,10 @@ bool DcpiExpired(DCP_CORE *core, uint64_t deadline) {
   return core->HeldSince == 0 &&
          ((core->Judge && !core->Progress) ||
           core->LimitedRuns >= FLOODED_RUNS) &&
-         DcpiNow(core) >= deadline;
+         core->PassTime >= deadline;
 }
 
 uint64_t DcpCoreRun(DCP_CORE *core, bool passive) {
-  /* If the inbox is full, more mail may wait in the mailbox itself. */
-  bool full = core->InHead - core->InTail == DCP_INBOX;
   uint32_t i, passes;
 
   core->Passive = passive;
@@ -589,6 +605,7 @@ uint64_t DcpCoreRun(DCP_CORE *core, bool passive) {
   core->Judge = false;
   for (passes = 0; passes < PASSES_PER_RUN; passes++) {
     core->Progress = false;
+    core->PassTime = DcpiNow(core);
     if (!DcpiAlive(core))
       break;
     if (core->Stashed && passive) {
@@ -609,10 +626,12 @@ uint64_t DcpCoreRun(DCP_CORE *core, bool passive) {
       DcpiJobRun(core);
     /* Also in the pass that stops or fails the core. */
     Flush(core);
-    /* Deadlines count in a last pass, when all mail has been handled. */
+    /* Deadlines count in a last pass, when all mail has been handled.  Mail
+     * that cannot be handled now may hold the answer. */
     if (core->Progress)
       core->Judge = false;
-    else if (core->Judge || core->HeldSince != 0 || full)
+    else if (core->Judge || core->HeldSince != 0 ||
+             core->InTail != core->InHead)
       break;
     else
       core->Judge = true;
@@ -628,7 +647,8 @@ uint64_t DcpCoreRun(DCP_CORE *core, bool passive) {
     core->LimitedRuns++;
     return now ? now : 1u;
   }
-  core->LimitedRuns = 0;
+  if (core->InTail == core->InHead)
+    core->LimitedRuns = 0;
   return NextDeadline(core);
 }
 
