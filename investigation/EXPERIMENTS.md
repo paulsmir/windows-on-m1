@@ -113874,3 +113874,10 @@ EXP3363 HARDWARE ACTUAL 2026-12-26 (guest checks of the D3D12 shader disk cache 
 - The kept copy of the test program's cache file is back. 0 resets, 0 bugchecks, dwm the same process 1364.
 - After it, same boot: dry run of the shared texture steps for 3134 with its probe on 3133: C76A and QWAITX PASS, no lock2 lines, as expected on 3133.
 Verdict: confirmed for 2, 4 and 5; 3 without a crash but a damaged file is never repaired; the low-integrity place of the entries is open. Next: the control runs for 3134.
+
+EXP3364 HARDWARE BEFORE 2026-12-26T12:44:14Z: five GravityMark runs (three short, two FULL) of 30.0.3133.0 (3c80239f31793fcacd0440405cd095c7be295c67) as the same-evening control for package 3134 (69024fdb0089730869bbfc37cec0165b278f7b93), order of the architect 2026-12-26. Boot EXP3359-vis, standing pair 750619fa + 170a91b4, no install, all switches absent. Base is the STANDING 30.0.3133.0.
+- SINGLE VARIABLE for the comparison: the package. Same script for both sides: PAIR3134/pair.sh and keep.sh (SHA256SUMS sha256 fafd882270a64082c7a266556237c48603eff4f5d4fa48c48e416f3456d504cb). CPU time and power source around every run; new: device key receipts with refusals.py before the first and after every run, which also give the page table times of the first short run.
+- LIMITS, set before any 3134 number: FULL mean of 3134 at least this mean minus 0.2 percent, worst short run at least the worst here minus 0.3 percent, all runs on mains.
+- EXPECTED: FULL 10100 to 10160, short 62.7 to 63.0. This boot is 40 minutes old and ran the cache checks of EXP3363 before.
+- STOP: a refusal, reset, bugcheck, dwm restarted, a program opened by the owner. After it EXP3365, the first boot of 3134. RECOVERY: standing pair, 3132.
+- Evidence .local/experiments/EXP3364-c3133/.
