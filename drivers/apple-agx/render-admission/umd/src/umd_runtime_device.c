@@ -90,6 +90,7 @@ static BOOL AdmissionUmdTraceLightStage(PCSTR Stage, HRESULT Status) {
          strcmp(Stage, "measure-d3d12-view-mismatch") == 0 ||
          strcmp(Stage, "measure-d3d12-clear-rect") == 0 ||
          strcmp(Stage, "measure-d3d12-dropped-call") == 0 ||
+         strcmp(Stage, "measure-d3d12-tag-draw") == 0 ||
          strcmp(Stage, "measure-d3d12-unbound-root") == 0 ||
          strcmp(Stage, "measure-d3d12-predication") == 0 ||
          strcmp(Stage, "measure-d3d12-pso-eager") == 0 ||

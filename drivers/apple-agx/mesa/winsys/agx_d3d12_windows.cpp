@@ -159,6 +159,7 @@ struct AGX_D3D12_OWNER {
   /* depth and stencil tests off: every draw without a depth-stencil view */
   void *NoDepthDsa;
   UINT StripReceipts; /* strip_receipt lines since the last present */
+  UINT TagReceipts;   /* tag_receipt lines since the last present */
   struct AGX_D3D12_PRESENTATION *PendingPresentations; /* C7b: released, kernel allocation still registered */
   struct AGX_D3D12_BLT *Blts; /* GDI-2: one per presentation and context that a blt present named together */
   /* C70 (EXP1905/1906 GravityMark D3D12): the linear texture every upload
@@ -3202,6 +3203,7 @@ static BOOL disk_switches(struct blob *out) {
   static const wchar_t *const prefixes[] = {L"APPLE_AGX_", L"AGX_", L"ASAHI_", L"DXIL_", L"MESA_", L"NIR_", L"GALLIUM_"};
   static const wchar_t *const traces[] = {
       L"APPLE_AGX_UMD_TRACE_FILE=",     L"APPLE_AGX_UMD_TRACE_SYNC=",        L"APPLE_AGX_UMD_REFUSALS_ONLY=",
+      L"APPLE_AGX_D3D12_DRAW_TRACE_TAG=", /* tag_receipt */
       L"APPLE_AGX_UMD_DDI_TRACE=",      L"APPLE_AGX_D3D12_DISK_CACHE=",      L"APPLE_AGX_D3D12_PASS_CACHE=",
       L"APPLE_AGX_D3D12_DISK_CACHE_KINDS=", /* which entries, not what is in one */
       L"APPLE_AGX_D3D12_ASYNC_PSO=",    L"APPLE_AGX_D3D12_TRANSLATION_CACHE=",
@@ -4736,6 +4738,7 @@ extern "C" HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *owner, void *pre
   if (allocation) *allocation = 0;
   if (!owner || !owner->Context || !record || !allocation || !record->Resource.KernelAllocation) return E_INVALIDARG;
   owner->StripReceipts = 0;
+  owner->TagReceipts = 0;
   if (record->Converted && record->RenderResource) {
     /* C40: the rendered 10-bit texture into the RGBA8 presentation storage;
      * C66: the multisampled one resolved into it; C66b: BGRX into BGRA;
@@ -6210,6 +6213,10 @@ extern "C" HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *owner, const AGX
     blend.logicop_func = logic_ops[desc->LogicOp];
   }
   graphics->Blend = pipe->create_blend_state(pipe, &blend);
+  const auto &rt0 = desc->Rt[0];
+  graphics->BlendReceipt = (rt0.BlendEnable ? 1u : 0u) | (rt0.Src & 31u) << 1 | (rt0.Dst & 31u) << 6 | (rt0.Op & 7u) << 11 |
+                           (rt0.SrcAlpha & 31u) << 14 | (rt0.DstAlpha & 31u) << 19 | (rt0.OpAlpha & 7u) << 24 |
+                           (rt0.WriteMask & 15u) << 27 | (desc->LogicOpEnable || desc->AlphaToCoverage ? 1u << 31 : 0u);
   struct pipe_depth_stencil_alpha_state dsa = {};
   dsa.depth_enabled = desc->DepthEnable ? 1 : 0;
   dsa.depth_writemask = desc->DepthEnable && desc->DepthWrite ? 1 : 0;
@@ -7360,6 +7367,73 @@ static void strip_receipt(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRAW *draw, co
   values[12] = static_cast<UINT>(draw->Pipeline->StatsHash[4]);
   AdmissionUmdDiagnostic("measure-d3d12-strip", S_OK, values, 13u);
 }
+/* EXP3361: a pixel shader that draws right in one frame and wrong in another
+ * may be given another state. APPLE_AGX_D3D12_DRAW_TRACE_TAG=<hex>, read once,
+ * names it by the word that ends its measure-d3d12-draw lines; unset, 0 or not
+ * a number: no lines. */
+static UINT draw_trace_tag(void) {
+  static volatile LONG state; /* 0 unread, 1 read */
+  static volatile UINT tag;
+  if (!state) {
+    char text[12] = {}, *end = text;
+    const DWORD length = GetEnvironmentVariableA("APPLE_AGX_D3D12_DRAW_TRACE_TAG", text, sizeof(text));
+    const unsigned long value = length && length < sizeof(text) ? strtoul(text, &end, 16) : 0ul;
+    tag = end != text && !*end ? static_cast<UINT>(value) : 0u;
+    InterlockedExchange(&state, 1);
+  }
+  return tag;
+}
+/* Receipt measure-d3d12-tag-draw for the first 16 draws of that shader after a
+ * present, as the application bound them:
+ * {number, pipeline (its address), vertex shader's first hash word,
+ * BlendReceipt, targets | DXGI format of the first << 8,
+ * first pixel shader texture: slot (~0: none in a slot), DXGI format of the
+ * view, component mapping, width | height << 16, first level | levels << 16,
+ * first sampler: slot (~0: none), D3D12 filter, address modes u | v << 4 | w << 8,
+ * first constant buffer: slot (~0: none) | words read << 8 | 1 << 16 when the
+ * CPU cannot read it, its first eight words (0 where not read)}. */
+static void tag_receipt(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRAW *draw, UINT tag) {
+  const AGX_D3D12_GRAPHICS *pso = draw->Pipeline;
+  if (static_cast<UINT>(pso->StatsHash[4]) != tag || owner->TagReceipts >= 16u) return;
+  UINT values[22] = {owner->TagReceipts++, static_cast<UINT>(reinterpret_cast<uintptr_t>(pso)), static_cast<UINT>(pso->StatsHash[0]),
+                     pso->BlendReceipt, draw->NumRtvs | (draw->NumRtvs ? static_cast<UINT>(draw->Rtv[0].Format) << 8 : 0u)};
+  values[5] = values[10] = values[13] = ~0u;
+  for (UINT i = 0; i < draw->Ps.SrvCount && i < AGX_D3D12_SRV_SLOTS; ++i) {
+    const AGX_D3D12_SRV &srv = draw->Ps.Srvs[i];
+    if (!srv.Buffer || !srv.Texture) continue;
+    const auto *texture = static_cast<const struct pipe_resource *>(srv.Buffer->Resource);
+    values[5] = i;
+    values[6] = static_cast<UINT>(srv.Format);
+    values[7] = srv.ComponentMapping;
+    values[8] = texture ? texture->width0 | static_cast<UINT>(texture->height0) << 16 : 0u;
+    values[9] = srv.FirstLevel | srv.Levels << 16;
+    break;
+  }
+  for (UINT i = 0; i < AGX_D3D12_SAMPLER_SLOTS; ++i) {
+    const AGX_D3D12_SAMPLER &sampler = draw->Ps.Samplers[i];
+    if (!sampler.Valid) continue;
+    values[10] = i;
+    values[11] = sampler.Filter;
+    values[12] = sampler.AddressU | sampler.AddressV << 4 | sampler.AddressW << 8;
+    break;
+  }
+  for (UINT i = 0; i < AGX_D3D12_CBV_SLOTS; ++i) {
+    const AGX_D3D12_CBV &cbv = draw->Ps.Cbvs[i];
+    if (!cbv.Buffer && !cbv.Data) continue;
+    const auto *bytes = static_cast<const unsigned char *>(cbv.Buffer ? cbv.Buffer->Cpu : cbv.Data);
+    unsigned long long room = cbv.Bytes;
+    if (cbv.Buffer) {
+      const unsigned long long rest = cbv.Offset < cbv.Buffer->Bytes ? cbv.Buffer->Bytes - cbv.Offset : 0ull;
+      if (!room || room > rest) room = rest;
+      if (bytes) bytes += cbv.Offset;
+    }
+    const UINT words = !bytes ? 0u : room >= 32u ? 8u : static_cast<UINT>(room / 4u);
+    if (words) memcpy(values + 14, bytes, words * sizeof(UINT));
+    values[13] = i | words << 8 | (bytes ? 0u : 1u << 16);
+    break;
+  }
+  AdmissionUmdDiagnostic("measure-d3d12-tag-draw", S_OK, values, 22u);
+}
 
 extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRAW *draw) {
   OwnerLock lock(owner);
@@ -7428,6 +7502,7 @@ extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRA
   fb.height = height;
   fb.layers = 1;
   strip_receipt(owner, draw, &fb);
+  if (const UINT tag = draw_trace_tag()) tag_receipt(owner, draw, tag);
   /* vertex elements with this draw's strides (cached per pipeline) */
   struct pipe_vertex_element elements[AGX_D3D12_MAX_ELEMENTS] = {};
   unsigned count = 0, vb_count = 0;

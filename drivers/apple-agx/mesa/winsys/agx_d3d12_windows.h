@@ -627,6 +627,10 @@ typedef struct {
   /* receipt-only: bit 0 depth test, 1 depth write, 2 stencil, from bit 4 the
    * D3D12 comparison */
   unsigned DepthReceipt;
+  /* receipt-only, render target 0 in D3D12's numbers: bit 0 blending, 1 Src,
+   * 6 Dst, 11 Op, 14 SrcAlpha, 19 DstAlpha, 24 OpAlpha, 27 write mask, 31 a
+   * logic operation or alpha to coverage */
+  unsigned BlendReceipt;
 } AGX_D3D12_GRAPHICS;
 HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *Owner, const AGX_D3D12_GRAPHICS_DESC *Desc,
                                     AGX_D3D12_GRAPHICS *Graphics);
