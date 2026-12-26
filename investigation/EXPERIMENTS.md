@@ -113944,3 +113944,19 @@ EXP3365 NOTE 2026-12-26 (rulings of the architect after the owner's decision of 
 - KEEP of 3134: INCONCLUSIVE by the rule fixed before the numbers (FULL condition met, worst short run 0.031 below), superseded by the new cadence. It is not a PASS. The control of 3133 on a fresh boot is not made now.
 - 3134 does not become standing. It stays installed as the working package; 3133 stays the standing package and the way back. The standing test comes with 3135.
 - New cadence: a normal package gets one short run after the functional steps (finds a drop of about 1 percent or more, then one FULL). Before a package becomes standing: one FULL of the candidate and one of the last accepted package, same evening, both on a fresh boot with the same preparation, limit control minus 0.2 percent, no condition on short runs.
+
+EXP3368 HARDWARE ACTUAL 2026-12-26 (four Portal 2 replays on 30.0.3134.0 = 69024fdb0089730869bbfc37cec0165b278f7b93, boot EXP3365-vis, 14:26Z to 14:46Z)
+- Kind 1 waits (pfnLockCb) of the presenting thread, measured part: L0 8499 ms in 806, L0b 7983 ms in 782; L2 none, L2a none. Whole process L0 10844 ms in 1045 locks, L2 23 ms in 2. The wait did not move: kind 2 on that thread is 1400 ms in L0, 1420 in L0b, 1261 in L2, 1062 in L2a.
+- Frames, whole replay: L0 46.5 fps, L0b 46.2, L2 48.5, L2a 47.5. Frames over 50 ms 104, 106, 44, 44; over 100 ms 25, 22, 16, 17; p99 52.8, 53.2, 36.0, 35.5 ms; longest 839, 802, 839, 599 ms.
+- Compile lines on the presenting thread, which include the lock wait: 10722 ms in L0, 10204 in L0b, 3754 in L2, 503 in L2a (5640 ms on other threads there).
+- The longest gap, about 0.8 s at 2.8 s of the replay, stays with LOCK2 alone: 530 ms of it are compiling. With ASYNC_PSO as well it is 510 ms. The gaps of 0.60 and 0.34 s at 1.3 and 1.9 s are in L0, L2 and L2a; the log names no cause for them in this reading.
+- LOCK2 lines: 1893 of 2244 maps in L2 and 1869 of 2211 in L2a with the new lock and the proof left to the submission, the rest with word 0 = 0. reject-lock2 absent, reject lines the same 16 owner-state lines in all four runs.
+- Pictures: L2 and L2a compared by eye with L0 and with each other at shots 8, 10 and 12, no fault seen; the green share is 0.21 to 0.24 in all. Three pictures per run do not prove every frame.
+- Every run CHECK_OK: refusals NONE, no value changed, saves unchanged, dwm 1316, 0 resets, 0 bugchecks.
+Verdict: confirmed, 8 s to 0, above the 1 s limit set before. ASYNC_PSO shortens the longest gap but gives no better frame rate than LOCK2 alone in one run. Both stay off by default until the architect decides.
+
+EXP3369 HARDWARE BEFORE 2026-12-26T14:47:04Z: two x64 D3D12 suites at the same time on 30.0.3134.0, same boot, order of the architect: S one suite alone, T0 two with LOCK2 not set, T2 two with LOCK2=2 in both. SINGLE VARIABLE from T0 to T2: APPLE_AGX_D3D12_LOCK2. Disk cache off.
+- HYPOTHESIS: the slowness of EXP3363 (130 to 178 s instead of 14) comes from calls that wait for the whole device, pfnLockCb first.
+- WHY THIS HYPOTHESIS: 1. EXP3368 removed 8 s of such waits; 2. the time lies between make-resident, allocation-info and heap destroy. AGAINST it: in the logs of EXP3363 both processes stand still at the same time for 160.6 of 163.4 s.
+- EXPECTED if true: T2 needs 14 to 30 s. REJECTED if T2 stays near T0. STOP: a failed case that S does not have, reject-lock2, refusal, reset, bugcheck. RECOVERY: end the test programs; 3133.
+- Tools .local/experiments/KIT-DISKC (pstep.sh, gaps.py). Evidence .local/experiments/EXP3369-two/.
