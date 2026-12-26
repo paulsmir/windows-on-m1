@@ -113833,3 +113833,12 @@ EXP3360 HARDWARE ACTUAL 2026-12-26 (first replay after the restart EXP3359, 12:0
 - LIMITS: one run. Stacks were read for 0.3 s of the 1990 ms gap; the share of the filter in the rest is inferred from the same kind of wait. Many of these waits end by short-lived threads inside the game process; what those threads are is not known. The sampler itself held the main thread for about 29 ms in each of the first two gaps. Whether the gap goes away without the filter was not tested, and no Defender setting was changed.
 - VERDICT: the first gap is reading, the second is mostly waiting under the Defender file filter, the third is compile.
 - NEXT: none for the SSD driver from this trace.
+
+EXP3361 HARDWARE ACTUAL 2026-12-26 (draw lines around the overlay counter, 12:09:04Z to 12:11:07Z, 30.0.3133.0, boot EXP3359-vis)
+- Captures: 37.05, 44.32 and 45.20 s show the solid green box, 38.66, 40.14 and 43.64 s do not. No reset, no bugcheck, no new refusal, saves unchanged.
+- HYPOTHESIS REJECTED: the last two draws of the frame have the same pixel shader 6e59202f, 4 vertices, one target and no refusal in right and wrong frames. That these two draws are the counter is inferred from their place at the end of every frame.
+- WHAT DIFFERS BEFORE THEM: right frames end the game's part with shader 52c8c23c, 6 vertices; wrong frames with ac46f886, 24 vertices. All six captures agree with this split. By it the wrong stretches are 33.77 to 37.42 s and 43.90 to 46.46 s.
+- WHAT DIFFERS IN THE PIPELINE: 11 pipelines were made with the overlay's shader. Those made while the wrong stretches run, at 3.45, 34.06 and 45.53 s, have target format 87 (BGRA8 without sRGB); those made in right stretches from 3.65 s on have 91 (BGRA8 sRGB). So the overlay's draw takes over at least the sRGB-write state of the game's last draw and arrives at our driver with another pipeline.
+- NOT PROVEN: the draw line does not name its pipeline, so the link is by time of creation. The sRGB difference changes brightness and does not by itself explain a solid box. Blend, texture, sampler and constants per draw are not in the log of 3133. So it stays open whether the box comes from a state lost before us or from our handling of the other state.
+- VERDICT: the state is different on arrival; the owner of the wrong picture is not settled.
+- NEXT: one receipt in a later package for draws of a chosen pixel shader: pipeline, blend, target format, texture format and swizzle, sampler, first constants.
