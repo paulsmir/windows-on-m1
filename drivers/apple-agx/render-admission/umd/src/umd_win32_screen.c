@@ -1058,8 +1058,10 @@ static int AdmissionUmdScreenCreateClassBufferImpl(
   }
 #endif
   unsigned wait_pfnAllocateCb_1=AdmissionUmdWaitBegin(AgxWaitAllocate);
+  if (device->CreateOutside != NULL) device->CreateOutside(1);
   result = device->KernelCallbacks->pfnAllocateCb(
       device->RuntimeDevice.handle, &allocate);
+  if (device->CreateOutside != NULL) device->CreateOutside(0);
   AdmissionUmdWaitEnd(wait_pfnAllocateCb_1);
   {
     UINT values[4] = {ClassId, (UINT)Bytes, (UINT)Alignment,
@@ -1086,7 +1088,9 @@ static int AdmissionUmdScreenCreateClassBufferImpl(
       allocationInfo.pPrivateDriverData = &description;
       allocationInfo.PrivateDriverDataSize = sizeof(description);
       unsigned waited = AdmissionUmdWaitBegin(AgxWaitAllocate);
+      if (device->CreateOutside != NULL) device->CreateOutside(1);
       result = device->KernelCallbacks->pfnAllocateCb(device->RuntimeDevice.handle, &allocate);
+      if (device->CreateOutside != NULL) device->CreateOutside(0);
       AdmissionUmdWaitEnd(waited);
       canonical = allocationInfo.hAllocation;
     }
@@ -1530,8 +1534,16 @@ static int AdmissionUmdScreenMapBuffer(void *Context, APPLE_AGX_U64 Token,
 #endif
     {
       unsigned wait_pfnLockCb_1=AdmissionUmdWaitBegin(AgxWaitLock);
+#ifdef APPLE_AGX_GPUVA_WINSYS
+      const long long slow_start = AdmissionUmdSlowWaitBegin();
+      (void)AdmissionUmdWaitOutside(device, 1);
+#endif
       result = device->KernelCallbacks->pfnLockCb(
           device->RuntimeDevice.handle, &lock);
+#ifdef APPLE_AGX_GPUVA_WINSYS
+      AdmissionUmdSlowWaitEnd(device, AgxSlowWaitLock, 0u, Token, slow_start);
+      (void)AdmissionUmdWaitOutside(device, 0);
+#endif
       AdmissionUmdWaitEnd(wait_pfnLockCb_1);
     }
     {

@@ -288,6 +288,17 @@ typedef struct _ADMISSION_UMD_DEVICE {
   void *NativeBatchTransaction;
   APPLE_AGX_U64 LastNativeRequest;
   BOOL ScreenClosing;
+  /* Around pfnAllocateCb of a class buffer, which can wait seconds in the
+   * kernel: 1 leaves the owner's lock if this creation allows it, 0 takes it
+   * again. Active and Transition keep the slot; slots never move. NULL: none. */
+  void (*CreateOutside)(int Leave);
+  /* The same around the paging waits and pfnLockCb of a new buffer; only for
+   * the thread that fills the spare shader buffers, which is what it returns
+   * (-1 only asks). NULL: none. */
+  int (*WaitOutside)(int Leave);
+  /* The label of a slot's NativeBo, for receipts; called under
+   * ScreenBufferLock, so the BO is not detached meanwhile. NULL: no labels. */
+  const char *(*NativeBoLabel)(const void *NativeBo);
 #ifdef APPLE_AGX_GPUVA_WINSYS
   BOOL HeapStaging;
   BOOL DirectCpuPool; /* RC25: opt-in canonical WC maps with pool proof */

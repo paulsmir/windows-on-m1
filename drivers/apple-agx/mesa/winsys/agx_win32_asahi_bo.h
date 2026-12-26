@@ -20,18 +20,53 @@
 /* tries again after a refused GPU VA map or CPU map (low memory) */
 #define AGX_WIN32_PRESSURE_ATTEMPTS 6u
 /* How long a refused creation is tried again, from its first refusal on; the
- * short time while an earlier one failed for good a moment ago. The creation
- * runs under the D3D12 owner's lock, so replay and present stand still with it:
- * up to 3.1 s for one (the kernel's wait included), under 0.3 s for each that
- * follows. That bounds one creation, not a row of them: about seven refusals in
- * a row pass the 5 s after which Windows calls a window hung. */
+ * short time while an earlier one failed for good a moment ago. One creation
+ * takes up to 3.1 s (the kernel's wait included), under 0.3 s for each that
+ * follows. A creation of the application between executions waits outside the
+ * D3D12 owner's lock (AgxWin32CreateOutsideHook): replay and present go on. One
+ * inside a replay keeps the lock, and both stand still with it. That bounds one
+ * creation, not a row of them: about seven refusals in a row pass the 5 s after
+ * which Windows calls a window hung. */
 #define AGX_WIN32_CREATE_RETRY_NS 500000000ll
+/* What the BOs of this backend are when a creation is refused, before anything
+ * is given back (receipt, the first AGX_WIN32_REFUSAL_KINDS refusals). Labels
+ * tell them apart, so nothing is counted on the way there. Virtual BOs own no
+ * memory of their size and are left out. */
+#define AGX_WIN32_REFUSAL_KINDS 4u
+#define AGX_WIN32_LABEL_UPLOAD_RING "Upload ring"
+#define AGX_WIN32_LABEL_DESCRIPTOR_HEAP "Descriptor heap"
+enum {
+  AgxWin32KindRetired,     /* the cache of released BOs */
+  AgxWin32KindStream,      /* geometry stream outputs: idle ones are the spares */
+  AgxWin32KindUploadRing,
+  AgxWin32KindDescriptors, /* shader-visible descriptor heaps */
+  AgxWin32KindShader,      /* shader code and its open pack */
+  AgxWin32KindBuffer,      /* heaps and buffers of the application */
+  AgxWin32KindTexture,     /* textures and targets of the application */
+  AgxWin32KindOther,       /* command pools and small buffers of the driver */
+  AgxWin32KindCount
+};
+/* leave 1: the calling thread leaves the lock around this backend if its caller
+ * allows that; 0: it holds it again. Called in pairs. NULL: always held. */
+extern void (*AgxWin32CreateOutsideHook)(int leave);
+/* values: {KiB, KiB of those no submission in flight names} of each kind */
+extern void (*AgxWin32BoKindsHook)(const unsigned values[2*AgxWin32KindCount]);
 #define AGX_WIN32_CREATE_RETRY_SHORT_NS 100000000ll
 #define AGX_WIN32_CREATE_SHORT_WINDOW_NS 5000000000ll
 #define AGX_WIN32_BO_CACHE_BYTES (64ull << 20)
 /* EXP979/RC71: released VAs deferred until their submissions retire */
 #define AGX_WIN32_PENDING_VA_LIMIT 64u
 
+#define AGX_WIN32_CODE_SPARES_MAX 16u
+#define AGX_WIN32_CODE_SPARE_PAUSE_NS 5000000000ll
+/* agx_bo_create for a spare: a refusal ends it, without a retry, a sleep or a
+ * receipt of a lost creation. */
+#define AGX_WIN32_BO_SPARE (1u << 28)
+enum {
+  AgxWin32CodeSpareTaken, AgxWin32CodeSpareMissed, /* no spare: made in the replay */
+  AgxWin32CodeSpareRefilled, AgxWin32CodeSpareDropped, /* given back at a refusal */
+  AgxWin32CodeSpareRefused, AgxWin32CodeSpareStats
+};
 struct agx_device;
 struct agx_bo;
 struct pipe_screen;
@@ -123,6 +158,7 @@ typedef struct {
    * drain that makes room (AgxWin32AsahiDrainPendingVa). */
   int RefusedRelease;
   int64_t CreateShortUntil; /* AGX_WIN32_CREATE_RETRY_SHORT_NS applies until then */
+  unsigned RefusalKinds; /* AgxWin32BoKindsHook receipts written */
   /* C53 B1/B4: distinct backing BOs of live virtual BOs -- an upper bound
    * on the references a submission adds by expanding them. */
   APPLE_AGX_U32 VirtualBackingRefs;
@@ -137,6 +173,14 @@ typedef struct {
                          * this screen one at a time: programs may share */
   unsigned ShaderPackUsed;
   uint64_t ShaderPackSubmissions;
+  /* Empty packs for the next one to open, bound and CPU mapped; all under the
+   * owner's lock. Only a pack no program was ever placed in is here: once
+   * taken it does not come back. CodeSpareWanted 0: none. After a refused
+   * allocation none is made until CodeSpareUntil. */
+  struct agx_bo *CodeSpares[AGX_WIN32_CODE_SPARES_MAX];
+  unsigned CodeSpareCount, CodeSpareWanted;
+  int64_t CodeSpareUntil;
+  unsigned CodeSpareStats[AgxWin32CodeSpareStats];
   /* C53 T2D: the next agx_bo_create makes a virtual BO (a reserved
    * texture's image; AgxWin32AsahiArmVirtual) */
   int NextVirtual;
@@ -299,5 +343,10 @@ void AgxWin32AsahiCensusRefs(AGX_WIN32_ASAHI_BACKEND *,
 extern unsigned (*AgxWin32BoCensusHook)(unsigned Event, uint32_t *Values,
                                         unsigned Count);
 struct agx_bo *AgxWin32AsahiLookupBo(struct agx_device *, uint32_t);
+/* Makes one spare; the caller holds the owner's lock and may leave it in the
+ * waits. 1: call again, 0: enough for now. One thread at a time. */
+int AgxWin32AsahiCodeSpareFill(AGX_WIN32_ASAHI_BACKEND *);
+/* of a struct agx_bo, for receipts */
+const char *AgxWin32AsahiBoLabel(const void *Bo);
 
 #endif

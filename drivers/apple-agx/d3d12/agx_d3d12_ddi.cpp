@@ -31,6 +31,7 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
 #include "agx_d3d12_r1_io_span.h"
 #include "agx_d3d12_r1_shader_transaction.h"
 #include "agx_d3d12_async_pso.h"
+#include "agx_d3d12_heap_blocks.h"
 /* plain C counters used by both build variants (the command list carries them unconditionally) */
 #include "agx_d3d12_barrier_stats.h"
 #include "agx_d3d12_enhanced_barrier.h"
@@ -2031,6 +2032,7 @@ struct AgxD3d12Heap {
      * write-combined); mirror is the buffer's own mapping, which receives
      * the heap forms the shaders read (MirrorHeapForms) */
     unsigned char *mirror;
+    struct AgxD3d12HeapBlocks *blocks; /* receipt only: with a mirror and the trace on, else null */
     /* OV6: the placed buffers of this heap ([offset, offset + bytes)), so a
      * root descriptor or indirect-argument access with no size resolves to
      * its resource's extent instead of an open range (never on an alias). */
@@ -3400,6 +3402,15 @@ static AgxD3d12HeapForm *HeapFormOf(void *descriptor) {
     return reinterpret_cast<AgxD3d12HeapForm *>(static_cast<BYTE *>(descriptor) + kHeapFormOffset);
 }
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+/* A form a shader reads as the one NullHeapForms writes. */
+static bool NullHeapForm(const BYTE *form) {
+    static const BYTE zero[sizeof(AgxD3d12HeapForm::texture)] = {};
+    alignas(8) BYTE null_texture[sizeof(AgxD3d12HeapForm::texture)] = {};
+    AgxD3d12NullTextureDescriptor(null_texture);
+    const auto *f = reinterpret_cast<const AgxD3d12HeapForm *>(form);
+    return (!memcmp(f->texture, zero, sizeof(zero)) || !memcmp(f->texture, null_texture, sizeof(null_texture))) &&
+           !memcmp(f->pbe, zero, sizeof(zero)) && !memcmp(f->counter, zero, sizeof(zero));
+}
 /* EXP1855: copies the heap forms of count descriptors from a heap's shadow
  * (first is in it) to the GPU buffer the shaders read */
 static void MirrorHeapForms(const AgxD3d12Heap *heap, const void *first, UINT count) {
@@ -3408,6 +3419,13 @@ static void MirrorHeapForms(const AgxD3d12Heap *heap, const void *first, UINT co
     if (static_cast<const BYTE *>(first) < static_cast<const BYTE *>(heap->cpu) || offset % kCbvSrvUavDescriptorBytes ||
         offset + static_cast<UINT64>(count) * kCbvSrvUavDescriptorBytes > DescriptorHeapBytes(heap))
         return;
+    AgxD3d12HeapBlocks *const blocks = heap->blocks;
+    const UINT slot = static_cast<UINT>(offset / kCbvSrvUavDescriptorBytes);
+    if (blocks && blocks->Write(slot, count)) {
+        const UINT receipt[] = {static_cast<UINT>(DescriptorHeapBytes(heap) / kCbvSrvUavDescriptorBytes), blocks->blocks,
+                                static_cast<UINT>(blocks->written), static_cast<UINT>(blocks->filled)};
+        AdmissionUmdDiagnostic("measure-d3d12-descriptor-heap-blocks", S_OK, receipt, ARRAYSIZE(receipt));
+    }
     for (UINT i = 0; i < count; ++i) {
         const SIZE_T at = offset + static_cast<SIZE_T>(i) * kCbvSrvUavDescriptorBytes + kHeapFormOffset;
         AgxD3d12HeapForm *const out = reinterpret_cast<AgxD3d12HeapForm *>(heap->mirror + at);
@@ -3417,6 +3435,7 @@ static void MirrorHeapForms(const AgxD3d12Heap *heap, const void *first, UINT co
         static_assert(sizeof(words) == sizeof(out->texture), "the packed texture descriptor");
         memcpy(words, static_cast<const BYTE *>(heap->cpu) + at, sizeof(words));
         if (!words[1] && !words[0] && !words[2]) AgxD3d12NullTextureDescriptor(out->texture);
+        if (blocks && !blocks->Filled(slot + i) && !NullHeapForm(static_cast<const BYTE *>(heap->cpu) + at)) blocks->Fill(slot + i);
     }
 }
 /* count CBV/SRV/UAV descriptors nobody wrote, for the GPU: Asahi's null texture, else zero. All zero would be no null
@@ -4111,6 +4130,7 @@ static HRESULT APIENTRY CreateDescriptorHeap(D3D12DDI_HDEVICE handle, const D3D1
     if (heap->memory.mirror) {
         if (SUCCEEDED(hr) && arg->Type == D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
             NullHeapForms(heap->memory.mirror, heap->descriptors);
+            if (AdmissionUmdMeasureEnabled()) heap->memory.blocks = AgxD3d12HeapBlocks::Create(heap->descriptors);
             if (!guard)
                 memset(heap->memory.mirror + static_cast<SIZE_T>(bytes), 0, static_cast<SIZE_T>(heap->memory.bytes - bytes));
             AcquireSRWLockExclusive(&device->heap_lock);
@@ -4120,6 +4140,8 @@ static HRESULT APIENTRY CreateDescriptorHeap(D3D12DDI_HDEVICE handle, const D3D1
         }
         if (FAILED(hr)) {
             FreeReach(&heap->memory);
+            if (heap->memory.blocks) HeapFree(GetProcessHeap(), 0, heap->memory.blocks);
+            heap->memory.blocks = nullptr;
             VirtualFree(heap->memory.cpu, 0, MEM_RELEASE);
             heap->memory.cpu = heap->memory.mirror;
             heap->memory.mirror = nullptr;
@@ -4135,6 +4157,12 @@ static HRESULT APIENTRY CreateDescriptorHeap(D3D12DDI_HDEVICE handle, const D3D1
             static_cast<UINT>(begin), static_cast<UINT>(begin >> 32), static_cast<UINT>(end), static_cast<UINT>(end >> 32)};
         AdmissionUmdDiagnostic("measure-d3d12-descriptor-guard", hr, receipt, ARRAYSIZE(receipt));
     }
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+    if (SUCCEEDED(hr) && heap->memory.native) {
+        const AGX_D3D12_BUFFER buffer = HeapBuffer(&heap->memory);
+        AgxD3d12OwnerLabelDescriptorHeap(static_cast<AGX_D3D12_OWNER *>(device->owner), &buffer);
+    }
+#endif
     /* {type, descriptors, flags, visible, KiB, KiB of the shadow's address range, us} */
     const UINT receipt[] = {heap->type, heap->descriptors, static_cast<UINT>(arg->Flags), heap->gpuva != 0,
                             DescriptorHeapKib(heap), heap->memory.mirror ? DescriptorHeapKib(heap) : 0u,
@@ -4146,9 +4174,12 @@ static VOID APIENTRY DestroyDescriptorHeap(D3D12DDI_HDEVICE handle, D3D12DDI_HDE
     AgxD3d12Device *device = DeviceOf(handle);
     auto *heap = static_cast<AgxD3d12DescriptorHeap *>(heap_handle.pDrvPrivate);
     if (!device || !heap) return;
-    /* {type, descriptors, KiB, KiB of the shadow's address range} */
+    /* {type, descriptors, KiB, KiB of the shadow's address range, 320 KiB blocks (0: not counted), written ones,
+     * written ones that ever held more than null} */
+    const AgxD3d12HeapBlocks *const blocks = heap->memory.blocks;
     const UINT receipt[] = {heap->type, heap->descriptors, heap->cpu ? DescriptorHeapKib(heap) : 0u,
-                            heap->memory.mirror ? DescriptorHeapKib(heap) : 0u};
+                            heap->memory.mirror ? DescriptorHeapKib(heap) : 0u, blocks ? blocks->blocks : 0u,
+                            blocks ? static_cast<UINT>(blocks->written) : 0u, blocks ? static_cast<UINT>(blocks->filled) : 0u};
     AdmissionUmdDiagnostic("measure-d3d12-descriptor-heap-destroy", S_OK, receipt, ARRAYSIZE(receipt));
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
     if (heap->memory.mirror || heap->memory.reach) {
@@ -4162,6 +4193,8 @@ static VOID APIENTRY DestroyDescriptorHeap(D3D12DDI_HDEVICE handle, D3D12DDI_HDE
         FreeReach(&heap->memory);
     }
     if (heap->memory.mirror) {
+        if (heap->memory.blocks) HeapFree(GetProcessHeap(), 0, heap->memory.blocks);
+        heap->memory.blocks = nullptr;
         VirtualFree(heap->memory.cpu, 0, MEM_RELEASE);
         heap->memory.cpu = heap->memory.mirror; /* the buffer's own mapping */
         heap->memory.mirror = nullptr;

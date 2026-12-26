@@ -139,6 +139,8 @@ int AgxWin32AsahiBufferCopy(struct pipe_context *, struct pipe_resource *,
     APPLE_AGX_U64, struct pipe_resource *, APPLE_AGX_U64, APPLE_AGX_U64);
 void *AgxWin32AsahiBufferCurrentMap(struct pipe_context *, struct pipe_resource *);
 APPLE_AGX_U64 AgxWin32AsahiBufferGpuAddress(struct pipe_resource *);
+/* The label of the resource's BO, a string that stays (agx_win32_asahi_bo.h) */
+void AgxWin32AsahiResourceLabel(struct pipe_resource *, const char *);
 /* rc110 receipt-only: tiling | compressed << 4 | compressed modifier << 5 |
  * layout KiB << 8 (agx_win32_asahi_scene.c) */
 APPLE_AGX_U32 AgxWin32AsahiResourceLayoutFacts(struct pipe_resource *);

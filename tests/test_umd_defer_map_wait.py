@@ -333,7 +333,7 @@ class DeferMapWait(unittest.TestCase):
             end = settle.end() if settle else re.search(r'\breturn 0;', found[name]).end()
             found[name] = found[name][:end] + ' order += "' + call + '"; use(); return 1; }'
         names = ('find_slot', 'allocation_handle', 'qpc_us', 'qpc_at_least_10ms', 'paging_mark',
-                 'paging_defer_reached', 'wait_paging_at', 'AdmissionUmdGpuvaSettlePaging', 'defer_allowed',
+                 'paging_defer_reached', 'wait_paging_at', 'settle_paging', 'AdmissionUmdGpuvaSettlePaging', 'defer_allowed',
                  'defer_map', 'defer_residency', 'wait_paging', 'trim_residency_with', 'trim_residency',
                  'residency_request', 'resident_before_map', 'map_va', 'alias_reserve', 'map_va_at', 'free_va',
                  'translate_handles', 'release_copies', 'make_resident', 'touch_device', 'copy_escape',
@@ -367,6 +367,12 @@ class DeferMapWait(unittest.TestCase):
         self.assertEqual(GPUVA.count(restore), 1)
         self.assertNotEqual(self.replay(lambda text: text.replace(restore, 'if(!handle) return 1;')).returncode, 0)
 
+    def test_a_spare_is_never_deferred(self):
+        # else the next submission waits for the paging of a buffer it does not use
+        ask = 'AdmissionUmdWaitOutside(device, -1)'
+        self.assertEqual(GPUVA.count(ask), 1)
+        self.assertNotEqual(self.replay(lambda text: text.replace(ask, 'true')).returncode, 0)
+
     def test_no_kernel_call_that_needs_a_map_is_unordered(self):
         """Every function that hands a VA or an allocation to Windows settles
         first itself, or runs only after a function that did."""
@@ -384,7 +390,7 @@ class DeferMapWait(unittest.TestCase):
             'staging_unchanged': None, 'transfer_slot': None,
         }
         call = re.compile(r'pfn(?:Escape|SubmitCommand|FreeGpuVirtualAddress|Evict|Deallocate|Lock)Cb\(')
-        settle = re.compile(r'if ?\(!AdmissionUmdGpuvaSettlePaging\(')
+        settle = re.compile(r'if ?\(!(?:AdmissionUmdGpuvaSettlePaging|settle_paging)\(')
         found = functions(GPUVA)
         for name, text in found.items():
             hit = call.search(text)

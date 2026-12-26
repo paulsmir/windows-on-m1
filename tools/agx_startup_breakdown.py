@@ -78,7 +78,7 @@ BUCKETS = {
         'measure-d3d12-committed-size', 'measure-d3d12-committed-texture', 'measure-d3d12-texture',
         'measure-d3d12-placed', 'measure-d3d12-allocation-info', 'measure-d3d12-existing-allocation-info',
         'measure-d3d12-srv', 'measure-d3d12-uav', 'measure-d3d12-rtv', 'measure-d3d12-dsv', 'measure-d3d12-cbv',
-        'measure-d3d12-descriptor-heap', 'measure-d3d12-descriptor-heap-destroy', 'measure-d3d12-descriptor-guard', 'measure-d3d12-query-heap',
+        'measure-d3d12-descriptor-heap', 'measure-d3d12-descriptor-heap-destroy', 'measure-d3d12-descriptor-heap-blocks', 'measure-d3d12-descriptor-guard', 'measure-d3d12-query-heap',
         'measure-d3d12-fence', 'measure-d3d12-command-list', 'measure-d3d12-subresource-info',
         'measure-native-arena-class', 'measure-native-ring-fallback', 'measure-native-ring-map',
         'measure-bo-cpu-access', 'measure-d3d12-owner', 'measure-d3d12-upload-ring-init'),

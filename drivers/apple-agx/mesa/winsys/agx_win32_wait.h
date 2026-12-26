@@ -37,6 +37,17 @@ unsigned AdmissionUmdWaitSerial(void);
 unsigned AdmissionUmdWaitSubmitDelta(unsigned *serial, unsigned out_us[6]);
 void AdmissionUmdWaitExecuteEnd(long status);
 void AdmissionUmdWaitSetPhase(unsigned phase);
+/* One wait of a buffer, when it took 1 ms or more: measure-slow-buffer-wait
+ * {kind, site, class, KiB, us, token, label as four little-endian ASCII words}.
+ * Begin is 0 without a trace, and End then does nothing. */
+enum AgxSlowWaitKind { AgxSlowWaitLock = 1, AgxSlowWaitPaging };
+long long AdmissionUmdSlowWaitBegin(void);
+void AdmissionUmdSlowWaitEnd(void *device, unsigned kind, unsigned site,
+                             unsigned long long token, long long start);
+/* 1 before and 0 after a wait in the kernel for a buffer nobody else knows
+ * yet: leaves the owner's lock if the calling thread fills spares. Returns
+ * whether it is that thread; -1 only asks. */
+int AdmissionUmdWaitOutside(void *device, int leave);
 #ifdef __cplusplus
 }
 #endif

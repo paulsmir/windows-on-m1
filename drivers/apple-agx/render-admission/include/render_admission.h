@@ -2305,10 +2305,12 @@ VOID AdmissionMemoryPoolUnlock(_In_ ADMISSION_CONTEXT *Context);
  * has executed. */
 VOID AdmissionMemoryPoolNoteRecord(_In_opt_ ADMISSION_CONTEXT *Context,
                                    _Inout_ ADMISSION_PAGING_RECORD *Record);
-/* Every record up to Seq has executed; releases what became releasable. */
+/* Every record up to Seq has executed; releases what became releasable.
+ * PagedOut and PagedIn are the bytes that left and entered the pool with them. */
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionMemoryPoolExecuted(_In_opt_ ADMISSION_CONTEXT *Context,
-                                 ULONGLONG Seq);
+                                 ULONGLONG Seq, ULONGLONG PagedOut,
+                                 ULONGLONG PagedIn);
 /* DestroyAllocation: the placement ends. */
 VOID AdmissionMemoryPoolForget(_In_opt_ ADMISSION_CONTEXT *Context,
                                _Inout_ ADMISSION_POOL_PLACEMENT *Placement);

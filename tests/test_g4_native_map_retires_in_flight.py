@@ -50,7 +50,7 @@ typedef struct { int Failed; void *Owner; struct { int (*CpuStorage)(void *,cons
 typedef struct { void *CpuAddress; uint64_t ConstructionSerial; } AGX_WIN32_NATIVE_BO;
 struct agx_device { void *windows_private; };
 struct agx_bo { int refcnt; void *_map; unsigned flags,handle; size_t size; };
-struct windows_bo { struct agx_bo Base; AGX_WIN32_NATIVE_BO Backing; AGX_WIN32_ASAHI_BACKEND *Backend;
+struct windows_bo { struct agx_bo Base; AGX_WIN32_NATIVE_BO Backing; AGX_WIN32_ASAHI_BACKEND *Backend; int Spare;
   AGX_WIN32_GPUVA_BO Gpuva; void *Shadow;  int Virtual; /* C53 B1 */ };
 /* EXP1207: these BOs carry no shadow flag. */
 #define AGX_WIN32_BO_SHADOW (1u << 30)
@@ -85,7 +85,7 @@ static int AgxWin32GpuvaRetire(AGX_WIN32_GPUVA_SPACE *space, uint64_t fence) {
 int main(void) {
   struct agx_device device = {&backend};
   uint64_t set[2] = {7, 8};
-  struct windows_bo a = {{1, NULL}, {NULL, 0}, &backend, {7, 1}}, other = {{1, NULL}, {NULL, 0}, &backend, {9, 1}};
+  struct windows_bo a = {{1, NULL}, {NULL, 0}, &backend, 0, {7, 1}}, other = {{1, NULL}, {NULL, 0}, &backend, 0, {9, 1}};
   backend.Gpuva.Held = set; backend.Gpuva.HeldCount = 2; backend.Gpuva.RenderFence = 40;
   /* Not in flight: mapped at once, the submission stays in flight. */
   native_map(&device, &other.Base, NULL);
@@ -94,7 +94,7 @@ int main(void) {
   native_map(&device, &a.Base, NULL);
   assert(a.Base._map == storage && retires == 1 && !backend.Gpuva.Held && !backend.Failed && maps == 2);
   /* A failed retirement fails the backend and maps nothing. */
-  struct windows_bo b = {{1, NULL}, {NULL, 0}, &backend, {8, 1}};
+  struct windows_bo b = {{1, NULL}, {NULL, 0}, &backend, 0, {8, 1}};
   backend.Gpuva.Held = set; backend.Gpuva.HeldCount = 2; backend.Gpuva.RenderFence = 41;
   refuse_retire = 1;
   native_map(&device, &b.Base, NULL);

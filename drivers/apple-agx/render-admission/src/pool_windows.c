@@ -445,6 +445,8 @@ typedef struct _ADMISSION_POOL_RUNTIME {
    * and receipt staging: the pressure counters last staged, the slabs last
    * staged, and a request from the periodic worker to stage exact values. */
   ADMISSION_POOL_PRESSURE Pressure;
+  ADMISSION_POOL_PAGE_FLOW PageFlow;
+  ULONGLONG StagedPaged;
   ULONGLONG HoldUntilMs; /* end of Slabs.HoldSlots */
   ULONGLONG ReservedAllocations;
   ULONGLONG StagedPressure, StagedSlabs;
@@ -1028,17 +1030,20 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
       pool->Slabs.Reserved - pool->StagedReserved :
       pool->StagedReserved - pool->Slabs.Reserved;
   ULONGLONG pressure = pool->Pressure.Waits + pool->Pressure.FastFails;
+  ULONGLONG paged = pool->PageFlow.OutBytes + pool->PageFlow.InBytes;
   /* rc104: the periodic worker stages any change, so the receipt read after
    * an app has exited holds exact values (EXP2033 compared post-app values
    * that could each be up to one step stale). */
   BOOLEAN exact = pool->StageExact &&
-      (moved != 0ULL || reserved != 0ULL ||
+      (moved != 0ULL || reserved != 0ULL || paged != pool->StagedPaged ||
        pool->Slabs.Stats.Slabs != pool->StagedSlabs);
   BOOLEAN stage = moved >= ADMISSION_POOL_DEMAND_RECEIPT_STEP ||
                   reserved >= ADMISSION_POOL_DEMAND_RECEIPT_STEP ||
                   pool->NativeStagingBytes != pool->StagedNativeBytes ||
                   failures != pool->StagedFailures ||
-                  pressure != pool->StagedPressure || exact;
+                  pressure != pool->StagedPressure ||
+                  paged - pool->StagedPaged >= ADMISSION_POOL_DEMAND_RECEIPT_STEP *
+                      ADMISSION_POOL_DEMAND_GRANULE || exact;
   pool->StageExact = FALSE;
   if (stage) {
     receipt.Version = ADMISSION_POOL_DEMAND_RECEIPT_VERSION;
@@ -1120,6 +1125,11 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
     receipt.HoldBytes = pool->Slabs.HoldSlots * ADMISSION_POOL_DEMAND_GRANULE;
     receipt.PressureWindowWaits = pool->Pressure.WindowWaits;
     receipt.PressureDropRetries = pool->Pressure.DropRetries;
+    receipt.PagedOutBytes = pool->PageFlow.OutBytes;
+    receipt.PagedInBytes = pool->PageFlow.InBytes;
+    receipt.PageInFlightMax = pool->PageFlow.InFlightMax;
+    receipt.PageInNeedMax = pool->PageFlow.NeedMax;
+    pool->StagedPaged = paged;
     pool->StagedPressure = pressure;
     pool->StagedSlabs = pool->Slabs.Stats.Slabs;
     pool->StagedGranules = stats->CommittedGranules;
@@ -1157,14 +1167,20 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolNoteRecord(
       Record->SourceIpa >= Context->PoolIpa)
     AdmissionPoolDemandRecord(demand, Record->SourceIpa - Context->PoolIpa,
                               Record->Bytes, Record->Seq);
+  if (AdmissionPagingPoolDirection(Record) > 0)
+    AdmissionPoolPageInEncoded(&((ADMISSION_POOL_RUNTIME *)Context->PoolDemand)->PageFlow,
+                               Record->Bytes);
   AdmissionMemoryPoolUnlock(Context);
 }
 
 _Use_decl_annotations_ VOID AdmissionMemoryPoolExecuted(
-    ADMISSION_CONTEXT *Context, ULONGLONG Seq) {
+    ADMISSION_CONTEXT *Context, ULONGLONG Seq, ULONGLONG PagedOut,
+    ULONGLONG PagedIn) {
   ADMISSION_POOL_DEMAND *demand = AdmissionMemoryPoolLock(Context);
   if (demand == NULL) return;
   AdmissionPoolDemandExecuted(demand, Seq);
+  AdmissionPoolPageExecuted(&((ADMISSION_POOL_RUNTIME *)Context->PoolDemand)->PageFlow,
+                            PagedOut, PagedIn);
   AdmissionPoolReclaimLocked((ADMISSION_POOL_RUNTIME *)Context->PoolDemand);
   AdmissionMemoryPoolUnlock(Context);
 }

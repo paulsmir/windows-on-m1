@@ -76,7 +76,7 @@ typedef struct { int Failed; struct { void *Screen; } Buffers; int Gpuva;
   void *Owner; struct { int (*CpuStorage)(void *,const void *,uint64_t,AGX_WIN32_ASAHI_CPU_STORAGE *); } Ops;
 } AGX_WIN32_ASAHI_BACKEND;
 typedef struct { void *CpuAddress; uint64_t ConstructionSerial; } AGX_WIN32_NATIVE_BO;
-struct windows_bo { struct agx_bo Base; AGX_WIN32_NATIVE_BO Backing; AGX_WIN32_ASAHI_BACKEND *Backend;
+struct windows_bo { struct agx_bo Base; AGX_WIN32_NATIVE_BO Backing; AGX_WIN32_ASAHI_BACKEND *Backend; int Spare;
   struct { uint64_t Allocation; } Gpuva; void *Shadow; int Virtual; /* C53 B1 */ };
 #define AGX_WIN32_ASAHI_FAIL(b, site) ((b)->Failed = (int)(site))
 static int pressure_retry(AGX_WIN32_ASAHI_BACKEND *b,unsigned a,int64_t t) {(void)b;(void)a;(void)t;return 0;}
