@@ -114071,3 +114071,13 @@ STOP: panel or scan-out fault, DCP crash line, bugcheck, reset, any failed submi
 EXP3376 HARDWARE ACTUAL 2026-12-26 (way back from GDI acceleration, brightness on as in EXP3372, 30.0.3134.0)
 - Boot PASS, rc=0. Brightness bound again: BindsV2 1, range 4000 to 420000, level 75, Failed 0, SwapFailures 0. Wom1GdiAccel absent and Wom1GdiSurface word 1 = 0: the switch is really off. dwm alive, 0 resets, 0 bugchecks.
 Verdict: confirmed, both as the way back and as the boot for the owner. The Wi-Fi boot EXP3377 comes in between; this configuration is started again before 20:00.
+
+EXP3377 HARDWARE BEFORE 2026-12-26T16:09:48Z:
+Wi-Fi without the cable, boot B: Mu MUWLANMAC01 (the standing Mu 170a91b4 plus only the WLAN device with the address and calibration from the machine), standing m1n1 750619fa, cable in, nothing staged. GPU package 30.0.3134.0 (69024fdb0) stays bound as the working package; the STANDING package is 3133, way back 3133, then 3132, then 3119. Started from the Mac only, nothing is written to the boot partition. Owner order 2026-12-26: the bench shall not depend on the network adapter.
+SINGLE VARIABLE against the standing pair: the Mu image. The brightness and GDI device values are absent. Wi-Fi driver 0.1.77.0 as installed since EXP3295.
+HYPOTHESIS: the driver takes address and calibration from ACPI and starts its firmware without any staging. WHY THIS HYPOTHESIS: 1. the only known blocker of a boot without the cable is the staged address (EXP3270); 2. 0.1.77.0 asks ACPI first and found nothing there in EXP3295 (MacAcpiResult -5); 3. with an address all 85 bring-ups connected.
+WHAT IS STILL UNKNOWN: the new ACPI node on this machine; the load of the Wi-Fi firmware during the start of Windows instead of minutes later.
+EXPECTED: MacSource 1, MacAcpiResult 0, CalSource 1, CalLen 2112, nothing staged, device OK, no SError. Wi-Fi stays disconnected while the cable is in, by the rule of Windows.
+STOP: SError, bugcheck, reset, wrong receipts. RECOVERY: standing Mu 170a91b4 with staging; the driver needs no change.
+Sheet: .local/handoff/wifi-bt/WIFI-FREE-SHEET.md.
+- Launcher launch-kbd3377.sh sha256 4016be0caf6ade71 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD f58dc0296.
