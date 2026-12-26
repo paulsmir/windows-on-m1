@@ -201,6 +201,7 @@ touched.
 | D4 | Does a second source change the panel's speed? | GravityMark with the switch on, no monitor, against a control of the same evening; keep rule: not below control minus 0.2 % |
 | D6 | Is the no-write bit accepted by this DART? | E7: read the entries back and check the bit. A refused write is provoked only if a way without a hang is known |
 | D7 | Does Windows always flip again to a source whose screens a commit has changed? The driver counts on it (point 11) | E7: a move between panel and monitor on a desktop that stands still |
+| D8 | Does a flip without planes ever come when no picture is being destroyed? Then black would be wrong (point 22) | first hardware run: count these flips and note what came just before |
 | D5 | Order of commit, visible and first flip on a new path: not in the pages read | every order in the model; hold the last picture or black |
 
 ## 9. As built
@@ -312,7 +313,8 @@ touched.
 22. A flip without planes makes the monitor black. The recorded crash EXP955 shows when
     Windows sends it: `DxgkDestroyAllocation` switches the planes off because the
     picture's memory goes away. The panel keeps its last picture there, because its
-    broker cannot take a plane off.
+    broker cannot take a plane off. To be seen in the first hardware run: does this
+    flip ever come in another situation (D8)?
 23. A second start without a removal frees the old pipes before the panel's code
     starts, and only when no processor is in the interrupt routine any more.
 24. When the adapter leaves D0, and at a shutdown, all pipes stop: hidden, coprocessor
