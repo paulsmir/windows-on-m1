@@ -507,7 +507,7 @@ VARIANT_CACHE_RETRIEVE = r'''
    if (disk && binary)
       agx_win32_variant_cache_put(data, size, buffer, blob_size, &origin);
    else if (disk)
-      agx_win32_disk_reject();
+      agx_win32_disk_reject(AGX_WIN32_DISK_NATIVE);
 
    free(buffer);
 

@@ -5,7 +5,8 @@ entry that is used, a key or value that holds an address of the process (no hit
 in the next run), a second run that still translates or compiles or that gets
 another shader, an entry whose checksum is right but that holds a count, an
 index or an offset beyond its limit, a feature offered without the switch or in
-a process with more rights than its user's programs, and a call into the
+a process with more rights than its user's programs, and NIR from the
+disk in a process that chose the other kinds only, and a call into the
 runtime while a driver lock may be held or without the pipeline's handle.
 """
 from pathlib import Path
@@ -83,13 +84,14 @@ class DiskCache(unittest.TestCase):
                  cut('typedef struct D3D12DDI_SHADERCACHE_HASH', '} D3D12DDI_SHADERCACHE_CALLBACKS_0021;')]
         types = re.sub(r'\b_(?:In|Out|Inout)\w*_(?:\s*\([^)]*\))?', '', '\n'.join(types)).replace('CONST', 'const')
         gate = [block(ddi, f'static {name}(') for name in ('bool DiskSidIs', 'UINT DiskTokenRefusal', 'UINT DiskProcessRefusal')]
-        functions = ['\n'.join([*gate, block(ddi, 'static bool DiskCacheEnabled()')]), 'static volatile LONG disk_get_error, disk_store_error, disk_us, disk_calls;',
+        functions = ['\n'.join([*gate, block(ddi, 'static uint32_t DiskCacheKinds()'), block(ddi, 'static bool DiskCacheEnabled()')]),
+                     'static volatile LONG disk_get_error, disk_store_error, disk_calls;\n', 'static volatile LONG disk_us[AGX_WIN32_DISK_KINDS][3];',
                      block(ddi, 'struct AgxD3d12DiskScope {') + ';', block(ddi, 'static void DiskFeatureReceipt('),
                      block(ddi, 'static HRESULT APIENTRY GetSupportedExtendedFeatures0020('),
                      block(ddi, 'static HRESULT APIENTRY GetSupportedExtendedFeatureVersions0020('),
                      block(ddi, 'static HRESULT APIENTRY EnableExtendedFeature0020('),
                      block(ddi, 'static HRESULT APIENTRY SetExtendedFeatureCallbacks0021(')]
-        self.assertIn(functions[1], ddi)
+        self.assertTrue(functions[1] in ddi and functions[2] in ddi)
         source = (ROOT / 'tests/d3d12_disk_cache_ddi_fixture.cpp').read_text()
         source = source.replace('/* WDK */', types, 1)
         head, tail = source.rsplit('/* DDI */', 1)
@@ -100,6 +102,15 @@ class DiskCache(unittest.TestCase):
             for setting in ([], ['0'], ['1'], ['2'], ['11']):
                 r = subprocess.run([str(exe), *setting], capture_output=True, text=True)
                 self.assertEqual((r.returncode, r.stdout), (0, 'DISK_DDI_PASS\n'), str(setting) + r.stderr[-2000:])
+            # the kinds: each choice reaches the runtime and the receipt; no valid choice refuses the cache
+            for kinds in ('1', '2', '3', '4', '5', '6', '7'):
+                r = subprocess.run([str(exe), '1', '', '0', kinds], capture_output=True, text=True)
+                self.assertEqual((r.returncode, r.stdout), (0, 'DISK_DDI_PASS\n'), kinds + r.stderr[-2000:])
+            for kinds in ('0', '8', '9', 'x', '-', '06', '16', 'all'):
+                r = subprocess.run([str(exe), '1', '', '7', kinds], capture_output=True, text=True)
+                self.assertEqual((r.returncode, r.stdout), (0, 'DISK_DDI_PASS\n'), kinds + r.stderr[-2000:])
+            r = subprocess.run([str(exe), '0', '', '0', 'x'], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr[-2000:])
             # one thing about the process each: the reason in the receipt, and no feature
             for process, reason in {'elevated': 2, 'high': 3, 'medium-plus': 3, 'system-level': 3, 'session0': 4, 'service': 5,
                                     'service-sid': 5, 'system': 6, 'local-service': 6, 'service-account': 6, 'dwm': 6,
@@ -130,7 +141,8 @@ class DiskCache(unittest.TestCase):
         build = block(owner, 'static BOOL disk_build_identity(')
         self.assertTrue(build.rstrip('}').rstrip().endswith('return FALSE;'))
         traces = set(re.findall(r'"(\w+)="', block(owner, 'static BOOL disk_switches(')))
-        self.assertEqual({t for t in traces if not re.search(r'TRACE|REFUSALS_ONLY|_CACHE(_CHECK)?$|ASYNC_PSO', t)}, set())
+        self.assertEqual({t for t in traces if not re.search(r'TRACE|REFUSALS_ONLY|_CACHE(_CHECK)?$|ASYNC_PSO|DISK_CACHE_KINDS$', t)}, set())
+        self.assertIn('APPLE_AGX_D3D12_DISK_CACHE_KINDS', traces)  # another choice reads the same entries
         # a switch that the translators, the passes or the compiler read never counts as a trace
         read = set()
         for source in [*(ROOT / 'drivers/apple-agx/mesa/dxbc').glob('*.c'), *(ROOT / 'drivers/apple-agx/mesa/dxil').glob('*.c*'),
@@ -147,7 +159,7 @@ class DiskCache(unittest.TestCase):
         for name in ('from_disk(', 'dxbc_translation_cache_put('):
             body = block(source, '\n' + name)
             self.assertEqual(body.count('write_key(&other, in, false)'), 1)
-            self.assertLess(body.index('agx_win32_disk_active()'), body.index('write_key(&other, in, false)'))
+            self.assertLess(body.index('agx_win32_disk_active(AGX_WIN32_DISK_TRANSLATION)'), body.index('write_key(&other, in, false)'))
 
     def test_forged_entries(self):
         """The checksum is right, one field is beyond its limit: a miss, the same shader, nothing kept in memory."""
@@ -160,6 +172,13 @@ class DiskCache(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout[-800:] + r.stderr[-800:])
             refused = int(re.search(r'FORGE OK refused (\d+) accepted \d+', r.stdout).group(1))
             self.assertGreater(refused, 250)
+            # a count beyond the value: refused before a byte behind the value is read (it may look valid or not)
+            guard = Path('/usr/lib/libgmalloc.dylib')
+            if guard.exists():
+                r = subprocess.run([str(fixture), '--forge', programs[1]], capture_output=True, text=True,
+                                   env={**os.environ, 'DYLD_INSERT_LIBRARIES': str(guard)})
+                self.assertEqual(r.returncode, 0, r.stdout[-800:] + r.stderr[-800:])
+                self.assertIn('GuardMalloc', r.stderr)
             r = subprocess.run([str(fixture), '--wide', programs[0]], capture_output=True, text=True)
             self.assertEqual((r.returncode, r.stdout), (0, 'WIDE OK\n'), r.stderr[-800:])
 
@@ -179,12 +198,15 @@ class DiskCache(unittest.TestCase):
             programs = [f'{p},{views[p.name]}' if p.name in views else str(p)
                         for p in {p.read_bytes(): p for p in programs}.values()] + ['empty-fs']
 
+            kinds = []
+
             def run(**env):
                 r = subprocess.run([str(fixture), '--disk', str(tmp / 'store'), *programs], capture_output=True, text=True,
                                    env={**os.environ, **env})
                 self.assertEqual(r.returncode, 0, r.stdout[-800:] + r.stderr[-800:])
                 lines = r.stdout.splitlines()
                 words = lines[-1].split()
+                kinds.append([dict(zip(w[2::2], map(int, w[3::2]))) for w in map(str.split, lines) if w and w[0] == 'KIND'])
                 return [l for l in lines if l.endswith(' DISK')], {words[i]: int(words[i + 1]) for i in (1, 3, 5, 7, 13, 15)}
             first, a = run()
             second, b = run()
@@ -198,6 +220,23 @@ class DiskCache(unittest.TestCase):
             self.assertGreater(a['stores'], 2 * len(first))  # the translation, the passes, the native code
             self.assertLess(a['hits'], 10)  # programs whose NIR is another's
             self.assertEqual(b['gets'] - b['hits'], sum(1 for p in programs) - len(first))  # programs the translators refuse
+            # Without the kind that holds NIR, on the same store (it has those entries): none is asked for (kept_get checks
+            # the kind in the key too), the passes and the native code still come from it, and the shaders are the same.
+            fourth, d = run(FIXTURE_KINDS='6')
+            translation, passes, native = kinds[3]
+            self.assertEqual((fourth, set(translation.values())), (first, {0}))
+            self.assertEqual((d['bad'], d['stores'], d['late'], d['differ']), (0, 0, 0, 0))
+            for kind, all_kinds in zip((passes, native), kinds[1][1:]):
+                self.assertEqual(kind, all_kinds)
+                self.assertEqual(kind['gets'], kind['hits'])
+                self.assertGreater(kind['read'], 0)
+            # and filled without it: no such entry is stored
+            (tmp / 'store').unlink()
+            run(FIXTURE_KINDS='6')
+            self.assertEqual(set(kinds[4][0].values()), {0})
+            self.assertGreater(kinds[4][1]['stores'], len(first) - 10)
+            self.assertEqual(run(FIXTURE_KINDS='6')[0], first)
+            self.assertEqual((kinds[5][1]['stores'], kinds[5][2]['stores']), (0, 0))
 
 
 if __name__ == '__main__':

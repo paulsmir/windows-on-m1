@@ -9,17 +9,18 @@
 #ifdef _WIN32
 #include <windows.h>
 #define DISK_TLS __declspec(thread)
-#define DISK_ADD(word, n) ((void)InterlockedExchangeAdd(&words[word], (LONG)(n)))
-static volatile LONG words[AGX_WIN32_DISK_WORDS];
+#define DISK_ADD(kind, word, n) ((void)InterlockedExchangeAdd(&words[(kind) - 1][word], (LONG)(n)))
+static volatile LONG words[AGX_WIN32_DISK_KINDS][AGX_WIN32_DISK_WORDS];
 #else
 #include <stdatomic.h>
 #define DISK_TLS _Thread_local
-#define DISK_ADD(word, n) ((void)atomic_fetch_add(&words[word], (int)(n)))
-static atomic_int words[AGX_WIN32_DISK_WORDS];
+#define DISK_ADD(kind, word, n) ((void)atomic_fetch_add(&words[(kind) - 1][word], (int)(n)))
+static atomic_int words[AGX_WIN32_DISK_KINDS][AGX_WIN32_DISK_WORDS];
 #endif
 
 struct agx_win32_disk_put {
    struct agx_win32_disk_put *next;
+   enum agx_win32_disk_kind kind;
    uint8_t *key, *value; /* one allocation with this struct */
    size_t key_size, value_size;
 };
@@ -68,11 +69,12 @@ agx_win32_disk_scope_end(struct agx_win32_disk_scope *scope)
       uint8_t hash[BLAKE3_KEY_LEN];
       scope->puts = put->next;
       _mesa_blake3_compute(put->key, put->key_size, hash);
-      if (scope->runtime->store(scope->runtime->user, hash, put->key, put->key_size, put->value, put->value_size) == 0) {
-         DISK_ADD(AGX_WIN32_DISK_STORES, 1);
-         DISK_ADD(AGX_WIN32_DISK_WRITTEN_KB, (put->value_size + 1023) / 1024);
+      if (scope->runtime->store(scope->runtime->user, put->kind, hash, put->key, put->key_size, put->value,
+                                put->value_size) == 0) {
+         DISK_ADD(put->kind, AGX_WIN32_DISK_STORES, 1);
+         DISK_ADD(put->kind, AGX_WIN32_DISK_WRITTEN_BYTES, put->value_size);
       } else {
-         DISK_ADD(AGX_WIN32_DISK_REFUSED, 1);
+         DISK_ADD(put->kind, AGX_WIN32_DISK_REFUSED, 1);
       }
       free(put);
    }
@@ -96,22 +98,22 @@ checksum(const uint8_t *value, size_t size, uint8_t sum[BLAKE3_KEY_LEN])
 }
 
 int
-agx_win32_disk_active(void)
+agx_win32_disk_active(enum agx_win32_disk_kind kind)
 {
-   return current && current->runtime;
+   return current && current->runtime && (current->runtime->kinds & AGX_WIN32_DISK_BIT(kind)) != 0;
 }
 
 void
-agx_win32_disk_reject(void)
+agx_win32_disk_reject(enum agx_win32_disk_kind kind)
 {
-   DISK_ADD(AGX_WIN32_DISK_HITS, -1);
-   DISK_ADD(AGX_WIN32_DISK_BAD, 1);
+   DISK_ADD(kind, AGX_WIN32_DISK_HITS, -1);
+   DISK_ADD(kind, AGX_WIN32_DISK_BAD, 1);
 }
 
 void *
 agx_win32_disk_get(enum agx_win32_disk_kind kind, const void *key, size_t key_size, size_t *value_size)
 {
-   const struct agx_win32_disk_runtime *runtime = current ? current->runtime : NULL;
+   const struct agx_win32_disk_runtime *runtime = agx_win32_disk_active(kind) ? current->runtime : NULL;
    uint8_t hash[BLAKE3_KEY_LEN], sum[BLAKE3_KEY_LEN];
    struct disk_header head;
    uint8_t *result = NULL;
@@ -123,16 +125,16 @@ agx_win32_disk_get(enum agx_win32_disk_kind kind, const void *key, size_t key_si
       return NULL;
    const size_t full_size = full_key(full, kind, key, key_size);
    _mesa_blake3_compute(full, full_size, hash);
-   DISK_ADD(AGX_WIN32_DISK_GETS, 1);
+   DISK_ADD(kind, AGX_WIN32_DISK_GETS, 1);
    /* The contract does not say whether asking for the size succeeds: a size is
     * the answer, whatever the result. The read below must succeed. */
-   (void)runtime->get(runtime->user, hash, full, full_size, NULL, &size);
+   (void)runtime->get(runtime->user, kind, hash, full, full_size, NULL, &size);
    if (!size)
       goto out; /* not there */
    if (size <= 3u * AGX_WIN32_DISK_VALUE_MAX)
       value = malloc(size);
    size_t got = size;
-   if (!value || runtime->get(runtime->user, hash, full, full_size, value, &got) != 0)
+   if (!value || runtime->get(runtime->user, kind, hash, full, full_size, value, &got) != 0)
       goto out; /* gone meanwhile */
    if (got == size && size > sizeof(head) + full_size) {
       memcpy(&head, value, sizeof(head));
@@ -142,12 +144,12 @@ agx_win32_disk_get(enum agx_win32_disk_kind kind, const void *key, size_t key_si
           !memcmp(value + sizeof(head), full, full_size) && (result = malloc((size_t)head.value_size)) != NULL) {
          *value_size = (size_t)head.value_size;
          memcpy(result, value + sizeof(head) + full_size, *value_size);
-         DISK_ADD(AGX_WIN32_DISK_HITS, 1);
-         DISK_ADD(AGX_WIN32_DISK_READ_KB, (size + 1023) / 1024);
+         DISK_ADD(kind, AGX_WIN32_DISK_HITS, 1);
+         DISK_ADD(kind, AGX_WIN32_DISK_READ_BYTES, size);
       }
    }
    if (!result)
-      DISK_ADD(AGX_WIN32_DISK_BAD, 1);
+      DISK_ADD(kind, AGX_WIN32_DISK_BAD, 1);
 out:
    free(value);
    free(full);
@@ -158,7 +160,7 @@ void
 agx_win32_disk_put(enum agx_win32_disk_kind kind, const void *key, size_t key_size, const void *value,
                    size_t value_size)
 {
-   if (!current || !current->runtime || !key || !key_size || !value || !value_size ||
+   if (!agx_win32_disk_active(kind) || !key || !key_size || !value || !value_size ||
        key_size > AGX_WIN32_DISK_VALUE_MAX || value_size > AGX_WIN32_DISK_VALUE_MAX)
       return;
    const size_t full_size = sizeof(struct disk_key) + key_size;
@@ -167,6 +169,7 @@ agx_win32_disk_put(enum agx_win32_disk_kind kind, const void *key, size_t key_si
    struct agx_win32_disk_put *put = malloc(sizeof(*put) + full_size + sizeof(head) + full_size + value_size);
    if (!put)
       return;
+   put->kind = kind;
    put->key = (uint8_t *)(put + 1);
    put->key_size = full_key(put->key, kind, key, key_size);
    put->value = put->key + full_size;
@@ -180,8 +183,8 @@ agx_win32_disk_put(enum agx_win32_disk_kind kind, const void *key, size_t key_si
 }
 
 void
-agx_win32_disk_stats(uint32_t values[AGX_WIN32_DISK_WORDS])
+agx_win32_disk_stats(enum agx_win32_disk_kind kind, uint32_t values[AGX_WIN32_DISK_WORDS])
 {
    for (unsigned i = 0; i < AGX_WIN32_DISK_WORDS; ++i)
-      values[i] = (uint32_t)words[i];
+      values[i] = (uint32_t)words[kind - 1][i];
 }

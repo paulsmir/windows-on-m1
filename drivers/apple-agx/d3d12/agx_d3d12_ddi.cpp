@@ -6781,17 +6781,37 @@ static UINT DiskProcessRefusal() {
  * process: APPLE_AGX_D3D12_DISK_CACHE=1 offers the feature where
  * DiskProcessRefusal allows it, anything else offers none and changes nothing.
  * Receipts: measure-d3d12-disk-feature {1 asked | 2 versions asked | 3 enabled
- * | 4 callbacks, detail | 5 refused, DiskProcessRefusal's reason};
+ * | 4 callbacks, detail | 5 refused, DiskProcessRefusal's reason, or 7: no
+ * kind of entry is chosen};
  * measure-d3d12-disk-cache {AGX_WIN32_DISK_WORDS words, last HRESULT of a get
  * that failed, of a store that failed, us in the callbacks} every 32 calls and
- * at the first; measure-d3d12-disk-identity. */
+ * at the first, and with it for each chosen kind measure-d3d12-disk-kind
+ * {kind, chosen kinds, gets, hits, bad, bytes read, us in gets, us of the
+ * longest get, stores, refused, bytes written, us in stores}, where a get with
+ * a hit is two calls; measure-d3d12-disk-identity.
+ * APPLE_AGX_D3D12_DISK_CACHE_KINDS=<sum>, read once: 1 translated NIR, 2 pass
+ * records, 4 native code; unset: all. 6 leaves out every kind that Mesa's
+ * NIR reader would read. Any other value chooses none and refuses the cache. */
+static uint32_t DiskCacheKinds() {
+    static volatile LONG state; /* 0 unread, 1 + the kinds */
+    LONG value = state;
+    if (!value) {
+        char digit[2] = {};
+        const DWORD length = GetEnvironmentVariableA("APPLE_AGX_D3D12_DISK_CACHE_KINDS", digit, sizeof(digit));
+        value = 1 + (!length ? static_cast<LONG>(AGX_WIN32_DISK_ALL)
+                             : length == 1 && digit[0] >= '1' && digit[0] <= '7' ? digit[0] - '0' : 0);
+        InterlockedExchange(&state, value);
+    }
+    return static_cast<uint32_t>(value - 1);
+}
 static bool DiskCacheEnabled() {
     static volatile LONG state; /* 0 unread, 1 on, 2 off */
     LONG value = state;
     if (!value) {
         char flag[2] = {};
         value = GetEnvironmentVariableA("APPLE_AGX_D3D12_DISK_CACHE", flag, sizeof(flag)) == 1 && flag[0] == '1' ? 1 : 2;
-        const UINT refused[2] = {5u, value == 1 ? DiskProcessRefusal() : 0u};
+        UINT refused[2] = {5u, value == 1 ? DiskProcessRefusal() : 0u};
+        if (value == 1 && !refused[1] && !DiskCacheKinds()) refused[1] = 7u;
         if (refused[1]) {
             value = 2;
             AdmissionUmdDiagnostic("measure-d3d12-disk-feature", S_OK, refused, 2);
@@ -6800,7 +6820,9 @@ static bool DiskCacheEnabled() {
     }
     return value == 1;
 }
-static volatile LONG disk_get_error, disk_store_error, disk_us, disk_calls;
+static volatile LONG disk_get_error, disk_store_error, disk_calls;
+/* us by kind: in gets, of the longest get, in stores */
+static volatile LONG disk_us[AGX_WIN32_DISK_KINDS][3];
 /* While it lives, this thread's compile of `pso` may use the runtime's cache.
  * No driver lock may be held where it ends: the stores happen there. */
 struct AgxD3d12DiskScope {
@@ -6810,7 +6832,7 @@ struct AgxD3d12DiskScope {
     agx_win32_disk_scope scope;
     bool on;
     AgxD3d12DiskScope(AgxD3d12Device *device_, AgxD3d12PipelineState *pso_)
-        : device(device_), pso(pso_), runtime{Get, Store, this}, scope{},
+        : device(device_), pso(pso_), runtime{Get, Store, this, device_->disk_get ? DiskCacheKinds() : 0u}, scope{},
           on(device->disk_get && pso->runtime && AgxD3d12OwnerDiskIdentity(static_cast<AGX_D3D12_OWNER *>(device->owner))) {
         if (on) agx_win32_disk_scope_begin(&scope, &runtime);
     }
@@ -6819,24 +6841,45 @@ struct AgxD3d12DiskScope {
     }
     AgxD3d12DiskScope(const AgxD3d12DiskScope &) = delete;
     AgxD3d12DiskScope &operator=(const AgxD3d12DiskScope &) = delete;
-    static void Done(HRESULT hr, volatile LONG *error, const LARGE_INTEGER &start) {
+    static void Done(agx_win32_disk_kind kind, bool store, HRESULT hr, const LARGE_INTEGER &start) {
         LARGE_INTEGER end = {}, frequency = {};
         QueryPerformanceCounter(&end);
         QueryPerformanceFrequency(&frequency);
-        if (frequency.QuadPart)
-            InterlockedExchangeAdd(&disk_us, static_cast<LONG>((end.QuadPart - start.QuadPart) * 1000000 / frequency.QuadPart));
-        if (FAILED(hr)) InterlockedExchange(error, static_cast<LONG>(hr));
+        const LONG us = frequency.QuadPart
+                            ? static_cast<LONG>((end.QuadPart - start.QuadPart) * 1000000 / frequency.QuadPart) : 0;
+        volatile LONG *const times = disk_us[kind - 1];
+        InterlockedExchangeAdd(&times[store ? 2 : 0], us);
+        for (LONG longest = times[1]; !store && us > longest;) {
+            const LONG seen = InterlockedCompareExchange(&times[1], us, longest);
+            if (seen == longest) break;
+            longest = seen;
+        }
+        if (FAILED(hr)) InterlockedExchange(store ? &disk_store_error : &disk_get_error, static_cast<LONG>(hr));
         if (InterlockedIncrement(&disk_calls) % 32 != 1) return;
-        uint32_t words[AGX_WIN32_DISK_WORDS] = {};
-        agx_win32_disk_stats(words);
         UINT receipt[AGX_WIN32_DISK_WORDS + 3] = {};
-        for (UINT i = 0; i < AGX_WIN32_DISK_WORDS; ++i) receipt[i] = words[i];
+        for (UINT k = 0; k < AGX_WIN32_DISK_KINDS; ++k) {
+            const auto each = static_cast<agx_win32_disk_kind>(k + 1);
+            if (!(DiskCacheKinds() & AGX_WIN32_DISK_BIT(each))) continue;
+            uint32_t words[AGX_WIN32_DISK_WORDS] = {};
+            agx_win32_disk_stats(each, words);
+            for (UINT i = 0; i < AGX_WIN32_DISK_WORDS; ++i) receipt[i] += words[i];
+            const UINT get_us = static_cast<UINT>(disk_us[k][0]), store_us = static_cast<UINT>(disk_us[k][2]);
+            receipt[AGX_WIN32_DISK_WORDS + 2] += get_us + store_us;
+            const UINT row[] = {k + 1u, DiskCacheKinds(), words[AGX_WIN32_DISK_GETS], words[AGX_WIN32_DISK_HITS],
+                                words[AGX_WIN32_DISK_BAD], words[AGX_WIN32_DISK_READ_BYTES], get_us,
+                                static_cast<UINT>(disk_us[k][1]), words[AGX_WIN32_DISK_STORES],
+                                words[AGX_WIN32_DISK_REFUSED], words[AGX_WIN32_DISK_WRITTEN_BYTES], store_us};
+            AdmissionUmdDiagnostic("measure-d3d12-disk-kind", S_OK, row, ARRAYSIZE(row));
+        }
+        /* KB in this row */
+        receipt[AGX_WIN32_DISK_READ_BYTES] = (receipt[AGX_WIN32_DISK_READ_BYTES] + 1023u) / 1024u;
+        receipt[AGX_WIN32_DISK_WRITTEN_BYTES] = (receipt[AGX_WIN32_DISK_WRITTEN_BYTES] + 1023u) / 1024u;
         receipt[AGX_WIN32_DISK_WORDS] = static_cast<UINT>(disk_get_error);
         receipt[AGX_WIN32_DISK_WORDS + 1] = static_cast<UINT>(disk_store_error);
-        receipt[AGX_WIN32_DISK_WORDS + 2] = static_cast<UINT>(disk_us);
         AdmissionUmdDiagnostic("measure-d3d12-disk-cache", S_OK, receipt, ARRAYSIZE(receipt));
     }
-    static int Get(void *user, const uint8_t hash[16], const void *key, size_t key_size, void *value, size_t *value_size) {
+    static int Get(void *user, agx_win32_disk_kind kind, const uint8_t hash[16], const void *key, size_t key_size, void *value,
+                   size_t *value_size) {
         const auto *self = static_cast<const AgxD3d12DiskScope *>(user);
         D3D12DDI_SHADERCACHE_HASH precomputed;
         static_assert(sizeof(precomputed) == 16);
@@ -6847,11 +6890,12 @@ struct AgxD3d12DiskScope {
         const HRESULT hr = self->device->disk_get(self->device->runtime, D3D12DDI_HRTPIPELINESTATE{self->pso->runtime},
                                                   &precomputed, key, key_size, value, &size);
         /* a size, and not the error beside it, answers a call without a buffer */
-        Done(!value && size ? S_OK : hr, &disk_get_error, start);
+        Done(kind, false, !value && size ? S_OK : hr, start);
         *value_size = size;
         return SUCCEEDED(hr) ? 0 : 1;
     }
-    static int Store(void *user, const uint8_t hash[16], const void *key, size_t key_size, const void *value, size_t value_size) {
+    static int Store(void *user, agx_win32_disk_kind kind, const uint8_t hash[16], const void *key, size_t key_size,
+                     const void *value, size_t value_size) {
         const auto *self = static_cast<const AgxD3d12DiskScope *>(user);
         D3D12DDI_SHADERCACHE_HASH precomputed;
         memcpy(&precomputed, hash, sizeof(precomputed));
@@ -6859,7 +6903,7 @@ struct AgxD3d12DiskScope {
         QueryPerformanceCounter(&start);
         const HRESULT hr = self->device->disk_store(self->device->runtime, D3D12DDI_HRTPIPELINESTATE{self->pso->runtime},
                                                     &precomputed, key, key_size, value, value_size);
-        Done(hr, &disk_store_error, start);
+        Done(kind, true, hr, start);
         return SUCCEEDED(hr) ? 0 : 1;
     }
 };

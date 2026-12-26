@@ -306,8 +306,12 @@ static void differ(const char *arg)
 /* a runtime cache that outlives the process */
 static struct { uint8_t *key, *value; size_t key_size, value_size; } kept_entry[8192];
 static unsigned kept_entries;
-static int kept_get(void *user, const uint8_t hash[16], const void *key, size_t key_size, void *value, size_t *value_size)
+static uint32_t chosen = AGX_WIN32_DISK_ALL;
+static int kept_get(void *user, enum agx_win32_disk_kind kind, const uint8_t hash[16], const void *key, size_t key_size, void *value, size_t *value_size)
 {
+   uint32_t named;
+   memcpy(&named, (const uint8_t *)key + 8, sizeof(named)); /* the kind in the key itself */
+   CHECK(named == (uint32_t)kind && (chosen & AGX_WIN32_DISK_BIT(kind)));
    (void)user; (void)hash;
    for (unsigned i = 0; i < kept_entries; ++i) {
       if (kept_entry[i].key_size != key_size || memcmp(kept_entry[i].key, key, key_size)) continue;
@@ -317,9 +321,9 @@ static int kept_get(void *user, const uint8_t hash[16], const void *key, size_t 
    }
    return 1;
 }
-static int kept_store(void *user, const uint8_t hash[16], const void *key, size_t key_size, const void *value, size_t value_size)
+static int kept_store(void *user, enum agx_win32_disk_kind kind, const uint8_t hash[16], const void *key, size_t key_size, const void *value, size_t value_size)
 {
-   (void)user; (void)hash;
+   (void)user; (void)kind; (void)hash;
    CHECK(kept_entries < ARRAY_SIZE(kept_entry));
    kept_entry[kept_entries].key = malloc(key_size);
    memcpy(kept_entry[kept_entries].key, key, kept_entry[kept_entries].key_size = key_size);
@@ -328,21 +332,31 @@ static int kept_store(void *user, const uint8_t hash[16], const void *key, size_
    ++kept_entries;
    return 0;
 }
-static int drop_store(void *user, const uint8_t hash[16], const void *key, size_t key_size, const void *value, size_t value_size)
+static int drop_store(void *user, enum agx_win32_disk_kind kind, const uint8_t hash[16], const void *key, size_t key_size, const void *value, size_t value_size)
 {
-   (void)user; (void)hash; (void)key; (void)key_size; (void)value; (void)value_size;
+   (void)user; (void)kind; (void)hash; (void)key; (void)key_size; (void)value; (void)value_size;
    return 0;
+}
+static void disk_sum(uint32_t sum[AGX_WIN32_DISK_WORDS])
+{
+   uint32_t s[AGX_WIN32_DISK_WORDS];
+   memset(sum, 0, sizeof(s));
+   for (unsigned kind = 1; kind <= AGX_WIN32_DISK_KINDS; ++kind) {
+      agx_win32_disk_stats(kind, s);
+      for (unsigned i = 0; i < AGX_WIN32_DISK_WORDS; ++i) sum[i] += s[i];
+   }
 }
 /* Every program created and compiled once inside its scope; then what the runtime's cache answered. */
 static void disk_run(const char *path, int argc, char **argv)
 {
-   static const struct agx_win32_disk_runtime runtime = {kept_get, kept_store, NULL};
+   if (getenv("FIXTURE_KINDS")) chosen = (uint32_t)atoi(getenv("FIXTURE_KINDS"));
+   const struct agx_win32_disk_runtime runtime = {kept_get, kept_store, NULL, chosen};
    FILE *f = fopen(path, "rb");
    size_t sizes[2];
    while (f && fread(sizes, sizeof(sizes), 1, f) == 1) {
       uint8_t *data = malloc(sizes[0] + sizes[1]);
       CHECK(fread(data, 1, sizes[0] + sizes[1], f) == sizes[0] + sizes[1]);
-      kept_store(NULL, NULL, data, sizes[0], data + sizes[0], sizes[1]);
+      kept_store(NULL, AGX_WIN32_DISK_NATIVE, NULL, data, sizes[0], data + sizes[0], sizes[1]);
       free(data);
    }
    if (f) fclose(f);
@@ -374,8 +388,12 @@ static void disk_run(const char *path, int argc, char **argv)
       dxbc_translation_cache_reset_for_test(DXBC_TRANSLATION_CACHE_BUDGET);
    }
    uint32_t s[AGX_WIN32_DISK_WORDS];
-   agx_win32_disk_stats(s);
-   printf("RUNTIME gets %u hits %u bad %u stores %u KB %u ms %.1f late %u differ %u\n", s[0], s[1], s[2], s[3], s[5] + s[6], us / 1e3, late, wrong);
+   for (unsigned kind = 1; kind <= AGX_WIN32_DISK_KINDS; ++kind) {
+      agx_win32_disk_stats(kind, s);
+      printf("KIND %u gets %u hits %u bad %u stores %u read %u written %u\n", kind, s[0], s[1], s[2], s[3], s[5], s[6]);
+   }
+   disk_sum(s);
+   printf("RUNTIME gets %u hits %u bad %u stores %u KB %u ms %.1f late %u differ %u\n", s[0], s[1], s[2], s[3], (s[5] + s[6]) / 1024, us / 1e3, late, wrong);
    f = fopen(path, "wb");
    CHECK(f);
    for (unsigned i = 0; i < kept_entries; ++i) {
@@ -411,6 +429,7 @@ static const char *forge_map(unsigned n, uint8_t *value, size_t *size)
    FORGE(true, map->count = DXBC_BINDING_MAP_MAX + 1);
    FORGE(true, map->count = UINT32_MAX);
    FORGE(true, map->more = b);
+   FORGE(true, map->count = DXBC_BINDING_MAP_MAX + DXBC_HEAP_RANGE_MAX); /* more than the value holds */
    FORGE(true, b[0].kind = DXBC_BINDING_KIND_COUNT);
    FORGE(true, b[0].flags = 8);
    FORGE(true, (b[0].kind = DXBC_BINDING_CBV, b[0].flags = 0, b[0].slot = 14));
@@ -522,7 +541,8 @@ static const char *forge_native(unsigned n, uint8_t *value, size_t *size)
 }
 static void forge(int argc, char **argv)
 {
-   static const struct agx_win32_disk_runtime fill = {kept_get, kept_store, NULL}, use = {kept_get, drop_store, NULL};
+   static const struct agx_win32_disk_runtime fill = {kept_get, kept_store, NULL, AGX_WIN32_DISK_ALL},
+                                              use = {kept_get, drop_store, NULL, AGX_WIN32_DISK_ALL};
    unsigned forged = 0, accepted = 0, changed = 0;
    agx_win32_disk_identity("fixture", 7);
    through_store = true;
@@ -566,12 +586,12 @@ static void forge(int argc, char **argv)
             agx_win32_variant_cache_reset_for_test(AGX_WIN32_VARIANT_CACHE_BUDGET);
             dxbc_translation_cache_reset_for_test(DXBC_TRANSLATION_CACHE_BUDGET);
             for (unsigned round = 0; round < 2; ++round) { /* the second from memory: nothing forged stays there */
-               agx_win32_disk_stats(s[round]);
+               disk_sum(s[round]);
                agx_win32_disk_scope_begin(&scope, &use);
                digest(create(load(argv[a])), d[1 + round]);
                agx_win32_disk_scope_end(&scope);
             }
-            agx_win32_disk_stats(s[2]);
+            disk_sum(s[2]);
             const uint32_t bad = s[1][AGX_WIN32_DISK_BAD] - s[0][AGX_WIN32_DISK_BAD];
             CHECK(bad == (n >= 2));
             CHECK(s[2][AGX_WIN32_DISK_GETS] == s[1][AGX_WIN32_DISK_GETS] && !memcmp(d[1], d[2], 32));
@@ -594,7 +614,7 @@ static void forge(int argc, char **argv)
  * process's address of them, and one that is out of its limits there is a miss. */
 static void wide(const char *path)
 {
-   static const struct agx_win32_disk_runtime runtime = {kept_get, kept_store, NULL};
+   static const struct agx_win32_disk_runtime runtime = {kept_get, kept_store, NULL, AGX_WIN32_DISK_ALL};
    static const uint32_t limits[DXBC_BINDING_KIND_COUNT] = {14, 128 | DXBC_BINDING_HEAP_RANGES,
       8 | DXBC_BINDING_HEAP_RANGES, 16 | DXBC_BINDING_HEAP_RANGES};
    enum { COUNT = DXBC_BINDING_MAP_MAX + 70 };
@@ -623,12 +643,12 @@ static void wide(const char *path)
          CHECK(memcmp(value + i, &map.more, sizeof(map.more)));
       dxbc_translation_cache_reset_for_test(DXBC_TRANSLATION_CACHE_BUDGET);
       uint32_t before[AGX_WIN32_DISK_WORDS], after[AGX_WIN32_DISK_WORDS];
-      agx_win32_disk_stats(before);
+      agx_win32_disk_stats(AGX_WIN32_DISK_TRANSLATION, before);
       got = none;
       agx_win32_disk_scope_begin(&scope, &runtime);
       nir_shader *back = dxbc_translation_cache_get(&in, &got);
       agx_win32_disk_scope_end(&scope);
-      agx_win32_disk_stats(after);
+      agx_win32_disk_stats(AGX_WIN32_DISK_TRANSLATION, after);
       CHECK(!back == (round > 0));
       CHECK(after[AGX_WIN32_DISK_BAD] - before[AGX_WIN32_DISK_BAD] == (round > 0));
       if (round) continue;

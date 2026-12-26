@@ -15,23 +15,33 @@ using VOID = void;
 #define FAILED(x) ((x) < 0)
 static constexpr HRESULT S_OK = 0, E_INVALIDARG = (HRESULT)0x80070057u, E_FAIL = (HRESULT)0x80004005u;
 union LARGE_INTEGER { int64_t QuadPart; };
-static void QueryPerformanceCounter(LARGE_INTEGER *v) { v->QuadPart = 0; }
+static int64_t ticks, step;
+static void QueryPerformanceCounter(LARGE_INTEGER *v) { v->QuadPart = ticks += step; }
 static void QueryPerformanceFrequency(LARGE_INTEGER *v) { v->QuadPart = 1000000; }
 static LONG InterlockedExchange(volatile LONG *p, LONG v) { LONG o = *p; *p = v; return o; }
 static LONG InterlockedExchangeAdd(volatile LONG *p, LONG v) { LONG o = *p; *p = o + v; return o; }
+static LONG InterlockedCompareExchange(volatile LONG *p, LONG v, LONG c) { LONG o = *p; if (o == c) *p = v; return o; }
 static LONG InterlockedIncrement(volatile LONG *p) { *p = *p + 1; return *p; }
-static const char *setting;
+static const char *setting, *kinds;
 static unsigned GetEnvironmentVariableA(const char *n, char *o, size_t c) {
-    assert(!strcmp(n, "APPLE_AGX_D3D12_DISK_CACHE"));
-    if (!setting) return 0;
-    if (strlen(setting) >= c) return (unsigned)strlen(setting) + 1;
-    strcpy(o, setting);
-    return (unsigned)strlen(setting);
+    const bool which = !strcmp(n, "APPLE_AGX_D3D12_DISK_CACHE_KINDS");
+    assert(which || !strcmp(n, "APPLE_AGX_D3D12_DISK_CACHE"));
+    assert(!which || (setting && !strcmp(setting, "1"))); // the cache off: the kinds are not even read
+    const char *s = which ? kinds : setting;
+    if (!s) return 0;
+    if (strlen(s) >= c) return (unsigned)strlen(s) + 1;
+    strcpy(o, s);
+    return (unsigned)strlen(s);
 }
-static UINT refused, last_get_error;
+static UINT refused, last_get_error, row[4][12], rows;
 static void AdmissionUmdDiagnostic(const char *n, HRESULT, const UINT *v, UINT count) {
     if (!strcmp(n, "measure-d3d12-disk-feature") && v[0] == 5u) refused = v[1];
     if (!strcmp(n, "measure-d3d12-disk-cache")) last_get_error = v[count - 3];
+    if (!strcmp(n, "measure-d3d12-disk-kind")) {
+        assert(count == 12 && v[0] >= 1 && v[0] <= 3);
+        memcpy(row[v[0]], v, sizeof(row[0]));
+        rows |= 1u << (v[0] - 1);
+    }
 }
 
 /* The token of a process. The layouts are winnt.h's; a SID is its bytes. */
@@ -136,6 +146,8 @@ int main(int argc, char **argv) {
     setting = argc > 1 ? argv[1] : nullptr;
     if (argc > 2) process = argv[2];
     const UINT reason = argc > 3 ? (UINT)atoi(argv[3]) : 0u;
+    kinds = argc > 4 ? argv[4] : nullptr;
+    const UINT chosen = kinds ? (UINT)atoi(kinds) : 7u; // with reason 7: anything
     const bool on = setting && !strcmp(setting, "1") && !reason;
     AGX_D3D12_OWNER owner;
     AgxD3d12Device device = {{&rt_device}, nullptr, nullptr, &owner};
@@ -164,11 +176,15 @@ int main(int argc, char **argv) {
         size_t size;
         {
             AgxD3d12DiskScope scope(&device, p);
-            assert(!agx_win32_disk_get(AGX_WIN32_DISK_NATIVE, "k", 1, &size));
-            agx_win32_disk_put(AGX_WIN32_DISK_NATIVE, "k", 1, "v", 1);
+            for (UINT k = 1; k <= 3; ++k) {
+                const int before = reads;
+                assert(!agx_win32_disk_get((agx_win32_disk_kind)k, "k", 1, &size));
+                agx_win32_disk_put((agx_win32_disk_kind)k, "k", 1, "v", 1);
+                assert(reads == before || (reads == before + 1 && chosen >> (k - 1) & 1u));
+            }
             assert(stores == s);
         }
-        assert(reads - g == stores - s);
+        assert(reads - g == stores - s && (reads == g || reads - g == __builtin_popcount(chosen)));
         return reads != g;
     };
     assert(!use(&pso)); // no callbacks yet
@@ -188,7 +204,7 @@ int main(int argc, char **argv) {
         const auto ask = [&](void *out, size_t size) {
             disk_get_error = 0;
             disk_calls = 0;
-            const int result = AgxD3d12DiskScope::Get(&scope, hash, "k", 1, out, &size);
+            const int result = AgxD3d12DiskScope::Get(&scope, AGX_WIN32_DISK_NATIVE, hash, "k", 1, out, &size);
             assert(last_get_error == (UINT)disk_get_error);
             return result;
         };
@@ -198,6 +214,22 @@ int main(int argc, char **argv) {
         assert(ask(nullptr, 0) && !last_get_error);
         assert(ask(value, sizeof(value)) && last_get_error == (UINT)E_FAIL);
         size_with_error = false;
+        // the receipt by kind: each time under its own kind, gets apart from stores, the longest get
+        const UINT get_us = row[3][6], store_us = row[3][11];
+        rows = 0;
+        const int took[] = {3, 50, 4};
+        for (const int us : took) {
+            step = us;
+            ask(nullptr, 0);
+        }
+        disk_calls = 0;
+        step = 7;
+        assert(!AgxD3d12DiskScope::Store(&scope, AGX_WIN32_DISK_PASSES, hash, "k", 1, value, 1));
+        assert(rows == chosen);
+        if (chosen & 4u) assert(row[3][1] == chosen && row[3][6] == get_us + 57 && row[3][7] == 50 && row[3][11] == store_us);
+        if (chosen & 4u) assert(row[3][2] == 1 && !row[3][3] && !row[3][4] && row[3][8] == 1 && !row[3][9] && row[3][10] > 1);
+        if (chosen & 2u) assert(!row[2][6] && !row[2][7] && row[2][11] == 7);
+        if (chosen & 1u) assert(!row[1][6] && !row[1][11] && row[1][8] == 1);
     }
     identity = false;
     assert(!use(&pso));

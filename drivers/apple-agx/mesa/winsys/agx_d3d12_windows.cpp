@@ -3205,6 +3205,7 @@ static BOOL disk_switches(struct blob *out) {
   static const wchar_t *const traces[] = {
       L"APPLE_AGX_UMD_TRACE_FILE=",     L"APPLE_AGX_UMD_TRACE_SYNC=",        L"APPLE_AGX_UMD_REFUSALS_ONLY=",
       L"APPLE_AGX_UMD_DDI_TRACE=",      L"APPLE_AGX_D3D12_DISK_CACHE=",      L"APPLE_AGX_D3D12_PASS_CACHE=",
+      L"APPLE_AGX_D3D12_DISK_CACHE_KINDS=", /* which entries, not what is in one */
       L"APPLE_AGX_D3D12_ASYNC_PSO=",    L"APPLE_AGX_D3D12_TRANSLATION_CACHE=",
       L"APPLE_AGX_D3D12_PASS_CACHE_CHECK="}; /* it checks what the other runs stored */
   uint8_t all[BLAKE3_KEY_LEN] = {}; /* the order of the block does not matter */

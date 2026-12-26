@@ -1665,7 +1665,7 @@ agx_win32_shader_passes_late(struct agx_device *dev, struct agx_uncompiled_shade
       if (found)
          agx_win32_pass_store_put(key, &record, sizeof(record));
       else if (kept)
-         agx_win32_disk_reject();
+         agx_win32_disk_reject(AGX_WIN32_DISK_PASSES);
       free(kept);
    }
    if (found) {

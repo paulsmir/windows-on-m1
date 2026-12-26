@@ -340,7 +340,7 @@ void *agx_win32_disk_get(enum agx_win32_disk_kind kind, const void *key, size_t 
    void *copy = malloc(disk.size); memcpy(copy, disk.data, *size = disk.size); return copy;
 }
 
-void agx_win32_disk_reject(void) { disk.rejects++; }
+void agx_win32_disk_reject(enum agx_win32_disk_kind kind) { assert(kind == AGX_WIN32_DISK_NATIVE); disk.rejects++; }
 /* the limits themselves: tests/test_disk_cache.py, on the real structs */
 static bool disk_shader_wrong;
 static bool agx_win32_disk_shader_valid(const struct agx_compiled_shader *shader) { return shader && !disk_shader_wrong; }
