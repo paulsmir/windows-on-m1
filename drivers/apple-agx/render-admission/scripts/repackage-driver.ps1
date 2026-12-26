@@ -80,6 +80,10 @@ function Get-ExportForwarder([byte[]]$Image, [string]$Name) {
 if ([bool]$OpenGLArm64Icd -ne [bool]$OpenGLForwarder -or ($OpenGLForwarder -and -not $OpenGL64Icd)) {
     throw 'pass -OpenGLArm64Icd and -OpenGLForwarder together, with -OpenGL64Icd'
 }
+function Assert-PeMachine([byte[]]$Image, [int]$Machine, [string]$Argument) {
+    if ([BitConverter]::ToUInt16($Image, [BitConverter]::ToInt32($Image, 0x3c) + 4) -ne $Machine) { throw "wrong PE machine: -$Argument" }
+}
+if ($WowOpenGLIcd) { Assert-PeMachine ([IO.File]::ReadAllBytes($WowOpenGLIcd)) 0x14c 'WowOpenGLIcd' }  # IMAGE_FILE_MACHINE_I386
 if ($OpenGL64Icd) {
     # The PE machine: IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64. An ARM64X
     # image is marked ARM64 too and carries the same version: only the exports tell
@@ -89,9 +93,7 @@ if ($OpenGL64Icd) {
                          @('OpenGLForwarder', $OpenGLForwarder, 0xaa64, 'AppleAgxOpenGLArm64.DrvValidateVersion'))) {
         if (!$check[1]) { continue }
         $icd = [IO.File]::ReadAllBytes($check[1])
-        if ([BitConverter]::ToUInt16($icd, [BitConverter]::ToInt32($icd, 0x3c) + 4) -ne $check[2]) {
-            throw "wrong PE machine: -$($check[0])"
-        }
+        Assert-PeMachine $icd $check[2] $check[0]
         $forwarder = Get-ExportForwarder $icd 'DrvValidateVersion'
         if ($null -eq $forwarder) { throw "no OpenGL driver: -$($check[0])" }
         if ($forwarder -cne $check[3]) { throw "wrong OpenGL file: -$($check[0]) has DrvValidateVersion=$forwarder, not =$($check[3])" }
