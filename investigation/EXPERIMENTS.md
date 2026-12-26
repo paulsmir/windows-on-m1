@@ -114162,3 +114162,13 @@ EXP3383 HARDWARE BEFORE 2026-12-26 (sleep by the lid, step A2 of PWR12_LID_AND_S
 - WINDOWS CONTRACT: lid close starts standby (event 506), lid open ends it (507). AGX/ASAHI CONTRACT: the SMC reports the lid by the key MSLD. TRANSLATION: AppleSmc polls the key and reports the lid switch. WHAT IS STILL UNKNOWN: whether polling and wake work in standby on this machine.
 - EXPECTED: LID_GATE PASS with 2 changes, events 506 and 507, picture and input within 5 s, network within 30 s. The panel may stay lit behind the closed lid, that is no failure. STOP: 60 s after opening no picture and no reaction. RECOVERY: key and touch pad, SSH for 3 min, then the power key for 10 s; next boot: standing pair, delete the value first.
 - Host watchdogs and automatic recovery off, disk cache written before. The value is deleted at the end. Evidence: EXP3383-lida2/evidence.
+
+EXP3383 HARDWARE ACTUAL 2026-12-26 (sleep by the lid, step A2, in the boot EXP3382-vis)
+- Ready 19:35:11Z. Event 506 entering Modern Standby 19:35:31Z, event 507 leaving it 19:36:05Z, 34 s. LID_GATE PASS: LidChanges=2, ButtonReadErrors=0. SMC Timeouts=0 Errors=0. dwm 1392 before and after. No reset and no bugcheck in the log of m1n1.
+- Owner: the picture was there at once after opening; everything worked, and it lit up by itself (answer to the question about keys, touch pad and keyboard light). Garbage on the screen was asked about and not mentioned.
+- Not done: the repeat of 5 min. ButtonsEnabled deleted afterwards, device OK. Evidence: EXP3383-lida2/evidence.
+Verdict: hypothesis confirmed for one sleep of 34 s by the lid. Longer sleep and repeats are not tested.
+
+EXP3381 NOTE 2026-12-26 (run 1 is a good recording)
+- The audio session: the receipt keeps only the last register read. It came 60.117 s after the amplifiers went on, 25 ms before they went off, behind the mute. All reads of the player before it were 0x8c. The judge was corrected (commit b5f0e50e9, sha256 b108f299654d7e54) and accepted by the architect: run 1 RECORDING GOOD, exit 0, S0 good as before. The first output of the old judge stays above.
+- Run 2 was not played; it becomes step B3 of the next speaker package in another session.
