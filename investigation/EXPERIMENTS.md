@@ -113713,3 +113713,11 @@ EXP3357 NOTE 2026-12-26T10:50:02Z: after replay A the game did not take disconne
 - Cause, from the console log: no command after the first demo_gototick with pause had any effect, also no picture. This is a defect of the picture part of the tool.
 - The bench ended this game by its process id and closed Steam. Pictures in B to E now come from a second plain replay at fixed times, so they are near the same place and not at the same tick. A has no pictures, E serves as the reference. The measured part is unchanged.
 - Tool SHA256SUMS sha256 now f18e25aacdb73d6ec33a5261799f2fcd38cae96a11a08322d3452a419d32f9e5.
+
+EXP3352 HARDWARE BEFORE 2026-12-26T10:56:44Z:
+Boot for the first Vulkan draws on 3133 (Vulkan step 4c): the two hang receipts Wom1GpuFaultInfoRead and Wom1GpuHangStream are set to 1 by hang-receipts.ps1, then an ordered end and start. GPU package 30.0.3133.0 (3c80239f3) stays bound; it is the STANDING package since 2026-12-26, way back 3132, then 3119. Pair m1n1 750619fa + Mu 170a91b4. Started from the Mac only, nothing is written to the boot partition.
+SINGLE VARIABLE against EXP3346: the two receipt switches. Wom1TdrHaltRecover and Wom1JobDepth2 stay absent.
+HYPOTHESIS: the boot is equal to EXP3346, the switches only write receipts when a job hangs. WHY THIS HYPOTHESIS: 1. the sheet and reviews 20 and 21 name no other effect; 2. both are read at the start of the device only.
+EXPECTED: desktop, SSH, 3133 bound, both values read back as 1, no GPU reset, no new refusal.
+STOP: a bugcheck, a GPU reset, no network, a value that does not read back. RECOVERY: hang-receipts.ps1 off and a restart, then 3132 with all 8 files, then 3119.
+- Launcher launch-kbd3352.sh sha256 8fe22672aa52b13e (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 2a8fbcb61.
