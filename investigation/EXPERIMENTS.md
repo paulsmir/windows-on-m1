@@ -113747,3 +113747,11 @@ SINGLE VARIABLE against EXP3352: the two receipt switches are absent again. Agai
 HYPOTHESIS: the boot is equal to EXP3346. WHY THIS HYPOTHESIS: the switches are the only change since then.
 EXPECTED: desktop, SSH, 3133 bound, SWITCHES_CLEAR, no GPU reset. STOP: a bugcheck, a GPU reset, no network. RECOVERY: 3132 with all 8 files, then 3119.
 - Launcher launch-kbd3354.sh sha256 419798bdb0dca2a0 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 27b26a242.
+
+EXP3354 HARDWARE ACTUAL 2026-12-26 (hang receipts off, restart on the standing pair, 30.0.3133.0 bound): chain end 11:21:26Z rc 0, BOOT PASS, both receipt switches absent, SWITCHES_CLEAR.
+
+EXP3357 NOTE 2026-12-26T11:21:57Z: C, D and E run on boot EXP3354-vis, because the Vulkan series with two restarts came after B.
+- Added replay A2, both switches absent, before C. It warms the file cache of the new boot and is the control of the same boot. Order now A2, C, D, E.
+- B filled the runtime's cache: 690 lookups, 0 hits, 687 stores, 0 refused, 4965 KB written. The cache files are still there after the restarts.
+- Pictures: the game's screenshot command left no file. Now the task copies the screen at three times of the second replay, after the measured part. They cannot show an object that came late in the measured part.
+- Tool SHA256SUMS sha256 now 58299f1525b70c6684ba6a185c1ec1c708c27071c71411fe39c54ba893f5e5d8.
