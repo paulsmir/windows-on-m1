@@ -114320,3 +114320,10 @@ EXP3389 ACTUAL 2026-12-26: silent boot 2 of HEADPHONE_BOOT_STA.md, standing m1n1
 Verdict: confirmed. Both silent boots of the sheet passed (EXP3388, EXP3389).
 CORRECTION to the launcher line in the BEFORE of EXP3388 and EXP3389 (it says that no AppleAgx package is present): it is a fixed text of the launcher. GPU 30.0.3135.0 was bound in both boots, as the text of each BEFORE says.
 NEXT in this boot: one Portal 2 replay in which the memory holder starts only while the recording plays (order of the architect, step 6 of the 3135 sheet). Holder: 10 s after the recording begins, aims at 550 MB available, at most 150 s, ends at the first refusal line or below 200 MB. PASS: no refusal, and lines of trim or repair present. No shortage line: the result is not provoked, no third size.
+
+EXP3389 NOTE 2026-12-26 (30.0.3135.0, step 6 of the kit sheet with late pressure, run s6c): result NOT PROVOKED.
+- The holder started 11 s after the recording began (21:22:25Z), reached its aim at 21:22:35Z and ran until 21:24:56Z, its time limit, about 8 s before the measured part ended. It held 576 to 2048 MB; lowest available memory it logged 585 MB.
+- Driver log: no measure-trim, no trimmed residency, no pool rehome, no refusal of any kind. So the shortage path did not run and this proves nothing about it. No third size, by order.
+- The replay itself: CHECK_OK, 48.7 fps, one picture viewed and correct, no reset, no bugcheck, same dwm, no private refusal; after it 827 of 1024 pool units used, largest free run 77.
+- Gaps: 13 over 100 ms, longest 1974 ms at +2.3 s and 933 ms at +1.4 s, both before the holder started; 733 ms at +22.4 s, while it held memory. The disk cache answered 496 of 497. The replay s5w of EXP3386 with the same warm cache had 611 ms as its longest. This was the first start of the game after a restart of the machine, s5w was not; I did not test whether that is the cause.
+Verdict: step 6 stays not proven for 3135. LOCK2 under real memory shortage is still open.
