@@ -113245,3 +113245,12 @@ RESET RECEIPT: the one of the EXP3322 crash is still in the registry; the kit co
 STOP: a bugcheck, a GPU reset or timeout, a GPU fault, dwm restarted, wrong pictures: receipts, no repeat. No GPU reset is provoked, the display stays on.
 Launch: CAND_DIR=AGX-S132-fc5a6a0bf-signed/package promo-boot.sh 3327 3323 EXP3323-std bef3327body.txt, started by chain3327.sh.
 - Launcher launch-kbd3327.sh sha256 5e1cbb44f459c97d (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 2d33ab24a.
+
+EXP3327 HARDWARE ACTUAL 2026-12-26 (first run of 30.0.3132.0 = fc5a6a0bf50017d8525fea5df79bfad79e5d0fd3, standing pair 750619fa + 170a91b4; parts 1 and 2 of the order)
+- Boot 00:29:01Z, chain rc 0 at 00:32:35Z, package bound, live guard ACCEPT in the kit. The old reset receipt of EXP3322 is gone from the registry since the install; reset, bugcheck and 4101 counts are 0 to the end, dwm the same process.
+- Smoke set 18 of 18 the same as on 3130. First real v17 pool receipt read before the timed runs, all pressure counters 0, and equal before and after each run.
+- Settle 891 s (Windows Update orchestrator was active). One trim, memory at the start 4031 MB. The first run waited 367 s more for the Edge update task.
+- Three short runs: 62.822, 62.798, 62.802 fps, all valid. Limit for the worst 62.448: PASS.
+- Two FULL runs: 10095 and 10141, both valid, mean 10118.0. Limit 10093.8, fixed from EXP3326 before: PASS. Control 3131: 10097 and 10131, mean 10114.0. Mean GPU clock 1257 and 1256 MHz.
+- 1-minute load of the host Mac, mean and highest: short runs 2.6 and 3.0, 3.1 and 3.8, 20.9 and 67.9; FULL 27.3 and 54.7, 10.7 and 17.9. The control pair had 9.2 and 11.8 in the mean, so the first FULL run of 3132 had clearly more load than the control.
+Verdict: KEEP limits passed, 3132 is not slower than 3131 in one pair each. No gain is claimed. The hypothesis on memory pressure is not tested yet, no pressure occurred. Next: function probes, then desktop and programs, each with its own BEFORE.
