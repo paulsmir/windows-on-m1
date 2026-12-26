@@ -114028,3 +114028,9 @@ HYPOTHESIS: Windows binds the interface and every level change completes as one 
 EXPECTED: Wom1BrightnessReceipt [24]=1, [2] or [3] at least 1, [8]=4000, [9]=420000; levels 50, 75, 100, 75, 50, then the starting level; [20]=0, [27]=0, latches equal to the pending swaps.
 STOP: panel or scan-out fault, DCP crash line, bugcheck, reset, any failed submission or swap. The lowest levels, the keys and the quick drag wait for the owner. RECOVERY: delete the value, ordered end and start on the standing pair.
 - Launcher launch-kbd3372.sh sha256 b8e7255507d39aa0 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 76557cf142bc0fbf1e06833cb381e3fd0ef3b33c46526423517352fef68e5d1c; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 25b1893d0.
+
+EXP3372 HARDWARE ACTUAL 2026-12-26 (as EXP3371, plus Wom1Brightness=1; nobody at the panel)
+- Chain end 15:53:09Z rc=0. Windows bound version 2 of the brightness interface: BindsV2 1, Exposed 1, LastBindStatus 0, Min 4000, Max 420000 millinits, boot target 99000. One WMI monitor with 101 levels. Windows set the level of its power plan, 75 percent, by itself at the start.
+- Levels 50, 75, 100, 75, 50, then back to 75: each read back the same through WMI. Submitted values 111269, 239906 and 420000 millinits. SetRefusals 0, Failed 0, SwapFailures 0. Latches 7 with pending number 8 at the end: the receipt is written before the latch of its own swap arrives, so it always shows one less.
+- dwm 1388 unchanged, 0 resets, 0 bugchecks, no display firmware crash line.
+Verdict: confirmed for binding, range and swaps. NOT shown: that the light of the panel follows. Only an eye can see that; the owner looks tonight, together with the lowest levels, the quick drag and the keys.
