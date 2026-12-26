@@ -113960,3 +113960,17 @@ EXP3369 HARDWARE BEFORE 2026-12-26T14:47:04Z: two x64 D3D12 suites at the same t
 - WHY THIS HYPOTHESIS: 1. EXP3368 removed 8 s of such waits; 2. the time lies between make-resident, allocation-info and heap destroy. AGAINST it: in the logs of EXP3363 both processes stand still at the same time for 160.6 of 163.4 s.
 - EXPECTED if true: T2 needs 14 to 30 s. REJECTED if T2 stays near T0. STOP: a failed case that S does not have, reject-lock2, refusal, reset, bugcheck. RECOVERY: end the test programs; 3133.
 - Tools .local/experiments/KIT-DISKC (pstep.sh, gaps.py). Evidence .local/experiments/EXP3369-two/.
+
+EXP3369 HARDWARE ACTUAL 2026-12-26 (two D3D12 suites at once on 30.0.3134.0, boot EXP3365-vis, 14:47Z to 14:58Z)
+- One suite alone 15.3 s. Two at once: 311.9 s with LOCK2 not set, 284.7 s with LOCK2=2 in both. All five processes 126 PASS, 0 FAIL. Refusals NONE, dwm 1316, 0 resets, 0 bugchecks. reject-lock2 0; 1967 and 1974 maps took the new lock.
+- Gaps above 50 ms make up 299.5 of 311.8 s without LOCK2 and 272.4 of 284.6 s with it; both processes stand still together for 294.0 and 267.1 s of that. Largest: 3.7, 3.4, 3.3 s between the fence and the heap-sizes lines; 2.9 s between volume-query-output and -input; 2.6 s before descriptor-heap-destroy.
+- On 3133 (EXP3363) the same pair took 130 to 178 s. Whether 3134, the age of the boot or the spread makes the difference is not tested.
+Verdict: rejected. pfnLockCb is not the cause of the slowness of two programs at once. Cause open.
+
+EXP3370 HARDWARE BEFORE 2026-12-26T14:58:58Z: LOCK2=2 as candidate for the default of 3135, on 30.0.3134.0 = 69024fdb0089730869bbfc37cec0165b278f7b93, boot EXP3365-vis, order of the architect. SINGLE VARIABLE: APPLE_AGX_D3D12_LOCK2=2 in the user environment of the guest for the length of this block; ASYNC_PSO and the disk cache off. Labelled exception from the rule that all switches are absent.
+- Steps: 1. smoke set of 18 picture cases with a driver log (APPLE_AGX_UMD_REFUSALS_ONLY=1 in the user environment for this step only), compared with the set of EXP3365; 2. one short GravityMark run, compared with 62.842, 62.694, 62.630; 3. the CS 1.6 recording as in EXP3367, without and with the log.
+- HYPOTHESIS: LOCK2=2 changes no picture and costs nothing outside Portal 2.
+- WHY THIS HYPOTHESIS: 1. EXP3368: 1893 maps with the new lock, pictures without a fault, 8 s of waiting gone; 2. EXP3369: 1967 and 1974 maps in the suite, 126 of 126 PASS; 3. shared texture 22 of 22 in EXP3365.
+- EXPECTED: 18 of 18, short run within 1 percent of 62.63 to 62.84, CS near 54.2 and 57.1 fps. FAILURE: a case that passed before does not pass, reject-lock2, refusal, reset, bugcheck, short run more than 1 percent lower.
+- RECOVERY: the switch is deleted and read back at the end and after any stop (trap in run.sh); 3133.
+- Tool .local/bench-tools/lock2on (SHA256SUMS sha256 253d577a291a4f0329300303a6767ffafbb35f7f060f56266f24d1e6445c3792). Evidence .local/experiments/EXP3370-lock2on/.
