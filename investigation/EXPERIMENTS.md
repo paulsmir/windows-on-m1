@@ -113430,3 +113430,10 @@ EXP3339 NOTE 2026-12-26T05:23:55Z (stop before any run by an error of the bench 
 - silent.sh stopped at step 2. All values of the machine were as on the page: check exit 0, bad=0 twice, build e0e0a21f2. The script compared with the old build 39503e4fe, because one line of KIT-SPK10 was left in and overwrote the new value.
 - No prep, no run, no stream. The stop ran as planned: mute confirmed=1 amps_down=1, SpeakerProtection 0, device restarted, endpoint gone, guard violations=0 link_faults=0 expiries=0.
 - Changed: that line removed; the stop file of the display helper is deleted before the helper starts. Nothing else. Kit now SHA256SUMS d23dd1a3cfa01086. First attempt kept in evidence/spk3339-try1. The same experiment is started again from step 1.
+
+EXP3339 NOTE 2026-12-26T05:27:25Z (S0 passed; second stop by the bench script, after the run)
+- S0 ran 05:24:58Z to 05:25:59Z: counts=1 reason=OK, played_ms=60109, muted_after=1 amps_down=1, volume code 0xc8 on both sides in every line, watch exit 0 with RUN COUNTS and MUTE CONFIRMED.
+- silent.sh then stopped at 05:26:02Z, because it started the judge with python3 -I, which hides the file ring_pattern.py beside it. An error of the bench script. The stop ran as planned, guard violations=0 link_faults=0 expiries=0.
+- Judge started as on the page with the saved raw data: exit 0, RECORDING GOOD, SILENT RUN. 1 kHz peak LSB: left V 0.2148 I 0.1877, right V 0.2241 I 0.1267.
+- Decoder: the device had been restarted by the stop, so its receipts no longer counted as current. The saved raw values of S0 were given to the same decoder through its Key parameter in a private key, which was removed afterwards: S-DMA VERDICT ADDRESSES EQUAL, descriptor 0 at 0x00500000, S-SENSE 1s PASS (37 pass, 0 fail), S-DART NO FAULT, S-SHADOW PASS. S-RCPT is no gate, 131 pass and 10 fail as in EXP3318.
+- S0 is not repeated. The drills D1 to D4 go on from step 1 with the same player and driver; the script now takes S0 from its saved results. Kit SHA256SUMS 5796f5bddd3c0ac7.
