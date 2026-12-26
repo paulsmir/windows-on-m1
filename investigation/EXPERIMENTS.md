@@ -114050,3 +114050,11 @@ EXP3373 HARDWARE ACTUAL 2026-12-26 (GDI acceleration, Wom1GdiAccel=1, 30.0.3134.
 - Bench errors: the refusal counter before the case was not read (a shell mistake), so no refusal comparison exists; no UMD trace of the hung case.
 - Stopped here by the order at the first hang. Not run: D3D11, D3D12, resize and close during presents, classic drawing, smoke. The value was deleted afterwards and read back empty; it stays effective in the running driver until the next start.
 Verdict: rejected as a switch for users in 3134. D3D9 windows still hang.
+
+EXP3373 NOTE 2026-12-26 (two traced runs in the same boot, ordered by the architect after the stop, each once)
+- Control picture d3d12-flipdiscard-win x64: PASS, so the device worked after the first hang.
+- D3D9 discard window x86 with the UMD trace: hung again at the first present, 0 presents. One thread of the process waits in the kernel (Executive), the others in user requests and event pairs. A user mode dump of the live process and the receipts during the hang are saved.
+- D3D11 blt window 1280x720 ARM64, 5 s, with the trace: WORKS, 4825 frames, 964.89 frames per second, median 0.89 ms, longest 20.15 ms, last colour on the screen right. In EXP3342 the first present failed with 0x887a0005. Wom1GdiSurface word 40 (queued) grew from 0 to 4110, words 39, 41 and 43 stayed 0. The control EXP3341 had 60.60 frames per second, so with the switch the presents are not paced any more; whether that is wanted is open.
+- Refusals NONE over all of it, 0 resets, 0 bugchecks, dwm 1376 unchanged.
+Correction to the ACTUAL above: the statement that the present is never queued holds for the D3D9 case only.
+- Evidence: .local/experiments/EXP3373-vis/evidence/gdi (tr3 D3D9, tr4 D3D11, s0, s1, s2 receipts), local only.
