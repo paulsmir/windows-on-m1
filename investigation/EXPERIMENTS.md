@@ -113517,3 +113517,18 @@ EXP3343 HARDWARE ACTUAL 2026-12-26 (POOLZERO on 30.0.3132.0, 05:48Z to 05:50Z)
 - Not only the foreign mark, also the own mark of the process never came back: all memory was zero in 3132 too.
 - No reset, dwm unchanged.
 Verdict: hypothesis rejected for this test. In this state of the machine the test does not tell 3132 and 3133 apart; a PASS on 3133 alone will not prove the new clearing, the field cleared_slots has to show it.
+
+EXP3342 HARDWARE BEFORE 2026-12-26T05:52:16Z:
+GDI acceleration, arm 1, first time on hardware (class FULL GRAPHICS). Order: architect 2026-12-26, sheet .local/handoff/gdi-accel/SHEET.md. GPU package 30.0.3132.0 (fc5a6a0bf) stays bound; base of the driver line is STANDING 30.0.3119.0. Standing pair m1n1 750619fa + Mu 170a91b4. Started from the Mac only, nothing is written to the boot partition.
+SINGLE VARIABLE against EXP3338 and its control EXP3341: device value Wom1GdiAccel=1 (REG_DWORD, device key of ACPI\APPL0002\0), read when the device starts.
+HYPOTHESIS: with the switch the windows of the blt model go GPU to GPU into a GDI surface, and the CPU draw disappears. WHY THIS HYPOTHESIS: 1. dxgkrnl takes the staging path exactly when the destination surface of the window is NULL; 2. the CPU draw is the largest part of the frame, 66 of 92 ms in the game of EXP3283; 3. dxgkrnl creates real GDI surfaces for the display driver only when SupportKernelModeCommandBuffer is set.
+WINDOWS CONTRACT: a driver with SupportKernelModeCommandBuffer executes every GDI command; GDI surfaces are of the D3DKMDT_GDISURFACETYPE kinds; DxgkDdiRenderGdi may split its list and may otherwise not fail.
+AGX/ASAHI CONTRACT: each operation is a compute job with its own kernel, all surfaces linear and mapped by 16 KiB leaves.
+TRANSLATION: command list to a job in the private data of the DMA buffer, then a compute stream in an arena of the process, then the same queue, fence and depth-two path as the present blt. What the GPU cannot take the CPU draws in fence order, at most 1 s per job.
+ATOMIC CONTRACT: one switch for caps, surface types, resource data for the openers and the command DDI. The first bit alone already makes dxgkrnl create the surfaces and send the commands (DxgkCddCreateAllocation), so none of the four is valid without the others.
+WHAT IS STILL UNKNOWN: whether the display driver gives DWM a shared surface for each window; whether the GDI context lives in a process with GPU page tables; whether staging pages fill 16 KiB groups; how often the CPU path is taken.
+EXPECTED: Wom1GdiSurface word 1 = 3, words 5 and 7 above 0; Wom1GdiJobs word 0 = 2, words 1 and 3 growing, words 5, 7, 8, 17 = 0; the scene pictures equal to EXP3341; the blt window at 2560x1600 clearly faster than 14.4 frames per second; dxv smoke not worse.
+FAILURE: a black or damaged desktop, a lost or refused job. STOP: 0x116, a bugcheck, a growing Wom1GpuReset, dwm or explorer restarting, no desktop 5 minutes after the boot.
+RECOVERY: by SSH receipts and a capture first, then the value removed and a restart; without SSH the recovery guest; then 3131 with all 8 files, then 3123; emergency only 3113.
+Evidence: .local/experiments/EXP3342-vis and EXP3342-gdi1; captures stay local.
+- Launcher launch-kbd3342.sh sha256 c3af8963faa742dd (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 816f7d13d.
