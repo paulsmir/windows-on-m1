@@ -114129,3 +114129,5 @@ EXP3381 NOTE 2026-12-26T19:21Z (S0 counts, by the audio session and the architec
 - The jump lies 160 frames after the end of the last completed chunk, at 60.030 s, on a 10 ms boundary of Windows: the tone is over, silence fills the period, behind it lies the tone of one ring lap before. Calculated size 0.8530 of full scale, recorded 0.85305 on both sides. EXP3318 run 2 had the same jump at 60.050 s, just before the boundary.
 - This widens the old rule of the tool, but only for a jump whose place and size follow from the tone itself. Corrected judge sha256 21a717d2b04aa97b, commit af6070d4b: S0 RECORDING GOOD, SILENT RUN, exit 0. The old tool runs beside it, both outputs are kept. Decoder on the saved raw data: S-DMA ADDRESSES EQUAL, descriptor 0 at 0x00500000.
 - Scripts from here: KIT-SPK12B (step.sh, one step per start, each with the owner's own yes). Driver, player, watch, levels, limits and stop rules unchanged.
+
+EXP3381 CORRECTION 2026-12-26: the time in the heading of the note above is wrong, it was written at 19:17Z, not 19:21Z.
