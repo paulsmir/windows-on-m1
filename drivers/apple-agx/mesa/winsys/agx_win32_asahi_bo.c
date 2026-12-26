@@ -517,8 +517,10 @@ static unsigned code_spares_drop(AGX_WIN32_ASAHI_BACKEND *b) {
   unsigned released=0;
   if(!b->CodeSpareWanted) return 0;
   b->CodeSpareUntil=os_time_get_nano()+AGX_WIN32_CODE_SPARE_PAUSE_NS;
-  while(b->CodeSpareCount) {
-    struct agx_bo *spare=b->CodeSpares[--b->CodeSpareCount];
+  while(b->CodeSpareCount || b->CodeSpareUnmapped) {
+    struct agx_bo *spare=b->CodeSpareUnmapped;
+    if(spare) b->CodeSpareUnmapped=NULL;
+    else spare=b->CodeSpares[--b->CodeSpareCount];
     spare->refcnt=0; /* a refused dispose is retried by Collect */
     ++b->CodeSpareStats[AgxWin32CodeSpareDropped];
     if(dispose((struct windows_bo *)spare)) ++released;
@@ -793,7 +795,12 @@ int AgxWin32AsahiCodeSpareFill(AGX_WIN32_ASAHI_BACKEND *b) {
   if(!b || !b->Native || b->Failed || b->Closing || !b->ShaderPackSerial ||
      b->CodeSpareCount>=b->CodeSpareWanted || !shader_pack_enabled() ||
      os_time_get_nano()<b->CodeSpareUntil) return 0;
-  struct agx_bo *spare=agx_bo_create(b->Native,AGX_WIN32_SHADER_PACK_BYTES,0,
+  /* the map ends with a wait for the GPU, with the owner's lock held */
+  if(!b->CodeSpareIdle(b->CodeSpareContext)) return -1;
+  /* ours alone while the lock is left: a drop does not find it */
+  struct agx_bo *spare=b->CodeSpareUnmapped;
+  b->CodeSpareUnmapped=NULL;
+  if(!spare) spare=agx_bo_create(b->Native,AGX_WIN32_SHADER_PACK_BYTES,0,
       (enum agx_bo_flags)(AGX_BO_EXEC|AGX_BO_LOW_VA|AGX_WIN32_BO_SPARE),"Spare executable");
   const int mapped=spare && AgxWin32AsahiTryMap(b->Native,spare);
   /* the lock was left: another creation may have been refused meanwhile */
@@ -801,6 +808,11 @@ int AgxWin32AsahiCodeSpareFill(AGX_WIN32_ASAHI_BACKEND *b) {
     b->CodeSpares[b->CodeSpareCount++]=spare;
     ++b->CodeSpareStats[AgxWin32CodeSpareRefilled];
     return b->CodeSpareCount<b->CodeSpareWanted;
+  }
+  /* an execution submitted meanwhile: the map refused to wait for it */
+  if(spare && !mapped && !b->Failed && !b->CodeSpareIdle(b->CodeSpareContext) && os_time_get_nano()>=b->CodeSpareUntil) {
+    b->CodeSpareUnmapped=spare;
+    return -1;
   }
   if(!mapped) {
     ++b->CodeSpareStats[AgxWin32CodeSpareRefused];

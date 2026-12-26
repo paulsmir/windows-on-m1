@@ -10,7 +10,9 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
    once in its place;
 4. a refused spare that retries or ends the device;
 5. a thread that uses the owner after its end, or a spare that is not released;
-6. a switch that is on when absent, or unbounded.
+6. a switch that is on when absent, or unbounded;
+7. a map proven while the GPU works: that proof waits for the GPU with the
+   owner's lock held, so a Present would stand behind every job in flight.
 The driver's own thread, lock helpers, refill, placement and drop run with real
 threads under ThreadSanitizer and AddressSanitizer; kernel, clock and buffer
 creation are fakes. The mutations show that each case can fail.
@@ -83,8 +85,10 @@ struct windows_bo { agx_bo Base; int Spare; AGX_WIN32_ASAHI_BACKEND *Backend; bo
 @@HEADER@@
 struct AGX_WIN32_ASAHI_BACKEND { agx_device *Native; int Failed, Closing, ShaderPackSerial; unsigned LiveBos; struct { uint64_t Submissions; } Gpuva;
   agx_bo *ShaderPack; unsigned ShaderPackUsed; uint64_t ShaderPackSubmissions; agx_bo *CodeSpares[AGX_WIN32_CODE_SPARES_MAX];
-  unsigned CodeSpareCount, CodeSpareWanted; int64_t CodeSpareUntil; unsigned CodeSpareStats[AgxWin32CodeSpareStats]; };
-struct AGX_D3D12_OWNER { CRITICAL_SECTION Lock; volatile LONG CreatesOutside = 0; HANDLE SpareThread = nullptr, SpareWake = nullptr; volatile LONG SpareStop = 0;
+  unsigned CodeSpareCount, CodeSpareWanted; agx_bo *CodeSpareUnmapped; int (*CodeSpareIdle)(const void *); const void *CodeSpareContext; int64_t CodeSpareUntil; unsigned CodeSpareStats[AgxWin32CodeSpareStats]; };
+struct ADMISSION_UMD_DEVICE {}; static std::atomic<int> busy, proofs;
+static int AdmissionUmdGpuvaRenderIdle(const ADMISSION_UMD_DEVICE *) { return !busy; }
+struct AGX_D3D12_OWNER { CRITICAL_SECTION Lock; ADMISSION_UMD_DEVICE Runtime; volatile LONG CreatesOutside = 0; HANDLE SpareThread = nullptr, SpareWake = nullptr; volatile LONG SpareStop = 0;
   AGX_WIN32_ASAHI_BACKEND Backend = {}; };
 static int owner_wait_outside(int); static void owner_create_outside(int);
 /* The kernel: a call of the spare thread stops at `gate` (1 creation, 2 paging wait, 3 lock) until it is opened. */
@@ -96,7 +100,8 @@ static agx_bo *agx_bo_create(agx_device *d, size_t bytes, unsigned align, enum a
   if (spare) { ++calls; owner_create_outside(1); kernel(1); owner_create_outside(0); if (refuse) return nullptr; owner_wait_outside(1); kernel(2); owner_wait_outside(0); }
   auto *bo = (windows_bo *)calloc(1, sizeof(windows_bo)); CHECK(bytes <= sizeof(bo->data)); bo->Base.refcnt = 1; bo->Base.label = label; bo->Spare = spare; bo->Backend = b;
   ++live; ++b->LiveBos; return &bo->Base; }
-static void *AgxWin32AsahiTryMap(agx_device *, agx_bo *bo) { if (!bo->_map) { owner_wait_outside(1); kernel(3); owner_wait_outside(0); bo->_map = ((windows_bo *)bo)->data; } return bo->_map; }
+static void *AgxWin32AsahiTryMap(agx_device *, agx_bo *bo) { if (!bo->_map) { owner_wait_outside(1); kernel(3); owner_wait_outside(0);
+    if (owner_wait_outside(-1)) { if (busy) return nullptr; /* as AdmissionUmdGpuvaValidateCpuPoolMap */ ++proofs; } bo->_map = ((windows_bo *)bo)->data; } return bo->_map; }
 static int dispose(windows_bo *bo) { CHECK(!bo->Base.refcnt); --bo->Backend->LiveBos; --live; free(bo); return 1; }
 static void agx_bo_reference(agx_bo *bo) { CHECK(bo->refcnt > 0); ++bo->refcnt; }
 static void agx_bo_unreference(agx_device *, agx_bo *bo) { CHECK(bo->refcnt > 0); if (!--bo->refcnt) dispose((windows_bo *)bo); }
@@ -105,7 +110,7 @@ static void AgxWin32AsahiDrainPendingVa(AGX_WIN32_ASAHI_BACKEND *) {} static uns
 @@OWNER@@
 struct Device {
   AGX_D3D12_OWNER owner; agx_device native; AGX_WIN32_ASAHI_BACKEND &b = owner.Backend; std::vector<agx_bo *> programs;
-  explicit Device(const char *n) { native.windows_private = &b; b.Native = &native; b.ShaderPackSerial = 1; setting = n; gate = inside = refuse = calls = 0; owner_spares_start(&owner); }
+  explicit Device(const char *n) { native.windows_private = &b; b.Native = &native; b.ShaderPackSerial = 1; setting = n; gate = inside = refuse = calls = busy = 0; owner_spares_start(&owner); }
   void lock() { CHECK(owner.Lock.m.try_lock_for(std::chrono::seconds(20))); EnterCriticalSection(&owner.Lock); owner.Lock.m.unlock(); }
   void unlock() { AgxD3d12OwnerUnlock(&owner); }
   /* a replay: n programs are placed and written, then the GPU may read their packs */
@@ -151,17 +156,25 @@ static void refused_spare() {
 static void end_in_the_kernel() {
   for (int step = 1; step <= 3; ++step) { Device *d = new Device("8"); d->full(8); gate = step; d->execute(1); until(inside, step);
     std::thread open([] { std::this_thread::sleep_for(std::chrono::milliseconds(20)); gate = 0; }); d->end(); CHECK(!inside); open.join(); delete d; } }
+static void busy_gpu() {
+  Device d("4"); d.full(4); int made = calls; busy = 1; d.execute(1); const auto pause = [] { std::this_thread::sleep_for(std::chrono::milliseconds(60)); };
+  pause(); CHECK(calls == made && d.count() == 3); busy = 0; d.full(4); /* nobody executes: the thread looks again by itself */
+  gate = 3; d.execute(1); until(inside, 3); busy = 1; made = calls; int proven = proofs; gate = 0; pause(); /* a job came during the lock call */
+  CHECK(d.count() == 3 && !d.stat(AgxWin32CodeSpareRefused) && proofs == proven && live == 6 && calls == made);
+  busy = 0; d.full(4); CHECK(calls == made && proofs == proven + 1); /* the same buffer, not another one */
+  gate = 3; d.execute(1); until(inside, 3); busy = 1; gate = 0; pause(); d.lock(); CHECK(d.b.CodeSpareUnmapped && create_reclaim(&d.b) == 4 && !d.b.CodeSpareUnmapped); d.unlock();
+  busy = 0; now += 6000000000; d.execute(1); d.full(4); gate = 3; d.execute(1); until(inside, 3); busy = 1; gate = 0; pause(); d.end(); }
 static void the_switch() {
   static const struct { const char *text; unsigned n; } rows[] = {{nullptr, 0}, {"", 0}, {"0", 0}, {"-1", 0}, {"x", 0}, {"8x", 0}, {"9999", 0}, {"1", 1}, {"8", 8}, {"999", 16}};
   for (auto &r : rows) { Device d(r.text); CHECK(d.b.CodeSpareWanted == r.n && !!d.owner.SpareThread == !!r.n); if (r.n) d.full(r.n);
     const int was = lines; d.execute(3); if (!r.n) CHECK(!calls && !d.stat(AgxWin32CodeSpareMissed) && was == lines && !objects); d.end(); } }
-int main(int, char **argv) { void (*cases[])() = {frames, lock_is_free, refusal, refused_spare, end_in_the_kernel, the_switch};
+int main(int, char **argv) { void (*cases[])() = {frames, lock_is_free, refusal, refused_spare, end_in_the_kernel, the_switch, busy_gpu};
   at_case = atoi(argv[1]); cases[at_case - 1](); puts("PASS"); }
 '''
 
 
 class CodeSpares(unittest.TestCase):
-    CASES = 6
+    CASES = 7
 
     def build(self, tmp, sanitizer, mutate=None):
         bo = (WINSYS / 'agx_win32_asahi_bo.c').read_text()
@@ -209,6 +222,9 @@ class CodeSpares(unittest.TestCase):
                 (4, ('WINSYS', '    ++b->CodeSpareStats[AgxWin32CodeSpareRefused];\n    b->CodeSpareUntil=os_time_get_nano()+AGX_WIN32_CODE_SPARE_PAUSE_NS;\n',
                      '    ++b->CodeSpareStats[AgxWin32CodeSpareRefused];\n')),
                 (5, ('OWNER', '    (void)WaitForSingleObject(owner->SpareThread, INFINITE);\n', '')),
+                (7, ('WINSYS', '  if(!b->CodeSpareIdle(b->CodeSpareContext)) return -1;\n', '')),
+                (7, ('WINSYS', '    b->CodeSpareUnmapped=spare;\n    return -1;\n', '')),
+                (7, ('OWNER', 'more ? 10u : ', '')),
                 (6, ('OWNER', "    if (*c < '0' || *c > '9') return;\n", ''))):
             with self.subTest(case=number, mutation=mutation[1][:60]), tempfile.TemporaryDirectory() as tmp:
                 run = self.run_case(self.build(Path(tmp), 'thread', mutation), number)

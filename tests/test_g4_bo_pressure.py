@@ -55,7 +55,7 @@ class BoPressure(unittest.TestCase):
         prefix = BODY[:BODY.index('@@FUNCS@@')]
         prefix = prefix.replace('int Failed, Closing;',
                                 'int Failed, Closing, Buffers; int64_t CreateShortUntil; unsigned LiveBos, RefusalKinds; void *UnpublishedBo;'
-                                ' void **HandleMap; APPLE_AGX_U32 HandleMapCap; void *CodeSpares[16]; unsigned CodeSpareCount, CodeSpareWanted, CodeSpareStats[5]; int64_t CodeSpareUntil;')
+                                ' void **HandleMap; APPLE_AGX_U32 HandleMapCap; void *CodeSpares[16]; unsigned CodeSpareCount, CodeSpareWanted, CodeSpareStats[5]; struct agx_bo *CodeSpareUnmapped; int64_t CodeSpareUntil;')
         prefix = prefix.replace('unsigned OlderCount; } AGX_WIN32_GPUVA_SPACE;',
                                 'unsigned OlderCount; uint64_t RenderFence; int Terminal; } AGX_WIN32_GPUVA_SPACE;')
         prefix = prefix.replace('unsigned ClassId; } Buffer; APPLE_AGX_U64 ConstructionSerial; } Backing;',

@@ -460,6 +460,7 @@ void AdmissionUmdVaRecordDeallocate(const void *device, ULONGLONG token,
                                     HRESULT hr);
 int AdmissionUmdGpuvaValidateCpuPoolMap(ADMISSION_UMD_DEVICE *device,
                                        APPLE_AGX_U64 token);
+int AdmissionUmdGpuvaRenderIdle(const ADMISSION_UMD_DEVICE *device);
 int AdmissionUmdGpuvaSettlePaging(ADMISSION_UMD_DEVICE *device, UINT reason);
 int AdmissionUmdGpuvaRestoreCpuMapResidency(ADMISSION_UMD_DEVICE *device,
                                            uint64_t token);
