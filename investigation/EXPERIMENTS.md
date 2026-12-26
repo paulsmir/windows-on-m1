@@ -113290,3 +113290,5 @@ EXP3330 HARDWARE BEFORE 2026-12-26T01:26:41Z: APPLE_AGX_D3D12_ASYNC_PSO=1 on 30.
 - STOP: a new reject, invalid run, reset, bugcheck, dwm restarted. No repeat. RECOVERY: the switch ends with the process; 3131 by the kit with a restart.
 
 EXP3330 NOTE 2026-12-26T01:27:09Z: the BEFORE above and the EXP3329 ACTUAL were written to this file before the start, but their commit failed (shell error of mine) and was made up for seconds after the start, before the game process ran.
+
+EXP3330 CORRECTION 2026-12-26T01:27:24Z to the NOTE above: the game process of the short run started at 01:27:00Z, so the commit 13e40dd3e came up to 20 seconds AFTER it, not before. The text of the BEFORE was in the file before the start and was not changed.
