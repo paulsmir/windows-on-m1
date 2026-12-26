@@ -113740,3 +113740,10 @@ EXP3353 HARDWARE ACTUAL 2026-12-26 (Vulkan step 4c, first draws on 30.0.3133.0, 
 - Verdict: the hypothesis is confirmed in its practical part. The copy that hung in EXP3322 finishes and is right with the library built from c1bde4d03. Two things differ from EXP3322 besides the library, the package 3133 and the receipt switches, so the flag of the texture descriptor is the most likely cause and not proven alone.
 - LIMITS: every draw ran one time in one small test program. Draws 7 to 13, repeats, a window with a swap chain and real Vulkan programs were not run.
 - Tool note: the line NEW of state.ps1 does not filter by the event number and lists old events. The verdict does not use it.
+
+EXP3354 HARDWARE BEFORE 2026-12-26T11:18:39Z:
+Way back after the Vulkan step 4c run: hang-receipts.ps1 off removes both receipt switches and the saved command stream after all receipts are on the Mac, then an ordered end and start. GPU package 30.0.3133.0 (3c80239f3) stays bound; it is the STANDING package since 2026-12-26, way back 3132, then 3119. Pair m1n1 750619fa + Mu 170a91b4. Started from the Mac only, nothing is written to the boot partition.
+SINGLE VARIABLE against EXP3352: the two receipt switches are absent again. Against EXP3346: none by intent.
+HYPOTHESIS: the boot is equal to EXP3346. WHY THIS HYPOTHESIS: the switches are the only change since then.
+EXPECTED: desktop, SSH, 3133 bound, SWITCHES_CLEAR, no GPU reset. STOP: a bugcheck, a GPU reset, no network. RECOVERY: 3132 with all 8 files, then 3119.
+- Launcher launch-kbd3354.sh sha256 419798bdb0dca2a0 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 27b26a242.
