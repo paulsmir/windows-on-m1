@@ -109,7 +109,16 @@ typedef const void VOID_CONST;
 #define ADMISSION_PATCH_LIST_SIZE 64u
 #define UNREFERENCED_PARAMETER(x) (void)(x)
 #define RtlZeroMemory(p,n) memset((p),0,(n))
-#define RtlCopyMemory(d,s,n) memcpy((d),(s),(n))
+/* Tables the test names are device memory: only whole aligned 64-byte blocks. */
+static const char *replay_device_page[4];
+static void replay_copy(void *d,const void *s,size_t n) {
+  for(int i=0;i<4;++i)
+    if(replay_device_page[i] && (const char *)s>=replay_device_page[i] &&
+       (const char *)s<replay_device_page[i]+0x4000)
+      assert(((((uintptr_t)s)|((uintptr_t)d)|n)&63u)==0u);
+  memcpy(d,s,n);
+}
+#define RtlCopyMemory(d,s,n) replay_copy((d),(s),(n))
 #define RtlMoveMemory(d,s,n) memmove((d),(s),(n))
 #define RtlCompareMemory(a,b,n) ((SIZE_T)(memcmp((a),(b),(n))==0 ? (n) : 0))
 #define KeMemoryBarrier() __sync_synchronize()
@@ -162,6 +171,9 @@ static void ExFreePoolWithTag(void *p,ULONG tag) {(void)tag;free(p);}
 static LONG InterlockedExchange(volatile LONG *p,LONG n) {LONG old=*p;*p=n;return old;}
 static LONG InterlockedIncrement(volatile LONG *p) {return ++*p;}
 static LONG InterlockedCompareExchange(volatile LONG *p,LONG n,LONG old) { LONG v=*p;if(v==old){if(p==replay_query_claim_watch && n==1)replay_query_claim_irql=replay_irql;*p=n;}return v; }
+static long long InterlockedIncrement64(volatile long long *p) {return __atomic_add_fetch(p,1,__ATOMIC_SEQ_CST);}
+static long long InterlockedCompareExchange64(volatile long long *p,long long v,long long c) {__atomic_compare_exchange_n(p,&c,v,0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST);return c;}
+static LONG InterlockedOr(volatile LONG *p,LONG v) {return __atomic_fetch_or(p,v,__ATOMIC_SEQ_CST);}
 
 typedef struct { long long QuadPart; } PHYSICAL_ADDRESS;
 typedef struct { UINT SegmentId, Padding; UINT64 SegmentOffset; } D3DGPU_PHYSICAL_ADDRESS;
@@ -402,7 +414,7 @@ enum { ADMISSION_G3_PRIVATE_STAT_HIT, ADMISSION_G3_PRIVATE_STAT_MISS, ADMISSION_
   ADMISSION_G3_PRIVATE_STAT_RELEASED, ADMISSION_G3_PRIVATE_STAT_MAPPED_PAGES, ADMISSION_G3_PRIVATE_STAT_UNMAPPED_PAGES,
   ADMISSION_G3_PRIVATE_STAT_CACHED_RELEASE, ADMISSION_G3_PRIVATE_STAT_CACHED_REAP, ADMISSION_G3_PRIVATE_STAT_RELEASE_QUEUED,
   ADMISSION_G3_PRIVATE_STAT_MISS_OTHER_GEOMETRY, ADMISSION_G3_PRIVATE_STAT_HEAP_GROW, ADMISSION_G3_PRIVATE_STAT_MISS_SHAPE=12 };
-typedef struct _ADMISSION_G3_TABLE_SHADOW { struct _ADMISSION_G3_TABLE_SHADOW *Next,*NextBroker; APPLE_AGX_MEMORY_OBJECT Memory; ULONGLONG OriginalIpa,BrokerIpa; APPLE_AGX_GPUVA_G3_LOGICAL_PTE *LogicalPtes,*ResidentPtes,*PendingPtes; } ADMISSION_G3_TABLE_SHADOW;
+typedef struct _ADMISSION_G3_TABLE_SHADOW { struct _ADMISSION_G3_TABLE_SHADOW *Next,*NextBroker; APPLE_AGX_MEMORY_OBJECT Memory; ULONGLONG OriginalIpa,BrokerIpa; APPLE_AGX_GPUVA_G3_LOGICAL_PTE *LogicalPtes,*ResidentPtes,*PendingPtes; LONGLONG CopiedEpoch; } ADMISSION_G3_TABLE_SHADOW;
 typedef struct _ADMISSION_G3_PRIVATE_SCENE {
   struct _ADMISSION_G3_PRIVATE_SCENE *Next;
   ADMISSION_RENDER_CONTEXT *Context;
@@ -883,7 +895,7 @@ static BOOLEAN AdmissionG3TvbRelease(ADMISSION_G3_PROCESS *p);
 static BOOLEAN AdmissionG3TvbReturnLeases(ADMISSION_G3_PROCESS *p);
 static NTSTATUS AdmissionGpuvaG3ResolveTable(ADMISSION_CONTEXT *,const DXGK_PAGETABLEUPDATEADDRESS *,DXGK_PAGETABLEUPDATEMODE,ULONGLONG *);
 static NTSTATUS AdmissionGpuvaG3BrokerTable(ADMISSION_G3_PROCESS *,ULONGLONG,BOOLEAN,ULONGLONG *);
-static NTSTATUS AdmissionGpuvaG3MirrorTable(ADMISSION_G3_PROCESS *,ULONGLONG,PVOID);
+static NTSTATUS AdmissionGpuvaG3MirrorTable(ADMISSION_G3_PROCESS *,ULONGLONG,PVOID,UINT,UINT);
 static NTSTATUS AdmissionGpuvaG3AttachContext(ADMISSION_RENDER_CONTEXT *,ADMISSION_DEVICE *);
 static NTSTATUS AdmissionGpuvaG3EnsurePresentArena(ADMISSION_RENDER_CONTEXT *);
 /* No surface of Wom1GdiAccel here (tests/g4_aperture_native_leaf.c counts). */

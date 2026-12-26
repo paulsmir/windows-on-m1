@@ -162,6 +162,14 @@ class G3VidMmReplayTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("R132 system lifetime: PASS", result.stdout)
 
+    def test_copied_back_table_equals_the_whole_copy(self):
+        for extra in ({}, {"G3_REPLAY_LEAF_BUFFER": "1"}):
+            env = dict(os.environ, G3_REPLAY_TABLE_COPY="1", **extra)
+            result = subprocess.run([sys.executable, str(REPLAY)], cwd=ROOT,
+                                    env=env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("table copy: PASS", result.stdout)
+
     def test_paging_process_leaves_stay_cpu_only(self):
         env = dict(os.environ, G3_REPLAY_PAGING_CPU_ONLY="1")
         result = subprocess.run([sys.executable, str(REPLAY)], cwd=ROOT,

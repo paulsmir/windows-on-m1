@@ -278,6 +278,7 @@ typedef struct _ADMISSION_G3_TABLE_SHADOW {
   APPLE_AGX_GPUVA_G3_LOGICAL_PTE *LogicalPtes;
   APPLE_AGX_GPUVA_G3_LOGICAL_PTE *ResidentPtes;
   APPLE_AGX_GPUVA_G3_LOGICAL_PTE *PendingPtes;
+  LONGLONG CopiedEpoch; /* LeafWork.CopyEpoch + 1 at the last copy, or 0 */
 } ADMISSION_G3_TABLE_SHADOW;
 
 typedef struct _ADMISSION_G3_PRIVATE_SCENE {
@@ -438,7 +439,7 @@ NTSTATUS AdmissionGpuvaG3BrokerTable(
     BOOLEAN Create, ULONGLONG *BrokerIpa);
 NTSTATUS AdmissionGpuvaG3MirrorTable(
     ADMISSION_G3_PROCESS *Process, ULONGLONG OriginalIpa,
-    PVOID OriginalCpuAddress);
+    PVOID OriginalCpuAddress, UINT First, UINT Count);
 NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *Adapter,
                                            DXGKARG_BUILDPAGINGBUFFER *Args);
 /* Draw a GDI job with the CPU, through Windows' own page mappings, and mark

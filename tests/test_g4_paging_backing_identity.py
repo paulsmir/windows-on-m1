@@ -78,6 +78,8 @@ typedef struct {LONGLONG QuadPart;} PHYSICAL_ADDRESS;
 #define MmCached 1
 static int KeGetCurrentIrql(void) {return 0;}
 static void KeMemoryBarrier(void) {}
+/* The real one runs in tests/g3_table_copy_cases.c. */
+#define AdmissionG3NoteLocalWrite(a,i,s,b) ((void)0)
 typedef struct {int Lock;} ADMISSION_G3_STATE;
 typedef struct NODE {struct NODE *Next;ULONGLONG Ipa,AuxIpa;UINT Index;} APPLE_AGX_GPUVA_G3_NODE;
 typedef struct SHADOW {struct SHADOW *Next;ULONGLONG BrokerIpa;

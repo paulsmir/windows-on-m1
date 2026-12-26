@@ -59,7 +59,21 @@ typedef struct _APPLE_AGX_GPUVA_G3_LEAF_WORK {
   /* Receipt only (Wom1PagingPhaseReceipt), of every UpdatePageTable that got
    * past its waits: how many, and the clock's ticks in each part. */
   unsigned long long PhaseUpdates, Phase[7];
+  /* Receipt only, the same receipt: ticks taking the G3 lock (and the longest
+   * of one update), in the check whether an update may run beside a job, in
+   * the check of the private links after an update, and in parent updates
+   * (part of ALL); PTEs of leaf updates; copies back, whole and in part. */
+  unsigned long long LockTicks, LockMaxTicks, CheckTicks, LinkTicks, ParentTicks;
+  unsigned long long ValidPtes, InvalidPtes, Copies[2];
+  /* VidMm's page of a table equals the broker's table except in the entries of
+   * the update in progress, if its last copy was made in this CopyEpoch. The
+   * epoch moves with every other change of either page. TablePages: one bit
+   * for each 16-KiB page of the local segment, set once it held a table;
+   * pages 512 MiB apart share a bit, which costs whole copies only. */
+  volatile long long CopyEpoch;
+  volatile int TablePages[1024];
 } APPLE_AGX_GPUVA_G3_LEAF_WORK;
+#define APPLE_AGX_GPUVA_G3_TABLE_PAGE_WORD(page) (((page) >> 5) & 1023u)
 /* Phase[]: a new table checked, cleared and registered; pool placement (page
  * commits); frame references; leaves published (broker calls); old mappings
  * released and the records written; the table copied back to VidMm's page;
