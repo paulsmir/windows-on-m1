@@ -114281,3 +114281,5 @@ EXP3386 NOTE 2026-12-26 (30.0.3135.0, step 6 of the kit sheet: replay while our 
 Verdict: step 6 not passed.
 
 EXP3386 STATE at the end 2026-12-26T21:14Z: steps 1 to 4, 8 and 9 passed; step 5 not passed (first of three replays with nothing set lost its device, the other two and the replay of step 8 clean); step 6 not passed; steps 7 and 10 not run. 3135 is not accepted and stays bound for the two silent headphone boots.
+
+EXP3386 CORRECTION 2026-12-26: the state line above says 21:14Z; it was written at 21:12Z.
