@@ -568,6 +568,8 @@ int main(void) {
 # for an unarmed runtime; do not substitute a fabricated reset verdict.
 SHIM += '\n' + extract((SHARED / 'src/apple_agx_g13_queue_runtime.c').read_text(),
                         'AppleAgxG13QueueRuntimeDrillRelease')
+# The GDI bounce arena's copy out runs in g3_r135_root_reuse_cases.c; no job here uses it.
+SHIM += '\nstatic void AdmissionG3GdiBounceEnd(ADMISSION_G3_STATE *s, ULONG fence) { (void)s; (void)fence; }\n'
 
 if __name__ == '__main__':
     unittest.main()

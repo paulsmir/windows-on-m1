@@ -50,7 +50,7 @@ class LiveWaitReceipt(unittest.TestCase):
             compare_base=os.environ.get('Q22D_COMPARE_BASE')
             parts.append(replay.body(paging,'AdmissionG3NativeStagingBinding'))
             for name in names:
-                if name in ('AdmissionGpuvaG3BuildPagingBufferChecked','AdmissionG3PagingStatusAllowed') or name.startswith('AdmissionG3NativeStaging'): continue
+                if name in ('AdmissionGpuvaG3BuildPagingBufferChecked','AdmissionG3PagingStatusAllowed') or name.startswith(('AdmissionG3NativeStaging','AdmissionG3GdiBounce')): continue
                 body=replay.body(paging,name)
                 if name=='AdmissionG3LiveUpdateReason':
                     body='#define APPLE_AGX_NATIVE_STAGING 1\n'+body+'\n#undef APPLE_AGX_NATIVE_STAGING\n'

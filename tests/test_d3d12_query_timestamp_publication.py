@@ -194,6 +194,8 @@ static const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *AdmissionG3CopyPte(const ADMISSION_
 static int AppleAgxGpuvaG3GraphContainsRangeAccess(GRAPH *g, ULONGLONG va, unsigned bytes, int write) { assert(g->JobInFlight && va && bytes == 8u && write); return access_ok; }
 static int AppleAgxGpuvaG3GraphTranslateVa(GRAPH *g, ULONGLONG va, ULONGLONG *ipa) { (void)g;(void)va; *ipa = translated; return translate_ok; }
 static int AppleAgxGpuvaG3TableSpanWithinLocal(ULONGLONG base, ULONGLONG bytes, ULONGLONG at, ULONGLONG count) { return at >= base && at - base <= bytes && count <= bytes - (at - base); }
+/* a job's bounced results leave the arena before anybody hears of its end */
+static void AdmissionG3GdiBounceEnd(ADMISSION_G3_STATE *s, ULONG fence) { assert(s == live_state && s->Lock && fence); assert(!wakes || !s->ActiveProcess); }
 static int AppleAgxGpuvaG3GraphEndJob(GRAPH *g) { ULONGLONG value; assert(live_state->Lock); memcpy(&value,pte.SegmentId == 3u ? pool_bytes + 8 : local_bytes + 8,8); assert(value == expected); ++end_calls; if(end_ok) g->JobInFlight = 0; return end_ok; }
 '''
 

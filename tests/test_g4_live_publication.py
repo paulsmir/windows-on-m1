@@ -44,7 +44,7 @@ class LivePublication(unittest.TestCase):
             parts.append(paging[paging.index('enum {'):paging.index('static NTSTATUS AdmissionG3RejectPaging')])
             names=re.findall(r'(?m)^(?:static )?(?:NTSTATUS|BOOLEAN|bool|VOID|void|ULONG|UINT|ULONGLONG|(?:APPLE_AGX_GPUVA_G3_NODE|const ADMISSION_ALLOCATION_HANDLE) \*)\s*(Admission\w+)\s*\(',paging)
             for name in names:
-                if name in ('AdmissionGpuvaG3BuildPagingBufferChecked','AdmissionG3PagingStatusAllowed') or name.startswith('AdmissionG3NativeStaging'): continue
+                if name in ('AdmissionGpuvaG3BuildPagingBufferChecked','AdmissionG3PagingStatusAllowed') or name.startswith(('AdmissionG3NativeStaging','AdmissionG3GdiBounce')): continue
                 parts.append(replay.body(paging,name))
             parts.append(replay.body((SRC/'paging_windows.c').read_text(),'AdmissionPagingAcquireMutation'))
             platform=(M1N1/'hv_agx_retained_platform.c').read_text()
