@@ -114198,3 +114198,14 @@ EXPECTED: adapter Disabled, address from ACPI, Wi-Fi Up, SSH within 180 s.
 STOP: SError, bugcheck, reset; no SSH 15 minutes after the launch. RECOVERY: the adapter comes back at 12 minutes; then receipts over the cable, then the standing Mu 170a91b4 with staging.
 Sheet: .local/handoff/wifi-bt/WIFI-FREE-SHEET.md.
 - Launcher launch-kbd3385.sh sha256 99fbd1608d5f5937 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 631f94781.
+
+EXP3384 NOTE 2026-12-26 (timer proof and rehearsal with the corrected script runfree3)
+- Timer proof: WiredBack exists, SYSTEM, highest level, enabled, start delay PT12M; started by hand it ran with result 0 and wrote its log. Rehearsal: adapter Disabled, SSH over Wi-Fi 9 s after the switch-off, WIFIFREE_END step=rehearse verdict=PASS, 19:50:22Z.
+- The link switch in airssh and airscp was installed after it (originals in KIT-WIFIFREE2/orig).
+
+EXP3385 HARDWARE ACTUAL 2026-12-26 (Wi-Fi without the cable, boot C, wired adapter switched off in Windows)
+- Launcher READY, SSH over Wi-Fi 32 s after the launch, limit 180. MacSource 1, MacAcpiResult 0, CalSource 1, CalLen 2112, nothing staged, wifi Up, Bluetooth OK, GPU device OK with 30.0.3134.0, HV_ERRORS 0, PACED=0 STORM=0 BUGCHECK=0 DART=0. The wire did not answer.
+- Deviation: the script said INVALID ("the cable was back"), the chain ended with rc=1. The text is wrong: ran=False and Windows had no wired adapter at all (adapters=0), the script expects the state Disabled. The architect judged the boot as PASS on its question with this deviation.
+- Finding: the Realtek adapter came up as a CD drive with drivers (USB 0BDA:8151, E:), the network card 0BDA:8153 is not present and still marked disabled. HYPOTHESIS, not proven: with the card disabled no driver answers it at the start, and the chip changes to its CD mode. The task WiredBack cannot help then, it only enables a card that is present. No start with the adapter disabled any more.
+- Way back tried once, approved by the architect: eject of E: returned success, no 8153 within 2 minutes. Enabling the absent device: error 1167 (not connected). The owner is asked to replug the adapter; the guest stays reachable over Wi-Fi.
+Verdict: hypothesis confirmed, the machine starts and is reachable with Wi-Fi alone. Not covered: the adapter physically unplugged.
