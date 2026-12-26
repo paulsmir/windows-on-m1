@@ -195,6 +195,7 @@ class GdiPresentDestination(unittest.TestCase):
         helpers += 'static size_t gpu_count(){std::lock_guard<std::mutex> l(big);return gpu.size();}\n'
         source = (shim + D3D12_TYPES.replace('@@BIT@@', BIT) + ingress.bridge() +
                   function(WINSYS / 'agx_d3d12_windows.cpp', 'extern "C" HRESULT AgxD3d12OwnerPresentDestination(') +
+                  function(WINSYS / 'agx_d3d12_windows.cpp', 'extern "C" BOOL AgxD3d12OwnerGdiAccel(') +
                   function(ingress.DDI, 'static VOID APIENTRY Present(') + helpers + D3D12_MAIN)
         self.check(build_and_run(source, 'on', 'off', include=('-I', str(ingress.D3D12))))
 

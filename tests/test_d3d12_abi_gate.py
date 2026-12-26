@@ -595,6 +595,11 @@ class D3d12AbiGate(unittest.TestCase):
                 self.assertEqual(re.findall(r'owner->[\w.]+', text), ['owner->Runtime.Screen.Info'])
                 self.assertIn('const AGX_WIN32_DEVICE_INFO &gpu = owner->Runtime.Screen.Info;', text)
                 continue
+            # GdiAccel (GDI-2): one bit of the same device info, asked by every blt present
+            if m.group(1) == 'GdiAccel':
+                text = owner[m.start():owner.index('\n}\n', m.start())]
+                self.assertEqual(re.findall(r'owner->[\w.]+', text), ['owner->Runtime.Screen.Info.Features'])
+                continue
             first = m.group(2).strip()
             # a forwarder: the function it only calls takes the lock itself
             forward = re.fullmatch(r'return (owner_\w+)\(owner, .*\);', first)

@@ -4757,20 +4757,19 @@ extern "C" HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *owner, void *pre
 }
 
 extern "C" HRESULT AgxD3d12OwnerPresentDestination(AGX_D3D12_OWNER *owner, void *presentation, UINT *allocation) {
-  if (allocation) *allocation = 0;
-  if (!owner || !allocation) return E_INVALIDARG;
-  if (!(owner->Runtime.Screen.Info.Features & AGX_WIN32_DEVICE_FEATURE_GDI_ACCEL)) return S_FALSE;
-  if (!presentation) return S_OK;
+  OwnerLock lock(owner);
   auto *record = static_cast<struct AGX_D3D12_PRESENTATION *>(presentation);
-  HRESULT hr = record->Resource.KernelAllocation ? S_OK : E_INVALIDARG;
+  if (allocation) *allocation = 0;
+  if (!owner || !record || !allocation || !record->Resource.KernelAllocation) return E_INVALIDARG;
 #ifdef APPLE_AGX_GPUVA_WINSYS
-  if (SUCCEEDED(hr)) {
-    OwnerLock lock(owner);
-    if (!AdmissionUmdGpuvaPresentDestination(&owner->Runtime, record->RenderBuffer.Transport.Token)) hr = E_FAIL;
-  }
+  if (!AdmissionUmdGpuvaPresentDestination(&owner->Runtime, record->RenderBuffer.Transport.Token)) return E_FAIL;
 #endif
-  if (SUCCEEDED(hr)) *allocation = record->Resource.KernelAllocation;
-  return hr;
+  *allocation = record->Resource.KernelAllocation;
+  return S_OK;
+}
+/* no lock: nothing changes the device info after the owner's creation */
+extern "C" BOOL AgxD3d12OwnerGdiAccel(AGX_D3D12_OWNER *owner) {
+  return owner && (owner->Runtime.Screen.Info.Features & AGX_WIN32_DEVICE_FEATURE_GDI_ACCEL) != 0u;
 }
 
 /* C8b: texture-to-texture copies on the GPU */

@@ -5506,22 +5506,20 @@ static VOID APIENTRY Present(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMANDQUEU
             hr = gate;
             allocation = source->heap->allocation; /* what PreparePresent answers */
         }
-        if (SUCCEEDED(hr) && (arg->Flags.Value & 1u)) {
+        if (SUCCEEDED(hr) && (arg->Flags.Value & 1u) && AgxD3d12OwnerGdiAccel(owner)) {
             /* GDI-2: a blt names the window's shared surface and dxgkrnl copies into it. Without one it copies to staging
              * and waits for that under the device lock, which the bridge's worker needs to let the queue go: then the
              * worker finishes first, and the wait is here, where the process can still be ended. */
             const auto *target = static_cast<const AgxD3d12Resource *>(arg->hDstResource.pDrvPrivate);
             const bool usable = target && target != source && target->heap && target->heap != source->heap &&
                                 target->heap->presentation && !arg->DstSubResourceIndex;
-            const HRESULT named = AgxD3d12OwnerPresentDestination(owner, usable ? target->heap->presentation : nullptr, &destination);
-            if (named != S_FALSE) {
+            const HRESULT named = usable ? AgxD3d12OwnerPresentDestination(owner, target->heap->presentation, &destination) : S_FALSE;
 #ifdef APPLE_AGX_GPUVA_WINSYS
-                if (!destination && gate == S_OK) IngressDrained(queue);
+            if (!destination && gate == S_OK) IngressDrained(queue);
 #endif
-                /* {named by the runtime, usable, allocation, 1: waited for the bridge} */
-                const UINT values[] = {target ? 1u : 0u, usable ? 1u : 0u, destination, !destination && gate == S_OK ? 1u : 0u};
-                AdmissionUmdDiagnostic("measure-present-destination", named, values, 4);
-            }
+            /* {named by the runtime, usable, allocation, 1: waited for the bridge} */
+            const UINT values[] = {target ? 1u : 0u, usable ? 1u : 0u, destination, !destination && gate == S_OK ? 1u : 0u};
+            AdmissionUmdDiagnostic("measure-present-destination", named, values, 4);
         }
         if (FAILED(hr)) reason = 4u;
     }
