@@ -113637,3 +113637,5 @@ EXP3350 HARDWARE BEFORE 2026-12-26T08:52:48Z: rehearsal of the stall watcher for
 - After the replay, 75 s into the menu, the script suspends the game it started for 25 s. This stands in for a standstill and tries the detector and all saved files. It is not the defect of EXP3331.
 - EXPECTED: replay near 46.5 fps, first 60 s near 38.8; a stall seen at 10 s; kernel stacks, dump of the game, driver receipts and two traces saved and readable; the owner's part needs no administrator question.
 - FAIL: replay more than 3 percent below EXP3349 with no other reason, stall not seen, a file missing. STOP: poison, batch refusal, reset, bugcheck, dwm restarted. A limit refusal with its scene-wait line is counted only. RECOVERY: 3132.
+
+EXP3350 NOTE 2026-12-26: first start 08:53:03Z ended without the game. The waiting window of my own dry test still held the output file, so the start file did not run; nothing was measured, Steam and the game were not started. The Mac script now checks after 12 s that the game script has begun. Everything else as in the BEFORE.
