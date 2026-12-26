@@ -96,15 +96,16 @@ class PackageFileLists(unittest.TestCase):
     def test_a_held_file_does_not_stop_the_removal(self):
         # The behavior is in scripts/test-agx-remove-left-files.ps1 (Windows); here: both scripts have that code and
         # nothing between the deleted package and the receipt deletes a file in another way.
-        block = r'(?ms)^\$LeftFiles = .*?^function Clear-LeftFile.*?^\}\n'
+        block = r'(?ms)^\$LeftKey = .*?^function Clear-LeftFile.*?^\}\n'
         self.assertEqual(re.search(block, REMOVE).group(0), re.search(block, REMOVE_OLD).group(0))
         for text in (REMOVE, REMOVE_OLD):
             after = text[text.index('/delete-driver $Expected'):]
-            order = [after.index(s) for s in ('{ Remove-InstalledFile $file })', 'try { Write-LeftFile', 'sc.exe delete',
+            order = [after.index(s) for s in ('{ Remove-InstalledFile $file })', 'Write-LeftFile ($earlier + $left)', 'sc.exe delete',
                                               'Cert:', 'FilesLeft = @($earlier + $left)', 'Set-Content -LiteralPath $ReceiptPath',
                                               'exact driver files remain')]
             self.assertEqual(order, sorted(order))
             self.assertEqual(re.findall(r'Remove-Item (\S+)', after), ['$cert'])
+            self.assertNotIn('ProgramData', text)  # ordinary users write there
             self.assertLess(text.index('$earlier = @(Clear-LeftFile)'), text.index('Get-PnpDevice -InstanceId'))
 
     def test_the_forwarder_and_the_arm64_icd_are_told_apart_before_the_output_is_touched(self):

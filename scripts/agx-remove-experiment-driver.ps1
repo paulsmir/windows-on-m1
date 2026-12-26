@@ -63,8 +63,10 @@ function Get-InfCopiedFile([string]$Text) {
 # A program that runs keeps the DLLs that it has loaded: Windows refuses to delete
 # them, but a loaded file can get another name. It then no longer answers for the
 # package, the next package can copy its own file, and Windows deletes the old one
-# at the next restart. What is left is in $LeftFiles for the next run.
-$LeftFiles = Join-Path $env:ProgramData 'AppleAgx\files-left.json'
+# at the next restart. What is left is in the registry for the next run: in a key
+# that only administrators may change, because that run deletes what it names.
+$LeftKey = 'SOFTWARE\AppleAgx'
+$LeftRefused = New-Object Collections.ArrayList
 function Request-DeleteAtRestart([string]$Path, [uint32]$Flags = 4) {
     # MoveFileEx with MOVEFILE_DELAY_UNTIL_REBOOT and no new name
     if (!('AppleAgx.Restart' -as [type])) {
@@ -88,30 +90,100 @@ function Remove-InstalledFile([string]$Path) {
     } catch { $left.Reason += " / rename: $($_.Exception.Message)" }
     [pscustomobject]$left
 }
+function Deny-LeftFile([string]$Reason) {
+    # Reported here and in the receipt; it never stops a removal.
+    [void]$LeftRefused.Add($Reason)
+    Write-Warning "files left by an earlier removal: $Reason"
+}
+function Open-LeftKey([bool]$Create) {
+    # The key, or nothing without one. Throws when its owner is not, or when anyone
+    # may change it who is not, SYSTEM, the administrators or TrustedInstaller.
+    $trusted = 'S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    $root = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+    $key = $root.OpenSubKey($LeftKey, $Create)
+    if (!$key) {
+        if (!$Create) { return }
+        $security = New-Object Security.AccessControl.RegistrySecurity
+        $security.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;KR;;;BU)')
+        $key = $root.CreateSubKey($LeftKey, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, $security)
+    }
+    $sid = [Security.Principal.SecurityIdentifier]
+    $security = $key.GetAccessControl('Access, Owner')
+    $owner = $security.GetOwner($sid).Value
+    if ($trusted -notcontains $owner) { $key.Close(); throw "HKLM\$LeftKey belongs to $owner" }
+    foreach ($rule in $security.GetAccessRules($true, $true, $sid)) {
+        # 0x20019: KEY_READ; an inherit-only entry is not about this key
+        if ($rule.AccessControlType -eq 'Allow' -and $trusted -notcontains $rule.IdentityReference.Value -and
+            !($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
+            ([int]$rule.RegistryRights -band (-bnot 0x20019))) {
+            $key.Close(); throw "HKLM\$LeftKey can be changed by $($rule.IdentityReference.Value)"
+        }
+    }
+    return $key
+}
 function Read-LeftFile {
-    if (!(Test-Path -LiteralPath $LeftFiles)) { return }
-    try { $entries = Get-Content -LiteralPath $LeftFiles -Raw | ConvertFrom-Json }
-    catch { Write-Warning "$LeftFiles is not readable: $($_.Exception.Message)"; return }
+    try {
+        $key = Open-LeftKey $false
+        if (!$key) { return }
+        try { $text = $key.GetValue('FilesLeft') } finally { $key.Close() }
+        if (!$text) { return }
+        $entries = ConvertFrom-Json $text
+    } catch { Deny-LeftFile "list not used: $($_.Exception.Message)"; return }
     foreach ($entry in $entries) { $entry }
 }
 function Write-LeftFile([object[]]$Entries) {
-    if (!$Entries.Count) { Remove-Item -LiteralPath $LeftFiles -Force -ErrorAction SilentlyContinue; return }
-    New-Item -ItemType Directory -Force (Split-Path $LeftFiles -Parent) | Out-Null
-    ConvertTo-Json -InputObject $Entries -Depth 3 | Set-Content -LiteralPath $LeftFiles -Encoding UTF8
+    try {
+        $key = Open-LeftKey ([bool]$Entries.Count)
+        if (!$key) { return }
+        $key.Close()
+        $key = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64').OpenSubKey($LeftKey, $true)
+        try {
+            if ($Entries.Count) { $key.SetValue('FilesLeft', (ConvertTo-Json -InputObject $Entries -Depth 3 -Compress), 'String') }
+            else { $key.DeleteValue('FilesLeft', $false) }
+        } finally { $key.Close() }
+    } catch { Deny-LeftFile "list not written: $($_.Exception.Message)" }
+}
+function Get-LeftFolder([string]$Extension) {
+    # Where the package puts files of this kind. From the system, not from an
+    # environment variable, which a user can set.
+    $windows = [Environment]::GetFolderPath('Windows')
+    if ($Extension -eq 'dll') { return @("$windows\System32", "$windows\SysWOW64") }
+    @([IO.Directory]::GetDirectories("$windows\System32\DriverStore\FileRepository", 'appleagxrenderadmission.inf_*'))
+}
+function Test-PackageStaged {
+    @(Get-WindowsDriver -Online -All -ErrorAction Stop | Where-Object OriginalFileName -match 'AppleAgx[^\\]*\.inf$').Count -ne 0
 }
 function Clear-LeftFile {
-    # The files of an earlier run. Another file under the same name (a newer
-    # package) is not ours to delete: its entry is dropped.
-    $kept = @()
+    # Deletes the files of an earlier run and gives back the entries that stay.
+    $kept = @(); $staged = $null
     foreach ($entry in @(Read-LeftFile)) {
-        # The list lies where other users can write: only names of this package.
-        if ((Split-Path $entry.Path -Leaf) -notmatch '^AppleAgx\w+\.(dll|sys)(\.left-[0-9a-f]{32})?$') { continue }
-        if (!(Test-Path -LiteralPath $entry.Path)) { continue }
         try {
-            if ($entry.Path -eq $entry.Original -and
-                (!$entry.Sha256 -or (Get-FileHash -LiteralPath $entry.Path -Algorithm SHA256 -ErrorAction Stop).Hash -ne $entry.Sha256)) { continue }
-            Remove-Item -LiteralPath $entry.Path -Force -ErrorAction Stop
-        } catch { $kept += $entry }
+            $path = $entry.Path; $original = $entry.Original
+            if ($path -isnot [string] -or $original -isnot [string]) { throw 'entry without paths' }
+            if ($path -notmatch '\A(.+)\\(AppleAgx[A-Za-z0-9_]+\.(dll|sys))(\.left-[0-9a-f]{32})?\z') { throw "not a file of the package: $path" }
+            $folder = $Matches[1]; $name = $Matches[2]; $aside = [bool]$Matches[4]
+            # The whole folder is compared as text: no network path, no '..'. The
+            # file system is not asked about any other path.
+            if (@(Get-LeftFolder $Matches[3]) -notcontains $folder) { throw "not a folder of the package: $path" }
+            if ($original -ne "$folder\$name") { throw "another original name: $path, $original" }
+            if (!(Test-Path -LiteralPath $path)) { continue }
+            foreach ($item in $folder, $path) {
+                if ([IO.File]::GetAttributes($item) -band [IO.FileAttributes]::ReparsePoint) { throw "reparse point: $item" }
+            }
+            if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::Directory) { throw "a folder: $path" }
+            if (!$aside) {
+                # The name of the package: while one is staged the file may be its
+                # own, also with the same content.
+                if ($null -eq $staged) {
+                    try { $staged = Test-PackageStaged }
+                    catch { $staged = $true; Deny-LeftFile "staged packages not known: $($_.Exception.Message)" }
+                }
+                if ($staged) { $kept += $entry; continue }
+                if ($entry.Sha256 -isnot [string] -or $entry.Sha256 -notmatch '\A[0-9A-Fa-f]{64}\z') { throw "no hash: $path" }
+                if ((Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash -ne $entry.Sha256) { throw "another file now: $path" }
+            }
+        } catch { Deny-LeftFile "entry skipped: $($_.Exception.Message)"; continue }
+        try { Remove-Item -LiteralPath $path -Force -ErrorAction Stop } catch { $kept += $entry }
     }
     Write-LeftFile $kept
     $kept
@@ -183,7 +255,7 @@ if (@(Get-WindowsDriver -Online -All | Where-Object OriginalFileName -match 'App
 }
 # The package is gone: from here on nothing may stop the rest of the removal.
 $left = @(foreach ($file in @($sys) + $copies) { Remove-InstalledFile $file })
-try { Write-LeftFile ($earlier + $left) } catch { Write-Warning "$LeftFiles not written: $($_.Exception.Message)" }
+Write-LeftFile ($earlier + $left)
 if ($service) { & sc.exe delete AppleAgxAdmission | Out-Null }
 foreach ($store in @('Root', 'TrustedPublisher')) {
     $cert = "Cert:\LocalMachine\$store\$ExpectedSignerThumbprint"
@@ -194,7 +266,7 @@ $result = [ordered]@{ Utc = [DateTime]::UtcNow.ToString('o'); DeviceId = $id;
     PublishedName = $ExpectedPublishedName; Remove = $remove; Delete = $delete;
     Staged = 0; Arm = $null; Sys = (Test-Path $sys); Umd = (Test-Path $umd);
     Copies = @($copies | Where-Object { Test-Path -LiteralPath $_ });
-    FilesLeft = @($earlier + $left);
+    FilesLeft = @($earlier + $left); FilesLeftRefused = @($LeftRefused);
     CleanupComplete = $false; Durability = 'PendingOrderedGuestRestart';
     NextRequiredAction = 'Ordered Windows restart scheduled; run durable preflight after reboot before any SoC reset' }
 $result | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $ReceiptPath -Encoding UTF8
