@@ -47,7 +47,8 @@ typedef struct ATC_EVENT {
 
 typedef struct ATC_PORT_OPS {
   uint64_t (*Now)(void *context); /* microseconds */
-  /* Clears the pending events, then reads the state.  False: nothing read. */
+  /* Clears the pending events, then reads the state.  False: no state, but the
+   * two event fields are valid: they may have been cleared already. */
   bool (*ReadController)(void *context, ATC_CONTROLLER *controller);
 
   /* The PHY.  Called only while the USB controller is in reset. */
@@ -106,6 +107,8 @@ typedef struct ATC_PORT {
   /* The controller. */
   bool ReadFailed; /* its interrupt must stay masked */
   uint32_t ReadFailures;
+  bool PlugEvent; /* kept until a read succeeds */
+  bool DataEvent;
   uint64_t ReadAgain; /* 0 = nothing planned */
   ATC_SETTING Seen;
   uint64_t SeenAt;

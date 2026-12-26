@@ -27,6 +27,7 @@ typedef enum FAULT {
   FaultNone = 0,
   FaultRead,      /* read n of the controller fails */
   FaultReadLong,  /* reads n to n + 5 fail */
+  FaultReadHalf,  /* read n fails after it has cleared the events */
   FaultPhy,       /* PHY set-up n fails */
   FaultPhyTwice,  /* set-ups n and n + 1 */
   FaultUsb,       /* start n of the USB controller fails */
@@ -153,6 +154,12 @@ static bool OpRead(void *c, ATC_CONTROLLER *out) {
     W.ReadsToFail = 1;
   if (Fires(FaultReadLong))
     W.ReadsToFail = 6;
+  if (Fires(FaultReadHalf)) { /* cleared, then the bus fails */
+    out->PlugEvent = W.PlugEvent;
+    out->DataEvent = W.DataEvent;
+    W.PlugEvent = W.DataEvent = false;
+    return false;
+  }
   if (W.ReadsToFail != 0) {
     W.ReadsToFail--;
     return false;
@@ -791,6 +798,27 @@ static void WrongRequests(void) {
   Settled();
 }
 
+/* Another dock of the same kind between two reads, and the first read of it
+ * fails after the events were cleared: still a new cable. */
+static void ReplugHalfRead(void) {
+  uint32_t hosts;
+
+  Where = "replug, half read";
+  Begin(0);
+  Listen(true);
+  Cable(PLUG | HOSTROLE, USB3 | DP(PIN_D) | LEVEL);
+  Pump(5000 * MS);
+  CHECK(W.Hosts == 1 && W.Offers == 1);
+  hosts = W.Hosts;
+  F.Kind = FaultReadHalf;
+  F.At = 1;
+  F.Seen = 0;
+  Replug(PLUG | HOSTROLE, USB3 | DP(PIN_D) | LEVEL);
+  Settled();
+  CHECK(F.Hit && W.Hosts == hosts + 1u && W.Offers == 2);
+  memset(&F, 0, sizeof(F));
+}
+
 /* Asleep with a dock, awake with nothing, with another device, or the same. */
 static void Asleep(void) {
   for (uint32_t story = 0; story < 4; story++) {
@@ -855,9 +883,11 @@ int main(void) {
   Held();
   LateListener();
   WrongRequests();
+  ReplugHalfRead();
   Asleep();
   Sweep(FaultRead, "failed read");
   Sweep(FaultReadLong, "six failed reads");
+  Sweep(FaultReadHalf, "half read");
   Sweep(FaultPhy, "PHY");
   Sweep(FaultPhyTwice, "PHY twice");
   Sweep(FaultUsb, "USB controller");

@@ -80,6 +80,7 @@ static void ReadController(ATC_PORT *port, uint64_t now) {
   ATC_CONTROLLER controller;
   AXD_HPM_PORT_STATUS status;
   ATC_SETTING seen;
+  bool ok;
 
   if (!port->ControllerEvent &&
       (port->ReadAgain == 0 || now < port->ReadAgain))
@@ -88,7 +89,11 @@ static void ReadController(ATC_PORT *port, uint64_t now) {
   if (port->ReadFailed && now < port->ReadAgain)
     return;
   port->ControllerEvent = false; /* before the read: a later one counts */
-  if (!port->Ops->ReadController(port->Context, &controller)) {
+  memset(&controller, 0, sizeof(controller));
+  ok = port->Ops->ReadController(port->Context, &controller);
+  port->PlugEvent = port->PlugEvent || controller.PlugEvent;
+  port->DataEvent = port->DataEvent || controller.DataEvent;
+  if (!ok) {
     /* Never "nothing attached" because of a failed read. */
     port->ReadFailed = true;
     port->ReadAgain = now + pause[port->ReadFailures];
@@ -107,7 +112,7 @@ static void ReadController(ATC_PORT *port, uint64_t now) {
   seen.Flipped = status.Flipped;
   seen.Plug = port->Seen.Plug;
   /* Out and in again between two reads. */
-  if (controller.PlugEvent || port->Seen.Mode == AxdPhyOff)
+  if (port->PlugEvent || port->Seen.Mode == AxdPhyOff)
     seen.Plug++;
   if (!Same(&seen, &port->Seen)) {
     port->SeenAt = now;
@@ -116,8 +121,9 @@ static void ReadController(ATC_PORT *port, uint64_t now) {
   }
   port->Seen = seen;
   port->Hpd = status.HpdLevel && AtcPortLanes(seen.Mode) != 0;
-  if (port->Hpd && status.HpdIrq && controller.DataEvent)
+  if (port->Hpd && status.HpdIrq && port->DataEvent)
     port->HpdPulse = true;
+  port->PlugEvent = port->DataEvent = false;
 }
 
 static ATC_SETTING Wanted(ATC_PORT *port, uint64_t now) {

@@ -13,12 +13,12 @@ STRICT = ['-std=c11', '-g', '-O1', '-fsanitize=address,undefined',
           '-Wsign-conversion', '-Wshadow', '-Werror']
 
 
-def run(name, sources, includes):
+def run(name, sources, includes, *args):
     with tempfile.TemporaryDirectory() as d:
         exe = Path(d) / name
         subprocess.run(['cc', *STRICT, *(f'-I{i}' for i in includes), '-o', str(exe),
                         *map(str, sources)], check=True)
-        return subprocess.run([str(exe)], capture_output=True, text=True)
+        return subprocess.run([str(exe), *args], capture_output=True, text=True)
 
 
 class PortTests(unittest.TestCase):
@@ -29,6 +29,24 @@ class PortTests(unittest.TestCase):
                 [TYPEC / 'core', COMMON / 'include'])
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         self.assertTrue(r.stdout.endswith('OK\n'))
+
+    HW = [ROOT / 'tests' / 'atc_hw_test.c', TYPEC / 'hw' / 'atc_hw.c', COMMON / 'src' / 'axd_hpm.c']
+    HW_INCLUDES = [TYPEC / 'hw', COMMON / 'include']
+
+    def test_registers(self):
+        r = run('hw', self.HW, self.HW_INCLUDES)
+        self.assertEqual((r.returncode, r.stdout), (0, 'OK\n'), r.stderr[-2000:])
+
+    def test_same_writes_as_m1n1(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / 'trace'
+            r = run('hw', self.HW, self.HW_INCLUDES, str(out))
+            self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+            have = out.read_text().splitlines()
+        fixture = ROOT / 'tests' / 'fixtures' / 'apple-typec' / 'hw-trace.txt'
+        want = [x for x in fixture.read_text().splitlines() if not x.startswith('#')]
+        self.assertGreater(len(want), 500)
+        self.assertEqual(have, want)
 
 
 if __name__ == '__main__':
