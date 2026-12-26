@@ -150,7 +150,7 @@ class G4RenderLocalViewReplay(unittest.TestCase):
               assert(!refused.Started && refused.Queued && state.JobEvent);
               process.PrivateScenes=scenes;
               /* a GDI job in the bounce arena that never ran gives nothing back */
-              state.GdiBounce.Fence=777u;state.GdiBounce.Process=&process;
+              state.Adapter=&adapter;state.GdiBounce.Fence=777u;state.GdiBounce.Process=&process;
               AdmissionGpuvaG3AbortJob(&adapter,778u);assert(state.GdiBounce.Fence==777u);
               AdmissionGpuvaG3AbortJob(&adapter,777u);assert(!state.GdiBounce.Fence && !gdi_bounce_out);
             }

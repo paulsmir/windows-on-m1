@@ -2,7 +2,7 @@
 
 WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 - a row copied to a wrong place when the surface's 4 KiB pages lie scattered,
-  or bytes beside the touched rows changed;
+  or bytes beside the touched rows changed; a row lost where a window ends in it;
 - a copy through a missing, read-only or not system page, or through tables
   Windows does not believe in any more (it may have given the pages away);
 - the graph lock held for the whole copy, or a mapping kept across a gap, or
@@ -98,7 +98,7 @@ int main(void){
   if(!out)for(ULONG x=0;x<s->RowBytes;++x)oldarena[0x38000+x]=old[AT(shape[n].start+x)-sys];
   assert(!memcmp(old,sys,sizeof(sys))&&!memcmp(oldarena,arena,sizeof(arena)));
   /* the arena leaves the cache after the copy in, and enters it before the copy out */
-  assert(flushes==1&&flushed==p.Bytes&&flushed_read==out&&views_at_flush==(out?0:views)&&views<=3);
+  assert(flushes==1&&flushed==p.Bytes&&flushed_read==out&&views_at_flush==(out?0:views)&&(WINDOWS>1||views<=3));
   assert(c[0]==rows+(LONG)s->Rows+!out);
  }
  {APPLE_AGX_GDI_BOUNCE p={0};APPLE_AGX_GDI_BOUNCE_SEGMENT *s=p.Segments;ULONG n;
@@ -110,8 +110,8 @@ int main(void){
    if(k==2)map(DST+n*4096ULL,LOCAL+0x5000,2,APPLE_AGX_GPUVA_G3_VALID|APPLE_AGX_GPUVA_G3_WRITE);
    if(k==3)refuse_view=1;
    flushes=0;const BOOLEAN r=copy(&p,out);assert(r==(k==1&&!out));if(!r&&!out)assert(!flushes);
-   if(!r)assert(!memcmp(old,sys,sizeof(sys)));}
-  /* gaps: with two segments of one window each */
+   if(!r&&(WINDOWS==1||!out))assert(!memcmp(old,sys,sizeof(sys)));}
+  /* gaps: with two segments of one window each, or of four */
   p.Count=2;s[0].Rows=12;s[1]=s[0];s[1].Va+=12*4096;s[1].Offset=12*4096;
   lay();fill();meanwhile=move;tick=ADMISSION_GDI_CPU_SLICE_US;assert(copy(&p,FALSE));assert(gaps>=1&&held<=4u*ADMISSION_GDI_CPU_SLICE_US);
   for(n=0;n<24*4096u;++n)assert(arena[n]==old[AT(n)-sys]);
@@ -272,7 +272,12 @@ class GdiBounceCopy(unittest.TestCase):
             self.assertEqual(shim.count(old), 1)
             shim = shim.replace(old, new)
         funcs = funcs.replace("typedef struct {MDL *Pages;", "typedef struct _MEMORY {MDL *Pages;")
-        self.run_c(shim.replace("@@FUNCS@@", funcs) + COPY_MAIN)
+        # once with a window larger than every surface here, once with windows that end inside rows
+        for windows, bytes_ in ((1, "0x40000u"), (8, "0x3000u")):
+            with self.subTest(windows=windows):
+                window = ("#undef ADMISSION_GDI_BOUNCE_WINDOW_BYTES\n#define ADMISSION_GDI_BOUNCE_WINDOW_BYTES %s\n"
+                          "#define WINDOWS %d\n" % (bytes_, windows))
+                self.run_c(shim.replace("@@FUNCS@@", window + funcs) + COPY_MAIN)
 
     def test_the_arena_comes_and_goes(self):
         source = (RENDER / "src/gpuva_g3_windows.c").read_text()
