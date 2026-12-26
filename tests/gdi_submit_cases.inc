@@ -245,10 +245,18 @@ static void gdi_cases(ADMISSION_CONTEXT *adapter, ADMISSION_G3_STATE *state,
   state->ActiveProcess = NULL; state->ActiveFence = 0u;
   /* The CPU has no mappings it may use either: refused, nothing touched. */
   gdi_draw_refused = 1;
-  assert(AdmissionGpuvaG3BeginJob(adapter, context, 54u) != STATUS_SUCCESS &&
+  assert(AdmissionGpuvaG3BeginJob(adapter, context, 54u) == STATUS_INVALID_ADDRESS &&
          state->ActiveProcess == NULL && !adapter->GdiBoundJob.Ops[0].Skip &&
          gdi_drawn_here == 0u);
-  gdi_draw_refused = 0;
+  /* Every refusal of this job is its own (test_g4_refused_begin_ends_own_job.py
+   * ends it): a poisoned process (3), a poisoned context (5). */
+  process->Poisoned = TRUE;
+  assert(AdmissionGpuvaG3BeginJob(adapter, context, 54u) == STATUS_INVALID_ADDRESS);
+  process->Poisoned = FALSE; gdi_mapped_bytes = 0x1000000ULL; context->GpuvaG3Poisoned = TRUE;
+  assert(AdmissionGpuvaG3BeginJob(adapter, context, 54u) == STATUS_INVALID_ADDRESS);
+  context->GpuvaG3Poisoned = FALSE; gdi_mapped_bytes = 0x10000ULL; gdi_draw_refused = 0;
+  assert(adapter->BackendImage.PresentCompute && adapter->BackendImage.Present.Gdi &&
+         !adapter->GdiBoundJob.Ops[0].Skip && gdi_drawn_here == 0u);
   /* What the job was checked for may have changed while the CPU drew. */
   {
     static APPLE_AGX_GDI_JOB keep;

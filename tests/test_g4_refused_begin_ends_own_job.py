@@ -11,6 +11,10 @@ refusal's own code and no address; its context is poisoned and its private
 scene let go; nothing of another context changes and the next job can run; a
 waiting preemption gets its boundary; a job that a reset already claimed is
 left to the reset.
+A refused GDI job completes instead (Windows stops with bugcheck 0x119 when a
+job of its own GDI device fails): it is counted as lost and its context stays
+good. An end that cannot be reported stops the scheduler, and the first job
+after the reset completes.
 
 The real worker helper, AdmissionGpuvaG3RefuseJob, AdmissionGpuvaG3PrivateReported,
 AdmissionBackendComplete, its interrupt notification, the reset quiescence and
@@ -35,6 +39,11 @@ def replaced(text, pairs):
 
 
 MODEL = replaced(SHIM, [
+    ('#include "render_gpu_fault.h"\n', '#include "render_gpu_fault.h"\n#include "render_gdi_job.h"\n'),
+    ('  unsigned SchedulerLock, BackendImage, BackendSnapshot;',
+     '  unsigned SchedulerLock, BackendSnapshot;\n'
+     '  struct { int PresentCompute; struct { void *Gdi; } Present; } BackendImage;\n'
+     '  LONG GdiJobs[AdmissionGdiJobCounters];'),
     ('struct _ADMISSION_G3_PRIVATE_SCENE *Next; unsigned Queued, Started, Fence, GpuDone;',
      'struct _ADMISSION_G3_PRIVATE_SCENE *Next; void *Context;'
      ' unsigned Queued, Started, Fence, GpuDone, Reported;'),
@@ -65,7 +74,7 @@ static void setup(void) {
   memset(&game, 0, sizeof(game)); memset(&dwm, 0, sizeof(dwm));
   memset(&refused, 0, sizeof(refused)); memset(&other, 0, sizeof(other));
   memset(&scene, 0, sizeof(scene)); memset(&observed, 0, sizeof(observed));
-  notifications = lock_depth = reclaimed = 0;
+  notifications = lock_depth = reclaimed = gdi_records = 0;
   a.InterfaceValid = 1; a.Interface.DxgkCbNotifyInterrupt = notify;
   a.Interface.DxgkCbQueueDpc = dpc; a.Interface.DxgkCbSynchronizeExecution = sync_callback;
   AppleAgxSchedulerInitialize(&a.Scheduler);
@@ -180,15 +189,46 @@ int main(void) {
   assert(AdmissionResetQuiesceActive(&a, &unsubmitted) == STATUS_SUCCESS);
   assert(!unsubmitted && notifications == 1u && other.Object.FenceOutstanding == 101u);
 
-  /* An end that cannot be reported is not success. */
-  setup(); a.Interface.DxgkCbSynchronizeExecution = refuse_sync;
-  assert(!AdmissionPlatformEndRefusedJob(&r, &refused, 100u) && !notifications);
+  /* GDI, refused with 3, 4 or 5: the end is the same for each. */
+  for (int refusal = 3; refusal <= 5; ++refusal) {
+    setup(); a.BackendImage.PresentCompute = 1; a.BackendImage.Present.Gdi = &a;
+    game.Poisoned = refusal == 3; refused.GpuvaG3Poisoned = refusal == 5;
+    assert(AdmissionPlatformEndRefusedJob(&r, &refused, 100u));
+    assert(notifications == 1u && observed.InterruptType == DXGK_INTERRUPT_DMA_COMPLETED &&
+           observed.DmaCompleted.SubmissionFenceId == 100u);
+    assert(refused.GpuvaG3Poisoned == (refusal == 5) && !refused.Object.FenceOutstanding);
+    assert(a.GdiJobs[AdmissionGdiJobLost] == 1 && gdi_records == 1u &&
+           a.GdiJobs[AdmissionGdiJobLostWhy] == ADMISSION_GDI_LOST_CONTEXT);
+    assert(!a.SchedulerFaulted && a.RenderPacket.State == 0u &&
+           r.Completion.Phase == AppleAgxCompletionIdle && !end_calls && !s.LastCompletedFence);
+    assert(AppleAgxSchedulerCurrentFence(&a.Scheduler, 0, 0) == 100u);
+    other_runs();
+  }
+  /* A present of a program's own device is no GDI job. */
+  setup(); a.BackendImage.PresentCompute = 1;
+  assert(AdmissionPlatformEndRefusedJob(&r, &refused, 100u));
+  ended(); assert(!a.GdiJobs[AdmissionGdiJobLost]);
+
+  /* An end that cannot be reported stops the scheduler; after the reset the
+   * next job completes. */
+  for (int gdi = 0; gdi < 2; ++gdi) {
+    setup(); a.Interface.DxgkCbSynchronizeExecution = refuse_sync;
+    a.BackendImage.PresentCompute = gdi; a.BackendImage.Present.Gdi = gdi ? &a : 0;
+    assert(!AdmissionPlatformEndRefusedJob(&r, &refused, 100u) && !notifications);
+    assert(a.SchedulerFaulted && !refused.Object.FenceOutstanding && !a.GdiJobs[AdmissionGdiJobLost]);
+    assert(AdmissionResetQuiesceActive(&a, &unsubmitted) == STATUS_SUCCESS && !unsubmitted);
+    a.SchedulerFaulted = 0; a.Interface.DxgkCbSynchronizeExecution = sync_callback;
+    ++notifications; /* other_runs counts from one */
+    other_runs();
+  }
   return 0;
 }
 '''
 
 HOOKS = r'''
-static int reset_during_refuse; static unsigned reclaimed;
+static LONG InterlockedIncrement(volatile LONG *p) { return ++*p; }
+static int reset_during_refuse; static unsigned reclaimed, gdi_records;
+static void AdmissionRecordGdiJobs(ADMISSION_CONTEXT *c) { (void)c; ++gdi_records; }
 static BOOLEAN AdmissionG3PrivateReap(ADMISSION_G3_PROCESS *p) {
   assert(live_state->Lock); (void)p; ++reclaimed;
   if (reset_during_refuse) { /* AdmissionResetQuiesceActive on another CPU */

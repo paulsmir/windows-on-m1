@@ -6230,6 +6230,7 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBackendComplete(
   BOOLEAN local = FALSE;
   BOOLEAN reported = FALSE;
   BOOLEAN preemption_waiting = FALSE;
+  BOOLEAN faulted;
   NTSTATUS sync_status;
   KIRQL old_irql;
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
@@ -6243,8 +6244,13 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBackendComplete(
   if (Fence == 0u || Node != 0u || Engine != 0u ||
       (Status != AppleAgxBackendCompletionSuccess &&
        Status != AppleAgxBackendCompletionDropped &&
-       Status != AppleAgxBackendCompletionRefused))
+       Status != AppleAgxBackendCompletionRefused &&
+       Status != AppleAgxBackendCompletionRefusedGdi))
     return APPLE_AGX_BACKEND_FALSE;
+  faulted = Status == AppleAgxBackendCompletionDropped ||
+                    Status == AppleAgxBackendCompletionRefused
+                ? TRUE
+                : FALSE;
   adapter = runtime->Adapter;
 #if ADMISSION_JOB_AHEAD_BUILD
   /* rc102: the kicked successor's end came with the running job's (one
@@ -6280,7 +6286,8 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBackendComplete(
 #endif
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   /* A refused job has no graph job, stamps, manager or timestamp to end. */
-  if (Status != AppleAgxBackendCompletionRefused) {
+  if (Status != AppleAgxBackendCompletionRefused &&
+      Status != AppleAgxBackendCompletionRefusedGdi) {
     ADMISSION_RENDER_CONTEXT *g3_context = runtime->CompletionContext;
     ULONGLONG timestampVa = 0ULL, timestampEnd = 0ULL;
     if (g3_context == NULL && adapter != NULL)
@@ -6351,7 +6358,7 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBackendComplete(
     }
   }
   if (runtime->Completion.Phase == AppleAgxCompletionClaimed) {
-    if (!(Status != AppleAgxBackendCompletionSuccess
+    if (!(faulted
               ? AppleAgxSchedulerFaultActiveFence(
                     &adapter->Scheduler, Node, Engine, Fence)
               : AppleAgxSchedulerCompleteActiveFence(
@@ -6366,7 +6373,7 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBackendComplete(
   }
   if (runtime->Completion.Phase == AppleAgxCompletionSchedulerCommitted) {
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
-    if (Status != AppleAgxBackendCompletionSuccess)
+    if (faulted)
       runtime->CompletionContext->GpuvaG3Poisoned = TRUE;
 #endif
 #if defined(APPLE_AGX_SUBMIT_QUALIFICATION)
@@ -6501,7 +6508,7 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBackendComplete(
     notification.Fence = Fence;
     notification.Node = Node;
     notification.Engine = Engine;
-    notification.Dropped = Status != AppleAgxBackendCompletionSuccess;
+    notification.Dropped = faulted;
     notification.DroppedEventKind =
         Status == AppleAgxBackendCompletionRefused
             ? APPLE_AGX_BACKEND_REFUSED_FAULT_CODE
@@ -8159,11 +8166,19 @@ static BOOLEAN AdmissionJobWindowNextWindows(ADMISSION_CONTEXT *adapter,
  * code when the cause is not an address (DXGK_INTERRUPT_TYPE,
  * DXGKARGCB_NOTIFY_INTERRUPT_DATA). So the owner's device is lost and every
  * other context goes on; before this the scheduler stopped for all of them
- * until a TDR. FALSE: nothing was ended, or the end could not be reported. */
+ * until a TDR.
+ * A GDI job is the exception: Windows owns its device and stops with bugcheck
+ * 0x119 if it fails (render_gdi_job.h). Its fence completes without the
+ * drawing, counted like every lost GDI job, and its context stays good: the
+ * next job may draw again.
+ * FALSE: the scheduler must stop; no completion is left half done, or the
+ * first job after the reset could not be reported either. */
 static BOOLEAN AdmissionPlatformEndRefusedJob(
     ADMISSION_PLATFORM_RUNTIME *runtime, ADMISSION_RENDER_CONTEXT *context,
     ULONG fence) {
   ADMISSION_CONTEXT *adapter = runtime->Adapter;
+  const BOOLEAN gdi = adapter->BackendImage.PresentCompute &&
+      adapter->BackendImage.Present.Gdi != NULL ? TRUE : FALSE;
   BOOLEAN stopped;
   KIRQL old_irql;
   /* A reset poisons the active job's context and stops the scheduler under
@@ -8177,10 +8192,34 @@ static BOOLEAN AdmissionPlatformEndRefusedJob(
   KeReleaseSpinLock(&adapter->SchedulerLock, old_irql);
   if (stopped)
     return FALSE;
-  AdmissionGpuvaG3RefuseJob(adapter, context, fence);
-  return AdmissionBackendComplete(runtime, fence, 0u, 0u,
-                                  AppleAgxBackendCompletionRefused)
-      ? TRUE : FALSE;
+  if (!gdi) /* a GDI job has no private scene to let go */
+    AdmissionGpuvaG3RefuseJob(adapter, context, fence);
+  if (AdmissionBackendComplete(runtime, fence, 0u, 0u,
+          gdi ? AppleAgxBackendCompletionRefusedGdi
+              : AppleAgxBackendCompletionRefused)) {
+    if (gdi) {
+      InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobLost]);
+      InterlockedExchange(&adapter->GdiJobs[AdmissionGdiJobLostWhy],
+                          ADMISSION_GDI_LOST_CONTEXT);
+      AdmissionRecordGdiJobs(adapter);
+    }
+    return TRUE;
+  }
+  KeAcquireSpinLock(&adapter->SchedulerLock, &old_irql);
+  InterlockedCompareExchange(&adapter->SchedulerFaulted,
+                             0x40000L | __LINE__, 0);
+  if (runtime->Completion.Phase != AppleAgxCompletionIdle &&
+      runtime->Completion.Fence == fence) {
+    /* A packet that is still active keeps its fence for the reset. */
+    if (AdmissionRenderPacketState(&adapter->RenderPacket) !=
+        AdmissionRenderPacketActive)
+      AdmissionContextRetireFence(context, fence);
+    AppleAgxCompletionTransactionInitialize(&runtime->Completion);
+    runtime->CompletionContext = NULL;
+    InterlockedExchange(&adapter->SubmitReportedFence, 0);
+  }
+  KeReleaseSpinLock(&adapter->SchedulerLock, old_irql);
+  return FALSE;
 }
 #endif
 

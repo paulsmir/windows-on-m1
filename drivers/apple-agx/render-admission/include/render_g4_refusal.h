@@ -8,7 +8,7 @@
  *     refused the envelope; the job was never submitted.
  *   Wom1G4BeginRefusal: the worker's BeginJob, which proves an accepted job
  *     again when it starts. Refusals 3 to 7 end that job alone (its owner's
- *     device is lost); any other stops the scheduler until a reset.
+ *     device is lost, or a GDI job's drawing); any other stops the scheduler until a reset.
  * Each is written at the refusals 1, 2, 4, 8, ... and with every other export
  * of the same worker, so Total is a lower bound while the driver runs: once
  * the worker has run, the real number is below twice Total. An orderly stop
