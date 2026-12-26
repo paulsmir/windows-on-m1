@@ -2,11 +2,12 @@
 
 WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 - a surface address moved by a wrong distance, one view of a memory moved and
-  another view of the same memory not (the second would read old pixels);
+  another view of the same memory not (the second would read old pixels), also when only the first is out of reach;
 - pixels that the job does not write but the copy out does: garbage from the
   arena, or an old state over what a program drew there meanwhile;
 - a result that is not written back; a job larger than the arena accepted;
-- a job that cannot be moved back when it does not start.
+- a job that cannot be moved back when it does not start;
+- a job of many small pieces refused, which then draws on the CPU.
 Random jobs of every kind run twice through the production drawer: on the
 surfaces, and planned, copied in, moved, drawn in the arena and copied out.
 """
@@ -32,6 +33,7 @@ static unsigned char plain[MEMORY], moved[MEMORY], start[MEMORY], arena[APPLE_AG
 static unsigned char *mem; /* what the drawer sees at BASE */
 static int in_arena;       /* the drawer may touch the surfaces the GPU reaches, and the arena */
 static unsigned hidden;    /* bit n: surface n is out of the GPU's reach */
+static unsigned partly;    /* only its last row is: another view of it may be in reach */
 static unsigned seed = 1;
 static unsigned rnd(unsigned n) { seed = seed * 1103515245u + 12345u; return (seed >> 8) % n; }
 typedef struct { unsigned at, w, h, pitch, bpp, command; } SURFACE;
@@ -49,7 +51,7 @@ static int reach(void *o, unsigned long long va, unsigned long long bytes, int w
   if (va < BASE || va + bytes > BASE + MEMORY) return 0;
   for (i = 0; i < 5; ++i)
     if (hidden >> i & 1 && va < BASE + surfaces[i].at + surfaces[i].h * surfaces[i].pitch &&
-        BASE + surfaces[i].at < va + bytes) return 0;
+        BASE + surfaces[i].at + (partly ? (surfaces[i].h - 1) * surfaces[i].pitch : 0u) < va + bytes) return 0;
   return 1;
 }
 static unsigned char *map(void *o, unsigned long long va, unsigned role) {
@@ -144,7 +146,7 @@ int main(void) {
       }
     }
     AppleAgxGdiTranslate(cmd, n * sizeof(cmd[0]), lookup, 0, &cursor, &job, &t);
-    hidden = rnd(32);
+    hidden = rnd(32); partly = rnd(2);
     if (!job.OpCount || AppleAgxGdiJobOverlaps(&job)) continue;
     back = job;
     if (AppleAgxGdiJobReached(&job, reach, 0, 0, 0)) {
@@ -190,12 +192,49 @@ int main(void) {
     cmd[0].u.BitBlt.Src = cmd[0].u.BitBlt.Dst = r; cmd[0].u.BitBlt.DstIndex = 1; cmd[0].u.BitBlt.NumSubRects = 1;
     cmd[0].u.BitBlt.SubRects = &r; cmd[0].u.BitBlt.Rop = 1; cmd[0].u.BitBlt.SrcPitch = cmd[0].u.BitBlt.DstPitch = 256;
     assert(AppleAgxGdiTranslate(cmd, sizeof(cmd[0]), lookup, 0, &cursor, &job, &t) && job.OpCount == 1);
-    hidden = 1;
+    hidden = 1; partly = 0;
     assert(AppleAgxGdiBouncePlan(&job, reach, 0, &plan) && plan.Count == 1 && plan.Segments[0].In && !plan.Out &&
            plan.Segments[0].Rows == 5 && plan.Segments[0].RowBytes == 28 && plan.Segments[0].Va == BASE + 0x100 + 2 * 256 + 12);
     hidden = 2;
     assert(AppleAgxGdiBouncePlan(&job, reach, 0, &plan) && plan.Count == 1 && !plan.Segments[0].In && plan.Out &&
            plan.Segments[0].Rows == 5 && plan.Segments[0].RowBytes == 28);
+    /* 32 lines of one surface into 32 of another: a few segments hold them */
+    surfaces[0].h = surfaces[1].h = 70;
+    {
+      static APPLE_AGX_GDI_CMD many[32]; static APPLE_AGX_GDI_JOB_RECT line[32];
+      for (i = 0; i < 32; ++i) {
+        line[i] = (APPLE_AGX_GDI_JOB_RECT){3, 2 * (int)(i * 5 % 32), 10, 2 * (int)(i * 5 % 32) + 1}; many[i] = cmd[0];
+        many[i].u.BitBlt.Src = many[i].u.BitBlt.Dst = line[i]; many[i].u.BitBlt.SubRects = &line[i];
+      }
+      cursor = 0; hidden = 3;
+      AppleAgxGdiTranslate(many, sizeof(many), lookup, 0, &cursor, &job, &t);
+      assert(job.OpCount == 32 && AppleAgxGdiBouncePlan(&job, reach, 0, &plan) && plan.Count <= 8);
+      /* never across two surfaces: nobody promised memory between them */
+      for (i = 0; i < plan.Count; ++i) {
+        const APPLE_AGX_GDI_BOUNCE_SEGMENT *s = &plan.Segments[i];
+        const unsigned long long to = s->Va + (s->Rows - 1) * s->Pitch + s->RowBytes;
+        assert((s->Va >= BASE + 0x100 && to <= BASE + 0x8000) || s->Va >= BASE + 0x8000);
+      }
+      /* also when the table is half full before the first piece of a surface comes */
+      surfaces[2] = surfaces[1]; surfaces[2].at = 0x10000;
+      for (i = 0; i < 4; ++i) many[i].u.BitBlt.SrcIndex = 2;
+      cursor = 0;
+      AppleAgxGdiTranslate(many, 5 * sizeof(many[0]), lookup, 0, &cursor, &job, &t);
+      assert(job.OpCount == 5 && AppleAgxGdiBouncePlan(&job, reach, 0, &plan) && plan.Count == 5);
+      for (i = 0; i < 4; ++i) many[i].u.BitBlt.SrcIndex = 0;
+      /* four paragraphs of eight lines: what lies between them is not copied */
+      for (i = 0; i < 32; ++i) {
+        line[i].Top = (int)(i % 4 * 18 + i / 4); line[i].Bottom = line[i].Top + 1;
+        many[i].u.BitBlt.Src = many[i].u.BitBlt.Dst = line[i];
+      }
+      cursor = 0; hidden = 2;
+      AppleAgxGdiTranslate(many, sizeof(many), lookup, 0, &cursor, &job, &t);
+      assert(job.OpCount == 32 && AppleAgxGdiBouncePlan(&job, reach, 0, &plan) && plan.Count == 4);
+      for (i = k = 0; i < plan.Count; ++i) k += plan.Segments[i].Rows;
+      assert(k == 32);
+      cursor = 0; hidden = 1;
+      AppleAgxGdiTranslate(cmd, sizeof(cmd[0]), lookup, 0, &cursor, &job, &t);
+    }
     /* larger than the arena: refused, nothing planned */
     job.Ops[0].Source.Pitch = job.Ops[0].Destination.Pitch = 0x400000u;
     job.Ops[0].Source.Bytes = job.Ops[0].Destination.Bytes = 0xffffffffULL;

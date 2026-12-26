@@ -1205,12 +1205,14 @@ static int segment_join(APPLE_AGX_GDI_BOUNCE_SEGMENT *s,
 static int segment_add(APPLE_AGX_GDI_BOUNCE *plan, const TOUCH *t) {
   APPLE_AGX_GDI_BOUNCE_SEGMENT s;
   unsigned int k;
+  int joined = 0;
   zero_bytes(&s, sizeof(s));
   s.Va = t->Low;
   s.Pitch = t->Pitch;
   s.RowBytes = t->RowBytes;
   s.Rows = t->Rows;
   if (t->High - t->Low > APPLE_AGX_GDI_BOUNCE_BYTES) return 0;
+again:
   /* Take in every segment it touches; that may make it touch others. */
   for (k = 0u; k < plan->Count;) {
     const APPLE_AGX_GDI_BOUNCE_SEGMENT *b = &plan->Segments[k];
@@ -1221,6 +1223,29 @@ static int segment_add(APPLE_AGX_GDI_BOUNCE *plan, const TOUCH *t) {
     if (!segment_join(&s, b)) return 0;
     plan->Segments[k] = plan->Segments[--plan->Count];
     k = 0u;
+  }
+  /* A job of many small pieces (lines of text): from the middle of the table
+   * on, a piece goes with the nearest one inside the same surface, whose bytes
+   * between them are there to be copied. The rest is for other surfaces. */
+  if (!joined && plan->Count >= APPLE_AGX_GDI_BOUNCE_MAX_SEGMENTS / 2u) {
+    unsigned long long best = ~0ULL;
+    unsigned int near = plan->Count;
+    for (k = 0u; k < plan->Count; ++k) {
+      const APPLE_AGX_GDI_BOUNCE_SEGMENT *b = &plan->Segments[k];
+      const unsigned long long gap = b->Va >= s.Va
+          ? b->Va - segment_end(&s) : s.Va - segment_end(b);
+      if (b->Va < t->Va || segment_end(b) > t->Va + t->SurfaceBytes ||
+          gap >= best)
+        continue;
+      best = gap;
+      near = k;
+    }
+    if (near != plan->Count) {
+      if (!segment_join(&s, &plan->Segments[near])) return 0;
+      plan->Segments[near] = plan->Segments[--plan->Count];
+      joined = 1;
+      goto again;
+    }
   }
   if (plan->Count == APPLE_AGX_GDI_BOUNCE_MAX_SEGMENTS) return 0;
   plan->Segments[plan->Count++] = s;
