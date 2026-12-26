@@ -113493,3 +113493,11 @@ EXP3341 HARDWARE BEFORE 2026-12-26T05:44:40Z (GDI acceleration, arm 0: the contr
 - Tools: gdiscene.cs 712bfbdd65d76b18, bltfps.c 57510b2fd8ff1993, bltfps_arm64.exe 0e84e790e4f8e407, bltfps_x64.exe 4a0ed72cabf71d12, run-desk.ps1 a8a446f775384293, read.ps1 2940272b82d2cdc5.
 - EXPECTED: Wom1GdiSurface word 1 = 0 and no surface, Wom1GdiJobs absent; the blt window at 2560x1600 near 10 frames per second; dxv smoke as before. FAILURE: any other value in the two receipts, the switch leaks.
 - Evidence: .local/experiments/EXP3341-gdi0/evidence/arm0; captures stay local. RECOVERY: nothing is changed; 3131 with all 8 files, then 3123.
+
+EXP3343 HARDWARE BEFORE 2026-12-26T05:48:28Z (POOLZERO on 30.0.3132.0, the control for 3133, in the running boot EXP3338-vis)
+- Order: architect 2026-12-26. Probe of commit 867e38137, ARM64 exe sha256 6c2120932bc5ecf3, the same file later on 3133. Base of the driver line STANDING 30.0.3119.0, emergency only 3113.
+- QUESTION: does 3132 give a process the old content of memory that another process has used (heap flag CREATE_NOT_ZEROED)?
+- SINGLE VARIABLE: none; a function test, wait=3000. A planted word must first be found by the test itself.
+- HYPOTHESIS: 3132 can show foreign data. WHY THIS HYPOTHESIS: 1. the clearing of used pool memory is new in 3133 (arch/pool-zero); 2. 3132 has no field cleared_slots.
+- EXPECTED: a FAIL with secret words above 0. A PASS on 3132 means that the test does not tell the packages apart here. STOP: GPU reset, bugcheck, device removal.
+- RECOVERY: nothing is installed or changed; 3131 with all 8 files, then 3123.
