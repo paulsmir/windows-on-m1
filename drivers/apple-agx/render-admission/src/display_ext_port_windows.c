@@ -112,8 +112,9 @@ VOID DexPortNews(DEX_UNIT *Unit, DEX_PORT_NEWS *News) {
   KIRQL irql;
 
   KeAcquireSpinLock(&a->PortLock, &irql);
-  if (Unit->Port != NULL && !Unit->Pipe.PortOffered && !Unit->News.Offer) {
-    /* It is done with this port: another one may wait. */
+  if (Unit->Port != NULL &&
+      (Unit->Pipe.Dead || (!Unit->Pipe.PortOffered && !Unit->News.Offer))) {
+    /* It is done with this port: another port, or another pipe, may wait. */
     Unit->Port->Unit = NULL;
     Unit->Port = NULL;
     wake = Assign(a);
@@ -237,8 +238,8 @@ static VOID Close(DEX_PORT *port) {
   ObDereferenceObject(port->File);
 }
 
-/* Closed before.  PortMutex is held. */
-static VOID Forget(DEX_PORT *port) {
+/* Closed before, and no notification comes any more.  PortMutex is held. */
+static VOID Unlink(DEX_PORT *port) {
   DEX_ADAPTER *a = port->Adapter;
   KIRQL irql;
 
@@ -247,22 +248,30 @@ static VOID Forget(DEX_PORT *port) {
   if (port->Unit != NULL)
     port->Unit->Port = NULL;
   KeReleaseSpinLock(&a->PortLock, irql);
+}
+
+static VOID Forget(DEX_PORT *port) {
+  Unlink(port);
   ExFreePoolWithTag(port, DEX_TAG);
 }
 
 DRIVER_NOTIFICATION_CALLBACK_ROUTINE PortLeaves;
 
 /* PortMutex is held. */
-static NTSTATUS Open(DEX_ADAPTER *a, PUNICODE_STRING name) {
+static NTSTATUS Open(DEX_ADAPTER *a, PCUNICODE_STRING name) {
   DEX_PORT *port;
   NTSTATUS status;
 
-  port = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*port), DEX_TAG);
+  port = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                         sizeof(*port) + (SIZE_T)name->Length, DEX_TAG);
   if (port == NULL)
     return STATUS_INSUFFICIENT_RESOURCES;
   port->Adapter = a;
+  RtlCopyMemory(port->Text, name->Buffer, name->Length);
+  port->Name.Buffer = port->Text;
+  port->Name.Length = port->Name.MaximumLength = name->Length;
   ExInitializeRundownProtection(&port->Calls);
-  status = IoGetDeviceObjectPointer(name, FILE_READ_ATTRIBUTES, &port->File,
+  status = IoGetDeviceObjectPointer(&port->Name, FILE_READ_ATTRIBUTES, &port->File,
                                     &port->Device);
   if (!NT_SUCCESS(status)) {
     ExFreePoolWithTag(port, DEX_TAG);
@@ -279,18 +288,17 @@ static NTSTATUS Open(DEX_ADAPTER *a, PUNICODE_STRING name) {
   status = IoRegisterPlugPlayNotification(EventCategoryTargetDeviceChange, 0u,
                                           port->File, DexDriverObject(),
                                           PortLeaves, port, &port->Notification);
-  if (NT_SUCCESS(status))
-    status = port->Interface.Listen(port->Interface.Header.Context, PortEvent,
-                                    port);
   if (!NT_SUCCESS(status)) {
-    PVOID notification = port->Notification;
-
     Close(port);
-    port->Notification = NULL;
-    if (notification != NULL)
-      (VOID)IoUnregisterPlugPlayNotificationEx(notification);
     Forget(port);
+    return status;
   }
+  status = port->Interface.Listen(port->Interface.Header.Context, PortEvent,
+                                  port);
+  /* It stays in the list, closed, until its device or the adapter goes: to end
+   * the notification waits for PortLeaves, which may wait for PortMutex. */
+  if (!NT_SUCCESS(status))
+    Close(port);
   return status;
 }
 
@@ -319,9 +327,12 @@ _Use_decl_annotations_ NTSTATUS PortLeaves(PVOID NotificationStructure,
     (VOID)IoUnregisterPlugPlayNotificationEx(port->Notification);
     Forget(port);
   } else if (IsEqualGUID(&n->Event, &GUID_TARGET_DEVICE_REMOVE_CANCELLED)) {
-    /* It stays after all.  The interface arrives again when it restarts;
-     * until then this port is not used. */
-    DexRecord(L"Wom1DisplayExtPortKept", 1u);
+    /* It stays after all: open it again, with a new notification. */
+    Close(port);
+    (VOID)IoUnregisterPlugPlayNotificationEx(port->Notification);
+    Unlink(port);
+    DexRecord(L"Wom1DisplayExtPortKept", (ULONG)Open(a, &port->Name));
+    ExFreePoolWithTag(port, DEX_TAG);
   }
   UnlockPorts(a);
   ExReleaseRundownProtection(&a->PortCallbacks);

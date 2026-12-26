@@ -1,6 +1,6 @@
 # E4: the second screen in Windows (GPU driver)
 
-Design, 2026-12-26. Base: `arch/next-3133` = 3c80239f. Nothing here has run on
+Design, 2026-12-26; section 9 says what was built and where it differs. Base: `arch/next-3133` = 3c80239f. Nothing here has run on
 hardware. [SRC] = read in source, [DOC] = Microsoft Learn page, [HW] =
 experiment, [HYP] = assumption, to be settled by the test named.
 
@@ -114,11 +114,12 @@ source 0 to target 1.
   function is one flag read and the call to Windows: no lock, no allocation.
 * The panel does not wait for a slow partner for ever. After 4 periods of the slower
   target (one constant) the monitor leaves the pair. The held address is reported
-  as soon as one of these is **confirmed**: the monitor shows a newer one, the
-  coprocessor is stopped, or its DART entries are gone and the TLB is invalidated.
+  as soon as one of these is **confirmed**: the monitor shows a newer one, or its
+  DART entries are gone and the TLB is invalidated. "The coprocessor is stopped"
+  is not counted: the pipe's scan-out reads memory without the coprocessor.
   Until then the picture is held. The worker starts the pipe reset at once and
   reports the monitor as gone.
-  If none can be confirmed (three independent failures), the panel goes on after
+  If none can be confirmed, the panel goes on after
   the reset deadline and the receipt says so. Rules for this case:
   * Only with a mapping that carries the no-write bit. On a type without the bit
     duplicate is not offered.
@@ -149,7 +150,7 @@ inside the callback). No port driver, no table, wrong table: panel only.
 **Resources.** Mu adds the pipe's registers and lines 469 and 481 to `APPL0002` in
 E7. Today's parsers refuse unknown memory and a second level line [SRC]. Our
 `StartDevice` therefore passes on a copy of `DxgkCbGetDeviceInformation` that
-removes the rows of the pipe: memory that lies in a block the table names, and lines by number.
+removes the rows of the pipe: memory that lies in a block the table names, and lines by position (section 9).
 If such a row does not match the table exactly, it is hidden all the same, the pipe
 stays off and the panel starts. A row that belongs to neither is left for the
 present parsers, as today. The parsers stay as they are.
@@ -162,7 +163,10 @@ registers first, then always calls the panel's routine.
 |---|---|
 | `src/display_ext_route.c`, `include/display_ext_route.h` | plain C: routes, legality, size and scaling rules, duplicate completion, sync clock |
 | `src/display_ext_vidpn_windows.c` | the VidPN and child callbacks |
-| `src/display_ext_pipe_windows.c` | pipe object, worker, DPC, flips, port client |
+| `src/display_ext_pipe.c`, `include/display_ext_pipe.h` | plain C: life of a pipe from port to picture and back |
+| `src/display_ext_pipe_windows.c` | pipe object: memory, registers, interrupt, worker, commit wait |
+| `src/display_ext_flip_windows.c` | flips, vertical sync, duplicate, reports to Windows |
+| `src/display_ext_port_windows.c` | finds the ports of the USB-C driver, gives each to a free pipe |
 | `src/display_ext_windows.c` | registration, interface copy, resource filter |
 | `include/render_admission.h` | one own block: one pointer in the context, one prototype |
 | `src/driver.c`, the project file | one line; the new files and those of `apple-dcp` |
@@ -182,8 +186,8 @@ touched.
 4. The E2 firmware model and the E3 port model behind it: cable removed after
    every single step, also inside a commit; late answers; two pipes in one table.
 5. Duplicate with unequal rates: no address is reported while one pipe reads it.
-   A monitor pipe that stops answering: at every point of a flip, with each of the
-   three proofs working or failing. The panel goes on within the bound.
+   A monitor pipe that stops answering: at every point of a flip, with the proof
+   working or failing. The panel goes on within the bound.
 6. Every safeguard is removed once; a test must fail. Then an independent review
    and the build with `/W4 /WX /analyze`.
 
@@ -196,7 +200,114 @@ touched.
 | D3 | Room for primaries: 3440x1440 needs 19 MiB each, segment 2 has 384 MiB, peak seen 248 (EXP3267) | receipt; if refused, a smaller mode, never a crash |
 | D4 | Does a second source change the panel's speed? | GravityMark with the switch on, no monitor, against a control of the same evening; keep rule: not below control minus 0.2 % |
 | D6 | Is the no-write bit accepted by this DART? | E7: read the entries back and check the bit. A refused write is provoked only if a way without a hang is known |
+| D7 | Does Windows always flip again to a source whose screens a commit has changed? The driver counts on it (point 11) | E7: a move between panel and monitor on a desktop that stands still |
 | D5 | Order of commit, visible and first flip on a new path: not in the pages read | every order in the model; hold the last picture or black |
+
+## 9. As built
+
+**Shape**
+
+1. The panel's code sees a **view** of the VidPN: only its own path, as source 0 to
+   target 0. The view belongs to the calling thread. Functions that `display.c`
+   does not use are empty; a test compares the lists.
+2. The driver's context structure is unchanged. The pipe rows are taken out of a
+   copy of the resource list. `GetDeviceInformation` and `NotifyInterrupt` are the
+   only two functions replaced for the panel's code.
+3. The pipe's life is plain C with a clock from outside, so the same code runs in the
+   model. The Windows part gives it memory, registers, events and a thread.
+4. The worker, the DPC and the interrupt share the core through one word (owner,
+   "look again"). Nobody waits for it: who finds it taken leaves a mark, and the
+   owner looks once more.
+
+**Firmware contract (E7)**
+
+5. A table `APDP` names each pipe's registers and its number of lines. In
+   `APPL0002` the pipe rows come after the GPU's. A pipe's lines come directly after the
+   memory row of its coprocessor: lines are matched by **position**, because Windows
+   gives the driver its own vectors and not the numbers of the firmware.
+6. The coprocessor's reset pulse is the ACPI method `DRST(pipe)`, answer 1.
+7. The line must be low when Windows starts. A coprocessor that is still talking
+   from the firmware would raise it before the driver can silence it.
+
+**Duplicate and flips**
+
+8. A held picture is free when the pipe's mapping is gone and the TLB says so.
+   This is done before anything else when a pipe is late, so it needs no answer
+   from the coprocessor.
+9. A pipe that could not be stopped or hidden is dead for this load of the driver.
+   After a new load it is used only after a reset that was confirmed.
+10. Windows is told at every vertical sync what is on screen. If that address has been
+    flipped to again since, no address is named: Windows would take the old report
+    for the new flip and write into the picture on screen. The test found this one
+    (flips without number, three screens).
+11. Flips to a source that only the panel shows go straight to the panel's code and
+    are not recorded. A monitor that takes such a source over starts black and
+    waits for the next flip. It must not get the last picture that was recorded
+    there: that memory may belong to another program by now. The test found this
+    one too.
+12. The interrupt line is level: a message that nobody reads would call the routine for
+    ever. So the routine halts the coprocessor and empties the mailbox whenever the
+    core does not listen, also right after a reset. Only during the reset pulse does it
+    leave the registers alone. A line that goes up while `DRST` still runs would hold
+    that processor for ever, so the method must do no more after the pulse than
+    return. E7 checks how many messages the first pulse leaves.
+
+**Commit**
+
+13. A commit that fails or takes too long is undone by a new commit of the old mode; there
+    is no separate abort. The panel is not touched before all pipes are done.
+14. If the panel changes from one source to another, it is dark meanwhile. Else it
+    would show the old source's picture after Windows has given that memory away.
+    For the same reason "visible" is not passed on while the panel has no path.
+    When it gets a path again, it is told what Windows last said about the source:
+    Windows need not repeat it.
+
+**Ports**
+
+15. An `Available` event carries the port's number, because the DCP must know which
+    PHY it drives. Zero is a valid number.
+16. Pipes stop before ports. A port that is removed while in use is treated like a
+    pulled cable. If the removal is called off, the port is opened again [DOC].
+17. A port's notification is never ended while the port lock is held, except inside
+    that notification or after the adapter's own has ended.
+
+18. A pipe that is done with its port, or dead, gives it back and looks once more,
+    so that a waiting port gets the pipe.
+
+**Behaviour of the panel's code that stays as it is**
+
+19. It offers all its sizes also beside a pinned source size and refuses the wrong
+    ones later. It does not regard the pivot target when it computes scaling. Both
+    are allowed; the model accepts them.
+20. If no screen at all has a path and Windows still makes source 0 visible, the panel
+    shows its last picture. The call is passed on unchanged, as without monitors.
+
+**Model**
+
+`tests/display_ext_on_test.c` compiles the real driver files with the real Windows
+headers and runs them on a model of the kernel, of Windows' display part, of the DCP
+firmware and of the ports, on one deterministic clock. This is a model, not
+recorded behaviour: no recording of the external DCP exists yet (E2_STATE.md).
+
+Each of 160 safeguards of the Windows part was removed once, and the tests had to
+fail. 149 did (three of them by a run that did not end). The other eleven:
+
+- Three only save work: the panel's code is called directly when no monitor has a
+  path; the sizes of its source are not listed twice; an idle pipe's registers are not
+  read at every interrupt of the GPU.
+- Eight need two processors at the same instant, which the model does not have: a
+  report that comes while another processor reports; the wait for a running interrupt
+  routine, once in general and once before the reset pulse; the second halt before
+  that pulse, for mail that an earlier pulse left; a late pipe leaves its group before
+  its worker runs; an older flip that finishes after a newer one; no DPC
+  from the interrupt routine after a pipe has ended; a port that is offered to a pipe
+  while that one dies. These need a reader.
+- For the same reason two more are not in the list: the memory barrier before the wait
+  for the interrupt routine, and that wait before the last DPCs are flushed. Both were
+  found by reading, not by a test.
+
+Besides the written stories, 1000 random stories of each of two kinds passed; the last
+state was run with 300 of each.
 
 ## PORTABILITY
 

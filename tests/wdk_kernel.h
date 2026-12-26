@@ -52,6 +52,8 @@ static VOID DevicesClock(ULONGLONG microseconds);
 static VOID WindowsStep(VOID);       /* what other parts of Windows do */
 static ULONGLONG WindowsNext(VOID);
 static VOID PoolFreed(PVOID memory, SIZE_T size);
+static VOID Others(VOID);
+static VOID HighLevel(BOOLEAN ends); /* HIGH_LEVEL begins or ends */
 
 static struct {
   KIRQL Irql;
@@ -62,7 +64,8 @@ static struct {
   LONG Pool, Files, Threads, Timers;
   ULONG Allocations, FailAt; /* the allocation that fails */
   ULONG Preemptions;
-  BOOLEAN Busy; /* a thread of the driver was served */
+  ULONGLONG Asleep; /* until then the driver's threads get no processor */
+  BOOLEAN Yields; /* a second thread may be stopped behind an open door */
 } K;
 
 __declspec(align(8)) UCHAR NtSharedData[0x1000]; /* KUSER_SHARED_DATA */
@@ -187,14 +190,20 @@ KIRQL KfRaiseIrql(KIRQL Irql) {
 
   CHECK(Irql >= old);
   K.Irql = Irql;
+  if (Irql == HIGH_LEVEL && old != HIGH_LEVEL)
+    HighLevel(FALSE);
   return old;
 }
 VOID KfLowerIrql(KIRQL Irql) {
   CHECK(Irql <= K.Irql && (Irql >= DISPATCH_LEVEL || K.Spins == 0));
+  if (K.Irql == HIGH_LEVEL && Irql != HIGH_LEVEL)
+    HighLevel(TRUE);
   K.Irql = Irql;
 }
 
 static PKDPC Dpcs[32];
+/* A DPC may still run on another processor until KeFlushQueuedDpcs. */
+static PKDPC Unflushed[32];
 VOID KeInitializeDpc(PRKDPC Dpc, PKDEFERRED_ROUTINE Routine, PVOID Context) {
   RtlZeroMemory(Dpc, sizeof(*Dpc));
   Dpc->DeferredRoutine = Routine;
@@ -208,6 +217,11 @@ BOOLEAN KeInsertQueueDpc(PRKDPC Dpc, PVOID A, PVOID B) {
   for (ULONG i = 0; i < 32; i++)
     if (Dpcs[i] == NULL) {
       Dpcs[i] = Dpc;
+      for (ULONG u = 0; u < 32; u++)
+        if (Unflushed[u] == Dpc || Unflushed[u] == NULL) {
+          Unflushed[u] = Dpc;
+          break;
+        }
       return TRUE;
     }
   CHECK(FALSE && "too many DPCs");
@@ -243,6 +257,7 @@ VOID KeFlushQueuedDpcs(VOID) {
   CHECK(K.Irql == 0);
   while (RunDpcs()) {
   }
+  RtlZeroMemory(Unflushed, sizeof(Unflushed));
 }
 
 static struct {
@@ -391,7 +406,7 @@ static BOOLEAN RunThreads(VOID) {
   BOOLEAN any = FALSE;
 
   CHECK(Self == 0 && K.Irql == 0);
-  for (ULONG i = 1; i < THREADS; i++) {
+  for (ULONG i = 1; i < THREADS && K.Clock >= K.Asleep; i++) {
     THREAD *t = &Thread[i];
 
     if (!t->Used || t->Ended)
@@ -436,7 +451,7 @@ static VOID World(ULONGLONG limit) {
     if (Timer[i].Used && Timer[i].Set && (next == 0 || Timer[i].Due < next))
       next = Timer[i].Due;
   }
-  for (ULONG i = 1; i < THREADS; i++)
+  for (ULONG i = 1; i < THREADS && K.Clock >= K.Asleep; i++)
     if (Thread[i].Used && !Thread[i].Ended && Thread[i].Until != 0 &&
         (next == 0 || Thread[i].Until < next))
       next = Thread[i].Until;
@@ -472,6 +487,21 @@ static VOID Preempt(VOID) {
   }
   if (K.Irql == 0 && Self == 0)
     (void)RunThreads();
+}
+
+/* The calling thread waits a little. */
+static VOID Others(VOID) {
+  static KEVENT never;
+
+  if (Self == 0) {
+    World(K.Clock + 100000);
+    return;
+  }
+  Thread[Self].Waits = &never;
+  Thread[Self].Until = K.Clock + 10;
+  GiveTurn(0);
+  Thread[Self].Waits = NULL;
+  Thread[Self].Until = 0;
 }
 
 NTSTATUS KeWaitForSingleObject(PVOID Object, KWAIT_REASON Reason,
@@ -585,6 +615,9 @@ BOOLEAN ExAcquireRundownProtection(PEX_RUNDOWN_REF Ref) {
   if ((Ref->Count & 1) != 0)
     return FALSE;
   Ref->Count += 2;
+  if (K.Yields && Self != 0 && K.Irql == 0)
+    for (ULONG i = Random(100); i != 0; i--)
+      Others();
   return TRUE;
 }
 VOID ExReleaseRundownProtection(PEX_RUNDOWN_REF Ref) {
@@ -594,10 +627,8 @@ VOID ExReleaseRundownProtection(PEX_RUNDOWN_REF Ref) {
 VOID ExWaitForRundownProtectionRelease(PEX_RUNDOWN_REF Ref) {
   CHECK(K.Irql <= APC_LEVEL);
   Ref->Count |= 1;
-  while (Ref->Count != 1) {
-    CHECK(Self == 0);
-    World(K.Clock + 100000);
-  }
+  while (Ref->Count != 1)
+    Others();
 }
 
 /* ---- time, memory ------------------------------------------------------------------- */
@@ -640,10 +671,16 @@ PVOID ExAllocatePool2(POOL_FLAGS Flags, SIZE_T Size, ULONG Tag) {
   K.Pool++;
   return b + 1;
 }
+#define INSIDE(p)                                                              \
+  ((PUCHAR)(p) >= (PUCHAR)Memory && (PUCHAR)(p) < (PUCHAR)Memory + b->Size)
 VOID ExFreePoolWithTag(PVOID Memory, ULONG Tag) {
   BLOCK *b = (BLOCK *)Memory - 1;
 
   CHECK(K.Irql <= DISPATCH_LEVEL && b->Mark == 0x600d600d && b->Tag == Tag);
+  for (ULONG i = 0; i < 32; i++) {
+    CHECK(!INSIDE(Unflushed[i]) && "frees a DPC that may still run");
+    CHECK((i >= 16 || !INSIDE(KTimers[i].Timer)) && "frees a timer that is set");
+  }
   PoolFreed(Memory, b->Size);
   b->Mark = 0;
   K.Pool--;

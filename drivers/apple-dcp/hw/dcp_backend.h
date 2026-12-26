@@ -75,6 +75,7 @@ typedef struct DCP_BACKEND {
   bool Confirmed; /* the last reset was confirmed and all DARTs are clean */
   bool Touched;   /* a DART was written since Init */
   bool Powered;   /* a reset pulse worked: its registers can be used */
+  bool Live;      /* a reset was confirmed since then: also the frames' DART */
   uint32_t Removed; /* left-over entries found at the last reset */
   uint32_t Added;   /* segments that were not mapped */
 } DCP_BACKEND;
@@ -95,8 +96,15 @@ DCP_STATUS DcpBackendInit(DCP_BACKEND *backend,
 /* After Init, or after a confirmed reset with all frames unmapped. */
 DCP_STATUS DcpBackendFree(DCP_BACKEND *backend);
 
-/* Mapping of a frame for the scanout.  pages: 16 KiB each.  DcpBusy before
- * the first reset. */
+/*
+ * Call it before the power goes, with the core stopped.  First unmap all retired
+ * frames and hide the range: from here on that is refused, and nothing is mapped
+ * until the next confirmed reset.  To end for good, call DcpBackendFree before.
+ */
+void DcpBackendPowerOff(DCP_BACKEND *backend);
+
+/* Mapping of a frame for the scanout.  pages: 16 KiB each.  DcpBusy without a
+ * confirmed reset since the power came. */
 DCP_STATUS DcpBackendMapFrame(DCP_BACKEND *backend, const uint64_t *pages,
                               uint32_t count, uint64_t *address);
 /*
@@ -106,7 +114,7 @@ DCP_STATUS DcpBackendMapFrame(DCP_BACKEND *backend, const uint64_t *pages,
  * nothing faults, and hiding it is the proof that no picture is read any more.
  */
 /* Hidden at first.  Range.ReadOnly says whether this DART can forbid writing.
- * DcpBusy: before the first reset, or it is there already.  After any other
+ * DcpBusy: no confirmed reset yet, or it is there already.  After any other
  * failure it can be tried again, best after a reset. */
 DCP_STATUS DcpBackendMapRange(DCP_BACKEND *backend, uint64_t physical,
                               uint64_t size);

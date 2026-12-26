@@ -230,7 +230,7 @@ static bool AlwaysStuck(void) { return true; }
 static void TestReadOnlyRange(void) {
   const uint64_t base = 0x840000000ull, size = 0x18000000ull; /* 384 MiB */
   DCP_DART_FORMAT old = DcpDartT8020;
-  uint64_t b = 0, p, page = 0x900000000ull, a, black;
+  uint64_t b = 0, c, p, page = 0x900000000ull, a, black;
   size_t before;
   bool text;
 
@@ -294,6 +294,25 @@ static void TestReadOnlyRange(void) {
   CHECK(DcpBackendHideRange(&B) != DcpOk);
   CHECK(DcpBackendOps.Reset(&B) == DcpOk);
   CHECK(DcpBackendHideRange(&B) == DcpOk && !B.Range.Shown);
+
+  /* Without power, and with power until the next reset, the DART is left alone:
+   * a register access without power fails the test. */
+  CHECK(DcpBackendMapFrame(&B, &page, 1, &b) == DcpOk);
+  c = b;
+  DcpBackendPowerOff(&B);
+  for (uint32_t i = 0; i < 2; i++) {
+    Hw.Power = i != 0;
+    CHECK(DcpBackendUnmapFrame(&B, c, 1) == DcpBusy);
+    CHECK(DcpBackendMapFrame(&B, &page, 1, &b) == DcpBusy && b == 0);
+    CHECK(DcpBackendHideRange(&B) == DcpBusy);
+    CHECK(DcpBackendShowRange(&B) == DcpBusy && !B.Range.Shown);
+    CHECK(DcpBackendMapRange(&B, base, size) == DcpBusy);
+    CHECK(DcpBackendFree(&B) == DcpInvalid);
+    DcpBackendSilence(&B);
+  }
+  CHECK(DcpBackendOps.Reset(&B) == DcpOk);
+  CHECK(DcpBackendUnmapFrame(&B, c, 1) == DcpOk);
+  CHECK(DcpBackendHideRange(&B) == DcpOk);
   CHECK(DcpBackendFree(&B) == DcpOk && Allocated() == 0);
 
   /* A type without the bit works too, and says so. */

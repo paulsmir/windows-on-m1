@@ -112,20 +112,17 @@ static VOID Report(DEX_ADAPTER *a, ULONG target) {
  * older picture last, so the first one does the work of all. */
 static BOOLEAN APIENTRY ReportAll(PVOID context) {
   DEX_ADAPTER *a = context;
-  LONG seen;
 
   if (InterlockedIncrement(&a->Reports) != 1)
     return TRUE;
   do {
-    LONG due;
+    const LONG due = InterlockedExchange(&a->Due, 0);
     ULONG t;
 
-    seen = ReadAcquire(&a->Reports);
-    due = InterlockedExchange(&a->Due, 0);
     for (t = 0u; t < DEX_MAX_TARGETS; ++t)
       if ((due >> t & 1) != 0)
         Report(a, t);
-  } while (InterlockedAdd(&a->Reports, -seen) != 0);
+  } while (InterlockedDecrement(&a->Reports) != 0);
   (VOID)a->Windows.DxgkCbQueueDpc(a->Device);
   return TRUE;
 }
@@ -215,8 +212,6 @@ static VOID LeaveLate(DEX_ADAPTER *a, ULONG source, uint64_t now) {
       DEX_UNIT *unit = a->Unit[t - 1u];
 
       DexGroupLeave(group, t); /* what it shows stays held */
-      unit->HasNext = FALSE;
-      unit->Open = FALSE;
       InterlockedExchange(&unit->Late, 1);
       (VOID)KeInsertQueueDpc(&unit->Dpc, NULL, NULL);
     }
@@ -256,17 +251,15 @@ VOID DexFlipsVsync(DEX_ADAPTER *Adapter, BOOLEAN Enable) {
 
 /* ---- flips ---------------------------------------------------------------------- */
 
-/* The newest picture of the source goes to the pipe.  FlipLock is held. */
+/* The newest picture of its source goes to the pipe.  FlipLock is held. */
 static BOOLEAN Offer(DEX_ADAPTER *a, DEX_UNIT *unit) {
   const DEX_PATH *path = &a->Path[unit->Target];
   const DEX_SOURCE *source;
   DEX_PICTURE *next = &unit->Next;
 
-  if (!unit->Open || unit->Held || unit->Joined == DEX_NO_SOURCE)
-    return FALSE;
   source = &a->Source[unit->Joined];
   if (source->Sequence == 0ull)
-    return FALSE;
+    return FALSE; /* no picture of this size yet */
   RtlZeroMemory(next, sizeof(*next));
   next->Sequence = source->Sequence;
   next->Black = source->Surface.Address == 0ull;
@@ -365,19 +358,26 @@ VOID DexFlipsRoute(DEX_ADAPTER *Adapter, const DEX_PATH *Paths) {
     const DEX_PATH *old = &Adapter->Path[t];
     const DEX_PATH *new = &Paths[t];
 
-    /* A picture of another size cannot be shown again. */
+    /* A picture of another size cannot be shown again, and the flips of a
+     * source that only the panel shows are not known here: what was the newest
+     * once may be free memory by now. */
     if (new->Source != DEX_NO_SOURCE &&
         (old->Source != new->Source || old->Size.Width != new->Size.Width ||
          old->Size.Height != new->Size.Height)) {
       BOOLEAN kept = FALSE;
 
-      for (s = 0u; s <= Adapter->Units; ++s)
+      for (s = 1u; s <= Adapter->Units; ++s)
         if (Adapter->Path[s].Source == new->Source &&
             Adapter->Path[s].Size.Width == new->Size.Width &&
             Adapter->Path[s].Size.Height == new->Size.Height)
           kept = TRUE;
-      if (!kept)
+      if (!kept) {
+        DEX_GROUP *group = &Adapter->Source[new->Source].Group;
+
         Adapter->Source[new->Source].Sequence = 0ull;
+        if ((group->Members | group->Lost) == 0u)
+          DexGroupInit(group, 0u, 0ull);
+      }
     }
   }
   for (t = 0u; t <= Adapter->Units; ++t)

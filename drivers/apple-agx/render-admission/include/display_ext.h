@@ -82,6 +82,8 @@ typedef struct DEX_PORT {
   APPLE_PORT_EVENT Offer;
   BOOLEAN Plugged;
   DEX_UNIT *Unit;
+  UNICODE_STRING Name; /* of its device interface; the text follows */
+  WCHAR Text[ANYSIZE_ARRAY];
 } DEX_PORT;
 
 /* What a port told a unit since the unit last looked.  Under PortLock. */
@@ -126,7 +128,7 @@ struct DEX_UNIT {
    * another run. */
   volatile LONG Owner;
   volatile LONG InInterrupt;
-  volatile LONG Quiet; /* a reset is going on: no register access */
+  volatile LONG Quiet; /* reset pulse: no register access */
   KDPC Dpc, TimerDpc;
   KTIMER Timer;
   KEVENT Wake;

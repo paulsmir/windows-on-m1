@@ -59,7 +59,8 @@ with a test each (one compile-time check instead of a rule that could not fire):
 
 Frames can no longer be mapped before the first reset; that wrote to a DART that
 may have no power. All deadlines of one pass are compared with one clock value.
-These last changes were not reviewed again.
+These last changes were reviewed by reading only; all were found right. Four small
+points of that review are put in with E4.
 
 ## Open until hardware
 
@@ -77,3 +78,15 @@ These last changes were not reviewed again.
 * The ACPI reset method (E1 section 5) does not exist yet; E7.
 * Out of memory in callback D451 restarts the coprocessor; how the firmware
   takes a refusal is not known.
+
+## First hardware run (E7): check in this order
+
+1. After the reset, scanout and register DMA have really stopped, and the DARTs stay
+   accessible.
+2. The completion of a swap means that the older buffer is no longer read: no DART
+   fault when it is unmapped straight after `FrameRetired`.
+3. The order of mode list and hot-plug message at plug and at replug, logged with
+   times.
+4. How deep callbacks nest, and the real answer times.
+5. The limits for the link and for a mode set, the meaning of the answers to A412 and
+   A472, and a second announcement of an endpoint while a command is under way.

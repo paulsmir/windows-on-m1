@@ -264,7 +264,14 @@ static DCP_STATUS DoReset(DCP_BACKEND *b) {
   if ((b->Added != 0 && !StopCpu(b)) || !Drain(c->Io))
     return DcpInvalid;
   b->Confirmed = true;
+  b->Live = true;
   return DcpOk;
+}
+
+void DcpBackendPowerOff(DCP_BACKEND *b) {
+  b->Confirmed = false;
+  b->Live = false;
+  b->Powered = false;
 }
 
 static DCP_STATUS Reset(void *context) {
@@ -305,6 +312,8 @@ static DCP_STATUS StartCpu(void *context) {
   if (!b->Confirmed)
     return DcpInvalid;
   b->Confirmed = false;
+  /* One that began before the core listened could halt the CPU again. */
+  b->Config.Os->WaitInterrupt(b->Config.OsContext);
   return DcpHwStartCpu(b->Config.Io);
 }
 
@@ -411,8 +420,8 @@ DCP_STATUS DcpBackendMapFrame(DCP_BACKEND *b, const uint64_t *pages,
   DCP_STATUS status;
 
   *address = 0;
-  if (!b->Touched)
-    return DcpBusy; /* the DART may be without power and holds foreign tables */
+  if (!b->Live)
+    return DcpBusy; /* the DART may be without power or hold foreign tables */
   status = DcpDartFind(&b->Frames, (uint64_t)count * DCP_DART_PAGE,
                        DCP_DART_PAGE, address);
   if (status == DcpOk)
@@ -424,6 +433,8 @@ DCP_STATUS DcpBackendMapFrame(DCP_BACKEND *b, const uint64_t *pages,
 
 DCP_STATUS DcpBackendUnmapFrame(DCP_BACKEND *b, uint64_t address,
                                 uint32_t count) {
+  if (!b->Live)
+    return DcpBusy;
   return DcpDartUnmap(&b->Frames, address, (uint64_t)count * DCP_DART_PAGE);
 }
 
@@ -447,7 +458,7 @@ DCP_STATUS DcpBackendMapRange(DCP_BACKEND *b, uint64_t physical,
   uint64_t address = 0;
   DCP_STATUS status;
 
-  if (!b->Touched || b->Range.Ready)
+  if (!b->Live || b->Range.Ready)
     return DcpBusy;
   if (b->Range.Size != 0 && DropRange(b) != DcpOk)
     return DcpInvalid;
@@ -485,6 +496,8 @@ DCP_STATUS DcpBackendHideRange(DCP_BACKEND *b) {
 
   if (b->Range.Size == 0)
     return DcpEmpty;
+  if (!b->Live)
+    return DcpBusy;
   status = DcpDartPoint(&b->Frames, b->Range.Address, b->Range.Black.Physical,
                         b->Range.Size, true);
   if (status == DcpOk)
@@ -495,6 +508,8 @@ DCP_STATUS DcpBackendHideRange(DCP_BACKEND *b) {
 DCP_STATUS DcpBackendShowRange(DCP_BACKEND *b) {
   if (!b->Range.Ready)
     return DcpEmpty;
+  if (!b->Live)
+    return DcpBusy;
   b->Range.Shown = true;
   return DcpDartPoint(&b->Frames, b->Range.Address, b->Range.Physical,
                       b->Range.Size, false);

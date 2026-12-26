@@ -291,8 +291,10 @@ static void DoPropertyEnd(DCP_CORE *core, const DCP_IOMFB_EVENT *event) {
       DcpPropertyEnd(&core->Property, event->Input, event->InputSize, key);
 
   if (core->PropertyOld) {
-    if (status == DcpOk)
+    if (status == DcpOk) {
+      core->OldLists += strcmp(key, "TimingElements") == 0;
       DcpPut32(event->Output, 1);
+    }
     return;
   }
   if (status != DcpOk) {
@@ -331,8 +333,7 @@ static void DoHotPlug(DCP_CORE *core, const DCP_IOMFB_EVENT *event) {
   if (event->Input[0x50] == 0)
     memcpy(event->Output, event->Input + 4, event->OutputSize);
   /* During a mode set the firmware reports unplugs that are none. */
-  if (core->MainDisplay || DcpiModeSetRunning(core) ||
-      (connected && OldMonitor(core)))
+  if (core->MainDisplay || DcpiModeSetRunning(core) || OldMonitor(core))
     return;
   if (!connected)
     DcpiFramesOffline(core);

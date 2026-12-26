@@ -263,24 +263,33 @@ VOID MmUnmapIoSpace(PVOID Cpu, SIZE_T Size) {
   const ULONG at = (ULONG)((const UCHAR *)Register - Mapped[i].Cpu)
 
 static VOID Attach(VOID);
+/* The pipe whose reset pulse is under way, plus 1: a register access of an
+ * interrupt routine would hang. */
+static ULONG Pulsing;
+#define NOT_IN_PULSE()                                                         \
+  CHECK(K.Irql != DEVICE_LEVEL || Pulsing != Mapped[i].Pipe + 1)
 unsigned int NtRead32(const volatile VOID *Register) {
   FIND(at);
+  NOT_IN_PULSE();
   Attach();
   Preempt();
   return Machine[Mapped[i].Pipe]->Read32(Mapped[i].Block, at);
 }
 unsigned __int64 NtRead64(const volatile VOID *Register) {
   FIND(at);
+  NOT_IN_PULSE();
   Attach();
   return Machine[Mapped[i].Pipe]->Read64(Mapped[i].Block, at);
 }
 VOID NtWrite32(volatile VOID *Register, unsigned int Value) {
   FIND(at);
+  NOT_IN_PULSE();
   Attach();
   Machine[Mapped[i].Pipe]->Write32(Mapped[i].Block, at, Value);
 }
 VOID NtWrite64(volatile VOID *Register, unsigned __int64 Value) {
   FIND(at);
+  NOT_IN_PULSE();
   Attach();
   Machine[Mapped[i].Pipe]->Write64(Mapped[i].Block, at, Value);
 }
@@ -385,20 +394,25 @@ static VOID Attach(VOID) {
 typedef struct PORT {
   FILE_OBJECT File;
   DEVICE_OBJECT Device;
-  BOOLEAN Exists, Cable, Plugged, Inside;
+  BOOLEAN Exists, Cable, Plugged;
+  ULONG Inside; /* the thread that is in the callback, plus 1 */
   LONG References; /* of the interface */
   APPLE_PORT_CALLBACK Callback;
   PVOID Listener;
+  BOOLEAN Telling;
+  ULONG Teller; /* the thread */
   PDRIVER_NOTIFICATION_CALLBACK_ROUTINE Leaves;
   PVOID LeavesContext;
   ULONG Epoch, Held; /* epoch it was acquired in, 0 = free */
-  ULONG Pipe, Acquired, Released, Links;
+  ULONG Pipe, Acquired, Refused, Released, Links;
   ULONG Torn; /* the listener left while it held the port */
   BOOLEAN RefuseAcquire, RefuseLink;
   ULONGLONG Deadline;
 } PORT;
 static PORT Port[2];
+static BOOLEAN PortsRace; /* the ports' own thread is still there */
 static struct {
+  BOOLEAN Telling;
   PDRIVER_NOTIFICATION_CALLBACK_ROUTINE Routine;
   PVOID Context;
 } Arrivals;
@@ -415,15 +429,18 @@ static VOID Event(PORT *p, APPLE_PORT_EVENT_KIND kind, ULONG value) {
   e.Value = value;
   e.Port = (ULONG)(p - Port);
   e.Deadline = p->Deadline;
-  p->Inside = TRUE;
+  p->Inside = Self + 1;
   p->Callback(p->Listener, &e);
-  p->Inside = FALSE;
+  p->Inside = 0;
 }
+static BOOLEAN RefuseListen;
 static NTSTATUS PortListen(PVOID Context, APPLE_PORT_CALLBACK Callback,
                            PVOID Listener) {
   PORT *p = Context;
 
-  CHECK(K.Irql == 0 && !p->Inside && p->References != 0);
+  CHECK(K.Irql == 0 && p->Inside != Self + 1 && p->References != 0);
+  if (Callback != NULL && RefuseListen)
+    return STATUS_NOT_SUPPORTED;
   p->Callback = Callback;
   p->Listener = Listener;
   if (Callback == NULL && p->Held != 0) {
@@ -441,10 +458,12 @@ static NTSTATUS PortAcquire(PVOID Context, ULONG Epoch, ULONG Pipe) {
   PORT *p = Context;
 
   Preempt();
-  CHECK(K.Irql == 0 && !p->Inside && p->References != 0 && p->Exists);
+  CHECK(K.Irql == 0 && p->Inside != Self + 1 && p->References != 0 && p->Exists);
   CHECK(Pipe >= 1 && Pipe <= PIPES);
-  if (Epoch != p->Epoch || !p->Cable || p->RefuseAcquire)
+  if (Epoch != p->Epoch || !p->Cable || p->RefuseAcquire) {
+    p->Refused++;
     return STATUS_REQUEST_NOT_ACCEPTED;
+  }
   CHECK(p->Held == 0);
   for (ULONG i = 0; i < 2; i++)
     CHECK(&Port[i] == p || Port[i].Held == 0 || Port[i].Pipe != Pipe);
@@ -458,7 +477,7 @@ static NTSTATUS PortLink(PVOID Context, ULONG Epoch, ULONG Kind, ULONG Value,
                          ULONG Value2) {
   PORT *p = Context;
 
-  CHECK(K.Irql == 0 && !p->Inside && p->References != 0);
+  CHECK(K.Irql == 0 && p->Inside != Self + 1 && p->References != 0);
   if (Epoch != p->Epoch || p->Held != Epoch || p->RefuseLink)
     return STATUS_REQUEST_NOT_ACCEPTED;
   p->Links++;
@@ -467,7 +486,7 @@ static NTSTATUS PortLink(PVOID Context, ULONG Epoch, ULONG Kind, ULONG Value,
 static NTSTATUS PortRelease(PVOID Context, ULONG Epoch) {
   PORT *p = Context;
 
-  CHECK(K.Irql == 0 && !p->Inside && p->References != 0);
+  CHECK(K.Irql == 0 && p->Inside != Self + 1 && p->References != 0);
   if (p->Held != Epoch)
     return STATUS_REQUEST_NOT_ACCEPTED;
   CHECK(p->Deadline == 0 || K.Clock <= p->Deadline);
@@ -509,6 +528,7 @@ static VOID Pulse(ULONG n) { Event(&Port[n], ApplePortEventHpdPulse, 0); }
 static VOID Arrive(PORT *p) {
   DEVICE_INTERFACE_CHANGE_NOTIFICATION n;
   UNICODE_STRING name;
+  WCHAR text[1] = {(WCHAR)(L'0' + (p - Port))};
 
   p->Exists = TRUE;
   if (Arrivals.Routine == NULL)
@@ -516,10 +536,28 @@ static VOID Arrive(PORT *p) {
   RtlZeroMemory(&n, sizeof(n));
   n.Event = GUID_DEVICE_INTERFACE_ARRIVAL;
   n.InterfaceClassGuid = GUID_APPLE_PORT_INTERFACE;
-  name.Buffer = (PWSTR)p; /* only this model reads it */
+  name.Buffer = text; /* gone when this returns */
   name.Length = name.MaximumLength = 2;
   n.SymbolicLinkName = &name;
+  Arrivals.Telling = TRUE;
   Arrivals.Routine(&n, Arrivals.Context);
+  Arrivals.Telling = FALSE;
+}
+static VOID TellLeaves(PORT *p, PVOID n) {
+  if (p->Leaves == NULL) {
+    CHECK(PortsRace); /* the adapter has stopped since the last one */
+    return;
+  }
+  p->Telling = TRUE;
+  p->Teller = Self;
+  CHECK(p->Leaves(n, p->LeavesContext) == STATUS_SUCCESS);
+  p->Telling = FALSE;
+  /* If the adapter is just stopping, that gives the port back. */
+  for (ULONG i = 0; PortsRace && Arrivals.Routine == NULL && p->Leaves != NULL;
+       i++) {
+    CHECK(i < 100000);
+    Others();
+  }
 }
 static VOID Leave(PORT *p, BOOLEAN surprise) {
   TARGET_DEVICE_REMOVAL_NOTIFICATION n;
@@ -532,7 +570,7 @@ static VOID Leave(PORT *p, BOOLEAN surprise) {
   n.FileObject = &p->File;
   if (!surprise) {
     n.Event = GUID_TARGET_DEVICE_QUERY_REMOVE;
-    CHECK(p->Leaves(&n, p->LeavesContext) == STATUS_SUCCESS);
+    TellLeaves(p, &n);
     CHECK(p->References == 0 && p->Callback == NULL); /* else it must stay */
   }
   p->Exists = FALSE;
@@ -540,8 +578,33 @@ static VOID Leave(PORT *p, BOOLEAN surprise) {
   p->Held = 0;
   p->Torn = 0; /* here it is right: it is like a pulled cable */
   n.Event = GUID_TARGET_DEVICE_REMOVE_COMPLETE;
-  CHECK(p->Leaves(&n, p->LeavesContext) == STATUS_SUCCESS);
+  TellLeaves(p, &n);
   CHECK(p->References == 0 && p->Callback == NULL && p->Leaves == NULL);
+}
+
+/* Another driver does not agree: the device stays. */
+static VOID Calms(PORT *p) { /* called off, though nobody had asked us */
+  TARGET_DEVICE_REMOVAL_NOTIFICATION n;
+
+  RtlZeroMemory(&n, sizeof(n));
+  n.FileObject = &p->File;
+  n.Event = GUID_TARGET_DEVICE_REMOVE_CANCELLED;
+  TellLeaves(p, &n);
+  p->Torn = 0;
+}
+static VOID Stay(PORT *p) {
+  TARGET_DEVICE_REMOVAL_NOTIFICATION n;
+
+  if (p->Leaves == NULL)
+    return;
+  RtlZeroMemory(&n, sizeof(n));
+  n.FileObject = &p->File;
+  n.Event = GUID_TARGET_DEVICE_QUERY_REMOVE;
+  TellLeaves(p, &n);
+  CHECK(p->References == 0 && p->Callback == NULL);
+  p->Torn = 0; /* as in Leave */
+  n.Event = GUID_TARGET_DEVICE_REMOVE_CANCELLED;
+  TellLeaves(p, &n);
 }
 
 NTSTATUS IoRegisterPlugPlayNotification(
@@ -576,18 +639,27 @@ NTSTATUS IoRegisterPlugPlayNotification(
   return STATUS_UNSUCCESSFUL;
 }
 NTSTATUS IoUnregisterPlugPlayNotificationEx(PVOID Entry) {
+  /* It returns when the routine does not run any more. */
   if (Entry == &Arrivals) {
     Arrivals.Routine = NULL;
+    while (Arrivals.Telling)
+      Others();
   } else {
-    CHECK(((PORT *)Entry)->Leaves != NULL);
+    PORT *p = Entry;
+
+    /* It waits for the routine, which may wait for a lock of the caller. */
+    CHECK(p->Leaves != NULL && (p->Telling || Arrivals.Routine == NULL));
+    while (p->Telling && p->Teller != Self)
+      Others();
     ((PORT *)Entry)->Leaves = NULL;
   }
   return STATUS_SUCCESS;
 }
 NTSTATUS IoGetDeviceObjectPointer(PUNICODE_STRING Name, ACCESS_MASK Access,
                                   PFILE_OBJECT *File, PDEVICE_OBJECT *Device) {
-  PORT *p = (PORT *)Name->Buffer;
+  PORT *p = &Port[Name->Buffer[0] - L'0'];
 
+  CHECK(Name->Length == 2 && (p == &Port[0] || p == &Port[1]));
   if (++K.Allocations == K.FailAt || !p->Exists)
     return STATUS_OBJECT_NAME_NOT_FOUND;
   *File = &p->File;
@@ -655,6 +727,7 @@ typedef struct BUFFER {
 } BUFFER;
 
 typedef struct SOURCE {
+  BOOLEAN Said; /* Windows has told whether it is visible */
   BUFFER Buffer[BUFFERS];
   ULONG Width, Height, Format;
   BOOLEAN Ready, Visible;
@@ -672,6 +745,9 @@ static SOURCE Source[TARGETS];
 static ULONG Shows[TARGETS]; /* source per target, DEX_NO_SOURCE = dark */
 static ULONGLONG Sequence, PresentIds;
 static BOOLEAN Flipping;
+static ULONG Holding = DEX_NO_SOURCE; /* its flips wait for a commit */
+static BOOLEAN VsyncOn;
+static BOOLEAN Interrupts; /* the adapter's interrupt is connected */
 static BOOLEAN Legacy; /* flips without planes */
 
 static struct { /* the panel's scan-out */
@@ -847,6 +923,8 @@ NTSTATUS AdmissionScanoutMpoPlaneOff(ADMISSION_CONTEXT *C, ULONGLONG Id) {
 NTSTATUS AdmissionScanoutQueuePresent(ADMISSION_CONTEXT *C,
                                       const DXGKARG_SETVIDPNSOURCEADDRESS *A) {
   CHECK(A->VidPnSourceId == 0 && A->PrimarySegment == 2);
+  CHECK(Shows[0] != DEX_NO_SOURCE ||
+        (Shows[1] == DEX_NO_SOURCE && Shows[2] == DEX_NO_SOURCE));
   Note(5, (ULONGLONG)A->PrimaryAddress.QuadPart, A->Flags.Value);
   if (S.Refuse != 0) {
     S.Refuse--;
@@ -962,6 +1040,7 @@ NTSTATUS AdmissionMemoryRuntimeResolveLocal(ADMISSION_CONTEXT *C,
                                             ADMISSION_LOCAL_MEMORY_VIEW *View) {
   return STATUS_INVALID_ADDRESS; /* only a receipt asks */
 }
+static VOID AnyInterrupt(VOID);
 NTSTATUS AdmissionDdiStopDevice(PVOID Context) {
   Note(7, 0, 0);
   /* The memory of the pictures ends here. */
@@ -970,6 +1049,8 @@ NTSTATUS AdmissionDdiStopDevice(PVOID Context) {
 
     CHECK(Machine[p]->Reads(found) == 0);
   }
+  /* The interrupt is still connected, and a coprocessor may want something. */
+  AnyInterrupt();
   S.Started = S.Visible = FALSE;
   ((ADMISSION_CONTEXT *)Context)->Started = FALSE;
   return STATUS_SUCCESS;
@@ -1128,6 +1209,11 @@ static NTSTATUS APIENTRY WUpdatePath(IN_CONST_D3DKMDT_HVIDPNTOPOLOGY H,
   for (ULONG i = 0; i < v->Paths; i++)
     if (v->Path[i].VidPnSourceId == P->VidPnSourceId &&
         v->Path[i].VidPnTargetId == P->VidPnTargetId) {
+      CHECK(P->VidPnTargetId == 0 || /* a pinned one is not asked */
+            v->Path[i].ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED ||
+            RtlEqualMemory(&v->Path[i].ContentTransformation.ScalingSupport,
+                           &P->ContentTransformation.ScalingSupport,
+                           sizeof(P->ContentTransformation.ScalingSupport)));
       v->Path[i].ContentTransformation.ScalingSupport =
           P->ContentTransformation.ScalingSupport;
       v->Path[i].ContentTransformation.RotationSupport =
@@ -1411,7 +1497,7 @@ static D3DKMDT_VIDPN_PRESENT_PATH *PathTo(VIDPN *v, ULONG t) {
 /* ---- what the driver tells Windows ---------------------------------------------------------------------------- */
 
 static struct {
-  BOOLEAN Known[TARGETS], Connected[TARGETS], Changed;
+  BOOLEAN Known[TARGETS], Asked[TARGETS], Connected[TARGETS], Changed;
   ULONG Indications;
   ULONG Dpcs;
 } Child;
@@ -1420,6 +1506,7 @@ static NTSTATUS APIENTRY WIndicate(HANDLE Device, PDXGK_CHILD_STATUS Status) {
   CHECK(Device == DEVICE && K.Irql <= DISPATCH_LEVEL && K.Spins == 0);
   CHECK(Status->Type == StatusConnection && Status->ChildUid >= 1 &&
         Status->ChildUid < TARGETS && Child.Known[Status->ChildUid]);
+  CHECK(Child.Asked[Status->ChildUid]);
   Child.Indications++;
   Child.Changed = TRUE;
   Child.Connected[Status->ChildUid] = Status->HotPlug.Connected != 0;
@@ -1440,12 +1527,20 @@ static NTSTATUS APIENTRY WAcpi(HANDLE Device, ULONG Uid,
   Out->Count = 1;
   Out->Argument[0].Type = ACPI_METHOD_ARGUMENT_INTEGER;
   Out->Argument[0].DataLength = 4;
+  /* Lines are shared: another device interrupts in the middle of it. */
+  Pulsing = (ULONG)In->Argument[0].Argument;
+  /* Halted, and with the line low: nobody could answer it now. */
+  CHECK(!Machine[Pulsing - 1]->Running() && !Machine[Pulsing - 1]->Line());
+  AnyInterrupt();
+  Pulsing = 0;
   Out->Argument[0].Argument =
       (ULONG)Machine[In->Argument[0].Argument - 1]->Pulse();
   return STATUS_SUCCESS;
 }
+static BOOLEAN NeedDpc; /* after a report Windows wants its own DPC */
 static BOOLEAN APIENTRY WQueueDpc(HANDLE Device) {
   Child.Dpcs++;
+  NeedDpc = FALSE;
   return TRUE;
 }
 static NTSTATUS APIENTRY WSynchronize(HANDLE Device,
@@ -1455,6 +1550,7 @@ static NTSTATUS APIENTRY WSynchronize(HANDLE Device,
   const KIRQL old = K.Irql;
 
   CHECK(old <= DISPATCH_LEVEL && Message == 0 && K.Spins == 0);
+  CHECK(Interrupts && "the adapter has stopped");
   K.Irql = DEVICE_LEVEL;
   *Value = Routine(Context);
   CHECK(K.Irql == DEVICE_LEVEL);
@@ -1479,18 +1575,41 @@ static VOID Completed(ULONG target, ULONGLONG sequence) {
       s->Buffer[b].Sequence = 0;
   CheckReads();
 }
+/* Another processor does something in the middle of a report. */
+static BOOLEAN TwoProcessors;
+static VOID OtherProcessor(VOID) {
+  static BOOLEAN inside;
+  const KIRQL old = K.Irql;
+
+  if (!TwoProcessors || inside || Random(3) != 0)
+    return;
+  inside = TRUE;
+  K.Irql = 0;
+  (void)DevicesStep();
+  (void)DevicesInterrupt();
+  (void)RunTimers();
+  (void)RunDpcs();
+  if (S.HasNext)
+    PanelSync();
+  K.Irql = old;
+  inside = FALSE;
+}
+static ULONGLONG RefusedId; /* of the flip that failed last */
 static VOID APIENTRY WNotify(IN_CONST_HANDLE Device,
                              IN_CONST_PDXGKARGCB_NOTIFY_INTERRUPT_DATA Data) {
   ULONG target;
   SOURCE *s;
 
   CHECK(Device == DEVICE && K.Irql == DEVICE_LEVEL && K.Spins == 0);
+  CHECK(Interrupts && "the adapter has stopped");
+  OtherProcessor();
   if (Data->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC) {
     const ULONGLONG address = (ULONGLONG)Data->CrtcVsync.PhysicalAddress.QuadPart;
     ULONGLONG newest = 0;
 
     target = Data->CrtcVsync.VidPnTargetId;
-    CHECK(target < TARGETS);
+    CHECK(target < TARGETS && (target == 0 || VsyncOn));
+    NeedDpc = NeedDpc || target != 0;
     if (Shows[target] == DEX_NO_SOURCE)
       return;
     s = &Source[Shows[target]];
@@ -1508,6 +1627,10 @@ static VOID APIENTRY WNotify(IN_CONST_HANDLE Device,
   target = Data->CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId;
   CHECK(target < TARGETS && Data->CrtcVsyncWithMultiPlaneOverlay2
                                     .MultiPlaneOverlayVsyncInfoCount == 1);
+  CHECK(target == 0 || VsyncOn);
+  NeedDpc = NeedDpc || target != 0;
+  CHECK(Data->CrtcVsyncWithMultiPlaneOverlay2.pMultiPlaneOverlayVsyncInfo
+            ->PresentId != RefusedId);
   if (Shows[target] == DEX_NO_SOURCE)
     return;
   s = &Source[Shows[target]];
@@ -1515,8 +1638,10 @@ static VOID APIENTRY WNotify(IN_CONST_HANDLE Device,
   for (ULONG i = 0; i < 64; i++)
     if (s->Flip[i].Sequence != 0 && s->Flip[i].HasId &&
         s->Flip[i].Id == Data->CrtcVsyncWithMultiPlaneOverlay2
-                             .pMultiPlaneOverlayVsyncInfo->PresentId)
+                             .pMultiPlaneOverlayVsyncInfo->PresentId) {
+      CHECK(s->Flip[i].Sequence >= s->Reported[target]); /* never backwards */
       Completed(target, s->Flip[i].Sequence);
+    }
 }
 
 /* ---- Windows flips ------------------------------------------------------------------------------------------------- */
@@ -1608,6 +1733,7 @@ static NTSTATUS Flip(ULONG n) {
   K.Irql = old;
   if (!NT_SUCCESS(status)) {
     /* It never went to a screen. */
+    RefusedId = id;
     CHECK(s->Flip[slot].Sequence > s->Complete);
     s->Flip[slot].Sequence = 0;
     s->Buffer[b].Sequence = 0;
@@ -1632,6 +1758,7 @@ static ULONG Screens(ULONG source) {
 
 static VOID WindowsStep(VOID) {
   CheckReads();
+  CHECK(!NeedDpc);
   if (K.Clock >= S.Due)
     PanelSync();
   for (ULONG n = 0; n < TARGETS; n++) {
@@ -1640,7 +1767,7 @@ static VOID WindowsStep(VOID) {
 
     if (s->Waiting != 0 && K.Clock - s->Waiting > s->MaxGap)
       s->MaxGap = K.Clock - s->Waiting;
-    if (!Flipping || Panel == NULL || Screens(n) == 0 || !s->Ready || !s->Visible)
+    if (!Flipping || !VsyncOn || n == Holding || Panel == NULL || Screens(n) == 0 || !s->Ready || !s->Visible)
       continue;
     for (ULONG b = 0; b < BUFFERS; b++)
       waiting += s->Buffer[b].Sequence > s->Complete;
@@ -1648,7 +1775,35 @@ static VOID WindowsStep(VOID) {
       (void)Flip(n);
   }
 }
-static ULONGLONG WindowsNext(VOID) { return S.Due; }
+/* Called when nothing is left to do: no message may lie unread. */
+static ULONGLONG WindowsNext(VOID) {
+  const DEX_ADAPTER *a = Panel != NULL ? DexFind(Panel) : NULL;
+
+  for (ULONG i = 0; a != NULL && i < a->Units; i++) {
+    const DEX_UNIT *u = a->Unit[i];
+
+    CHECK(!u->Core.Listening || u->Core.InHead == u->Core.InTail ||
+          K.Clock < K.Asleep);
+  }
+  return S.Due;
+}
+/* The firmware goes on while the driver holds its processor, and a silenced
+ * pipe has nothing left that could interrupt. */
+static VOID HighLevel(BOOLEAN ends) {
+  if (!ends) {
+    if (K.Chance != 0 && Random(8) == 0)
+      for (ULONG p = 0; p < PIPES; p++)
+        (void)Machine[p]->Step();
+    (void)DevicesInterrupt(); /* just before the level was raised */
+    return;
+  }
+  for (ULONG p = 0; p < PIPES; p++) {
+    const DEX_UNIT *u = (const DEX_UNIT *)Attached[p];
+
+    if (u != NULL && u->Quiet != 0)
+      CHECK(!Machine[p]->Line() && !Machine[p]->Running());
+  }
+}
 
 /* ---- the machine goes on ------------------------------------------------------------------------------------------------ */
 
@@ -1661,24 +1816,31 @@ static BOOLEAN DevicesStep(VOID) {
   CheckReads();
   return busy;
 }
-static BOOLEAN Interrupts; /* the adapter's interrupt is connected */
 static BOOLEAN DevicesInterrupt(VOID) {
-  static ULONGLONG at;
-  static ULONG count;
+  const KIRQL old = K.Irql;
+  ULONG count = 0;
+
+  /* Level-triggered: whoever was interrupted goes on when the line is low. */
+  while (Interrupts && Panel != NULL &&
+         (Machine[0]->Line() || Machine[1]->Line())) {
+    CHECK(++count < 5000 && "the line stays up");
+    K.Irql = DEVICE_LEVEL;
+    (void)Ddi.DxgkDdiInterruptRoutine(Panel, Random(5));
+    CHECK(K.Irql == DEVICE_LEVEL && K.Spins == 0);
+    K.Irql = old;
+  }
+  return count != 0;
+}
+/* The line belongs to several devices: the routine is asked for all. */
+static VOID AnyInterrupt(VOID) {
   const KIRQL old = K.Irql;
 
-  if (!Interrupts || !(Machine[0]->Line() || Machine[1]->Line()))
-    return FALSE;
-  if (at != K.Clock) {
-    at = K.Clock;
-    count = 0;
-  }
-  CHECK(++count < 5000 && "the line stays up");
+  if (!Interrupts || Panel == NULL)
+    return;
   K.Irql = DEVICE_LEVEL;
-  (void)Ddi.DxgkDdiInterruptRoutine(Panel, Random(5));
+  (void)Ddi.DxgkDdiInterruptRoutine(Panel, 0);
   CHECK(K.Irql == DEVICE_LEVEL && K.Spins == 0);
   K.Irql = old;
-  return TRUE;
 }
 static ULONGLONG DevicesNext(VOID) {
   const ULONGLONG a = Machine[0]->Next(), b = Machine[1]->Next();
@@ -1740,6 +1902,7 @@ static NTSTATUS StartAdapter(VOID) {
   Interrupts = TRUE; /* Windows connects it before StartDevice */
   Sources = Children = 9;
   status = Ddi.DxgkDdiStartDevice(Panel, &info, &w, &Sources, &Children);
+  CHECK(Panel->Interface.DxgkCbGetDeviceInformation == WInformation);
   return status;
 }
 
@@ -1764,6 +1927,7 @@ static VOID AskChildren(VOID) {
     RtlZeroMemory(&status, sizeof(status));
     status.Type = StatusConnection;
     status.ChildUid = i;
+    Child.Asked[i] = TRUE;
     CHECK(Ddi.DxgkDdiQueryChildStatus(Panel, &status, FALSE) == STATUS_SUCCESS);
     if (!Child.Changed)
       Child.Connected[i] = status.HotPlug.Connected != 0;
@@ -1773,8 +1937,10 @@ static VOID AskChildren(VOID) {
 }
 
 static VOID Vsync(BOOLEAN on) {
+  VsyncOn = VsyncOn || on;
   CHECK(Ddi.DxgkDdiControlInterrupt(Panel, DXGK_INTERRUPT_CRTC_VSYNC, on) ==
         STATUS_SUCCESS);
+  VsyncOn = on;
 }
 
 static WCHAR ServicePath[] = L"\\Registry\\Machine\\Service";
@@ -1793,7 +1959,8 @@ static VOID NewWorld(ULONG seed, ULONG chance) {
   Port[0].Exists = Port[1].Exists = TRUE;
   Port[0].Epoch = Port[1].Epoch = 0;
   NextHigh = NextLow = 0;
-  Flipping = Legacy = Expired = FALSE;
+  Flipping = Legacy = Expired = VsyncOn = NeedDpc = TwoProcessors = FALSE;
+  RefusedId = 0;
   Sequence = PresentIds = 0;
   ViewPhysical = SEGMENT_PHYSICAL;
   for (ULONG t = 0; t < TARGETS; t++)
@@ -1833,11 +2000,12 @@ static VOID StopAdapter(VOID) {
   CHECK(Ddi.DxgkDdiStopDevice(Panel) == STATUS_SUCCESS);
   for (ULONG t = 0; t < TARGETS; t++)
     Shows[t] = DEX_NO_SOURCE;
-  CHECK(K.Threads == 0 && Arrivals.Routine == NULL && K.Files == 0);
+  CHECK(K.Threads == PortsRace && Arrivals.Routine == NULL && K.Files == 0);
   for (ULONG i = 0; i < 2; i++)
     CHECK(Port[i].References == 0 && Port[i].Callback == NULL &&
           Port[i].Held == 0 && Port[i].Torn == 0);
   Interrupts = FALSE;
+  Play(50 * MS); /* and it is quiet */
 }
 static VOID Remove(VOID) {
   CHECK(Ddi.DxgkDdiRemoveDevice(Panel) == STATUS_SUCCESS);
@@ -1936,13 +2104,66 @@ static VOID MustSupport(VIDPN *v, int line) {
   Print(v);
   CHECK(FALSE && "offered, but not supported");
 }
+/* What Windows could ask for; it changes when a monitor comes or goes. */
+static ULONG Monitors(VOID) {
+  const DEX_ADAPTER *a = DexFind(Panel);
+  ULONG sum = 0;
+
+  for (ULONG i = 0; a != NULL && i < a->Units; i++)
+    sum = sum * 1000 + a->Unit[i]->Modes.Count * 2 +
+          (a->Unit[i]->Connected != 0);
+  return sum;
+}
 
 /* Pins everything, as Windows does, by what was offered.  pick: 0 = the
  * largest size, else random. */
-static VOID PinAll(VIDPN *v, BOOLEAN random) {
-  MustSupport(v, __LINE__);
-  CHECK(Enumerate(v, D3DKMDT_EPT_NOPIVOT, 0, 0) == STATUS_SUCCESS);
+static DEX_SIZE Want; /* this size instead of the largest */
+/* A "no" is right if a monitor went since the last question: FALSE. */
+#define STILL(yes, line)                                                       \
+  do {                                                                         \
+    if (!(yes)) {                                                              \
+      if (Monitors() != monitors)                                              \
+        return FALSE;                                                          \
+      MustSupport(v, line);                                                    \
+      CHECK(FALSE && "a question has failed");                                 \
+    }                                                                          \
+  } while (0)
+static BOOLEAN TryPin(VIDPN *v, BOOLEAN random) {
+  const ULONG monitors = Monitors();
+
+  STILL(Supported(v), __LINE__);
+  STILL(Enumerate(v, D3DKMDT_EPT_NOPIVOT, 0, 0) == STATUS_SUCCESS, __LINE__);
   Offered(v);
+  /* The question about one free set leaves that one alone. */
+  for (ULONG i = 0; i < v->Paths; i++) {
+    const ULONG n = v->Path[i].VidPnSourceId, k = v->Path[i].VidPnTargetId;
+    const SOURCE_SET *s = v->Source[n];
+    const TARGET_SET *t = v->Target[k];
+
+    STILL(Enumerate(v, D3DKMDT_EPT_VIDPNSOURCE, n, k) == STATUS_SUCCESS, __LINE__);
+    CHECK(v->Source[n] == s);
+    t = v->Target[k];
+    STILL(Enumerate(v, D3DKMDT_EPT_VIDPNTARGET, n, k) == STATUS_SUCCESS, __LINE__);
+    CHECK(v->Target[k] == t);
+  }
+  /* Sometimes the monitors come first. */
+  for (ULONG i = 0; random && Random(2) != 0 && i < v->Paths; i++) {
+    D3DKMDT_VIDPN_PRESENT_PATH *p = &v->Path[i];
+    TARGET_SET *t = v->Target[p->VidPnTargetId];
+
+    if (p->VidPnTargetId == 0)
+      continue;
+    t->Pinned = 1 + Random(t->Count);
+    STILL(Supported(v), __LINE__);
+    STILL(Enumerate(v, D3DKMDT_EPT_NOPIVOT, 0, 0) == STATUS_SUCCESS, __LINE__);
+    Offered(v);
+    if (p->ContentTransformation.ScalingSupport.Identity && Random(2) != 0) {
+      p->ContentTransformation.Scaling = D3DKMDT_VPPS_IDENTITY;
+      STILL(Supported(v), __LINE__);
+      STILL(Enumerate(v, D3DKMDT_EPT_NOPIVOT, 0, 0) == STATUS_SUCCESS, __LINE__);
+      Offered(v);
+    }
+  }
   for (ULONG i = 0; i < v->Paths; i++) {
     D3DKMDT_VIDPN_PRESENT_PATH *p = &v->Path[i];
     SOURCE_SET *s = v->Source[p->VidPnSourceId];
@@ -1956,10 +2177,15 @@ static VOID PinAll(VIDPN *v, BOOLEAN random) {
             s->Mode[best].Format.Graphics.PrimSurfSize.cx *
                 s->Mode[best].Format.Graphics.PrimSurfSize.cy)
           best = m;
+      for (ULONG m = 0; Want.Width != 0 && m < s->Count; m++)
+        if (s->Mode[m].Format.Graphics.PrimSurfSize.cx == Want.Width &&
+            s->Mode[m].Format.Graphics.PrimSurfSize.cy == Want.Height &&
+            s->Mode[m].Format.Graphics.PixelFormat == D3DDDIFMT_A8R8G8B8)
+          best = m;
       s->Pinned = 1 + (random ? Random(s->Count) : best);
-      MustSupport(v, __LINE__);
-      CHECK(Enumerate(v, D3DKMDT_EPT_VIDPNSOURCE, p->VidPnSourceId,
-                      p->VidPnTargetId) == STATUS_SUCCESS);
+      STILL(Supported(v), __LINE__);
+      STILL(Enumerate(v, D3DKMDT_EPT_VIDPNSOURCE, p->VidPnSourceId,
+                      p->VidPnTargetId) == STATUS_SUCCESS, __LINE__);
       Offered(v);
       t = v->Target[p->VidPnTargetId];
     }
@@ -1973,14 +2199,17 @@ static VOID PinAll(VIDPN *v, BOOLEAN random) {
        * refuses the wrong ones here; so it does without monitors too. */
       if (p->VidPnTargetId == 0 && !Supported(v))
         t->Pinned = 1 + best;
-      MustSupport(v, __LINE__);
-      CHECK(Enumerate(v, D3DKMDT_EPT_VIDPNTARGET, p->VidPnSourceId,
-                      p->VidPnTargetId) == STATUS_SUCCESS);
+      STILL(Supported(v), __LINE__);
+      STILL(Enumerate(v, D3DKMDT_EPT_VIDPNTARGET, p->VidPnSourceId,
+                      p->VidPnTargetId) == STATUS_SUCCESS, __LINE__);
       Offered(v);
     }
     /* The panel's code leaves its pivot out of account, so once without. */
-    CHECK(Enumerate(v, D3DKMDT_EPT_NOPIVOT, 0, 0) == STATUS_SUCCESS);
-    {
+    STILL(Enumerate(v, D3DKMDT_EPT_NOPIVOT, 0, 0) == STATUS_SUCCESS, __LINE__);
+    if (p->ContentTransformation.Scaling != D3DKMDT_VPPS_UNPINNED) {
+      p->ContentTransformation.Rotation = D3DKMDT_VPPR_IDENTITY;
+      STILL(Supported(v), __LINE__);
+    } else {
       const D3DKMDT_VIDPN_PRESENT_PATH_SCALING_SUPPORT b =
           p->ContentTransformation.ScalingSupport;
       D3DKMDT_VIDPN_PRESENT_PATH_SCALING list[4];
@@ -1997,12 +2226,14 @@ static VOID PinAll(VIDPN *v, BOOLEAN random) {
       CHECK(n != 0);
       p->ContentTransformation.Scaling = list[random ? Random(n) : 0];
       p->ContentTransformation.Rotation = D3DKMDT_VPPR_IDENTITY;
-      MustSupport(v, __LINE__);
-      CHECK(Enumerate(v, D3DKMDT_EPT_SCALING, p->VidPnSourceId,
-                      p->VidPnTargetId) == STATUS_SUCCESS);
+      STILL(Supported(v), __LINE__);
+      STILL(Enumerate(v, D3DKMDT_EPT_SCALING, p->VidPnSourceId,
+                      p->VidPnTargetId) == STATUS_SUCCESS, __LINE__);
     }
   }
+  return TRUE;
 }
+static VOID PinAll(VIDPN *v, BOOLEAN random) { CHECK(TryPin(v, random)); }
 
 /* The route of Windows' own books after a commit. */
 static VOID NewRoute(const VIDPN *v, ULONG affected) {
@@ -2026,6 +2257,17 @@ static VOID NewRoute(const VIDPN *v, ULONG affected) {
     s->MaxGap = 0;
   }
 }
+/* The panel is dark or not as Windows wants its source, and dark if only the
+ * monitors have a path. */
+static VOID Seen(VOID) {
+  if (OnlyPanel || (Shows[0] == DEX_NO_SOURCE && Shows[1] == DEX_NO_SOURCE &&
+                    Shows[2] == DEX_NO_SOURCE))
+    return;
+  if (Shows[0] == DEX_NO_SOURCE)
+    CHECK(!S.Visible);
+  else if (Source[Shows[0]].Said) /* before that the driver may choose */
+    CHECK(S.Visible == Source[Shows[0]].Visible);
+}
 static NTSTATUS CommitOne(VIDPN *v, ULONG affected, BOOLEAN off) {
   const ULONGLONG begin = K.Clock;
   DXGKARG_COMMITVIDPN a;
@@ -2036,12 +2278,16 @@ static NTSTATUS CommitOne(VIDPN *v, ULONG affected, BOOLEAN off) {
   a.AffectedVidPnSourceId = affected;
   a.MonitorConnectivityChecks = D3DKMDT_MCC_IGNORE;
   a.Flags.PathPoweredOff = off;
-  Flipping = FALSE; /* Windows holds the flips of a source meanwhile */
+  Holding = affected; /* Windows holds the flips of a source meanwhile */
+  if (affected == D3DDDI_ID_ALL)
+    Flipping = FALSE;
   status = Ddi.DxgkDdiCommitVidPn(Panel, &a);
+  Holding = DEX_NO_SOURCE;
   CHECK(Objects == 0 && K.Irql == 0 && Thread[0].Critical == 0);
   CHECK(K.Clock - begin <= 2100 * MS);
   if (NT_SUCCESS(status))
     NewRoute(v, affected);
+  Seen();
   Flipping = TRUE;
   CheckReads();
   return status;
@@ -2052,7 +2298,8 @@ static VOID Visibility(ULONG n, BOOLEAN on) {
   CHECK(Ddi.DxgkDdiSetVidPnSourceVisibility(Panel, &a) == STATUS_SUCCESS);
   for (ULONG i = 0; i < TARGETS; i++)
     if (n == D3DDDI_ID_ALL || n == i)
-      Source[i].Visible = on;
+      Source[i].Visible = on, Source[i].Said = TRUE;
+  Seen();
 }
 
 static BOOLEAN SameBuffers(const VIDPN *v, const ULONG *shows) {
@@ -2075,16 +2322,23 @@ static BOOLEAN SameBuffers(const VIDPN *v, const ULONG *shows) {
 
 /* A complete change of the display.  The pictures of a source with another
  * size are new allocations. */
+static BOOLEAN KeepOn; /* never hides what has all its buffers */
 static NTSTATUS Show(const ULONG *shows, BOOLEAN random) {
   VIDPN *v = NewVidPn(shows);
   const BOOLEAN all = Random(2) != 0;
   NTSTATUS status = STATUS_SUCCESS;
+  ULONG before[TARGETS];
   BOOLEAN hide;
 
-  PinAll(v, random);
+  RtlCopyMemory(before, Shows, sizeof(before));
+
+  if (!TryPin(v, random)) {
+    FreeVidPn(v); /* Windows begins again with the new monitors */
+    return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+  }
   /* Before a commit Windows switches the sources that change off.  No page
    * promises that, so sometimes it does not, when all buffers stay. */
-  hide = Random(2) != 0 || !SameBuffers(v, shows);
+  hide = !SameBuffers(v, shows) || (!KeepOn && Random(2) != 0);
   for (ULONG n = 0; hide && n < TARGETS; n++)
     if (Source[n].Visible)
       Visibility(n, FALSE);
@@ -2097,30 +2351,36 @@ static NTSTATUS Show(const ULONG *shows, BOOLEAN random) {
       status = CommitOne(v, n, FALSE);
   }
   if (NT_SUCCESS(status)) {
-    for (ULONG n = 0; n < TARGETS; n++) {
-      const SOURCE_SET *s = v->Source[n];
-      BOOLEAN used = FALSE;
-
-      for (ULONG t = 0; t < TARGETS; t++)
-        used = used || shows[t] == n;
-      if (!used)
-        continue;
-      {
+    for (ULONG n = 0; n < TARGETS; n++)
+      if (Screens(n) != 0) {
+        const SOURCE_SET *s = v->Source[n];
         const D3DKMDT_GRAPHICS_RENDERING_FORMAT *g =
             &s->Mode[s->Pinned - 1].Format.Graphics;
 
         MakeBuffers(n, g->PrimSurfSize.cx, g->PrimSurfSize.cy, g->PixelFormat);
       }
-      /* The first picture comes while the source is hidden. */
-      {
+    if (Random(3) == 0)
+      Play(Random(900) * MS); /* the first picture is not ready yet */
+    /* It comes while the source is hidden. */
+    for (ULONG n = 0; n < TARGETS; n++)
+      if (Screens(n) != 0) {
         const NTSTATUS first = Flip(n);
 
         CHECK(NT_SUCCESS(first) || (!hide && first == STATUS_DEVICE_BUSY));
+        Visibility(n, TRUE);
       }
-      Visibility(n, TRUE);
-    }
+    if (shows[0] == DEX_NO_SOURCE &&
+        (shows[1] != DEX_NO_SOURCE || shows[2] != DEX_NO_SOURCE))
+      CHECK(!S.Visible); /* "second screen only": the panel is dark */
     for (ULONG t = 0; t < TARGETS; t++)
       CHECK(Shows[t] == shows[t]);
+  } else {
+    /* Commits before the failed one count.  A source with another screen gets
+     * a new picture, as after every change. */
+    for (ULONG t = 0; t < TARGETS; t++)
+      if (Shows[t] != before[t] && Shows[t] != DEX_NO_SOURCE &&
+          Source[Shows[t]].Ready)
+        (void)Flip(Shows[t]);
   }
   if (TheVidPn != NULL)
     FreeVidPn(TheVidPn);
@@ -2454,16 +2714,50 @@ static VOID PortLeaves(VOID) {
   Begin(6, 60);
   for (ULONG i = 0; i < 24; i++) {
     PORT *p = &Port[i & 1];
+    ULONG pipe;
 
     Describe("port leaves, round %u", i);
     Settle();
+    pipe = p->Pipe;
+    CHECK(p->Held != 0);
     Leave(p, (i & 2) != 0);
     Play((i & 4) != 0 ? 10 * MS : 2000 * MS);
-    CHECK((i & 4) != 0 || Child.Connected[1 + (i & 1)] == FALSE ||
-          Port[1 - (i & 1)].Held != 0);
+    CHECK((i & 4) != 0 || !Child.Connected[pipe]);
     CHECK(Child.Connected[0]);
     Arrive(p);
   }
+  for (ULONG i = 0; i < 24; i++) {
+    PORT *p = &Port[i & 1];
+
+    Describe("port stays, round %u", i);
+    Settle();
+    Stay(p);
+    CHECK(p->Callback != NULL && p->Leaves != NULL && p->References == 1);
+    Play((i & 4) != 0 ? 10 * MS : 2000 * MS);
+  }
+  for (ULONG i = 0; i < 4; i++) {
+    Describe("port stays, not asked, round %u", i);
+    Settle();
+    Calms(&Port[i & 1]);
+    CHECK(Port[i & 1].Callback != NULL && Port[i & 1].References == 1);
+  }
+  Settle();
+  CHECK(Port[0].Held != 0 && Port[1].Held != 0);
+  /* A port that does not talk to us may still go and come. */
+  Describe("port refuses");
+  Leave(&Port[0], FALSE);
+  RefuseListen = TRUE;
+  Arrive(&Port[0]);
+  CHECK(Port[0].Leaves != NULL && Port[0].References == 0);
+  Stay(&Port[0]);
+  CHECK(Port[0].Leaves != NULL && Port[0].References == 0);
+  RefuseListen = FALSE;
+  Stay(&Port[0]);
+  CHECK(Port[0].Callback != NULL);
+  Leave(&Port[0], TRUE);
+  RefuseListen = TRUE;
+  Arrive(&Port[0]);
+  RefuseListen = FALSE;
   End();
 }
 
@@ -2492,7 +2786,9 @@ static VOID Storm(ULONG seed, ULONG chance) {
         Pulse(n);
       break;
     case 3:
-      if (p->Exists)
+      if (p->Exists && Random(3) == 0)
+        Stay(p);
+      else if (p->Exists)
         Leave(p, Random(2) != 0);
       else
         Arrive(p);
@@ -2515,7 +2811,9 @@ static VOID Storm(ULONG seed, ULONG chance) {
     case 6: {
       const ULONG s = Random(TARGETS);
 
-      if (Source[s].Ready)
+      /* Without any path at all the panel shows its old picture, as it does
+       * without this driver's monitors. */
+      if (Source[s].Ready && Screens(0) + Screens(1) + Screens(2) != 0)
         Visibility(s, !Source[s].Visible);
       break;
     }
@@ -2672,6 +2970,13 @@ static VOID Dead(VOID) {
   Play(1500 * MS);
   MonitorsIn(1);
   CHECK(!Child.Connected[1] && Machine[0]->Resets() == resets);
+  Cable(1, FALSE);
+  Cable(0, FALSE);
+  Play(1500 * MS);
+  MonitorsIn(1);
+  CHECK(Child.Connected[2]); /* the other pipe serves its port now */
+  Machine[0]->Chatter();
+  Play(100 * MS);
   /* Nor after a restart of the adapter; the other pipe works. */
   StopAdapter();
   CHECK(Receipt(L"Wom1DisplayExtDead") == 1);
@@ -2710,6 +3015,7 @@ static VOID Restarts(VOID) {
   End();
 }
 
+static VOID DarkPath(VOID);
 /* Every single request for memory, a view, a thread, a device may fail. */
 static VOID Failures(VOID) {
   static const ULONG alone[TARGETS] = {0, DEX_NO_SOURCE, DEX_NO_SOURCE};
@@ -2739,6 +3045,10 @@ static VOID Failures(VOID) {
     }
     Play(1500 * MS);
     Alive(300, 20);
+    if (Sources == TARGETS && !Child.Connected[1]) {
+      CHECK(Show(alone, FALSE) == STATUS_SUCCESS);
+      DarkPath(); /* also if the pipe has no thread */
+    }
     End();
     if (K.Allocations < n)
       break;
@@ -2751,11 +3061,12 @@ static VOID Failures(VOID) {
 static VOID WrongRows(VOID) {
   static const ULONG alone[TARGETS] = {0, DEX_NO_SOURCE, DEX_NO_SOURCE};
 
-  for (ULONG i = 0; i < 13; i++) {
+  for (ULONG i = 0; i < 16; i++) {
     ULONG pipes = 1; /* one is damaged, the other one works */
+    ULONG hidden;
 
     Describe("wrong rows %u", i);
-    RowsOfPipes = i == 0 ? 0 : i == 1 ? 1 : PIPES;
+    RowsOfPipes = i == 0 ? 0 : i == 1 || i == 15 ? 1 : PIPES;
     NewWorld(13, 0);
     RowsOfPipes = PIPES;
     {
@@ -2779,15 +3090,21 @@ static VOID WrongRows(VOID) {
         ViewPhysical += 0x4000;
       } else if (i == 12) {
         T.H.Checksum++; /* only read at DriverEntry: no change */
+      } else if (i == 13) { /* all are there, and one twice */
+        for (ULONG k = l->Count++; k > 2; k--)
+          d[k] = d[k - 1];
+      } else if (i == 14 || i == 15) {
+        d[2].u.Memory.Start.QuadPart += 0x1000;
       }
+      hidden = l->Count - 1;
     }
-    if (i == 0 || i == 11)
+    if (i == 0 || i == 11 || i == 15)
       pipes = 0;
     else if (i == 12)
       pipes = 2;
     CHECK(StartAdapter() == STATUS_SUCCESS);
     CHECK(Sources == 1 + pipes && Children == 1 + pipes);
-    CHECK(Receipt(L"Wom1DisplayExtHidden") != 0xffffffffu);
+    CHECK(Receipt(L"Wom1DisplayExtHidden") == hidden);
     AskChildren();
     Vsync(TRUE);
     OnlyPanel = TRUE;
@@ -2930,6 +3247,9 @@ static NTSTATUS TryFlip(ULONG n, ULONG wrong) {
   case 16:
     a.ppPlanes = NULL;
     break;
+  case 17:
+    b.Handle.Object.Description.Pitch += 4;
+    break;
   }
   return Ddi.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3(Panel, &a);
 }
@@ -3027,7 +3347,7 @@ static VOID Questions(VOID) {
           c.Plane[0].LayerIndex = 1;
         CHECK(!PlanesOk(&c) && c.A.ReturnInfo.FailingPlane == 0);
       }
-      for (ULONG k = 1; monitor && k <= 16; k++)
+      for (ULONG k = 1; monitor && k <= 17; k++)
         CHECK(TryFlip(n, k) == STATUS_INVALID_PARAMETER);
       /* A small full-screen program and a pointer. */
       {
@@ -3175,6 +3495,536 @@ static VOID Questions(VOID) {
   End();
 }
 
+/* ---- single safeguards --------------------------------------------------------------------------------------------------------------------- */
+
+/* A path to a target without a monitor: Windows' idea of it may be old. */
+static VOID Force(VIDPN *v, ULONG t) {
+  const ULONG n = PathTo(v, t)->VidPnSourceId;
+  D3DKMDT_VIDPN_SOURCE_MODE *m = &v->Source[n]->Mode[0];
+  D3DKMDT_VIDPN_TARGET_MODE *g = &v->Target[t]->Mode[0];
+  D3DKMDT_2DREGION size = {1920, 1080}, total = {2200, 1125};
+
+  m->Type = D3DKMDT_RMT_GRAPHICS;
+  m->Format.Graphics.PrimSurfSize = m->Format.Graphics.VisibleRegionSize = size;
+  m->Format.Graphics.Stride = 1920 * 4;
+  m->Format.Graphics.PixelFormat = D3DDDIFMT_A8R8G8B8;
+  m->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
+  g->VideoSignalInfo.ActiveSize = size;
+  g->VideoSignalInfo.TotalSize = total;
+  g->VideoSignalInfo.VSyncFreq.Numerator = 60;
+  g->VideoSignalInfo.VSyncFreq.Denominator = 1;
+  v->Source[n]->Count = v->Source[n]->Pinned = 1;
+  v->Target[t]->Count = v->Target[t]->Pinned = 1;
+  PathTo(v, t)->ContentTransformation.Scaling = D3DKMDT_VPPS_IDENTITY;
+  PathTo(v, t)->ContentTransformation.Rotation = D3DKMDT_VPPR_IDENTITY;
+}
+static NTSTATUS CommitRaw(VIDPN *v, ULONG affected, BOOLEAN enforce) {
+  DXGKARG_COMMITVIDPN a;
+
+  RtlZeroMemory(&a, sizeof(a));
+  a.hFunctionalVidPn = (D3DKMDT_HVIDPN)v;
+  a.AffectedVidPnSourceId = affected;
+  a.MonitorConnectivityChecks = enforce ? D3DKMDT_MCC_ENFORCE : D3DKMDT_MCC_IGNORE;
+  return Ddi.DxgkDdiCommitVidPn(Panel, &a);
+}
+static VOID Replace(VIDPN *v) {
+  if (TheVidPn != NULL)
+    FreeVidPn(TheVidPn);
+  TheVidPn = v;
+}
+/* The panel stays as it is; target 1 gets source 1.  Flips go on for both. */
+static VOID DarkPath(VOID) {
+  static const ULONG shows[TARGETS] = {0, 1, DEX_NO_SOURCE};
+  VIDPN *v = NewVidPn(shows);
+  const ULONGLONG begin = K.Clock;
+
+  CHECK(Shows[0] == 0 && !Child.Connected[1]);
+  *v->Source[0] = *TheVidPn->Source[0];
+  *v->Target[0] = *TheVidPn->Target[0];
+  *PathTo(v, 0) = *PathTo(TheVidPn, 0);
+  Force(v, 1);
+  CHECK(!Supported(v));
+  CHECK(CommitRaw(v, D3DDDI_ID_ALL, TRUE) ==
+        STATUS_GRAPHICS_INVALID_VIDPN_TOPOLOGY);
+  CHECK(CommitOne(v, D3DDDI_ID_ALL, FALSE) == STATUS_SUCCESS);
+  CHECK(K.Clock - begin < 100 * MS); /* there is nothing to wait for */
+  Replace(v);
+  MakeBuffers(1, 1920, 1080, D3DDDIFMT_A8R8G8B8);
+  CHECK(Flip(1) == STATUS_SUCCESS);
+  Visibility(1, TRUE);
+  Play(300 * MS);
+  Alive(500, 30);
+}
+static VOID NoMonitor(VOID) {
+  static const ULONG alone[TARGETS] = {0, DEX_NO_SOURCE, DEX_NO_SOURCE},
+                     two[TARGETS] = {0, 1, DEX_NO_SOURCE};
+
+  Begin(15, 40);
+  CHECK(Show(alone, FALSE) == STATUS_SUCCESS);
+  DarkPath();
+  Describe("the monitor of a path is pulled");
+  MonitorsIn(1);
+  CHECK(Show(two, FALSE) == STATUS_SUCCESS);
+  Play(1500 * MS);
+  Alive(300, 40);
+  Cable(0, FALSE);
+  Play(1500 * MS);
+  CHECK(!Child.Connected[1]);
+  Alive(500, 30); /* Windows has not taken the path away */
+  /* A flip that failed is not the last picture of anybody. */
+  Describe("a flip fails, then the monitor goes");
+  Settle();
+  Flipping = FALSE;
+  Play(100 * MS);
+  {
+    static const ULONG both[TARGETS] = {0, 0, DEX_NO_SOURCE},
+                       away[TARGETS] = {1, 0, DEX_NO_SOURCE};
+    VIDPN *back = NewVidPn(both), *v = NewVidPn(away);
+    ULONG resets;
+
+    Want = (DEX_SIZE){1920, 1080};
+    PinAll(back, FALSE);
+    PinAll(v, FALSE);
+    CHECK(Show(both, FALSE) == STATUS_SUCCESS);
+    Want = (DEX_SIZE){0, 0};
+    Play(1500 * MS);
+    Flipping = FALSE;
+    Play(100 * MS);
+    resets = Machine[0]->Resets();
+    S.Refuse = 1;
+    CHECK(!NT_SUCCESS(Flip(0)));
+    Play(500 * MS);
+    CHECK(Machine[0]->Resets() == resets && Machine[0]->Showing());
+    /* The panel goes and comes; nobody waits for the monitor then. */
+    CHECK(CommitOne(v, D3DDDI_ID_ALL, FALSE) == STATUS_SUCCESS);
+    CHECK(CommitOne(back, D3DDDI_ID_ALL, FALSE) == STATUS_SUCCESS);
+    Flipping = FALSE;
+    FreeVidPn(v);
+    Replace(back);
+    Play(500 * MS);
+    CHECK(Machine[0]->Resets() == resets && Machine[0]->Showing());
+    Cable(0, FALSE);
+    Play(500 * MS);
+    Flipping = TRUE;
+    Alive(500, 30);
+  }
+  End();
+}
+
+/* The panel gets another source while nothing is hidden before. */
+static VOID Moves(VOID) {
+  static const ULONG a[TARGETS] = {0, 1, 2}, b[TARGETS] = {1, 0, 2},
+                     c[TARGETS] = {DEX_NO_SOURCE, 0, 1},
+                     d[TARGETS] = {DEX_NO_SOURCE, 1, 2};
+
+  Begin(16, 0);
+  MonitorsIn(3);
+  Want = (DEX_SIZE){1920, 1080};
+  KeepOn = TRUE;
+  CHECK(Show(a, FALSE) == STATUS_SUCCESS);
+  Play(1500 * MS);
+  for (ULONG i = 0; i < 32; i++) {
+    const ULONG *next = i % 4 == 0   ? b
+                        : i % 4 == 1 ? c
+                        : i % 4 == 2 ? d
+                                     : a;
+
+    Describe("move %u", i);
+    if (i % 4 == 0) { /* fails first: the old picture is back */
+      S.FailCommit = 1;
+      CHECK(!NT_SUCCESS(Show(next, FALSE)));
+      /* One commit for each source may have taken it from the panel first. */
+      CHECK(S.Visible == (Shows[0] != DEX_NO_SOURCE));
+      Play(300 * MS);
+      Alive(200, 30);
+    }
+    CHECK(Show(next, FALSE) == STATUS_SUCCESS);
+    if (next == c || next == d) {
+      Visibility(D3DDDI_ID_ALL, TRUE);
+      Visibility(0, TRUE);
+      CHECK(!S.Visible);
+    }
+    Play(Random(40) * MS);
+    Alive(300, 20);
+  }
+  /* The old source goes on elsewhere, and the new one has no flip yet: the
+   * panel must not go on reading the old one's last picture. */
+  for (ULONG i = 0; i < 4; i++) {
+    VIDPN *v = NewVidPn(b);
+
+    Describe("moved without a flip %u", i);
+    PinAll(v, FALSE);
+    CHECK(Show(a, FALSE) == STATUS_SUCCESS);
+    Play(1500 * MS);
+    Flipping = FALSE;
+    Play(100 * MS);
+    CHECK(S.Visible);
+    CHECK(CommitOne(v, D3DDDI_ID_ALL, FALSE) == STATUS_SUCCESS);
+    Flipping = FALSE;
+    Replace(v);
+    for (ULONG n = 0; n < 2 * BUFFERS; n++) {
+      Play(500 * MS);
+      CHECK(Flip(0) == STATUS_SUCCESS);
+    }
+    Play(100 * MS);
+    CHECK(Source[0].Complete == Source[0].Newest);
+    Flipping = TRUE;
+    Alive(500, 20);
+  }
+  /* Flips that are under way when a second screen joins the source. */
+  for (ULONG i = 0; i < 40; i++) {
+    static const ULONG apart[TARGETS] = {0, 1, DEX_NO_SOURCE},
+                       second[TARGETS] = {DEX_NO_SOURCE, 0, DEX_NO_SOURCE},
+                       joined[TARGETS] = {0, 0, DEX_NO_SOURCE};
+    VIDPN *v = NewVidPn(joined);
+
+    Describe("join %u", i);
+    PinAll(v, FALSE);
+    CHECK(Show(i % 2 == 0 ? apart : second, FALSE) == STATUS_SUCCESS);
+    Play(1500 * MS);
+    Flipping = FALSE;
+    Play(100 * MS + Random(17000));
+    CHECK(Source[0].Complete == Source[0].Newest);
+    CHECK(Flip(0) == STATUS_SUCCESS);
+    CHECK(CommitOne(v, D3DDDI_ID_ALL, FALSE) == STATUS_SUCCESS);
+    Flipping = FALSE;
+    Replace(v);
+    Visibility(0, TRUE);
+    Play(300 * MS);
+    CHECK(Source[0].Complete == Source[0].Newest); /* without another flip */
+    Flipping = TRUE;
+    Alive(300, 20);
+  }
+  Want = (DEX_SIZE){0, 0};
+  KeepOn = FALSE;
+  End();
+}
+
+/* Commits that cannot be, and what a commit says about seeing. */
+static VOID Commits(VOID) {
+  static const ULONG to2[TARGETS] = {0, 2, 2}, to1[TARGETS] = {0, 1, 2},
+                     moved[TARGETS] = {1, DEX_NO_SOURCE, DEX_NO_SOURCE};
+  VIDPN *v;
+  DXGKARG_COMMITVIDPN off;
+
+  /* Windows has not said yet that anything is to be seen. */
+  Begin(17, 0);
+  v = NewVidPn(moved);
+  PinAll(v, FALSE);
+  CHECK(CommitOne(v, D3DDDI_ID_ALL, FALSE) == STATUS_SUCCESS);
+  CHECK(!S.Visible);
+  Replace(v);
+  Settle();
+  for (ULONG i = 0; i < 2; i++) {
+    const D3DKMDT_VIDPN_PRESENT_PATH path = *PathTo(TheVidPn, 1);
+
+    Describe("impossible commit %u", i);
+    if (i == 0)
+      PathTo(TheVidPn, 1)->VidPnTargetId = 7;
+    else
+      PathTo(TheVidPn, 1)->VidPnSourceId = 7;
+    CHECK(CommitRaw(TheVidPn, D3DDDI_ID_ALL, FALSE) ==
+          STATUS_GRAPHICS_VIDPN_TOPOLOGY_NOT_SUPPORTED);
+    for (ULONG k = 0; k < TheVidPn->Paths; k++)
+      if (TheVidPn->Path[k].VidPnTargetId == 7 ||
+          TheVidPn->Path[k].VidPnSourceId == 7)
+        TheVidPn->Path[k] = path;
+  }
+  CHECK(CommitRaw(TheVidPn, 7, FALSE) ==
+        STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE);
+  Play(200 * MS);
+  Alive(300, 40);
+
+  Describe("a monitor changes to a source that is seen, and back");
+  Visibility(1, FALSE);
+  Play(100 * MS);
+  CHECK(!Machine[0]->Showing());
+  v = NewVidPn(to2);
+  PinAll(v, FALSE);
+  CHECK(CommitOne(v, D3DDDI_ID_ALL, FALSE) == STATUS_SUCCESS);
+  Replace(v);
+  Play(1500 * MS);
+  CHECK(Machine[0]->Showing() && Machine[1]->Showing());
+  v = NewVidPn(to1);
+  PinAll(v, FALSE);
+  CHECK(CommitOne(v, D3DDDI_ID_ALL, FALSE) == STATUS_SUCCESS);
+  Replace(v);
+  Play(1500 * MS);
+  CHECK(!Machine[0]->Showing() && Machine[1]->Showing());
+
+  Describe("the panel's path without power, and with it again");
+  CHECK(S.Visible);
+  RtlZeroMemory(&off, sizeof(off));
+  off.hFunctionalVidPn = (D3DKMDT_HVIDPN)TheVidPn;
+  off.AffectedVidPnSourceId = 0;
+  off.MonitorConnectivityChecks = D3DKMDT_MCC_IGNORE;
+  off.Flags.PathPoweredOff = TRUE;
+  CHECK(Ddi.DxgkDdiCommitVidPn(Panel, &off) == STATUS_SUCCESS);
+  CHECK(!S.Visible);
+  CHECK(CommitOne(TheVidPn, 0, FALSE) == STATUS_SUCCESS);
+  CHECK(S.Visible); /* Windows has not said it again */
+  Play(500 * MS);
+
+  Describe("no display at all");
+  Flipping = FALSE;
+  CHECK(CommitRaw(NULL, D3DDDI_ID_ALL, FALSE) == STATUS_SUCCESS);
+  for (ULONG t = 0; t < TARGETS; t++)
+    Shows[t] = DEX_NO_SOURCE;
+  Play(500 * MS);
+  CHECK(!Machine[0]->Showing() && !Machine[1]->Showing());
+  Settle();
+  End();
+}
+
+/* The pipes' threads get no processor for a while. */
+static ULONG StartsAgain(ULONG p) {
+  return ((const DEX_UNIT *)Attached[p])->Pipe.Counts.Restarts;
+}
+static VOID Sleepers(VOID) {
+  ULONG overtaken;
+  static const ULONG both[TARGETS] = {0, 0, DEX_NO_SOURCE},
+                     all[TARGETS] = {0, 1, 2};
+
+  Begin(18, 12);
+  for (ULONG i = 0; i < 12; i++) {
+    ULONG restarts;
+
+    Describe("late once, round %u", i);
+    Settle();
+    CHECK(Show(both, FALSE) == STATUS_SUCCESS);
+    Play(1500 * MS);
+    Alive(300, 20);
+    restarts = StartsAgain(0);
+    K.Asleep = i % 2 == 0 ? ~0ull : 0;
+    Machine[0]->Silent(1);
+    Play((100 + Random(100)) * MS);
+    Machine[0]->Silent(0);
+    Play(Random(100) * MS);
+    K.Asleep = 0;
+    Play(4000 * MS);
+    CHECK(StartsAgain(0) - restarts <= 1); /* one start for one cause */
+    CHECK(Child.Connected[1]);
+  }
+  Describe("a commit that nobody works on");
+  Settle();
+  K.Asleep = ~0ull;
+  {
+    const ULONGLONG begin = K.Clock;
+
+    CHECK(!NT_SUCCESS(Show(all, TRUE)) || K.Clock - begin < 1000 * MS);
+    Want = (DEX_SIZE){1920, 1080};
+    CHECK(!NT_SUCCESS(Show(all, FALSE)));
+    CHECK(K.Clock - begin > 1900 * MS);
+    Want = (DEX_SIZE){0, 0};
+  }
+  K.Asleep = 0;
+  for (ULONG n = 0; n < TARGETS; n++)
+    Visibility(n, TRUE);
+  Play(3000 * MS);
+  Alive(300, 20); /* as before */
+  Settle();
+
+  /* The next commit comes while the last one is still to be undone. */
+  overtaken = 0;
+  for (ULONG i = 0; i < 24; i++) {
+    VIDPN *v = NewVidPn(all);
+    ULONG news;
+
+    Describe("a commit while the last one is undone, round %u", i);
+    CHECK(Show(both, FALSE) == STATUS_SUCCESS);
+    Play(1500 * MS);
+    Want = (DEX_SIZE){1920, 1080};
+    PinAll(v, FALSE);
+    Want = (DEX_SIZE){0, 0};
+    for (ULONG n = 0; n < TARGETS; n++)
+      Visibility(n, FALSE);
+    news = Child.Indications;
+    if (i < 21) /* it begins just before the end, and is overtaken */
+      K.Asleep = K.Clock + 2000 * MS - i * 1000;
+    else
+      Machine[1]->Silent(1);
+    {
+      const NTSTATUS status = CommitOne(v, D3DDDI_ID_ALL, FALSE);
+
+      CHECK((i != 0 && i < 21) || !NT_SUCCESS(status));
+    }
+    if (i < 21) {
+      CHECK(CommitOne(v, D3DDDI_ID_ALL, FALSE) == STATUS_SUCCESS);
+    } else {
+      Machine[1]->Silent(0);
+      (void)CommitOne(v, D3DDDI_ID_ALL, FALSE);
+    }
+    Replace(v);
+    if (i < 21) {
+      for (ULONG n = 0; n < TARGETS; n++) {
+        MakeBuffers(n, 1920, 1080, D3DDDIFMT_A8R8G8B8);
+        CHECK(Flip(n) == STATUS_SUCCESS);
+        Visibility(n, TRUE);
+      }
+      Play(1500 * MS);
+      if (Child.Indications == news) { /* else Windows commits again */
+        Alive(300, 20);
+        overtaken++;
+      }
+    }
+    Settle();
+  }
+  printf("%u commits overtook another one\n", overtaken);
+  CHECK(overtaken >= 5);
+  End();
+}
+
+/* The monitor says something, but it is the same one. */
+static VOID SameMonitor(VOID) {
+  ULONG before;
+
+  Begin(19, 40);
+  Settle();
+  before = Child.Indications;
+  for (ULONG i = 0; i < 6; i++) {
+    Describe("pulse %u", i);
+    Pulse(0);
+    Play(1000 * MS);
+  }
+  for (ULONG i = 0; i < 3; i++) {
+    Machine[0]->Again();
+    Play(1000 * MS);
+  }
+  CHECK(Child.Indications == before);
+  Describe("pulled and plugged at once");
+  Plug(0, FALSE);
+  Plug(0, TRUE);
+  Play(3000 * MS);
+  CHECK(Child.Connected[1] && Child.Indications == before + 2);
+  Describe("news of an earlier connection");
+  Port[0].Epoch--;
+  Event(&Port[0], ApplePortEventHpd, 0);
+  Event(&Port[0], ApplePortEventGoing, 0);
+  Port[0].Epoch++;
+  Play(1000 * MS);
+  CHECK(Child.Connected[1] && Child.Indications == before + 2 &&
+        Port[0].Held != 0);
+  Describe("the port refuses");
+  Cable(0, FALSE);
+  Play(1500 * MS);
+  CHECK(Port[0].Refused == 0); /* nobody asks for what is gone */
+  Port[0].RefuseAcquire = TRUE;
+  MonitorsIn(1);
+  CHECK(!Child.Connected[1] && Port[0].Refused >= 1 && Port[0].Refused <= 4);
+  Port[0].RefuseAcquire = FALSE;
+  Settle();
+  /* Windows asks for the children late. */
+  Describe("asked late");
+  StopAdapter();
+  RtlZeroMemory(Source, sizeof(Source));
+  CHECK(StartAdapter() == STATUS_SUCCESS);
+  Play(5000 * MS);
+  AskChildren();
+  CHECK(ConnectedTargets() == 7);
+  Vsync(TRUE);
+  Settle();
+  Describe("vertical sync off and on");
+  for (ULONG i = 0; i < 20; i++) {
+    /* The panel forgets a flip that is under way then, as it does today; a
+     * monitor must not. */
+    Holding = 0;
+    Play(50 * MS);
+    Vsync(FALSE);
+    Play(Random(60) * MS);
+    Vsync(TRUE);
+    Holding = DEX_NO_SOURCE;
+    Play(Random(60) * MS);
+  }
+  Alive(300, 20);
+  End();
+}
+
+/* One pipe, two ports: the second one waits for its turn. */
+static VOID OnePipe(VOID) {
+  RowsOfPipes = 1;
+  NewWorld(20, 40);
+  RowsOfPipes = PIPES;
+  CHECK(StartAdapter() == STATUS_SUCCESS);
+  CHECK(Sources == 2 && Children == 2);
+  Describe("one pipe for two ports");
+  AskChildren();
+  Vsync(TRUE);
+  MonitorsIn(3);
+  for (ULONG i = 0; i < 6; i++) {
+    const ULONG first = Port[1].Held != 0;
+
+    CHECK(Child.Connected[1] && Port[first].Held != 0 &&
+          Port[1 - first].Held == 0);
+    Cable(first, FALSE);
+    Play(4000 * MS);
+    CHECK(Child.Connected[1] && Port[1 - first].Held != 0);
+    MonitorsIn(1u << first);
+  }
+  End();
+}
+
+/* The ports come and go in a thread of their own while the adapter stops. */
+static volatile LONG PortsEnd;
+static VOID PortsThread(PVOID context) {
+  while (PortsEnd == 0) {
+    PORT *p = &Port[Random(2)];
+
+    if (!p->Exists)
+      Arrive(p);
+    else if (Random(3) == 0)
+      Stay(p);
+    else
+      Leave(p, Random(2) != 0);
+    for (ULONG i = Random(30); i != 0; i--)
+      Others();
+  }
+  PsTerminateSystemThread(STATUS_SUCCESS);
+}
+static VOID Race(VOID) {
+  Begin(30, 6);
+  for (ULONG i = 0; i < 60; i++) {
+    OBJECT_ATTRIBUTES attributes;
+    HANDLE handle;
+
+    Describe("ports and stop, round %u", i);
+    for (ULONG n = 0; n < 2; n++)
+      Cable(n, Port[n].Exists);
+    Play(Random(3) * 300 * MS);
+    InitializeObjectAttributes(&attributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    PortsEnd = 0;
+    CHECK(PsCreateSystemThread(&handle, 0, &attributes, NULL, NULL, PortsThread,
+                               NULL) == STATUS_SUCCESS);
+    Play(Random(400));
+    PortsRace = K.Yields = TRUE;
+    StopAdapter();
+    PortsEnd = 1;
+    KeWaitForSingleObject(handle, Executive, KernelMode, FALSE, NULL);
+    Unreference(handle);
+    PortsRace = K.Yields = FALSE;
+    CHECK(StartAdapter() == STATUS_SUCCESS);
+    AskChildren();
+    Vsync(TRUE);
+  }
+  Settle();
+  End();
+}
+
+/* Two processors: an interrupt comes in the middle of a report. */
+static VOID Processors(ULONG seed) {
+  static const ULONG shows[3][TARGETS] = {{0, 0, 0}, {0, 1, 2}, {1, 1, 0}};
+
+  Begin(40 + seed, 30);
+  Describe("two processors, seed %u", seed);
+  TwoProcessors = TRUE;
+  Settle();
+  for (ULONG i = 0; i < 6; i++) {
+    CHECK(Show(shows[Random(3)], FALSE) == STATUS_SUCCESS);
+    Play(1500 * MS);
+    Alive(1000, 20);
+  }
+  End();
+}
+
 /* A story that leaves memory behind or a pipe off gets a process of its own. */
 int fork(void);
 int waitpid(int Process, int *Status, int Options);
@@ -3206,6 +4056,15 @@ int main(int argc, char **argv) {
     Machine[p]->Load(argv + 1);
   PanelAlone();
   Apart(Dead);
+  NoMonitor();
+  Moves();
+  Commits();
+  Sleepers();
+  SameMonitor();
+  OnePipe();
+  Race();
+  for (ULONG seed = 1; seed <= 3; seed++)
+    Processors(seed);
   Questions();
   WrongRows();
   Failures();

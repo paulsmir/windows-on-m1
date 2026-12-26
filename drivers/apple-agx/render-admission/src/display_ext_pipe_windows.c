@@ -154,32 +154,27 @@ static DCP_STATUS OsLink(void *context, const AXD_PHY_OP *op, uint32_t id) {
              : DcpInvalid;
 }
 
-/*
- * The core does not listen any more.  Its line is level-triggered: a message
- * that nobody reads would call the interrupt routine for ever, also on this
- * processor.  So the coprocessor is halted here, at a level that no interrupt
- * passes, and until the next start nobody but the owner touches its registers.
- */
+/* One that begins later sees what the core has said before: listening or not. */
 static void OsWaitInterrupt(void *context) {
-  DEX_UNIT *unit = context;
-  KIRQL irql;
-
-  KeRaiseIrql(HIGH_LEVEL, &irql);
-  while (ReadAcquire(&unit->InInterrupt) != 0)
+  KeMemoryBarrier(); /* what it says is visible before the count is read */
+  while (ReadAcquire(&((DEX_UNIT *)context)->InInterrupt) != 0)
     YieldProcessor();
-  InterlockedExchange(&unit->Quiet, 1);
-  while (ReadAcquire(&unit->InInterrupt) != 0)
-    YieldProcessor();
-  DcpBackendSilence(&unit->Backend);
-  KeLowerIrql(irql);
 }
 
+/*
+ * The line is level-triggered: a message that nobody reads would call the
+ * interrupt routine for ever, also on this processor.  So that one empties the
+ * mailbox whenever the core does not listen, except during the pulse, when a
+ * register access could hang.  The coprocessor is halted for that at a level
+ * that no interrupt passes.
+ */
 static bool OsPulseReset(void *context) {
-  const DEX_UNIT *unit = context;
+  DEX_UNIT *unit = context;
   const DXGKRNL_INTERFACE *windows = &unit->Adapter->Windows;
   ACPI_EVAL_INPUT_BUFFER_COMPLEX in;
   ACPI_EVAL_OUTPUT_BUFFER out;
   NTSTATUS status;
+  KIRQL irql;
 
   RtlZeroMemory(&in, sizeof(in));
   RtlZeroMemory(&out, sizeof(out));
@@ -190,9 +185,16 @@ static bool OsPulseReset(void *context) {
   in.Argument[0].Type = ACPI_METHOD_ARGUMENT_INTEGER;
   in.Argument[0].DataLength = sizeof(ULONG);
   in.Argument[0].Argument = unit->Row->Pipe;
+  KeRaiseIrql(HIGH_LEVEL, &irql);
+  InterlockedExchange(&unit->Quiet, 1);
+  while (ReadAcquire(&unit->InInterrupt) != 0)
+    YieldProcessor();
+  DcpBackendSilence(&unit->Backend);
+  KeLowerIrql(irql);
   status = windows->DxgkCbEvalAcpiMethod(unit->Adapter->Device,
                                          DISPLAY_ADAPTER_HW_ID, &in, sizeof(in),
                                          &out, sizeof(out));
+  InterlockedExchange(&unit->Quiet, 0);
   return NT_SUCCESS(status) &&
          out.Signature == ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE &&
          out.Count == 1u &&
@@ -420,12 +422,10 @@ BOOLEAN DexUnitInterrupt(DEX_UNIT *Unit) {
   if (Unit->Core.Listening || Unit->Pipe.Dead) {
     const uint32_t before = Unit->Core.InHead;
 
-    if (Unit->Core.Listening)
-      InterlockedExchange(&Unit->Quiet, 0);
     DexPipeInterrupt(&Unit->Pipe);
     ours = Unit->Core.InHead != before || Unit->Pipe.Flood;
-  } else if (ReadAcquire(&Unit->Quiet) == 0) {
-    OpSilence(Unit); /* its reset has not begun yet */
+  } else if (ReadAcquire(&Unit->Quiet) == 0 && !Unit->Backend.Confirmed) {
+    OpSilence(Unit); /* its reset has not ended yet */
   }
   if (ours && Unit->Ended == 0)
     (VOID)KeInsertQueueDpc(&Unit->Dpc, NULL, NULL);
@@ -493,17 +493,15 @@ _Use_decl_annotations_ static VOID UnitWorker(PVOID Context) {
   Disown(unit, 0u);
   while (ReadAcquire(&unit->Stop) == 0) {
     uint64_t next;
+    bool offered;
 
     Own(unit);
     PortWishes(unit);
     WindowsWishes(unit);
+    offered = unit->Pipe.PortOffered;
     next = DexPipeRun(&unit->Pipe, true);
-    if (unit->Core.Listening)
-      InterlockedExchange(&unit->Quiet, 0);
-    if (unit->Pipe.Passive && next != 0u && next <= OsNow(unit)) {
-      DexUnitWake(unit); /* again, but the interrupt's DPC may run between */
-      next = 0u;
-    }
+    if (offered && !unit->Pipe.PortOffered)
+      DexUnitWake(unit); /* PortWishes lets another port in */
     Disown(unit, next);
     (VOID)KeWaitForSingleObject(&unit->Wake, Executive, KernelMode, FALSE, NULL);
   }
@@ -688,6 +686,7 @@ BOOLEAN DexUnitStop(DEX_UNIT *Unit) {
     ObDereferenceObject(Unit->Thread);
     Unit->Thread = NULL;
   }
+  OsWaitInterrupt(Unit); /* one that has not seen the end may queue a DPC */
   (VOID)KeCancelTimer(&Unit->Timer);
   KeFlushQueuedDpcs(); /* its DPCs and timers have ended */
   return !Unit->Pipe.Dead;

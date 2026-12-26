@@ -214,11 +214,16 @@ static void XBroken(uint32_t resets, uint32_t stuck) {
   X.ResetsBad = resets;
   X.Stuck = stuck;
 }
+static void XChatter(void) { OldMail = 1; }
+static void XAgain(void) {
+  if (Running)
+    QueueProperty("TimingElements", TimingsSize);
+}
 static void XSilent(int silent) { F.SendShut = silent != 0; }
 
 const MACHINE THIS_MACHINE = {
     BOOT_BASE, XLoad,      XBoot,    XAttach, XLeave, XSetClock, XRead32, XWrite32,
     XRead64,   XWrite64,   XPulse,   XAddRam, XRemoveRam, XReserved, XPort, XStep,
     XLine,     XNext,      XReads,   XRunning, XShowing, XResets, XFault,
-    XHit,      XBroken,    XSilent,
+    XHit,      XBroken,    XSilent,  XChatter, XAgain,
 };

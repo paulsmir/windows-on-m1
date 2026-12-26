@@ -285,6 +285,7 @@ typedef struct DCP_CORE {
   uint32_t OutHead, OutCount;
   DCP_EVENT Events[DCP_MAX_EVENTS];
   uint32_t EventHead, EventCount;
+  uint32_t OldLists; /* mode lists dropped: no monitor had been asked for */
 
   /* Everything from here on is cleared by DcpCoreReset. */
   uint64_t HeldSince;   /* mail waits for a passive run since then, 0 = none */

@@ -43,6 +43,8 @@ typedef struct MACHINE {
   /* So many resets are ignored, so many invalidations not confirmed. */
   void (*Broken)(uint32_t resets, uint32_t stuck);
   void (*Silent)(int silent); /* the firmware reads no mail any more */
+  void (*Chatter)(void); /* the line goes up though nobody has started it */
+  void (*Again)(void); /* the same list of modes once more */
 } MACHINE;
 
 enum { MachineDrop = 1, MachineCrash = 3, MachineLink = 10, MachineUnplug = 11,

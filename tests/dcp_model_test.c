@@ -1588,7 +1588,7 @@ static void Clean(void) {
 
   Life();
   CHECK(Core.State == DcpCoreStopped && H.Failure == 0);
-  CHECK(H.Ready == 1 && H.Edids >= 1 && H.Modes >= 2 && H.HotPlugs >= 3);
+  CHECK(H.Ready == 1 && H.Edids >= 1 && H.Modes >= 2 && H.HotPlugs >= 2);
   CHECK(H.JobStatus[DcpJobConnect] == DcpOk && H.JobValue[DcpJobConnect] == 2);
   CHECK(H.JobStatus[DcpJobSetMode] == DcpOk);
   CHECK(H.JobStatus[DcpJobStop] == DcpOk);
@@ -1898,6 +1898,21 @@ static void ShutMailbox(void) {
   Pump(1000 * MS);
   CHECK(Core.State == DcpCoreReady && H.Shown == 1);
 
+  /* The same with an empty inbox: the time of the frame has not begun. */
+  frame = FrameOf(++Cookie, Core.ScreenWidth, Core.ScreenHeight);
+  CHECK(DcpCorePresent(&Core, &frame, Cookie) == DcpOk);
+  H.Seen[Cookie] = 1;
+  H.Accepted++;
+  F.SendShut = true;
+  for (uint32_t i = 0; i < 700; i++) {
+    DcpCoreRun(&Core, true);
+    CHECK(Core.State == DcpCoreReady && Core.InTail == Core.InHead);
+    Clock += MS;
+  }
+  F.SendShut = false;
+  Pump(400 * MS);
+  CHECK(Core.State == DcpCoreReady && H.Shown == 2);
+
   /* For ever, and the inbox is full as well. */
   F.SendShut = F.Flood = true;
   Ask(DcpCorePowerOff(&Core));
@@ -1919,7 +1934,7 @@ static void ShutMailbox(void) {
  * unplugged, nor when the next one is there already. */
 static void FastReplug(void) {
   for (uint32_t story = 0; story < 4; story++) {
-    uint32_t hotPlugs, first, end;
+    uint32_t hotPlugs, lists, first, end;
 
     Where = "fast replug";
     memset(&F, 0, sizeof(F));
@@ -1934,12 +1949,14 @@ static void FastReplug(void) {
       QueueProperty("DisplayAttributes", AttributesSize);
     if (story == 0)
       QueueHotplug(1);
+    if (story == 2)
+      QueueHotplug(0);
     end = M.QueueHead;
     /* It has said nothing yet, or the beginning, or all but the end. */
     if (story == 1)
       first++;
-    if (story == 2)
-      first = end - 1;
+    if (story == 2) /* the last part is under way */
+      first = end - 3;
     while (M.QueueTail != first) {
       ModelStep();
       CHECK(DcpCoreInterrupt(&Core));
@@ -1947,6 +1964,7 @@ static void FastReplug(void) {
     }
     Events();
     hotPlugs = H.HotPlugs;
+    lists = Core.OldLists;
     Ask(DcpCoreDisconnect(&Core));
     if (story != 0)
       Ask(DcpCoreConnect(&Core, 1, 2, 0x1e));
@@ -1957,9 +1975,13 @@ static void FastReplug(void) {
       DcpCoreRun(&Core, true);
     }
     CHECK(Core.TimingCount == 0 && Core.Attributes.NativeWidth == 0);
+    CHECK(Core.OldLists == lists + (story != 3));
+    Events();
+    if (story == 2) /* "unplugged" is about the first one */
+      CHECK(H.HotPlugs == hotPlugs);
     if (story == 0) {
       Pump(100 * MS);
-      CHECK(H.HotPlugs == hotPlugs + 1); /* only "unplugged" */
+      CHECK(H.HotPlugs == hotPlugs); /* we unplugged it ourselves */
       Ask(DcpCoreConnect(&Core, 1, 2, 0x1e));
     }
     Pump(5000 * MS);

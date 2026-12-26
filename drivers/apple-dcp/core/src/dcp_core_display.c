@@ -131,6 +131,10 @@ void DcpiFrameRun(DCP_CORE *core) {
   uint64_t now = DcpiNow(core);
   DCP_STATUS status;
 
+  /* The firmware's time begins when it can take the message.  A mailbox that
+   * stays full has a limit of its own. */
+  if (core->SendTried != 0 && core->FrameState != DcpFrameShowing)
+    core->FrameDeadline = now + FRAME_LIMIT;
   if (core->FrameState != DcpFrameIdle &&
       DcpiExpired(core, core->FrameDeadline)) {
     if (core->FrameState == DcpFrameShowing) {

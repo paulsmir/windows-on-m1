@@ -707,12 +707,31 @@ static NTSTATUS OfferSources(const DEX_ADAPTER *a, const NEEDS *needs,
   return status;
 }
 
-static NTSTATUS OfferTargets(const DEX_UNIT *unit, const NEED *need,
+/* The timing goes with the pinned size, or with one that is still possible
+ * for all screens of the source. */
+static BOOLEAN TimingFits(const DEX_ADAPTER *a, const NEEDS *needs, ULONG t,
+                          DEX_SIZE screen) {
+  const DEX_UNIT *unit = a->Unit[t - 1u];
+  const NEED *need = &needs->Path[t];
+  DCP_RECT unused;
+  DEX_SIZE size;
+  ULONG i;
+
+  if (need->HasSource)
+    return Fits(unit, need->Size, screen, need->Scaling, &unused);
+  for (i = 0u; SizeAt(a, needs, need->Source, i, &size); ++i)
+    if (Fits(unit, size, screen, need->Scaling, &unused) &&
+        PipesShow(a, needs, need->Source, size))
+      return TRUE;
+  return FALSE;
+}
+
+static NTSTATUS OfferTargets(const DEX_ADAPTER *a, const NEEDS *needs, ULONG t,
                              const DXGK_VIDPN_INTERFACE *vidPnInterface,
                              D3DKMDT_HVIDPN vidPn) {
+  const DEX_UNIT *unit = a->Unit[t - 1u];
   const DXGK_VIDPNTARGETMODESET_INTERFACE *modes;
   D3DKMDT_HVIDPNTARGETMODESET set;
-  DCP_RECT unused;
   ULONG i, added = 0u;
   NTSTATUS status = vidPnInterface->pfnCreateNewTargetModeSet(
       vidPn, unit->Target, &set, &modes);
@@ -723,8 +742,7 @@ static NTSTATUS OfferTargets(const DEX_UNIT *unit, const NEED *need,
     const DCP_TIMING *timing = Listed(&unit->Modes, i);
     D3DKMDT_VIDPN_TARGET_MODE *mode = NULL;
 
-    if (need->HasSource &&
-        !Fits(unit, need->Size, ScreenOf(timing), need->Scaling, &unused))
+    if (!TimingFits(a, needs, t, ScreenOf(timing)))
       continue;
     status = modes->pfnCreateNewModeInfo(set, &mode);
     if (!NT_SUCCESS(status))
@@ -758,6 +776,8 @@ static ULONG ScalingBits(const DEX_ADAPTER *a, const NEEDS *needs, ULONG t) {
        ++i) {
     if (need->HasSource)
       size = need->Size;
+    else if (!PipesShow(a, needs, need->Source, size))
+      continue;
     if (need->HasTarget) {
       bits |= DexScalings(size, need->Screen, Limits(unit));
       continue;
@@ -841,7 +861,7 @@ static NTSTATUS OfferPipes(const DEX_ADAPTER *a, const NEEDS *needs,
     done |= 1u << need->Source;
     if (NT_SUCCESS(status) && !need->HasTarget &&
         !(pivot == D3DKMDT_EPT_VIDPNTARGET && isPivot))
-      status = OfferTargets(a->Unit[t - 1u], need, vidPnInterface, vidPn);
+      status = OfferTargets(a, needs, t, vidPnInterface, vidPn);
     if (NT_SUCCESS(status))
       status = OfferTransforms(a, needs, vidPnInterface, vidPn, t,
                                !(pivot == D3DKMDT_EPT_SCALING && isPivot),
@@ -1092,24 +1112,31 @@ static NTSTATUS CommitPanel(DEX_ADAPTER *a, const DXGKARG_COMMITVIDPN *Args,
     if (!NT_SUCCESS(status))
       return status;
   }
-  if (!moves && Args->AffectedVidPnSourceId == 0u && PanelOnly(needs))
-    return DexPanel->DxgkDdiCommitVidPn(a->Panel, Args);
   args.AffectedVidPnSourceId = 0u;
-  if (path->Source == DEX_NO_SOURCE) {
+  if (!moves && Args->AffectedVidPnSourceId == 0u && PanelOnly(needs)) {
+    status = DexPanel->DxgkDdiCommitVidPn(a->Panel, Args);
+  } else if (path->Source == DEX_NO_SOURCE) {
     args.hFunctionalVidPn = 0;
-    return DexPanel->DxgkDdiCommitVidPn(a->Panel, &args);
+    status = DexPanel->DxgkDdiCommitVidPn(a->Panel, &args);
+  } else {
+    OpenView(&view, a, needs, Args->hFunctionalVidPn);
+    status = DexPanel->DxgkDdiCommitVidPn(a->Panel, &args);
+    CloseView(&view);
   }
-  OpenView(&view, a, needs, Args->hFunctionalVidPn);
-  status = DexPanel->DxgkDdiCommitVidPn(a->Panel, &args);
-  CloseView(&view);
-  /* It knows only its own source, and may have got another one now. */
-  if (NT_SUCCESS(status)) {
-    if (a->PanelVisible != 2u &&
-        a->PanelVisible != (ULONG)(a->Source[path->Source].Visible != FALSE))
-      status = TellVisible(a, a->Source[path->Source].Visible);
-  } else if (moves && a->Source[old].Visible) {
-    (VOID)TellVisible(a, TRUE);
+  if (!NT_SUCCESS(status)) {
+    if (moves && a->Source[old].Visible)
+      (VOID)TellVisible(a, TRUE);
+    return status;
   }
+  /* Its code knows only its own source and may have got another one now.  It
+   * makes the panel dark without a path, and Windows need not say again that
+   * the source is visible. */
+  if (a->PanelVisible == 2u)
+    return status;
+  if (path->Source == DEX_NO_SOURCE || Args->Flags.PathPoweredOff)
+    a->PanelVisible = 0u;
+  else if (a->PanelVisible != (ULONG)(a->Source[path->Source].Visible != FALSE))
+    status = TellVisible(a, a->Source[path->Source].Visible);
   return status;
 }
 
