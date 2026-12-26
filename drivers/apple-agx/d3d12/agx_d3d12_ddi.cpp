@@ -4257,6 +4257,7 @@ struct AgxD3d12CommandQueue {
     struct AgxD3d12Ingress *ingress;
     SRWLOCK ingress_admission; /* zeroed = initialised */
     bool ingress_tried;
+    volatile LONG blt_thread; /* GDI-2: the thread whose blt present is under way (IngressGate) */
 };
 #if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS)
 static bool IngressWanted(const AgxD3d12CommandQueue *queue);
@@ -5521,9 +5522,8 @@ static VOID APIENTRY Present(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMANDQUEU
             allocation = source->heap->allocation; /* what PreparePresent answers */
         }
         if (SUCCEEDED(hr) && (arg->Flags.Value & 1u) && AgxD3d12OwnerGdiAccel(owner)) {
-            /* GDI-2: a blt names the window's shared surface and dxgkrnl copies into it. Without one it copies to staging
-             * and waits for that under the device lock, which the bridge's worker needs to let the queue go: then the
-             * worker finishes first, and the wait is here, where the process can still be ended. */
+            /* GDI-2: a blt names the window's shared surface and dxgkrnl copies into it. The kernel's present comes after
+             * the runtime's next Execute, from this thread, and may wait for the queue: IngressGate. */
             const auto *target = static_cast<const AgxD3d12Resource *>(arg->hDstResource.pDrvPrivate);
             const bool usable = target && target != source && target->heap && target->heap != source->heap &&
                                 target->heap->presentation && !arg->DstSubResourceIndex;
@@ -5531,10 +5531,10 @@ static VOID APIENTRY Present(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMANDQUEU
                                                                            queue->context, &destination)
                                          : S_FALSE;
 #ifdef APPLE_AGX_GPUVA_WINSYS
-            if (!destination && gate == S_OK) IngressDrained(queue);
+            if (IngressWanted(queue)) InterlockedExchange(&queue->blt_thread, static_cast<LONG>(GetCurrentThreadId()));
 #endif
-            /* {named by the runtime, usable, allocation, 1: waited for the bridge} */
-            const UINT values[] = {target ? 1u : 0u, usable ? 1u : 0u, destination, !destination && gate == S_OK ? 1u : 0u};
+            /* {named by the runtime, usable, allocation, 1: deferred by the bridge} */
+            const UINT values[] = {target ? 1u : 0u, usable ? 1u : 0u, destination, gate == S_OK ? 1u : 0u};
             AdmissionUmdDiagnostic("measure-present-destination", named, values, 4);
         }
         if (FAILED(hr)) reason = 4u;
@@ -10171,6 +10171,24 @@ static HRESULT IngressGate(AgxD3d12CommandQueue *queue, UINT kind, UINT count, c
     hr = queue->ingress ? IngressAdmit(queue, kind, count, lists, payload) : S_FALSE;
     ReleaseSRWLockExclusive(&queue->ingress_admission);
     if (FAILED(hr)) ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE{queue}, hr);
+    /* GDI-2: the runtime executes the list of a present after the Present call, on the same thread, and then enters the
+     * kernel's present. For a blt that call holds the device lock and waits for the whole device when a queue has a wait
+     * whose signal nobody has submitted yet (dxgkrnl's "unordered wait"), or when it copies to staging. The bridge's
+     * wait is such a one until its worker has signalled, and the worker needs the device lock for that. So the worker
+     * finishes first, and the wait is here, where the process can still be ended. */
+    if (kind == AGX_C2_KIND_EXECUTE && queue->blt_thread) {
+        const LONG thread = static_cast<LONG>(GetCurrentThreadId());
+        if (InterlockedCompareExchange(&queue->blt_thread, 0, thread) == thread && hr == S_OK) {
+            LARGE_INTEGER start = {}, end = {}, hz = {};
+            QueryPerformanceFrequency(&hz);
+            QueryPerformanceCounter(&start);
+            IngressDrained(queue);
+            QueryPerformanceCounter(&end);
+            /* {us waited} */
+            const UINT values[] = {static_cast<UINT>((end.QuadPart - start.QuadPart) * 1000000 / (hz.QuadPart ? hz.QuadPart : 1))};
+            AdmissionUmdDiagnostic("measure-present-bridge-wait", S_OK, values, 1);
+        }
+    }
     return hr;
 }
 #endif

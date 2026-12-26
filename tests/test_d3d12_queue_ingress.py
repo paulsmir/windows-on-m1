@@ -109,6 +109,7 @@ struct Packet{int kind;D3DKMT_HANDLE fence;UINT64 value;int work;};  /* 0 wait, 
 static std::map<HANDLE,std::deque<Packet>> contexts; static std::map<D3DKMT_HANDLE,UINT64*> fences;
 struct Waiter{D3DKMT_HANDLE fence;UINT64 value;Object*event;}; static std::vector<Waiter> waiters;
 static void forget(Object*o){std::lock_guard<std::mutex> l(big);for(auto w=waiters.begin();w!=waiters.end();)w=w->event==o?waiters.erase(w):w+1;}
+static DWORD GetCurrentThreadId(){static std::atomic<DWORD> last{0};static thread_local DWORD id=++last;return id;}
 static std::vector<int> gpu; static bool gpu_busy; static uintptr_t names=100;
 static void run_locked(){
  for(bool again=true;again;){again=false;
@@ -174,7 +175,7 @@ static void set_error(Runtime,HRESULT e){std::lock_guard<std::recursive_mutex> r
 static const Callbacks callbacks={set_error,k_context_gone};
 //DEVICE_ERROR
 
-struct AgxD3d12CommandQueue{bool gpu_wait;HANDLE runtime;UINT flags;HANDLE context;AgxD3d12Device*device;struct AgxD3d12Ingress*ingress;SRWLOCK ingress_admission;bool ingress_tried;};
+struct AgxD3d12CommandQueue{bool gpu_wait;HANDLE runtime;UINT flags;HANDLE context;AgxD3d12Device*device;struct AgxD3d12Ingress*ingress;SRWLOCK ingress_admission;bool ingress_tried;volatile LONG blt_thread;};
 struct AgxD3d12ViewportSet{AgxD3d12ViewportSet*next;UINT count;};
 enum:UINT{kCommandCopy=1,kCommandDispatch=2,kCommandDraw=5,kCommandGsBind=10,kCommandHsBind=13,kCommandDsBind=14};
 //HEAP_RANGE_TYPES
