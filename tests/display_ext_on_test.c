@@ -3097,6 +3097,8 @@ static VOID DeadAtPower(VOID) {
 }
 
 static VOID Restarts(VOID) {
+  static const ULONG both[TARGETS] = {0, 0, DEX_NO_SOURCE};
+
   Begin(11, 60);
   for (ULONG i = 0; i < 6; i++) {
     Describe("restart %u", i);
@@ -3113,6 +3115,19 @@ static VOID Restarts(VOID) {
     Vsync(TRUE);
     Play(Random(3) * 1000 * MS);
   }
+  Describe("a new start reports no sync before Windows asks for it");
+  Settle();
+  StopAdapter();
+  RtlZeroMemory(Source, sizeof(Source));
+  VsyncOn = FALSE;
+  CHECK(StartAdapter() == STATUS_SUCCESS);
+  AskChildren();
+  MonitorsIn(1);
+  CHECK(Show(both, FALSE) == STATUS_SUCCESS);
+  Play(200 * MS); /* a report would be refused here */
+  Vsync(TRUE);
+  Play(500 * MS);
+  Alive(300, 20);
   Settle();
   End();
 }
