@@ -114114,3 +114114,13 @@ EXPECTED: S0 as in EXP3339. D5: status 5 s after the kill muted=1 confirmed=1 am
 STOP: the owner's word; any sound in D5 to D7; anything harsh; mute not confirmed; any value not as on the page; amplifier fault, guard violation, link fault, lease expiry. Then mute, speaker model off, device restart, report; no repeat, no later step.
 RECOVERY: the way back is EXP3382, the standing pair 750619fa + 170a91b4 with 3134, audio package removed.
 - Launcher launch-kbd3381.sh sha256 dca8ad6640f15cf6 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 86cda77560ebac7d8ca86479f9b1ed2a1ba11558514ab14c5d23fefad77ce654; Mu 2f460aae0592b4f0f6c1ace12798c642c72c0c70f2e7bd68dc4ba068678c9ec1; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 3073af7ef.
+
+EXP3379 NOTE 2026-12-26 (the owner at the machine, about 20:06 local)
+- Owner: the brightness of the panel works with the slider. The keys Fn+F1 and Fn+F2 change nothing.
+- Cause of the keys, from the source: AppleInput handles only Fn+F5 and Fn+F6 (keyboard light); keys for the panel brightness are not implemented. No defect of the brightness path. Not reported by the owner: flicker or a black frame, neither seen nor excluded in words.
+Verdict: the light of the panel follows the level. Open: the brightness keys in AppleInput.
+
+EXP3381 NOTE 2026-12-26T19:13:34Z (S0 not passed, stop before any audible step)
+- Boot, preflight, beat check and steps 1 and 2 passed. S0 ran 19:12:10Z to 19:13:11Z: watch exit 0, RUN COUNTS, MUTE CONFIRMED, played_ms=60095, code 0xc8 on both sides in every line.
+- The judge ended with 1 for one reason: a jump in the samples at chunk 2250, frame 160, both sides. Chunk 2250 is the last completed one (2251 completions). The sheet allows a jump there, the tool only with a negative frame. 1 kHz as calculated: left V 0.2125 I 0.1672, right V 0.2259 I 0.1891 LSB peak.
+- The stop ran as planned: mute confirmed=1 amps_down=1, SpeakerProtection 0, endpoint gone, violations=0 link_faults=0 expiries=0. No audible step was started. The audio session is asked whether this is the harmless end of the stream.
