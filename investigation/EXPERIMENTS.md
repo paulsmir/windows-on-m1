@@ -114302,3 +114302,13 @@ EXP3388 ACTUAL 2026-12-26: silent boot 1 of HEADPHONE_BOOT_STA.md, m1n1 a41c5572
 - No ACPI, WHEA or bugcheck event; no audio driver package installed; GPU 30.0.3135.0 OK, Wi-Fi up, dwm 1336. Nothing was played.
 - Not checked: the picture on the panel by eye.
 Verdict: confirmed for boot 1. Next: EXP3389, the same Mu with the standing m1n1.
+
+EXP3389 HARDWARE BEFORE 2026-12-26T21:17:36Z:
+Headphone firmware table, silent boot 2 of 2 (HEADPHONE_BOOT_STA.md at 738a14139), without the cable: the standing m1n1 750619fa + Mu MUWLANAUDHP001 9a198bb5. Started from the Mac only, nothing is written to the boot partition. No audio driver is installed and nothing can be heard. Order of the architect of 2026-12-26: allowed after 3135 over Wi-Fi alone.
+GPU package 30.0.3135.0 (1da348c40) stays bound, it is the package under test and not accepted; the STANDING package is 30.0.3133.0. It is left in place to save restarts and is the same in both boots and in EXP3386.
+SINGLE VARIABLE against boot 1 of this sheet: the m1n1 image, back to the standing one without audio.
+HYPOTHESIS: Windows shows no APPL0006 at all, because m1n1 has not powered the audio blocks. WHY THIS HYPOTHESIS: 1. the table's _STA method reads the power words of the audio blocks; 2. the compiled table was compared offline and differs from MUWLANMAC01 in this one table; 3. MUWLANMAC01 passed in EXP3384 to EXP3386.
+WHAT IS STILL UNKNOWN: whether the power words read from Windows as m1n1 leaves them. This image has not run on hardware.
+EXPECTED: no APPL0006; no HV audio platform line; contract maps 61 and routes 13, equal to the reference. Other devices with a problem: only ACPI\APPL8900\0, as read in EXP3386. ACPI, WHEA and bugcheck events: none.
+STOP: hang, bugcheck, SError, reset. Not reachable over Wi-Fi 15 minutes after the launch: read the m1n1 log, leave the machine as it is, no hard stop and no second try. RECOVERY: 750619fa + MUWLANMAC01 d911b738; nothing has to be removed.
+- Launcher launch-kbd3389.sh sha256 a1d42381549964f8 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 9a198bb5a564369405609b75ef1e1da236f2cd5ab209c3e2359245436c8d1322; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 0b01398d6.
