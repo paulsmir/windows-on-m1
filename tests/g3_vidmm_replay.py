@@ -40,7 +40,7 @@ FUNCTIONS = {
         "AdmissionG4GraphAccessTyped", "AdmissionG3PresentSurfaceBytes", "AdmissionG3GdiSurfaceAccessible", "AdmissionG3GdiArenaProven", "AdmissionG3GdiProve",
         "AdmissionG3PresentAccessible", "AdmissionG4FindPrivateScene", "AdmissionG4FindPrivateResubmission", "AdmissionG4PrivateGraphAccess",
         "AdmissionG4PrivateGeometry", "AdmissionG4PrivateUnqueue", "AdmissionGpuvaG3PrivateContextBusy", "AdmissionGpuvaG3BeginJobAs",
-        "AdmissionGpuvaG3BeginJob",
+        "AdmissionGpuvaG3BeginJob", "AdmissionGpuvaG3RefuseJob",
         "AdmissionG3PublishTimestampLocked", "AdmissionGpuvaG3CompleteJobTimestamp",
         "AdmissionGpuvaG3CompleteJob",
     ],

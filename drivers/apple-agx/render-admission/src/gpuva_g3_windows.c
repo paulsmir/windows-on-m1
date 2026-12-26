@@ -5008,6 +5008,9 @@ static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
         adapter->BackendImage.G4Compute ?
             APPLE_AGX_G4_PRIVATE_VERSION_COMPUTE : 0u,
         parse_result, &parse_failure);
+  if (refusal >= 3u && refusal <= 7u && !successor &&
+      adapter->BackendImage.BoundFence == fence)
+    status = STATUS_INVALID_ADDRESS; /* gpuva_g3_private.h: ends alone */
   if (refusal == 0u) {
     if (private_scene) {
       ADMISSION_BACKEND_IMAGE *image=&adapter->BackendImage;
@@ -5189,6 +5192,25 @@ NTSTATUS AdmissionGpuvaG3BeginJob(ADMISSION_CONTEXT *adapter,
   if (adapter == NULL) return STATUS_INVALID_PARAMETER;
   return AdmissionGpuvaG3BeginJobAs(adapter, context, fence, FALSE,
                                     &adapter->RenderPacket.Description, NULL);
+}
+
+VOID AdmissionGpuvaG3RefuseJob(ADMISSION_CONTEXT *adapter,
+    ADMISSION_RENDER_CONTEXT *context, ULONG fence) {
+  ADMISSION_G3_PROCESS *process;
+  ADMISSION_G3_PRIVATE_SCENE *s;
+  if (adapter == NULL || context == NULL || fence == 0u ||
+      context->GpuvaG3Process == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return;
+  process = (ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
+  ExAcquireFastMutex(&process->State->Lock);
+  /* First: no later submission may take the fence slot freed below. */
+  context->GpuvaG3Poisoned = TRUE;
+  for (s = process->PrivateScenes; s; s = s->Next)
+    if (s->Context == context && s->Fence == fence && s->Queued && !s->Started)
+      s->Queued = 0u;
+  AdmissionG3PrivateSlotClear(context, fence);
+  (void)AdmissionG3PrivateReap(process);
+  ExReleaseFastMutex(&process->State->Lock);
 }
 
 /* q1: eviction retains keys, not process pointers, across process teardown. */

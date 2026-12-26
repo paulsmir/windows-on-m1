@@ -7,7 +7,8 @@
  *   Wom1G4PreflightRefusal: a UMD's check before SubmitCommandCb. The parser
  *     refused the envelope; the job was never submitted.
  *   Wom1G4BeginRefusal: the worker's BeginJob, which proves an accepted job
- *     again when it starts. The scheduler stops after such a refusal.
+ *     again when it starts. Refusals 3 to 7 end that job alone (its owner's
+ *     device is lost); any other stops the scheduler until a reset.
  * Both are absent in a guest that never had one. A value stays in the registry
  * across boots, and WrittenMs changes with every write: compare the bytes with
  * a copy taken before the run. */

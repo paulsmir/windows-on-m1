@@ -1590,16 +1590,38 @@ static void compute_cases(ADMISSION_CONTEXT *adapter, ADMISSION_G3_STATE *state,
   begin_before = graph_begin_calls;
   compute_preempt_mapped = 0;
   memset(&adapter->G4BeginRefusal, 0, sizeof(adapter->G4BeginRefusal));
-  assert(AdmissionGpuvaG3BeginJob(adapter, context, 40u) != STATUS_SUCCESS);
+  /* A lost range is this job's own fault: it may end alone. */
+  assert(AdmissionGpuvaG3BeginJob(adapter, context, 40u) == STATUS_INVALID_ADDRESS);
   assert(graph_begin_calls == begin_before);
   compute_preempt_mapped = 1;
-  assert(AdmissionGpuvaG3BeginJob(adapter, context, 41u) != STATUS_SUCCESS);
+  /* An image bound for another job is not (also refusal 4), nor is a job
+   * that still runs (1) or whose completion is not out (2). */
+  assert(AdmissionGpuvaG3BeginJob(adapter, context, 41u) == STATUS_INVALID_DEVICE_STATE);
+  {
+    ADMISSION_G3_PROCESS *p = (ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
+    unsigned long long root = context->GpuvaG3RootIpa;
+    state->ActiveProcess = p;
+    assert(AdmissionGpuvaG3BeginJob(adapter, context, 40u) == STATUS_INVALID_DEVICE_STATE);
+    state->ActiveProcess = NULL; state->PrivateCompletionFence = 39u;
+    assert(AdmissionGpuvaG3BeginJob(adapter, context, 40u) == STATUS_INVALID_DEVICE_STATE);
+    state->PrivateCompletionFence = 0u;
+    p->Poisoned = TRUE; /* 3 */
+    assert(AdmissionGpuvaG3BeginJob(adapter, context, 40u) == STATUS_INVALID_ADDRESS);
+    p->Poisoned = FALSE; context->GpuvaG3Poisoned = TRUE; /* 5 */
+    assert(AdmissionGpuvaG3BeginJob(adapter, context, 40u) == STATUS_INVALID_ADDRESS);
+    /* Poisoned and bound to another fence: the image comes first. */
+    assert(AdmissionGpuvaG3BeginJob(adapter, context, 41u) == STATUS_INVALID_DEVICE_STATE);
+    context->GpuvaG3Poisoned = FALSE; context->GpuvaG3RootIpa = 0ULL;
+    assert(AdmissionGpuvaG3BeginJob(adapter, context, 40u) == STATUS_INVALID_ADDRESS);
+    context->GpuvaG3RootIpa = root;
+    assert(graph_begin_calls == begin_before);
+  }
   assert(AdmissionGpuvaG3BeginJob(adapter, context, 40u) == STATUS_SUCCESS);
   {
-    /* The depth-one refusal stops the scheduler: the receipt must say which
+    /* The depth-one refusal is final: the receipt must say which
      * check, which fence and what the parser missed. The first one is kept. */
     const ADMISSION_G4_REFUSAL *r = &adapter->G4BeginRefusal.First;
-    assert(adapter->G4BeginRefusal.Count == 2 && r->Refusal == 4u &&
+    assert(adapter->G4BeginRefusal.Count == 8 && r->Refusal == 4u &&
            r->Fence == 40u && r->Pid == 4321u && r->Envelope == 4u &&
            r->ParseResult == AppleAgxG4ParseUnmapped &&
            r->Subsite == AppleAgxG4FailureAccess &&
