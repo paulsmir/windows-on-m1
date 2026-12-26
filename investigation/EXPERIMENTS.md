@@ -113344,3 +113344,10 @@ EXP3333 HARDWARE ACTUAL 2026-12-26 (replay plus the recorder command, 30.0.3132.
 - 0 resets, 0 bugchecks, dwm the same process, saves unchanged in hash and time.
 - DEVIATION: the Mac made two directory commands over ssh at about 04:38:02Z, while the game started and before playdemo. The paging receipts were read only after the run, there is no value from before it. The watcher exported the service key and not the device key, so its kmd files of EXP3332 and EXP3333 hold no driver receipts; corrected for the next runs.
 Verdict: the recorder command after the close is not a sufficient cause. The defect of EXP3331 stays open. Not tested: recording during play, the exit through the game's menu, input by hand.
+
+EXP3334 HARDWARE BEFORE 2026-12-26T04:43:53Z: the replay of EXP3332 with the check of the shader pass store, 30.0.3132.0 (fc5a6a0bf50017d8525fea5df79bfad79e5d0fd3), boot EXP3327-vis, standing pair 750619fa + 170a91b4, no install, 3132 by order over the base 3119. FULL GRAPHICS. Folder .local/experiments/EXP3334-p2check, hashes in its SHA256SUMS.
+- SINGLE VARIABLE against EXP3332: APPLE_AGX_D3D12_PASS_CACHE_CHECK=1 in the environment of the game's start. The driver then runs the shader passes at every hit too and compares the whole record. No recorder command.
+- Not a speed run. The watcher now exports the device key with the driver receipts; the paging wait receipts are read before and after.
+- HYPOTHESIS: the stored records equal a fresh run of the passes for all shaders of this game. WHY THIS HYPOTHESIS: 1. EXP3332 had 2922 hits in 3136 lookups, so the store is in real use here; 2. the picture and the game showed no fault so far.
+- PASS: late greater than 0 and differ 0 in the last measure-d3d12-pass-store line. FAIL: any differ. late 0 means the switch did not reach the game: no verdict.
+- STOP: reset, bugcheck, dwm restarted, a Steam window that asks for something. RECOVERY: end of the game, 3131 by the kit with a restart.
