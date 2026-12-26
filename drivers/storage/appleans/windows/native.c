@@ -99,10 +99,59 @@ static int wire_call(PAPPLE_ANS_ADAPTER a,struct ans_broker_request *r,
     }
     return result;
 }
+/* Live half of the crash-dump hand-over (ANS-DUMP-MODE.md, TRANSLATION 1). Only the
+ * documented minimum is filled: Version, Size and the private pointer; transfer limits stay
+ * the live ones. Without a ready direct adapter the request fails and the dump instance gets
+ * no record, which it treats as "no dump". */
+static BOOLEAN dump_pointers(PAPPLE_ANS_ADAPTER a,PSCSI_REQUEST_BLOCK srb)
+{
+    PMINIPORT_DUMP_POINTERS p=srb->DataBuffer;
+    BOOLEAN sealed=FALSE;
+    a->DumpPointersSrbs++;
+    if(p && srb->DataTransferLength>=RTL_SIZEOF_THROUGH_FIELD(MINIPORT_DUMP_POINTERS,MiniportPrivateDumpData) &&
+       a->Direct && a->Ready && a->Common && !a->ShuttingDown) {
+        ULONG length=0;
+        STOR_PHYSICAL_ADDRESS ipa=StorPortGetPhysicalAddress(a,NULL,a->Common,&length);
+        struct ans_dump_geometry g={
+            .common_va=(ULONG_PTR)a->Common,
+            .common_pa=length>=APPLE_ANS_DIRECT_BYTES?(ULONGLONG)ipa.QuadPart:0,
+            .blocks=a->Namespace.blocks,.common_bytes=APPLE_ANS_DIRECT_BYTES,
+            .block_size=a->Namespace.block_size,.nsid=a->Namespace.nsid,
+            .read_only=a->Namespace.read_only};
+        sealed=ans_dump_context_seal(&a->DumpContext,&g)?TRUE:FALSE;
+    }
+    AppleAnsDiag(a,NULL,0xA6,(sealed?0x100u:0u)|(a->DumpPointersSrbs&0xff));
+    if(!sealed) { AppleAnsComplete(a,srb,SRB_STATUS_INVALID_REQUEST,0);return TRUE; }
+    p->Version=DUMP_MINIPORT_VERSION_1;p->Size=(USHORT)sizeof(*p);
+    p->MiniportPrivateDumpData=&a->DumpContext;
+    AppleAnsComplete(a,srb,SRB_STATUS_SUCCESS,srb->DataTransferLength);return TRUE;
+}
 static BOOLEAN telemetry_query(PAPPLE_ANS_ADAPTER a,PSCSI_REQUEST_BLOCK srb)
 {
+    /* Dump-instance receipt, logged once per change (the dump image cannot log). */
+    if(a->DumpContext.magic==ANS_DUMP_MAGIC && a->DumpContext.calls) {
+        ULONG receipt=ans_dump_context_receipt_value(&a->DumpContext);
+        if(receipt!=a->DumpReceiptLogged) { a->DumpReceiptLogged=receipt;AppleAnsDiag(a,NULL,0xA7,receipt); }
+    }
+    /* UNMAP receipt: a second read-only query, told apart by its control code and size. */
+    if(ans_trim_ioctl_validate(srb->DataBuffer,srb->DataTransferLength)) {
+        if(!ans_trim_ioctl_reply(srb->DataBuffer,srb->DataTransferLength,&a->Trim,a->Namespace.blocks)) {
+            AppleAnsComplete(a,srb,SRB_STATUS_INVALID_REQUEST,0);return TRUE;
+        }
+        AppleAnsComplete(a,srb,SRB_STATUS_SUCCESS,ANS_TRIM_IOCTL_TOTAL);return TRUE;
+    }
+    /* Reject receipt: a third read-only query. */
+    if(ans_reject_ioctl_validate(srb->DataBuffer,srb->DataTransferLength)) {
+        if(!ans_reject_ioctl_reply(srb->DataBuffer,srb->DataTransferLength,&a->Rejects)) {
+            AppleAnsComplete(a,srb,SRB_STATUS_INVALID_REQUEST,0);return TRUE;
+        }
+        AppleAnsComplete(a,srb,SRB_STATUS_SUCCESS,ANS_REJECT_IOCTL_TOTAL);return TRUE;
+    }
     ans_u32 sources;
     if(!ans_stats_ioctl_validate(srb->DataBuffer,srb->DataTransferLength,&sources)) {
+        /* Not one of ours: record which SRB_IO_CONTROL Windows sent. */
+        ans_reject_note(&a->Rejects,ANS_REJECT_IO_CONTROL,
+                        ans_reject_io_control_code(srb->DataBuffer,srb->DataTransferLength));
         AppleAnsComplete(a,srb,SRB_STATUS_INVALID_REQUEST,0);return TRUE;
     }
     struct ans_telemetry peer={0};
@@ -303,6 +352,8 @@ BOOLEAN AppleAnsNativeInitialize(PAPPLE_ANS_ADAPTER a)
     a->Namespace.read_only =
         !(APPLE_ANS_NATIVE_WRITE && (a->Wire.features & ANS_FEATURE_WRITE_WINDOW));
     a->Namespace.tagged_queuing = 1;
+    /* The EL2 broker authorizes FLUSH/READ/WRITE only: never advertise UNMAP here. */
+    a->Namespace.deallocate = 0;
     a->Namespace.ready = 1;
     a->Ready = TRUE;
     a->Stage = AppleAnsStageReady;
@@ -340,6 +391,7 @@ static VOID sense(PAPPLE_ANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb, struct ans_sens
 }
 VOID AppleAnsDiag(PAPPLE_ANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb, ULONG code, ULONG value)
 {
+    if (a->DumpMode) return; /* the dump image has no error log */
     if (InterlockedIncrement(&a->DiagLogs) > APPLE_ANS_DIAG_MAX) return;
     StorPortLogError(a, srb, 0, 0, 0, SP_INTERNAL_ADAPTER_ERROR, (code << 24) | (value & 0xffffff));
 }
@@ -393,12 +445,14 @@ VOID AppleAnsDispatch(PAPPLE_ANS_ADAPTER a)
             /* Authenticated nonfaulted rejection, or local rejection before a
              * doorbell: the task ended without hardware owning its payload. */
             if (ans_order_complete(&a->Order,token)!=ANS_ORDER_OK) { quarantine(a);return; }
+            if (slot->Request.sqe[0]==ANS_NVME_DSM) ans_trim_not_sent(&a->Trim);
             if (slot->Shutdown) {
                 a->ShutdownTag=token.tag;a->ShutdownFlushOk=FALSE;
                 (void)StorPortIssueDpc(a,&a->ShutdownDpc,NULL,NULL);
             } else { *slot=(APPLE_ANS_SLOT){0};AppleAnsComplete(a,srb,SRB_STATUS_ERROR,0); }
         } else if (ret==ANS_WIRE_OK) {
             ans_stats_submit(&a->Stats,1,slot->Request.sqe[0]);
+            if (slot->Request.sqe[0]==ANS_NVME_DSM) ans_trim_queued(&a->Trim);
         } else {
             ans_stats_uncertain(&a->Stats,1,slot->Request.sqe[0]);
             (void)ans_order_quarantine(&a->Order,token);quarantine(a);return;
@@ -408,6 +462,11 @@ VOID AppleAnsDispatch(PAPPLE_ANS_ADAPTER a)
 BOOLEAN AppleAnsNativeStart(PAPPLE_ANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
 {
     if(srb->Function==SRB_FUNCTION_IO_CONTROL) return telemetry_query(a,srb);
+    if(srb->Function==SRB_FUNCTION_DUMP_POINTERS) return dump_pointers(a,srb);
+    if(srb->Function==SRB_FUNCTION_FREE_DUMP_POINTERS) {
+        /* The record lives in the device extension: nothing was allocated. */
+        AppleAnsComplete(a,srb,SRB_STATUS_SUCCESS,0);return TRUE;
+    }
     PAPPLE_ANS_SRB x=srb->SrbExtension;
     if(srb->Function==SRB_FUNCTION_EXECUTE_SCSI && x && x->PrpFailure) {
         ans_stats_add(&a->Stats,ANS_TELEM_PRP_TRANSLATION_FAILURES,1);x->PrpFailure=FALSE;
@@ -427,18 +486,27 @@ BOOLEAN AppleAnsNativeStart(PAPPLE_ANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
         default: AppleAnsComplete(a,srb,SRB_STATUS_INVALID_REQUEST,0);return TRUE;
         }
     }
+    /* SHUTDOWN is an ordered FLUSH, not the end of I/O: a miniport can get several
+     * before the system stops, and paging I/O still arrives after the first (a
+     * NO_DEVICE here is STATUS_NO_SUCH_DEVICE, bugcheck 0x1A/0xEF at restart). The
+     * controller stops in ScsiStopAdapter. */
     BOOLEAN shutdown=srb->Function==SRB_FUNCTION_SHUTDOWN;
-    if (shutdown && !a->DpcReady) { AppleAnsComplete(a,srb,SRB_STATUS_BUSY,0);return TRUE; }
     if (srb->Function==SRB_FUNCTION_FLUSH || shutdown) {
         plan.action=ANS_SCSI_SUBMIT;plan.nsid=1;
         if (shutdown) attribute=ANS_ORDER_ORDERED; /* global shutdown fence */
     } else if (srb->Function==SRB_FUNCTION_EXECUTE_SCSI && x && x->Valid) {
         plan=ans_scsi_prepare(&a->Namespace,x->Cdb,x->CdbLength,x->Length,&a->Sense);
+        /* ILLEGAL REQUEST / INVALID COMMAND OPERATION CODE: an opcode the planner does not know. */
+        if (plan.action==ANS_SCSI_CHECK && plan.sense.key==5 && plan.sense.asc==0x20)
+            ans_reject_note(&a->Rejects,ANS_REJECT_CDB,x->Cdb[0]);
     } else {
+        if (srb->Function!=SRB_FUNCTION_EXECUTE_SCSI)
+            ans_reject_note(&a->Rejects,ANS_REJECT_SRB_FUNCTION,srb->Function);
         AppleAnsComplete(a,srb,SRB_STATUS_INVALID_REQUEST,0);return TRUE;
     }
     if (plan.action==ANS_SCSI_SUBMIT && plan.nvme_opcode!=0 && plan.nvme_opcode!=2 &&
-        !(plan.nvme_opcode==1 && !a->Namespace.read_only)) {
+        !(plan.nvme_opcode==1 && !a->Namespace.read_only) &&
+        !(plan.nvme_opcode==ANS_NVME_DSM && a->Direct && !a->Namespace.read_only)) {
         plan=(struct ans_scsi_plan){.action=ANS_SCSI_CHECK,.sense={7,0x27,0}};
     }
     if (plan.action==ANS_SCSI_SUBMIT && plan.nvme_opcode==2 &&
@@ -454,6 +522,20 @@ BOOLEAN AppleAnsNativeStart(PAPPLE_ANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
     unsigned tag;
     for(tag=ANS_ADMIN_TAGS;tag<ANS_QUEUE_DEPTH && a->Slots[tag].Busy;tag++) {}
     if(tag==ANS_QUEUE_DEPTH) { AppleAnsComplete(a,srb,SRB_STATUS_BUSY,0);return TRUE; }
+    /* UNMAP: the parameter list (mapped by Storport, STOR_MAP_NON_READ_WRITE_BUFFERS) is
+     * validated once and turned into the Dataset Management range list in this tag's own
+     * page, which no command owns while the slot is free. The plan becomes SUBMIT, CHECK
+     * or (no blocks named) COMPLETE and then takes the ordinary ordered path. */
+    if (plan.action==ANS_SCSI_SUBMIT && plan.nvme_opcode==ANS_NVME_DSM) {
+        if (!x || !x->Valid || !(srb->SrbFlags & SRB_FLAGS_DATA_OUT) ||
+            (srb->SrbFlags & SRB_FLAGS_DATA_IN) || !srb->DataBuffer ||
+            srb->DataTransferLength!=x->Length || plan.transfer_bytes!=x->Length) {
+            AppleAnsComplete(a,srb,SRB_STATUS_INVALID_REQUEST,0);return TRUE;
+        }
+        ans_scsi_unmap_resolve(&a->Namespace,&plan,srb->DataBuffer,a->Pages[tag]);
+        /* Policy and receipt: SUBMIT survives only in DEALLOCATE mode, fenced ranges only. */
+        ans_trim_gate(&a->Trim,&plan,a->Pages[tag]);
+    }
     struct ans_order_token token;
     int admitted=ans_order_admit(&a->Order,tag,attribute,&token);
     if(admitted!=ANS_ORDER_OK) {
@@ -462,7 +544,7 @@ BOOLEAN AppleAnsNativeStart(PAPPLE_ANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
     }
     APPLE_ANS_SLOT *slot=&a->Slots[tag];
     slot->Busy=TRUE;slot->Srb=srb;slot->Length=plan.transfer_bytes;
-    slot->Plan=plan;slot->Token=token;slot->Shutdown=shutdown;
+    slot->Plan=plan;slot->Token=token;slot->Shutdown=FALSE;
     /* Direct: controller PAs (guest DMA view translated); PageDma already holds PAs. */
     struct ans_logical_prps translated;
     const struct ans_logical_prps *prps=x?&x->Prps:NULL;
@@ -479,13 +561,14 @@ BOOLEAN AppleAnsNativeStart(PAPPLE_ANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
     }
     if(plan.action==ANS_SCSI_SUBMIT &&
         !ans_io_request(&plan,prps,tag,a->PageDma[tag],a->Pages[tag],
-                        !a->Namespace.read_only,&slot->Request)) {
+                        !a->Namespace.read_only &&
+                        (plan.nvme_opcode!=ANS_NVME_DSM || a->Trim.config.mode==ANS_TRIM_DEALLOCATE),
+                        &slot->Request)) {
         ans_stats_add(&a->Stats,ANS_TELEM_PRP_TRANSLATION_FAILURES,1);
         (void)ans_order_cancel_queued(&a->Order,token);
         *slot=(APPLE_ANS_SLOT){0};AppleAnsComplete(a,srb,SRB_STATUS_INVALID_REQUEST,0);
         return TRUE;
     }
-    if (shutdown) a->ShuttingDown=TRUE;
     AppleAnsDispatch(a);
     return TRUE;
 }

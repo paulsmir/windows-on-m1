@@ -9,6 +9,7 @@
 #include "nir.h"
 #include "nir_builder.h"
 #include "nir_xfb_info.h"
+#include "c11/threads.h"
 #include "util/set.h"
 #include "util/u_dynarray.h"
 #include "compiler/spirv/nir_spirv.h"
@@ -25,6 +26,7 @@ struct declaration {
    uint32_t kind, id, space, reg, range, resource_kind, slot;
    unsigned counter;
    unsigned heap; /* C47: a heap range (slot = its heap range index) */
+   unsigned direct; /* SM 6.6: the heap itself (dxil-spirv then wants use_heap) */
 };
 
 /* C47 heap ranges reach the SPIR-V at binding HEAP_BINDING + heap range, a
@@ -33,11 +35,14 @@ struct declaration {
 #define HEAP_COUNTER_BINDING 0x2000u
 
 struct job {
-   struct declaration decl[DXBC_BINDING_MAP_MAX];
-   unsigned decls;
+   struct declaration *decl;
+   unsigned decls, decl_capacity;
+   struct dxbc_binding *binding; /* what becomes the result's map */
+   unsigned bindings, binding_capacity;
+   unsigned ranges; /* heap ranges numbered so far */
    uint32_t limits[DXBC_BINDING_KIND_COUNT];
+   bool texel_ranges; /* raw and structured SRV ranges are texel buffers (agx_dxil_to_nir) */
    enum agx_dxil_nir_status refusal;
-   struct dxbc_binding_map map;
    char *error;
 };
 
@@ -75,6 +80,40 @@ raw_buffer(dxil_spv_resource_kind kind)
    return kind == DXIL_SPV_RESOURCE_KIND_RAW_BUFFER || kind == DXIL_SPV_RESOURCE_KIND_STRUCTURED_BUFFER;
 }
 
+/* Arrays that grow by need: a shader may declare its registers one at a
+ * time, and from binding tier 2 on as many as its heap holds. */
+static bool
+reserve(struct job *job, void **array, unsigned count, unsigned *capacity, size_t size)
+{
+   if (count < *capacity)
+      return true;
+   const unsigned grown = *capacity ? 2 * *capacity : 64;
+   void *more = realloc(*array, grown * size);
+   if (!more) {
+      refuse(job, AGX_DXIL_NIR_OUT_OF_MEMORY, "no memory for the declarations", NULL);
+      return false;
+   }
+   *array = more;
+   *capacity = grown;
+   return true;
+}
+
+static struct declaration *
+new_declaration(struct job *job)
+{
+   return reserve(job, (void **)&job->decl, job->decls, &job->decl_capacity, sizeof(*job->decl)) ? &job->decl[job->decls++]
+                                                                                                : NULL;
+}
+
+static bool
+add_binding(struct job *job, struct dxbc_binding binding)
+{
+   if (!reserve(job, (void **)&job->binding, job->bindings, &job->binding_capacity, sizeof(*job->binding)))
+      return false;
+   job->binding[job->bindings++] = binding;
+   return true;
+}
+
 /* scan pass: every declaration once */
 static void
 collect(struct job *job, uint32_t kind, const dxil_spv_d3d_binding *b, unsigned counter)
@@ -96,12 +135,10 @@ collect(struct job *job, uint32_t kind, const dxil_spv_d3d_binding *b, unsigned 
       old->counter |= counter;
       return;
    }
-   if (job->decls == DXBC_BINDING_MAP_MAX) {
-      refuse(job, AGX_DXIL_NIR_LIMIT, "too many declarations", b);
-      return;
-   }
-   job->decl[job->decls++] = (struct declaration){kind, b->resource_index, b->register_space, b->register_index,
-                                                  b->range_size, (uint32_t)b->kind, 0, counter, 0};
+   struct declaration *d = new_declaration(job);
+   if (d)
+      *d = (struct declaration){kind, b->resource_index, b->register_space, b->register_index,
+                                b->range_size, (uint32_t)b->kind, 0, counter, 0, 0};
 }
 
 static dxil_spv_bool
@@ -134,39 +171,44 @@ scan_uav(void *u, const dxil_spv_uav_d3d_binding *b, dxil_spv_uav_vulkan_binding
 }
 
 static int
-earlier(const struct declaration *a, const struct declaration *b)
+earlier(const struct declaration *a, const struct declaration *b, bool srv_static_first)
 {
    if (a->kind != b->kind)
       return a->kind < b->kind;
+   /* T5b step B2 (DXBC_BINDING_SRV_STATIC_FIRST): single-register SRV
+    * declarations before ranges */
+   if (srv_static_first && a->kind == DXBC_BINDING_SRV && (a->range == 1) != (b->range == 1))
+      return a->range == 1;
    if (a->space != b->space)
       return a->space < b->space;
    return a->reg < b->reg;
 }
 
-/* dense slots per kind in (space, register) order, one per register */
+/* dense slots per kind in (space, register) order, one per register
+ * (DXBC_BINDING_SRV_STATIC_FIRST: single-register SRVs first) */
 static void
 freeze(struct job *job)
 {
    if (job->refusal != AGX_DXIL_NIR_OK)
       return;
+   const bool srv_static_first = (job->limits[DXBC_BINDING_SRV] & DXBC_BINDING_SRV_STATIC_FIRST) != 0;
    for (unsigned i = 1; i < job->decls; ++i) {
       struct declaration d = job->decl[i];
       unsigned j = i;
-      while (j && earlier(&d, &job->decl[j - 1])) {
+      while (j && earlier(&d, &job->decl[j - 1], srv_static_first)) {
          job->decl[j] = job->decl[j - 1];
          --j;
       }
       job->decl[j] = d;
    }
    uint32_t counts[DXBC_BINDING_KIND_COUNT] = {0};
-   memset(&job->map, 0, sizeof(job->map));
    for (unsigned i = 0; i < job->decls; ++i) {
       struct declaration *d = &job->decl[i];
       const uint32_t limit = job->limits[d->kind] & ~DXBC_BINDING_LIMIT_FLAGS;
       /* C47 (DXBC frontend rule): an unbounded SRV/sampler/UAV range, a
        * UAV range (no dynamic index into slots), or one the free slots
        * cannot take, reads the descriptor heap */
-      const bool heap_kind = (job->limits[d->kind] & DXBC_BINDING_HEAP_RANGES) && d->kind != DXBC_BINDING_CBV;
+      const bool heap_kind = (job->limits[d->kind] & DXBC_BINDING_HEAP_RANGES) != 0;
       if (heap_kind && (d->range == UINT32_MAX || (d->kind == DXBC_BINDING_UAV && d->range > 1) ||
                         d->range > limit - counts[d->kind])) {
          d->heap = 1;
@@ -177,7 +219,7 @@ freeze(struct job *job)
          refuse(job, AGX_DXIL_NIR_UNSUPPORTED, "unbounded register range outside the heap", &b);
          return;
       }
-      if (d->range > limit - counts[d->kind] || d->range > DXBC_BINDING_MAP_MAX - job->map.count ||
+      if (d->range > limit - counts[d->kind] ||
           (d->counter && (d->range != 1 || counts[d->kind] >= DXBC_NIR_MAX_UAVS))) {
          const dxil_spv_d3d_binding b = {DXIL_SPV_STAGE_UNKNOWN, d->resource_kind, d->id, d->space, d->reg, d->range, 0};
          refuse(job, AGX_DXIL_NIR_LIMIT, "binding slots exhausted", &b);
@@ -185,35 +227,66 @@ freeze(struct job *job)
       }
       d->slot = counts[d->kind];
       for (uint32_t k = 0; k < d->range; ++k)
-         job->map.bindings[job->map.count++] =
-            (struct dxbc_binding){d->kind, d->id, d->space, d->reg + k, counts[d->kind]++, 0u};
+         if (!add_binding(job, (struct dxbc_binding){d->kind, d->id, d->space, d->reg + k, counts[d->kind]++, 0u}))
+            return;
    }
    /* heap range indices in the DXBC frontend's declaration order (FXC
-    * declares samplers before resources), (space, register) within a kind */
-   static const uint32_t heap_order[] = {DXBC_BINDING_SAMPLER, DXBC_BINDING_SRV, DXBC_BINDING_UAV};
-   unsigned ranges = 0;
+    * declares samplers before resources), (space, register) within a kind;
+    * CBV ranges (tier 3, only when the caller places them there) last */
+   static const uint32_t heap_order[] = {DXBC_BINDING_SAMPLER, DXBC_BINDING_SRV, DXBC_BINDING_UAV, DXBC_BINDING_CBV};
    for (unsigned k = 0; k < ARRAY_SIZE(heap_order); ++k) {
       for (unsigned i = 0; i < job->decls; ++i) {
          struct declaration *d = &job->decl[i];
          if (!d->heap || d->kind != heap_order[k])
             continue;
-         if (ranges == DXBC_HEAP_RANGE_MAX || job->map.count == DXBC_BINDING_MAP_MAX) {
+         if (job->ranges == DXBC_HEAP_RANGE_MAX) {
             const dxil_spv_d3d_binding b = {DXIL_SPV_STAGE_UNKNOWN, d->resource_kind, d->id, d->space, d->reg, d->range, 0};
             refuse(job, AGX_DXIL_NIR_LIMIT, "heap ranges exhausted", &b);
             return;
          }
-         d->slot = ranges++;
-         job->map.bindings[job->map.count++] =
-            (struct dxbc_binding){d->kind, d->id, d->space, d->reg, d->slot, DXBC_BINDING_HEAP};
+         d->slot = job->ranges++;
+         if (!add_binding(job, (struct dxbc_binding){d->kind, d->id, d->space, d->reg, d->slot, DXBC_BINDING_HEAP}))
+            return;
       }
    }
-   job->map.active = 1;
+}
+
+/* SM 6.6: ResourceDescriptorHeap[i] and SamplerDescriptorHeap[i] have no
+ * declaration for the scan to find; dxil-spirv asks for them here with every
+ * register field UINT32_MAX. One heap range per kind, whatever the resource
+ * type: the index is the heap's own. */
+static struct declaration *
+direct(struct job *job, uint32_t kind, const dxil_spv_d3d_binding *b)
+{
+   if (b->register_space != UINT32_MAX || b->register_index != UINT32_MAX || b->range_size != UINT32_MAX)
+      return NULL;
+   if (b->kind == DXIL_SPV_RESOURCE_KIND_RT_ACCELERATION_STRUCTURE ||
+       b->kind == DXIL_SPV_RESOURCE_KIND_FEEDBACK_TEXTURE_2D || b->kind == DXIL_SPV_RESOURCE_KIND_FEEDBACK_TEXTURE_2D_ARRAY) {
+      refuse(job, AGX_DXIL_NIR_UNSUPPORTED, "resource kind", b);
+      return NULL;
+   }
+   if (!(job->limits[kind] & DXBC_BINDING_HEAP_RANGES)) {
+      refuse(job, AGX_DXIL_NIR_UNSUPPORTED, "direct heap access outside the heap", b);
+      return NULL;
+   }
+   if (job->ranges == DXBC_HEAP_RANGE_MAX) {
+      refuse(job, AGX_DXIL_NIR_LIMIT, "heap ranges exhausted", b);
+      return NULL;
+   }
+   struct declaration *d = new_declaration(job);
+   if (!d)
+      return NULL;
+   *d = (struct declaration){kind, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, (uint32_t)b->kind, job->ranges++, 0, 1, 1};
+   return add_binding(job, (struct dxbc_binding){kind, UINT32_MAX, UINT32_MAX, UINT32_MAX, d->slot,
+                                                 DXBC_BINDING_HEAP | DXBC_BINDING_DIRECT}) ? d : NULL;
 }
 
 static const struct declaration *
 placed(struct job *job, uint32_t kind, const dxil_spv_d3d_binding *b)
 {
    const struct declaration *d = b ? find(job, kind, b) : NULL;
+   if (b && !d)
+      d = direct(job, kind, b);
    if (!d || d->range != b->range_size) {
       refuse(job, AGX_DXIL_NIR_FAILED, "binding not scanned", b);
       return NULL;
@@ -228,8 +301,22 @@ remap_srv(void *u, const dxil_spv_d3d_binding *b, dxil_spv_srv_vulkan_binding *v
    const struct declaration *d = placed(u, DXBC_BINDING_SRV, b);
    if (!d)
       return DXIL_SPV_FALSE;
+   const struct job *job = u;
    v->buffer_binding.set = SET_SRV;
+   v->buffer_binding.bindless.use_heap = d->direct;
    v->buffer_binding.binding = d->heap ? HEAP_BINDING + d->slot : d->slot;
+   /* SRV-1 (DXBC_BINDING_SRV_SSBO): a raw/structured SRV range below
+    * DXBC_NIR_MAX_SRV_SSBOS is a read-only storage buffer at shader-buffer
+    * slot DXBC_NIR_SRV_SSBO_SLOT + slot, which dxil-spirv vectorizes; a
+    * range indexed at run time keeps its texel-buffer views (shader-buffer
+    * slots take no dynamic index), as in the DXBC frontend */
+   if ((job->limits[DXBC_BINDING_SRV] & DXBC_BINDING_SRV_SSBO) && !d->heap && raw_buffer(b->kind) &&
+       !(job->texel_ranges && d->range > 1) &&
+       d->slot + d->range <= DXBC_NIR_MAX_SRV_SSBOS) {
+      v->buffer_binding.binding = DXBC_NIR_SRV_SSBO_SLOT + d->slot;
+      v->buffer_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO;
+      return DXIL_SPV_TRUE;
+   }
    /* the owner binds raw and structured SRVs as R32_UINT buffer views */
    v->buffer_binding.descriptor_type =
       raw_buffer(b->kind) ? DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_TEXEL_BUFFER : DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY;
@@ -243,6 +330,7 @@ remap_sampler(void *u, const dxil_spv_d3d_binding *b, dxil_spv_vulkan_binding *v
    if (!d)
       return DXIL_SPV_FALSE;
    v->set = SET_SAMPLER;
+   v->bindless.use_heap = d->direct;
    v->binding = d->heap ? HEAP_BINDING + d->slot : d->slot;
    return DXIL_SPV_TRUE;
 }
@@ -254,7 +342,8 @@ remap_cbv(void *u, const dxil_spv_d3d_binding *b, dxil_spv_cbv_vulkan_binding *v
    if (!d)
       return DXIL_SPV_FALSE;
    v->vulkan.uniform_binding.set = SET_CBV;
-   v->vulkan.uniform_binding.binding = d->slot;
+   v->vulkan.uniform_binding.bindless.use_heap = d->direct;
+   v->vulkan.uniform_binding.binding = d->heap ? HEAP_BINDING + d->slot : d->slot;
    v->vulkan.uniform_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_UBO;
    return DXIL_SPV_TRUE;
 }
@@ -266,6 +355,7 @@ remap_uav(void *u, const dxil_spv_uav_d3d_binding *b, dxil_spv_uav_vulkan_bindin
    if (!d)
       return DXIL_SPV_FALSE;
    v->buffer_binding.set = SET_UAV;
+   v->buffer_binding.bindless.use_heap = v->counter_binding.bindless.use_heap = d->direct;
    if (d->heap) {
       /* C47: heap UAVs are images -- raw and structured ones R32_UINT texel
        * buffers, as the DXBC frontend's heap UAVs -- and a counter the
@@ -339,6 +429,38 @@ nir_stage(dxil_spv_shader_stage stage)
    }
 }
 
+static nir_def *heap_range(nir_builder *b, unsigned range);
+
+/* a heap CBV's buffer index: its heap index with this bit, which survives
+ * nir_lower_explicit_io and names the loads lower_heap_cbv rewrites */
+#define HEAP_CBV_MARK 0x80000000u
+
+static bool
+heap_cbv_index(nir_scalar s, nir_scalar *index)
+{
+   s = nir_scalar_resolved(s.def, s.comp);
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_ior)
+      return false;
+   const nir_scalar mark = nir_scalar_chase_alu_src(s, 1);
+   if (!nir_scalar_is_const(mark) || nir_scalar_as_uint(mark) != HEAP_CBV_MARK)
+      return false;
+   *index = nir_scalar_chase_alu_src(s, 0);
+   return true;
+}
+
+static nir_def *
+heap_cbv(nir_builder *b, nir_def *index)
+{
+   /* the builder folds nothing here: a direct range's constant index keeps
+    * the ior the later pass looks for */
+   return nir_vec2(b, nir_ior(b, index, nir_imm_int(b, (int)HEAP_CBV_MARK)), nir_imm_int(b, 0));
+}
+
+struct buffer_slots {
+   const struct job *job;
+   bool bad;
+};
+
 /* Vulkan buffer descriptors -> slot: (set, binding + array index) becomes
  * vec2(slot, 0) in nir_address_format_32bit_index_offset, so
  * nir_lower_explicit_io emits load_ubo/load_ssbo/store_ssbo/ssbo_atomic
@@ -346,23 +468,46 @@ nir_stage(dxil_spv_shader_stage stage)
 static bool
 lower_buffer_slot(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   bool *bad = data;
+   struct buffer_slots *slots = data;
+   bool *bad = &slots->bad;
    b->cursor = nir_before_instr(&intr->instr);
    nir_def *value;
    switch (intr->intrinsic) {
    case nir_intrinsic_vulkan_resource_index: {
       const unsigned set = nir_intrinsic_desc_set(intr);
       const nir_descriptor_type type = nir_intrinsic_desc_type(intr);
+      /* SRV-1: SRV storage buffers carry their shader-buffer slot as binding */
       if (!((set == SET_CBV && type == nir_descriptor_type_uniform_buffer) ||
-            (set == SET_UAV && type == nir_descriptor_type_storage_buffer)))
+            (set == SET_UAV && type == nir_descriptor_type_storage_buffer) ||
+            (set == SET_SRV && type == nir_descriptor_type_storage_buffer)))
          *bad = true;
-      value = nir_vec2(b, nir_iadd_imm(b, intr->src[0].ssa, nir_intrinsic_binding(intr)), nir_imm_int(b, 0));
+      if (set == SET_CBV && nir_intrinsic_binding(intr) >= HEAP_BINDING) {
+         value = heap_cbv(b, nir_iadd(b, nir_channel(b, heap_range(b, nir_intrinsic_binding(intr) - HEAP_BINDING), 0),
+                                      intr->src[0].ssa));
+         break;
+      }
+      nir_def *index = intr->src[0].ssa;
+      /* a run-time index past the range reads its last register, as in the
+       * DXBC frontend (load_cb) */
+      if (set == SET_CBV && !nir_src_is_const(intr->src[0]))
+         for (unsigned i = 0; i < slots->job->decls; ++i) {
+            const struct declaration *d = &slots->job->decl[i];
+            if (d->kind == DXBC_BINDING_CBV && !d->heap && d->slot == nir_intrinsic_binding(intr) && d->range > 1)
+               index = nir_umin_imm(b, index, d->range - 1);
+         }
+      value = nir_vec2(b, nir_iadd_imm(b, index, nir_intrinsic_binding(intr)), nir_imm_int(b, 0));
       break;
    }
-   case nir_intrinsic_vulkan_resource_reindex:
+   case nir_intrinsic_vulkan_resource_reindex: {
+      nir_scalar index;
+      if (heap_cbv_index(nir_get_scalar(intr->src[0].ssa, 0), &index)) {
+         value = heap_cbv(b, nir_iadd(b, nir_mov_scalar(b, index), intr->src[1].ssa));
+         break;
+      }
       value = nir_vec2(b, nir_iadd(b, nir_channel(b, intr->src[0].ssa, 0), intr->src[1].ssa),
                        nir_channel(b, intr->src[0].ssa, 1));
       break;
+   }
    case nir_intrinsic_load_vulkan_descriptor:
       value = intr->src[0].ssa;
       break;
@@ -373,8 +518,6 @@ lower_buffer_slot(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_instr_remove(&intr->instr);
    return true;
 }
-
-static nir_def *heap_range(nir_builder *b, unsigned range);
 
 /* image_deref_* -> the indexed image_* intrinsics on the UAV image slot (the
  * DXBC frontend never emits image_deref_*, EXP1304) */
@@ -439,7 +582,7 @@ lower_image_slot(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 static nir_def *
 heap_range(nir_builder *b, unsigned range)
 {
-   return nir_load_ubo(b, 4, 32, nir_imm_int(b, DXBC_HEAP_TABLE_CB), nir_imm_int(b, (int)(range * 16u)),
+   return nir_load_ubo(b, 4, 32, nir_imm_int(b, DXBC_HEAP_TABLE_CB), nir_imm_int(b, (int)dxbc_heap_range_offset(range)),
                        .align_mul = 16, .align_offset = 0, .range_base = 0, .range = ~0u);
 }
 
@@ -515,6 +658,60 @@ lower_heap_tex(nir_builder *b, nir_tex_instr *tex, void *data)
    return progress;
 }
 
+/* tier 3 and SM 6.6: load_ubo of a heap CBV -> fetches of its rows
+ * (dxbc_nir_heap_cbv_row) */
+static bool
+lower_heap_cbv(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   bool *bad = data;
+   nir_scalar index;
+   if (intr->intrinsic != nir_intrinsic_load_ubo || !heap_cbv_index(nir_get_scalar(intr->src[0].ssa, 0), &index))
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *heap = nir_mov_scalar(b, index), *offset = intr->src[1].ssa;
+   const unsigned bits = intr->def.bit_size, components = intr->def.num_components;
+   const unsigned words = DIV_ROUND_UP(components * bits, 32);
+   if (bits < 16 || (bits != 16 && nir_intrinsic_align(intr) < 4)) {
+      *bad = true;
+      return false;
+   }
+   /* the words the value spans: rows of a register-aligned load are fetched
+    * once, any other load selects its word from the fetched row */
+   nir_def *word[2 * NIR_MAX_VEC_COMPONENTS];
+   const bool rows = nir_intrinsic_align_mul(intr) >= 16 && !(nir_intrinsic_align_offset(intr) & 3);
+   const unsigned first = rows ? (nir_intrinsic_align_offset(intr) & 15) / 4 : 0;
+   if (rows) {
+      nir_def *row = NULL, *base = nir_ushr_imm(b, offset, 4);
+      for (unsigned w = 0; w < words; ++w) {
+         const unsigned at = first + w;
+         if (!row || !(at & 3))
+            row = dxbc_nir_heap_cbv_row(b, heap, nir_iadd_imm(b, base, at / 4));
+         word[w] = nir_channel(b, row, at & 3);
+      }
+      nir_def *all = nir_vec(b, word, words);
+      nir_def_rewrite_uses(&intr->def, nir_extract_bits(b, &all, 1, 0, components, bits));
+   } else {
+      nir_def *out[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned c = 0; c < components; ++c) {
+         nir_def *at = nir_iadd_imm(b, offset, c * (bits / 8));
+         nir_def *low = nir_vector_extract(b, dxbc_nir_heap_cbv_row(b, heap, nir_ushr_imm(b, at, 4)),
+                                           nir_iand_imm(b, nir_ushr_imm(b, at, 2), 3));
+         if (bits == 16) {
+            out[c] = nir_u2u16(b, nir_ushr(b, low, nir_ishl_imm(b, nir_iand_imm(b, at, 2), 3)));
+         } else if (bits == 32) {
+            out[c] = low;
+         } else {
+            nir_def *next = nir_iadd_imm(b, at, 4);
+            out[c] = nir_pack_64_2x32_split(b, low, nir_vector_extract(b, dxbc_nir_heap_cbv_row(b, heap, nir_ushr_imm(b, next, 4)),
+                                                                       nir_iand_imm(b, nir_ushr_imm(b, next, 2), 3)));
+         }
+      }
+      nir_def_rewrite_uses(&intr->def, nir_vec(b, out, components));
+   }
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
 /* the slots a variable's (array of) descriptors spans */
 static void
 set_range(BITSET_WORD *set, unsigned bits, const nir_variable *var)
@@ -575,7 +772,7 @@ record_slots(nir_shader *nir)
 
 /* num_ssbos spans every shader-buffer slot the code names (counters at
  * DXBC_NIR_UAV_COUNTER_SLOT + u included), as the DXBC frontend sets it;
- * false for a dynamic buffer index (not translated yet) */
+ * false for a dynamic buffer index (agx_dxil_to_nir translates again) */
 static bool
 count_ssbos(nir_shader *nir)
 {
@@ -643,6 +840,7 @@ static const struct spirv_capabilities caps = {
    .GroupNonUniformShuffleRelative = true, .GroupNonUniformClustered = true,
    .GroupNonUniformQuad = true, .StorageBuffer16BitAccess = true,
    .UniformAndStorageBuffer16BitAccess = true, .ShaderViewportIndex = true, .ShaderLayer = true,
+   .MultiViewport = true, .StencilExportEXT = true,
    /* register ranges: slots or (C47) the descriptor heap; vertex IDs */
    .DrawParameters = true, .RuntimeDescriptorArray = true, .ShaderNonUniform = true,
    .UniformBufferArrayDynamicIndexing = true, .SampledImageArrayDynamicIndexing = true,
@@ -659,7 +857,66 @@ static const struct spirv_capabilities caps = {
     * makes them is_sparse texture instructions, which AGX answers natively
     * (agx_nir_lower_texture is_sparse_texels_resident) */
    .SparseResidency = true,
+   /* SM 6.6 derivatives in compute (lower_compute_derivatives) */
+   .ComputeDerivativeGroupLinearKHR = true,
 };
+
+/* SM 6.6: derivatives and implicit-LOD sampling in a compute shader. A quad
+ * is four consecutive threads of the group (dxil-spirv renumbers the threads
+ * of a 2D group so) and four consecutive lanes of the 32-wide SIMD group,
+ * lane 0 1 over 2 3, as QuadReadAcross* takes it. Asahi has no derivative or
+ * implicit-LOD sample for a kernel, so both become quad operations and a
+ * sample with gradients. CalculateLevelOfDetail has no such form that keeps
+ * the sampler's bias and clamps: *data is set and the shader is refused. */
+static nir_def *
+quad_derivative(nir_builder *b, nir_def *value, bool y, bool fine)
+{
+   if (!fine)
+      return nir_fsub(b, nir_quad_broadcast(b, value, nir_imm_int(b, y ? 2 : 1)),
+                      nir_quad_broadcast(b, value, nir_imm_int(b, 0)));
+   nir_def *other = y ? nir_quad_swap_vertical(b, value) : nir_quad_swap_horizontal(b, value);
+   nir_def *second = nir_test_mask(b, nir_load_subgroup_invocation(b), y ? 2 : 1);
+   return nir_bcsel(b, second, nir_fsub(b, value, other), nir_fsub(b, other, value));
+}
+static bool
+lower_compute_derivatives(nir_builder *b, nir_instr *instr, void *data)
+{
+   b->cursor = nir_before_instr(instr);
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      bool y = false, fine = false;
+      switch (intr->intrinsic) {
+      case nir_intrinsic_ddx: case nir_intrinsic_ddx_coarse: break;
+      case nir_intrinsic_ddx_fine: fine = true; break;
+      case nir_intrinsic_ddy: case nir_intrinsic_ddy_coarse: y = true; break;
+      case nir_intrinsic_ddy_fine: y = fine = true; break;
+      default: return false;
+      }
+      nir_def_replace(&intr->def, quad_derivative(b, intr->src[0].ssa, y, fine));
+      return true;
+   }
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->op == nir_texop_lod) {
+      *(bool *)data = true;
+      return false;
+   }
+   if (tex->op != nir_texop_tex && tex->op != nir_texop_txb)
+      return false;
+   nir_def *coord = tex->src[nir_tex_instr_src_index(tex, nir_tex_src_coord)].src.ssa;
+   coord = nir_trim_vector(b, coord, tex->coord_components - tex->is_array);
+   nir_def *ddx = quad_derivative(b, coord, false, false), *ddy = quad_derivative(b, coord, true, false);
+   if (tex->op == nir_texop_txb) {
+      nir_def *scale = nir_fexp2(b, nir_f2f32(b, nir_steal_tex_src(tex, nir_tex_src_bias)));
+      ddx = nir_fmul(b, ddx, scale);
+      ddy = nir_fmul(b, ddy, scale);
+   }
+   tex->op = nir_texop_txd;
+   nir_tex_instr_add_src(tex, nir_tex_src_ddx, ddx);
+   nir_tex_instr_add_src(tex, nir_tex_src_ddy, ddy);
+   return true;
+}
 
 static enum agx_dxil_nir_status
 from_result(dxil_spv_result r)
@@ -838,6 +1095,14 @@ agx_dxil_shift_of(nir_alu_instr *alu, unsigned *other)
    return 0;
 }
 
+static bool agx_dxil_index_mask_add;
+static void
+agx_dxil_index_mask_add_read(void)
+{
+   const char *off = getenv("APPLE_AGX_DXIL_INDEX_MASK_ADD");
+   agx_dxil_index_mask_add = !(off && off[0] == '0');
+}
+
 /* M1b: ((x & M) + y) * 2^s == (x + y) * 2^s in 32-bit arithmetic when M
  * keeps the low 32 - s bits: the dropped bits of x are multiplied out of the
  * 32-bit result, through the carry chain of the add as well. dxc emits this
@@ -849,12 +1114,9 @@ static bool
 agx_dxil_drop_index_mask_add(nir_builder *b, nir_alu_instr *alu, unsigned other,
                              uint32_t need)
 {
-   static int enabled = -1;
-   if (enabled < 0) {
-      const char *off = getenv("APPLE_AGX_DXIL_INDEX_MASK_ADD");
-      enabled = !(off && off[0] == '0');
-   }
-   if (!enabled)
+   static once_flag once = ONCE_FLAG_INIT; /* several threads compile */
+   call_once(&once, agx_dxil_index_mask_add_read);
+   if (!agx_dxil_index_mask_add)
       return false;
    nir_scalar sum = nir_get_scalar(alu->src[other].src.ssa, alu->src[other].swizzle[0]);
    if (sum.def->bit_size != 32)
@@ -926,12 +1188,12 @@ agx_dxil_drop_index_masks(nir_shader *nir)
       NIR_PASS(_, nir, nir_opt_dce);
 }
 
-enum agx_dxil_nir_status
-agx_dxil_to_nir(const void *data, size_t bytes, const uint32_t limits[DXBC_BINDING_KIND_COUNT],
-                const struct nir_shader_compiler_options *options, struct agx_dxil_nir_result *result)
+static enum agx_dxil_nir_status
+translate(const void *data, size_t bytes, const uint32_t limits[DXBC_BINDING_KIND_COUNT],
+          const struct nir_shader_compiler_options *options, bool texel_ranges, bool *dynamic,
+          struct agx_dxil_nir_result *result)
 {
-   if (!result)
-      return AGX_DXIL_NIR_INVALID;
+   *dynamic = false;
    memset(result, 0, sizeof(*result));
    struct agx_dxil_program program;
    const enum agx_dxil_parse_status framing =
@@ -947,6 +1209,7 @@ agx_dxil_to_nir(const void *data, size_t bytes, const uint32_t limits[DXBC_BINDI
       return AGX_DXIL_NIR_OUT_OF_MEMORY;
    job->error = result->error;
    memcpy(job->limits, limits, sizeof(job->limits));
+   job->texel_ranges = texel_ranges;
    dxil_spv_parsed_blob blob = NULL;
    dxil_spv_converter converter = NULL;
    nir_shader *nir = NULL;
@@ -1123,9 +1386,20 @@ agx_dxil_to_nir(const void *data, size_t bytes, const uint32_t limits[DXBC_BINDI
       NIR_PASS(_, nir, nir_lower_compute_system_values, &no_base);
    }
 
+   if (nir->info.stage == MESA_SHADER_COMPUTE) {
+      bool lod_query = false;
+      NIR_PASS(_, nir, nir_shader_instructions_pass, lower_compute_derivatives, nir_metadata_control_flow, &lod_query);
+      if (lod_query) {
+         status = AGX_DXIL_NIR_UNSUPPORTED;
+         snprintf(result->error, sizeof(result->error), "CalculateLevelOfDetail in a compute shader");
+         goto done;
+      }
+   }
+
    /* descriptors -> Gallium slots */
-   bool bad = !tex_sets_valid(nir);
-   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_buffer_slot, nir_metadata_control_flow, &bad);
+   struct buffer_slots slots = {job, !tex_sets_valid(nir)};
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_buffer_slot, nir_metadata_control_flow, &slots);
+   bool bad = slots.bad;
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_image_slot, nir_metadata_control_flow, &bad);
    if (bad) {
       snprintf(result->error, sizeof(result->error), "descriptor outside its binding kind");
@@ -1150,6 +1424,14 @@ agx_dxil_to_nir(const void *data, size_t bytes, const uint32_t limits[DXBC_BINDI
    record_slots(nir);
    NIR_PASS(_, nir, nir_lower_samplers);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo | nir_var_mem_ssbo, nir_address_format_32bit_index_offset);
+   if (job->limits[DXBC_BINDING_CBV] & DXBC_BINDING_HEAP_RANGES) {
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_heap_cbv, nir_metadata_control_flow, &bad);
+      if (bad) {
+         status = AGX_DXIL_NIR_UNSUPPORTED;
+         snprintf(result->error, sizeof(result->error), "heap constant buffer load");
+         goto done;
+      }
+   }
    NIR_PASS(_, nir, nir_opt_dce);
    nir_remove_dead_derefs(nir);
    /* image and texture variables stay: gather_info counts them */
@@ -1183,12 +1465,17 @@ agx_dxil_to_nir(const void *data, size_t bytes, const uint32_t limits[DXBC_BINDI
       _mesa_set_destroy(levels, NULL);
    }
    if (!count_ssbos(nir)) {
+      *dynamic = true;
       status = AGX_DXIL_NIR_UNSUPPORTED;
       snprintf(result->error, sizeof(result->error), "dynamically indexed shader buffer");
       goto done;
    }
    nir->info.separate_shader = true;
-   result->bindings = job->map;
+   if (!dxbc_binding_map_fill(&result->bindings, job->binding, job->bindings)) {
+      status = AGX_DXIL_NIR_OUT_OF_MEMORY;
+      snprintf(result->error, sizeof(result->error), "no memory for the binding map");
+      goto done;
+   }
    agx_dxil_drop_index_masks(nir);
    agx_dxil_diag_null_fragment(nir, data, bytes);
    result->nir = nir;
@@ -1206,6 +1493,25 @@ done:
       result->nir = NULL;
       memset(&result->bindings, 0, sizeof(result->bindings));
    }
+   free(job->decl);
+   free(job->binding);
    free(job);
+   return status;
+}
+
+/* SM 5.1 and later index a range of buffers at run time (HLSL "Dynamic
+ * indexing using HLSL 5.1"). Only the finished translation tells which
+ * shaders do: such a shader is translated again with its raw and structured
+ * SRV ranges as texel buffers, every other one is left as it is. */
+enum agx_dxil_nir_status
+agx_dxil_to_nir(const void *data, size_t bytes, const uint32_t limits[DXBC_BINDING_KIND_COUNT],
+                const struct nir_shader_compiler_options *options, struct agx_dxil_nir_result *result)
+{
+   if (!result)
+      return AGX_DXIL_NIR_INVALID;
+   bool dynamic;
+   enum agx_dxil_nir_status status = translate(data, bytes, limits, options, false, &dynamic, result);
+   if (dynamic)
+      status = translate(data, bytes, limits, options, true, &dynamic, result);
    return status;
 }

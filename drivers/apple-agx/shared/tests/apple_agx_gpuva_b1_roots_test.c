@@ -4,8 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../include/apple_agx_gpuva_b1_roots.h"
-#include "../../../../m1n1_windows/src/hv_agx_gpuva_v5.h"
-#include "../../../../m1n1_windows/src/hv_agx_gpuva_v5_mmio.h"
+#include "hv_agx_gpuva_v5.h"
+#include "hv_agx_gpuva_v5_mmio.h"
 #define BACKEND UINT64_C(0x20000000)
 #define TABLES UINT64_C(0x30000000)
 #define OUT_A UINT64_C(0x40000000)

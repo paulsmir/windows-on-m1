@@ -13,7 +13,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-REFERENCE = ROOT.parents[1] / ".local/reference/mesa/src/gallium"
+REFERENCE = Path(os.environ.get("AGX_LOCAL_TREE") or ROOT / ".local") / "reference/mesa/src/gallium"
 SCRIPT = ROOT / "drivers/apple-agx/mesa/scripts/build-native-asahi-state.py"
 
 

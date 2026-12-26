@@ -1036,6 +1036,16 @@ static APPLE_AGX_BACKEND_BOOL AppleAgxG13StaleTimeout(
   return delta == 0u || delta >= 0x80000000u;
 }
 
+/* After AppleAgxG13RecoverFirmware failed (it waited its bound for a halt). */
+static APPLE_AGX_BACKEND_BOOL AppleAgxG13StaleHalt(
+    const APPLE_AGX_G13_QUEUE_RUNTIME *Runtime, const APPLE_AGX_G13_EVENT *Event) {
+  return (Event->Kind == (APPLE_AGX_BACKEND_U32)AppleAgxG13EventTimeout ||
+          Event->Kind == (APPLE_AGX_BACKEND_U32)AppleAgxG13EventFault) &&
+                 Runtime->Io.HaltResumed != APPLE_AGX_G13_QUEUE_RUNTIME_NULL &&
+                 Runtime->Io.HaltResumed(Runtime->Io.Context)
+             ? APPLE_AGX_BACKEND_TRUE : APPLE_AGX_BACKEND_FALSE;
+}
+
 static APPLE_AGX_G13_QUEUE_RUNTIME_RESULT AppleAgxG13RecoverChannel(
     APPLE_AGX_G13_QUEUE_RUNTIME *Runtime, const APPLE_AGX_G13_EVENT *Event) {
   const APPLE_AGX_G13_QUEUE_BINDING *binding;
@@ -1155,6 +1165,24 @@ APPLE_AGX_G13_QUEUE_RUNTIME_RESULT AppleAgxG13QueueRuntimeForceChannelRecovery(
   return AppleAgxG13QueueRuntimeResultOk;
 }
 
+APPLE_AGX_G13_QUEUE_RUNTIME_RESULT AppleAgxG13QueueRuntimeRecoverHostHalt(
+    APPLE_AGX_G13_QUEUE_RUNTIME *Runtime, APPLE_AGX_BACKEND_U32 EventKind) {
+  if (Runtime == APPLE_AGX_G13_QUEUE_RUNTIME_NULL)
+    return AppleAgxG13QueueRuntimeResultInvalidArgument;
+  if ((Runtime->Phase != AppleAgxG13QueueRuntimeSubmitted &&
+       Runtime->Phase != AppleAgxG13QueueRuntimeComputeSubmitted) ||
+      Runtime->PendingFence == 0u ||
+      Runtime->Io.Recover == APPLE_AGX_G13_QUEUE_RUNTIME_NULL ||
+      Runtime->ChannelRecoveryFailed)
+    return AppleAgxG13QueueRuntimeResultInvalidState;
+  if (!Runtime->Io.Recover(Runtime->Io.Context, Runtime->PendingFence, EventKind))
+    return AppleAgxG13QueueRuntimeResultResetFailed;
+  ++Runtime->RecoveredFaults;
+  Runtime->LastRecoveredEventKind = EventKind;
+  Runtime->RecoveryPending = APPLE_AGX_BACKEND_TRUE;
+  return AppleAgxG13QueueRuntimeResultOk;
+}
+
 APPLE_AGX_G13_QUEUE_RUNTIME_RESULT AppleAgxG13QueueRuntimeHandleEvent(
     APPLE_AGX_G13_QUEUE_RUNTIME *Runtime, const unsigned char *Message,
     APPLE_AGX_BACKEND_U32 MessageBytes) {
@@ -1181,11 +1209,13 @@ APPLE_AGX_G13_QUEUE_RUNTIME_RESULT AppleAgxG13QueueRuntimeHandleEvent(
   if (Runtime->RecoveryPending) {
     if (!AppleAgxG13DecodeEvent(Message, MessageBytes, &event))
       return AppleAgxG13QueueRuntimeResultInvalidArgument;
-    /* Only Timeout has a counter that proves a duplicate. A Fault may
-     * be a new halt of a dependent queue before this submission retires;
-     * let the platform establish halted and resume it, as Asahi does. */
+    /* Only a Timeout message has a counter that proves a duplicate. A
+     * Fault may be a new halt of a dependent queue before this submission
+     * retires; let the platform establish halted and resume it, as Asahi
+     * does, and compare the firmware's halt count when it does not halt. */
     if (event.TerminalFault && !AppleAgxG13StaleTimeout(Runtime, &event) &&
-        !AppleAgxG13RecoverFirmware(Runtime, &event))
+        !AppleAgxG13RecoverFirmware(Runtime, &event) &&
+        !AppleAgxG13StaleHalt(Runtime, &event))
       return AppleAgxG13QueueRuntimeResultResetFailed;
     return AppleAgxG13PollRecovery(Runtime);
   }
@@ -1199,6 +1229,8 @@ APPLE_AGX_G13_QUEUE_RUNTIME_RESULT AppleAgxG13QueueRuntimeHandleEvent(
     if (AppleAgxG13StaleTimeout(Runtime, &computeEvent))
       return AppleAgxG13QueueRuntimeResultOk;
     if (computeEvent.TerminalFault && AppleAgxG13RecoverFirmware(Runtime,&computeEvent))
+      return AppleAgxG13QueueRuntimeResultOk;
+    if (computeEvent.TerminalFault && AppleAgxG13StaleHalt(Runtime,&computeEvent))
       return AppleAgxG13QueueRuntimeResultOk;
     if (computeEvent.TerminalFault)
       return AppleAgxG13TerminalFailure(
@@ -1225,6 +1257,8 @@ APPLE_AGX_G13_QUEUE_RUNTIME_RESULT AppleAgxG13QueueRuntimeHandleEvent(
   if (AppleAgxG13StaleTimeout(Runtime, &event))
     return AppleAgxG13QueueRuntimeResultOk;
   if (event.TerminalFault && AppleAgxG13RecoverFirmware(Runtime, &event))
+    return AppleAgxG13QueueRuntimeResultOk;
+  if (event.TerminalFault && AppleAgxG13StaleHalt(Runtime, &event))
     return AppleAgxG13QueueRuntimeResultOk;
   if (event.TerminalFault)
     return AppleAgxG13TerminalFailure(
@@ -1329,8 +1363,12 @@ APPLE_AGX_G13_QUEUE_RUNTIME_RESULT AppleAgxG13QueueRuntimeCheckTimeout(
    * The firmware reports faulting work itself (Timeout/Fault events, Asahi
    * handle_timeout/recover) and the Windows TDR owns hang detection
    * (TdrDelay, DxgkDdiResetEngine). The terminal Quiesce that ran here stopped
-   * a retained firmware that cannot be restarted, so every later TDR was a
-   * 0x116. The expiry is counted once and the job stays pending. */
+   * the retained firmware, and no path restarted it, so every later TDR was a
+   * 0x116. Whether that firmware can be restarted in the same boot was never
+   * tested: the reset paths of EXP1241/1278/1296 refused by design and the one
+   * restart candidate, EXP589, was built and never run
+   * (TDR-FIRMWARE-RESTART-RECOVERY.md 0.2). The expiry is counted once and the
+   * job stays pending. */
   if (!Runtime->DeadlinePassed) {
     Runtime->DeadlinePassed = APPLE_AGX_BACKEND_TRUE;
     ++Runtime->DeadlineExpiries;
@@ -1456,4 +1494,35 @@ APPLE_AGX_BACKEND_BOOL AppleAgxG13QueueRuntimeHasSuccessor(
                  Runtime->Successor.Fence != 0u
              ? APPLE_AGX_BACKEND_TRUE
              : APPLE_AGX_BACKEND_FALSE;
+}
+
+APPLE_AGX_BACKEND_BOOL AppleAgxG13QueueRuntimeLifetimeIsFresh(
+    const APPLE_AGX_G13_QUEUE_RUNTIME *Runtime) {
+  const APPLE_AGX_G13_QUEUE_BINDING *bindings[3];
+  APPLE_AGX_BACKEND_U32 count = 2u;
+  APPLE_AGX_BACKEND_U32 index;
+
+  if (Runtime == APPLE_AGX_G13_QUEUE_RUNTIME_NULL ||
+      Runtime->Phase != AppleAgxG13QueueRuntimeReady ||
+      Runtime->PendingFence != 0u || Runtime->Successor.Fence != 0u ||
+      Runtime->CompletionAvailable || Runtime->RecoveryPending ||
+      Runtime->BufferManagerInitialized || !Runtime->TaFirstRun ||
+      !Runtime->D3FirstRun || !Runtime->ComputeFirstRun)
+    return APPLE_AGX_BACKEND_FALSE;
+  bindings[0] = &Runtime->Config.Ta;
+  bindings[1] = &Runtime->Config.D3;
+  bindings[2] = &Runtime->Config.Compute;
+  if (Runtime->Config.HasCompute)
+    count = 3u;
+  for (index = 0u; index < count; ++index) {
+    APPLE_AGX_BACKEND_U32 write = 1u;
+    APPLE_AGX_BACKEND_U32 done = 1u;
+    if (!Runtime->Io.ReadU32(Runtime->Io.Context,
+                             bindings[index]->CpuWritePointer, &write) ||
+        !Runtime->Io.ReadU32(Runtime->Io.Context,
+                             bindings[index]->GpuDonePointer, &done) ||
+        write != 0u || done != 0u)
+      return APPLE_AGX_BACKEND_FALSE;
+  }
+  return APPLE_AGX_BACKEND_TRUE;
 }

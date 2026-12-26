@@ -45,7 +45,8 @@ IMAGE_SOURCES = [
 ] + [SHARED / "src" / n for n in (
     "apple_agx_render_template.generated.c", "apple_agx_render_template_rebase.c",
     "apple_agx_render_template_vm_slot.c", "apple_agx_g4_builder.c",
-    "apple_agx_present_job.c", "apple_agx_cdm.c", "apple_agx_relocation.c",
+    "apple_agx_present_job.c", "apple_agx_gdi_job.c",
+    "apple_agx_cdm.c", "apple_agx_relocation.c",
     "apple_agx_exp208_gdi.c", "apple_agx_exp208_framebuffer.c", "apple_agx_gdi.c",
     "apple_agx_memory.c", "apple_agx_exp208_adapter.c", "apple_agx_exp208_dynamic.c",
     "apple_agx_g13_codec.c")]

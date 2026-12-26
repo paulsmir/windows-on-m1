@@ -12,6 +12,7 @@ struct agx_owned_nir_pipe_state {
  uint32_t token_stage,block[3],shared_bytes;
  uint8_t srv_dimensions[DXBC_RESOURCE_SLOTS];
  uint8_t uav_dimensions[DXBC_UAV_DIMENSION_SLOTS];
+ uint32_t uav_no_store; /* dxbc_nir_uav_no_store; 0: may write */
 };
 enum agx_owned_nir_pipe_status {
  AGX_OWNED_NIR_PIPE_OK,AGX_OWNED_NIR_PIPE_INVALID,

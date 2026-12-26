@@ -117,7 +117,14 @@ class AppleAgxRenderAdmissionTests(unittest.TestCase):
                             callbacks.index("AdmissionDdiEscape(")]
         self.assertIn("return STATUS_NOT_SUPPORTED", destroy)
 
-        self.assertNotIn("SupportMultiPlaneOverlay = TRUE", lifecycle)
+        # S2: MPO is advertised only inside the Wom1MpoTwoPlanes-effective
+        # block; the legacy overlay group stays fail-closed regardless.
+        gate = "if (AdmissionScanoutMpoEffective(context)) {"
+        self.assertEqual(lifecycle.count("SupportMultiPlaneOverlay = TRUE"), 1)
+        self.assertLess(lifecycle.index(gate),
+                        lifecycle.index("SupportMultiPlaneOverlay = TRUE"))
+        self.assertLess(lifecycle.index("SupportMultiPlaneOverlay = TRUE"),
+                        lifecycle.index("}", lifecycle.index(gate)))
         self.assertNotIn("SupportOverlay", lifecycle)
 
     def test_post_start_admission_trace_is_receipt_only_and_bounded(self):
@@ -247,8 +254,48 @@ class AppleAgxRenderAdmissionTests(unittest.TestCase):
         self.assertIn("caps->FlipCaps.FlipOnVSyncMmIo = 1u", lifecycle)
         self.assertIn("caps->SchedulingCaps.PreemptionAware = 1u", lifecycle)
         self.assertIn("caps->SchedulingCaps.MultiEngineAware = 1u", lifecycle)
-        self.assertNotIn("SupportSoftwareDeviceBitmaps", lifecycle)
         self.assertNotIn("MapAperture2Supported = 1", lifecycle)
+
+    def test_query_adapter_info_cases_check_output_size_before_writing(self):
+        # B1: an out-of-bounds write into the dxgkrnl output buffer. Every
+        # case that writes through pOutputData must compare OutputDataSize
+        # with the struct size before the first write.
+        lifecycle = self.read("src/lifecycle.c")
+        start = lifecycle.index("NTSTATUS AdmissionDdiQueryAdapterInfo(")
+        body = lifecycle[start:lifecycle.index("  default:\n", start)]
+        cases = re.split(r"\n  case (DXGKQAITYPE_[A-Z0-9_]+):", body)[1:]
+        names = cases[0::2]
+        for required in ("DXGKQAITYPE_ADAPTERPERFDATA_CAPS",
+                         "DXGKQAITYPE_DIRTYBITTRACKINGCAPS"):
+            self.assertIn(required, names)
+        for name, block in zip(cases[0::2], cases[1::2]):
+            write = re.search(r"RtlZeroMemory\(|->[A-Za-z0-9_.]+ =(?!=)", block)
+            if write is None or "pOutputData" not in block:
+                continue
+            check = block.find("OutputDataSize")
+            self.assertNotEqual(check, -1, name)
+            self.assertLess(check, write.start(), name)
+        dirty = lifecycle.index("case DXGKQAITYPE_DIRTYBITTRACKINGCAPS:")
+        self.assertIn("DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM3_2",
+                      lifecycle[dirty - 400:dirty])
+        self.assertIn("dirtyCaps->Value = 0u", lifecycle)
+        self.assertIn("RtlZeroMemory(perfCaps, sizeof(*perfCaps))", lifecycle)
+
+    def test_query_adapter_info_returns_only_statuses_dxgkrnl_accepts(self):
+        # B0: dxgkrnl 10.0.26100.9974 DXGADAPTER::DdiQueryAdapterInfo+0x1b8
+        # accepts SUCCESS, NOT_IMPLEMENTED, INVALID_PARAMETER, NO_MEMORY;
+        # any other status is logged as an invalid NTSTATUS on every call.
+        # INVALID_DEVICE_STATE is pending a per-case architect decision.
+        lifecycle = self.read("src/lifecycle.c")
+        start = lifecycle.index("NTSTATUS AdmissionDdiQueryAdapterInfo(")
+        end = lifecycle.index("AdmissionRecordQuery(context->PhysicalDeviceObject", start)
+        body = lifecycle[start:end]
+        accepted = {"STATUS_SUCCESS", "STATUS_NOT_IMPLEMENTED",
+                    "STATUS_INVALID_PARAMETER", "STATUS_NO_MEMORY"}
+        pending = {"STATUS_INVALID_DEVICE_STATE"}
+        used = set(re.findall(r"(?:status = |return )(STATUS_[A-Z_]+)", body))
+        self.assertEqual(set(), used - accepted - pending)
+        self.assertIn("default:\n    status = STATUS_NOT_IMPLEMENTED;", body)
 
     def test_fixed_panel_child_monitor_pointer_and_visibility_contract(self):
         display = self.read("src/display.c")
@@ -367,8 +414,14 @@ class AppleAgxRenderAdmissionTests(unittest.TestCase):
             self.assertNotIn(forbidden, source_address)
 
         release = display[end:]
-        self.assertIn("*DisplayInfo = context->PostDisplayInformation", release)
-        self.assertIn("AdmissionDdiStopDevice(context)", release)
+        # PD-1c: the release delegates to the scanout owner, which builds the
+        # answer (active target, cleared surface) and runs the shared stop path.
+        self.assertIn("AdmissionScanoutReleasePostDisplay(context, TargetId, DisplayInfo)", release)
+        scanout = self.read("src/post_display_windows.c")
+        body = scanout[scanout.index("NTSTATUS AdmissionScanoutReleasePostDisplay("):]
+        self.assertIn("AppleAgxBuildReleaseInfo(", body)
+        self.assertLess(body.index("AdmissionStopFillBlack("),
+                        body.index("AdmissionStopDeviceInternal(context, &event)"))
 
     def test_interrupt_admission_owns_only_synthetic_broker_status_and_ack(self):
         interrupt = self.read("src/interrupt.c")
@@ -468,6 +521,8 @@ class AppleAgxRenderAdmissionTests(unittest.TestCase):
         self.assertIn("HKR,,OpenGLDriverName,%REG_SZ%,%13%\\AppleAgxOpenGL64.dll", inf)
         self.assertIn("HKR,,OpenGLVersion,%REG_DWORD%,1", inf)
         self.assertIn("HKR,,OpenGLFlags,%REG_DWORD%,3", inf)
+        # The build stage has no 64-bit ICD: repackage-driver.ps1 adds the file
+        # with its lines (tests/test_package_file_lists.py).
         self.assertNotIn("AppleAgxOpenGL64.dll=1", inf)
         self.assertIn('<FilesToPackage Include="%s" />' % name, project)
         self.assertIn('(Join-Path $root "%s")' % name, build)
@@ -513,7 +568,7 @@ class AppleAgxRenderAdmissionTests(unittest.TestCase):
         self.assertIn("[Diagnostics.FileVersionInfo]::GetVersionInfo($sys)", script)
         self.assertRegex(script, r"stampinf\.exe\" .*-v \$version ")
         self.assertTrue(script.rstrip().endswith(
-            "& (Join-Path $PSScriptRoot 'verify-package-version.ps1') -PackageDirectory $Out"))
+            "& (Join-Path $PSScriptRoot 'verify-package-version.ps1') -PackageDirectory $Out -RequireWowVersion:$RequireWowVersion"))
 
     def test_project_links_only_admission_and_selected_provider_sources(self):
         project = self.read("AppleAgxRenderAdmission.vcxproj")
@@ -533,7 +588,7 @@ class AppleAgxRenderAdmissionTests(unittest.TestCase):
         ):
             self.assertIn(provider, project)
         for forbidden in (
-            "m1n1", "render_job", r"..\windows\src",
+            "m1n1", r"\render_job.c", r"..\windows\src",
         ):
             self.assertNotIn(forbidden.lower(), project.lower())
 
@@ -555,7 +610,16 @@ class AppleAgxRenderAdmissionTests(unittest.TestCase):
     def test_reserved_presentation_caps_remain_zero(self):
         lifecycle = self.read("src/lifecycle.c")
 
-        self.assertNotIn("SupportSoftwareDeviceBitmaps", lifecycle)
+        # Only the GDI acceleration contract (Wom1GdiAccel=1) reports GDI caps.
+        start = lifecycle.index("static VOID AdmissionGdiAccelCaps(")
+        end = lifecycle.index("\n}\n", start)
+        self.assertIn("SupportSoftwareDeviceBitmaps", lifecycle[start:end])
+        rest = lifecycle[:start] + lifecycle[end:]
+        self.assertNotIn("SupportSoftwareDeviceBitmaps", rest)
+        self.assertIn("caps->PresentationCaps.SupportKernelModeCommandBuffer = 0u;", rest)
+        self.assertEqual(rest.count("AdmissionGdiAccelCaps("), 1)
+        self.assertRegex(rest, r"if \(context->GdiAccel\)\n\s+"
+                               r"AdmissionGdiAccelCaps\(&caps->PresentationCaps\);")
 
 
 if __name__ == "__main__":

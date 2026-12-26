@@ -2,7 +2,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "../include/apple_agx_gpuva_broker_v5_client.h"
-#include "../../../../m1n1_windows/src/hv_agx_gpuva_v5_mmio.h"
+#include "hv_agx_gpuva_v5_mmio.h"
 
 struct fixture { struct hv_agx_gpuva_v5_wire wire; unsigned calls, barriers, window_writes; bool bad_receipt, refuse_attach; unsigned char box[AGX_GPUVA_V5_MAILBOX_BYTES]; };
 static void execute(void *opaque, const AGX_GPUVA_V5_REQUEST *q,

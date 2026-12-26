@@ -2,7 +2,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdint>
-using LONG=int;using BOOL=int;using UINT=unsigned;using UINT64=unsigned long long;using VOID=void;
+using LONG=int;using BOOL=int;using UINT=unsigned;using DXGI_FORMAT=UINT;using UINT64=unsigned long long;using VOID=void;
 #define APIENTRY
 #define S_OK 0
 #define E_INVALIDARG (-1)

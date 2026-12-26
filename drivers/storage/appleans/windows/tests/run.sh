@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 BUILD_ROOT=$(mktemp -d)
 trap 'rm -rf "$BUILD_ROOT"' EXIT HUP INT TERM
 CC=${CC:-cc}
-for name in transport identify request resources telemetry; do
+for name in transport identify request resources telemetry dump; do
     extras=""
     if [ "$name" = request ]; then extras="../common/ans_scsi.c ../common/ans_prp.c"; fi
     # Fixed source lists, not caller-provided shell fragments.
@@ -15,6 +15,8 @@ done
 
 python3 tests/reset_driver_test.py
 python3 tests/dump_mode_test.py
+python3 tests/shutdown_serves_io_test.py
+python3 tests/unmap_wiring_test.py
 python3 tests/boot_mode_test.py
 python3 tests/dual_boot_test.py
 python3 tests/install_test.py

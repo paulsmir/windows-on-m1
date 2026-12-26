@@ -1,4 +1,5 @@
 #include "apple_agx_fixed_panel.h"
+#include "apple_agx_fixed_panel_modes.h"
 
 #include <assert.h>
 #include <string.h>
@@ -662,6 +663,9 @@ static void test_mode_table_and_destination_rules(void) {
         AppleAgxFixedPanelScalingAspectRatioCenteredMax, &rect));
     assert(rect.X + rect.Width <= 2560u && rect.Y + rect.Height <= 1600u);
     assert(rect.Width == 2560u || rect.Height == 1600u);
+    /* DCP refuses more than 4x, on either axis, also when stretched */
+    assert(mode.Width * APPLE_AGX_FIXED_PANEL_MAX_ENLARGE >= 2560u &&
+           mode.Height * APPLE_AGX_FIXED_PANEL_MAX_ENLARGE >= 1600u);
   }
   assert(AppleAgxFixedPanelSourceModeFind(1920u, 1080u, 7680u,
                                           APPLE_AGX_SCANOUT_TRUE, &mode));

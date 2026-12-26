@@ -47,7 +47,7 @@ class PublicDocumentationTests(unittest.TestCase):
         offenders = []
         for path in paths:
             text = path.read_text(encoding="utf-8")
-            if CYRILLIC.search(text) or "/Users/pavel" in text:
+            if CYRILLIC.search(text) or str(Path.home()) in text:
                 offenders.append(str(path.relative_to(ROOT)))
         self.assertEqual([], offenders)
 
@@ -163,7 +163,8 @@ class PublicDocumentationTests(unittest.TestCase):
         ):
             self.assertIn(token, guide)
 
-        self.assertIn("built-in Apple keyboard and Precision Touchpad", readme)
+        self.assertIn("built-in keyboard and Precision Touchpad", readme)
+        self.assertIn("[Built-in Apple keyboard and Precision Touchpad](documentation/APPLE_INPUT.md)", readme)
         self.assertNotIn("built-in Apple keyboard/trackpad, and GPU acceleration remain", readme)
         self.assertNotIn("internal keyboard/trackpad driver", limitations)
 

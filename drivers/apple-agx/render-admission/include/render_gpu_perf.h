@@ -38,6 +38,29 @@
 #define ADMISSION_GPU_PERF_HWDATAA_UPDATE_TS 0x1ccu
 #define ADMISSION_GPU_PERF_HWDATAA_CUR_POWER_MW 0x740u
 #define ADMISSION_GPU_PERF_HWDATAA_PERF_UTIL 0x7e8u
+/* PT1: the pstate controller's set point, u32 percent in both words. */
+#define ADMISSION_GPU_PERF_HWDATAA_PERF_TGT 0x788u
+#define ADMISSION_GPU_PERF_HWDATAA_PERF_TGT_2 0x7ecu
+/* Sample Reserved: perf_tgt low byte | perf_tgt_2 low byte << 8 as read back
+ * from the live HwDataA (0 for an object that ends before the second word),
+ * and the driver's Wom1PerfTgtUtilization verdict. */
+#define ADMISSION_GPU_PERF_TGT_APPLIED 0x00010000u
+#define ADMISSION_GPU_PERF_TGT_IGNORED 0x00020000u
+/* TH1: Wom1FastDieReleaseCc applied to both fast-die release copies / refused (out of range or profile guard). */
+#define ADMISSION_GPU_PERF_TH1_APPLIED 0x00040000u
+#define ADMISSION_GPU_PERF_TH1_IGNORED 0x00080000u
+/* HWS3: Wom1Hws3Off = 1 turned HwDataShared3 off in both copies / refused (value or profile guard). */
+#define ADMISSION_GPU_PERF_HWS3_APPLIED 0x00100000u
+#define ADMISSION_GPU_PERF_HWS3_IGNORED 0x00200000u
+/* CAL1: Wom1PowerModel = 1 wrote the macOS-form power model / refused (perf-states or profile guard); LEAK_FUSE: the
+ * leak coefficients came from the GPU eFuse (absent: today's 1000 / 45 were kept). 0x100000 / 0x200000 are HWS3's. */
+#define ADMISSION_GPU_PERF_CAL1_APPLIED 0x00400000u
+#define ADMISSION_GPU_PERF_CAL1_IGNORED 0x00800000u
+#define ADMISSION_GPU_PERF_CAL1_LEAK_FUSE 0x01000000u
+/* C4 / B8 (default since EXP3016-3019): the present-core mask (GPU ID registers) went into a TA job / was refused
+ * (topology or layout guard; the template's all-ones stays). Same bits as the B6L candidate. */
+#define ADMISSION_GPU_PERF_TACM_APPLIED 0x02000000u
+#define ADMISSION_GPU_PERF_TACM_IGNORED 0x04000000u
 
 typedef struct _ADMISSION_GPU_PERF_SAMPLE {
   unsigned long long Qpc;
@@ -47,6 +70,7 @@ typedef struct _ADMISSION_GPU_PERF_SAMPLE {
   unsigned int FreqMhzBits;
   unsigned int TempC, AvgPowerMw, CurPowerMw;
   unsigned int UtilBits;
+  /* Reserved: the PT1 word described at ADMISSION_GPU_PERF_TGT_APPLIED. */
   unsigned int PwrStatus, Reserved;
 } ADMISSION_GPU_PERF_SAMPLE;
 
@@ -109,6 +133,10 @@ static inline int AdmissionGpuPerfRead(const volatile void *HwdataA,
   Out->UtilBits = AdmissionGpuPerfLoad32(base, ADMISSION_GPU_PERF_HWDATAA_PERF_UTIL);
   Out->PwrStatus = AdmissionGpuPerfLoad32(base, ADMISSION_GPU_PERF_HWDATAA_PWR_STATUS);
   Out->Reserved = 0u;
+  if (Length >= ADMISSION_GPU_PERF_HWDATAA_PERF_TGT_2 + 4u)
+    Out->Reserved =
+        (AdmissionGpuPerfLoad32(base, ADMISSION_GPU_PERF_HWDATAA_PERF_TGT) & 0xffu) |
+        ((AdmissionGpuPerfLoad32(base, ADMISSION_GPU_PERF_HWDATAA_PERF_TGT_2) & 0xffu) << 8);
   return 1;
 }
 

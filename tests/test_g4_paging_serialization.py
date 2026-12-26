@@ -15,11 +15,12 @@ import tempfile
 import unittest
 
 from test_g4_paging_submit_containment import SHIM, function
+from m1n1_tree import m1n1_path
 
 ROOT = Path(__file__).resolve().parents[1]
 RENDER = ROOT / 'drivers/apple-agx/render-admission'
 SHARED = ROOT / 'drivers/apple-agx/shared'
-M1N1 = ROOT / 'm1n1_windows'
+M1N1 = m1n1_path()
 
 BROKER_CASES = r'''
 #include <stdio.h>

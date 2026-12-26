@@ -11,6 +11,7 @@ import tempfile
 import unittest
 
 from test_d3d12_latency_schedule import ROOT, load
+from test_d3d12_shared_load_cse import REGISTER_KILL
 
 
 class SharedLoadVectorize(unittest.TestCase):
@@ -29,6 +30,7 @@ class SharedLoadVectorize(unittest.TestCase):
                     'APPLE_AGX_LATENCY_SCHED', 'APPLE_AGX_RA_PACK', 'APPLE_AGX_RA_WEB',
                     'AGX_MESA_DEBUG'):
             env.pop(key, None)
+        env.update(REGISTER_KILL)
         if setting is not None:
             env['APPLE_AGX_SHARED_LOAD_VECTORIZE'] = setting
         run = subprocess.run([str(self.binary), f'--synthetic-shared-adjacent={mode}',

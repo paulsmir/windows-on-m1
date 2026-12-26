@@ -3,11 +3,13 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+
+from m1n1_tree import m1n1_path
 ROOT = Path(__file__).resolve().parents[1]
 
 class ReserveStage2Test(unittest.TestCase):
     def test_normal_rw_mapping_attributes(self):
-        s = (ROOT / 'm1n1_windows/src/hv_vm.c').read_text()
+        s = (m1n1_path('src/hv_vm.c')).read_text()
         self.assertIn('bool hv_ipa_is_normal_rw', s)
         macros = s[s.index('#define PAGE_SIZE'):s.index('uint64_t vaddr_bits;')]
         walker = s[s.index('static u64 hv_pt_walk_impl'):s.index('//\n// Translate a guest-physical')]
@@ -18,6 +20,7 @@ class ReserveStage2Test(unittest.TestCase):
 #include <stdlib.h>
 #include <string.h>
 typedef uint64_t u64;
+typedef uint8_t u8;
 #define BIT(n) (1ULL << (n))
 #define MASK(n) (BIT(n)-1)
 #define GENMASK(h,l) ((~0ULL << (l)) & (~0ULL >> (63-(h))))

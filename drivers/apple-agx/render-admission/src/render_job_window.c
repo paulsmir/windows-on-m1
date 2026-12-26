@@ -240,6 +240,12 @@ void AdmissionJobWindowOv5WaiverReceiptInitialize(
   for (i = 0u; i < ADMISSION_JOB_WINDOW_OV5W_REASONS; ++i) Receipt->Refused[i] = 0u;
   Receipt->LastFence = Receipt->LastWaitValue = 0u;
   Receipt->LastStampSelf = Receipt->LastOffset = 0u;
+  Receipt->Deferred = 0u;
+}
+
+unsigned int AdmissionJobWindowOv5WaiverDefer(unsigned int Refusal,
+    unsigned int HasTimestampBlock, unsigned long long Start) {
+  return Refusal == ADMISSION_JOB_WINDOW_OV5W_WAIVE && HasTimestampBlock && Start == 0ull ? 1u : 0u;
 }
 
 unsigned int AdmissionJobWindowOv5WaiverNote(
@@ -263,7 +269,7 @@ unsigned int AdmissionJobWindowOv5WaiverNote(
 unsigned int AdmissionJobWindowKickRefusal(
     const ADMISSION_JOB_WINDOW_KICK_STATE *s) {
   const ADMISSION_JOB_WINDOW_JOB *n, *m;
-  unsigned int nk, mk;
+  unsigned int nk, mk, xr;
   if (!s) return 99u;
   if (!s->Enabled) return 1u;
   if (s->Stopping || s->Resetting) return 2u;
@@ -283,7 +289,23 @@ unsigned int AdmissionJobWindowKickRefusal(
   /* A paging packet between them may change mappings N+1 was bound with. */
   if (s->PagingPending ||
       (s->CpuHeadFence != 0u && s->CpuHeadFence == m->Fence)) return 54u;
-  if (n->Process == 0ULL || m->Process != n->Process) return 55u;
+  /* K1 (capability XPROC_RENDER): zero unless the bit is set and the pair
+   * is a render of another process behind a plain render. */
+  xr = AdmissionJobWindowXprocRenderClass(s->Capabilities, n, m);
+  if (n->Process == 0ULL || m->Process != n->Process) {
+    /* C1: one cross-process class, a compute job behind a plain render
+     * (COMPUTE_ON_3D, lead Barrier kept), each in its own VM slot. The raw
+     * kinds: a present is never one, whatever PRESENT_PAIRS says. K1 adds
+     * its class under the same VM slot rule. */
+    if (!xr &&
+        (!(s->Capabilities & ADMISSION_JOB_WINDOW_CAP_CROSS_PROCESS) ||
+         n->Process == 0ULL || m->Process == 0ULL ||
+         n->Kind != ADMISSION_JOB_WINDOW_KIND_RENDER ||
+         m->Kind != ADMISSION_JOB_WINDOW_KIND_COMPUTE))
+      return 55u;
+    if (n->VmSlot == 0u || m->VmSlot == 0u || n->VmSlot == m->VmSlot)
+      return ADMISSION_JOB_WINDOW_REFUSAL_CROSS_PROCESS_INELIGIBLE;
+  }
   if (!window_g4(nk) || !window_g4(mk)) return 56u;
   /* P1: one present arena per process */
   if (n->Kind == ADMISSION_JOB_WINDOW_KIND_PRESENT &&
@@ -302,8 +324,12 @@ unsigned int AdmissionJobWindowKickRefusal(
       AdmissionJobWindowUsesManager(m->Kind)) {
     /* Legacy admission uses SceneId. Q6 instead requires the complete
      * resident-slot key and exact pending owner; scene objects are per flight.
-     * Neither path permits restoring another manager while N runs. */
-    if (s->General ? !s->SameManagerSlot :
+     * Neither path permits restoring another manager while N runs.
+     * K1: two processes never share a manager, so the proof asked of the
+     * pair is the other one: M's manager is bound, resident and unpoisoned
+     * in a firmware slot of its own (OtherManagerSlot). The same-slot flag
+     * is not accepted in its place. */
+    if (s->General ? !(xr ? s->OtherManagerSlot : s->SameManagerSlot) :
         (n->SceneId == 0ULL || m->SceneId != n->SceneId)) return 58u;
     if (!(s->Capabilities & ADMISSION_JOB_WINDOW_CAP_LIVE_MANAGER))
       return 59u;
@@ -317,7 +343,191 @@ unsigned int AdmissionJobWindowKickRefusal(
     return 64u;
   if (s->NextNeedsIdle) return 61u;
   if (s->SetsValid && s->RunningSet == s->NextSet) return 62u;
+  /* R14, last: only a pair that would be kicked now is held, and only a
+   * successor that publishes on Queue B alone. mk is COMPUTE for a compute
+   * job and for a present under PRESENT_PAIRS (it runs on the compute Queue).
+   * A render successor of any kind, a prelude render included, also raises
+   * Queue A's threshold behind the running render; holding it would not give
+   * the head its own event, so it keeps today's result. */
+  if (s->PreludeNotifyGate &&
+      n->Kind == ADMISSION_JOB_WINDOW_KIND_RENDER_PRELUDE &&
+      !s->RunningPreludeComplete && !s->PreludeGateExpired &&
+      mk == ADMISSION_JOB_WINDOW_KIND_COMPUTE)
+    return ADMISSION_JOB_WINDOW_REFUSAL_PRELUDE_NOTIFY_GATE;
   return 0u;
+}
+
+unsigned int AdmissionJobWindowCrossProcess(const ADMISSION_JOB_WINDOW_JOB *Running,
+    const ADMISSION_JOB_WINDOW_JOB *Next) {
+  return Running != 0 && Next != 0 && Running->Process != 0ULL &&
+         Next->Process != 0ULL && Running->Process != Next->Process ? 1u : 0u;
+}
+
+unsigned int AdmissionJobWindowXprocRenderClass(unsigned int Capabilities,
+    const ADMISSION_JOB_WINDOW_JOB *Running, const ADMISSION_JOB_WINDOW_JOB *Next) {
+  /* K1: a render of another process behind a running plain render. The raw
+   * kinds, as in C1: a present is never one. A prelude render may be the
+   * successor (its compute prelude waits on N's 3D stamp, COMPUTE_ON_3D)
+   * but not the running job: nothing has shown a successor kicked under a
+   * foreign prelude, and the R14 gate was built for one process. */
+  if (!(Capabilities & ADMISSION_JOB_WINDOW_CAP_XPROC_RENDER) ||
+      !AdmissionJobWindowCrossProcess(Running, Next))
+    return 0u;
+  return Running->Kind == ADMISSION_JOB_WINDOW_KIND_RENDER &&
+         (Next->Kind == ADMISSION_JOB_WINDOW_KIND_RENDER ||
+          Next->Kind == ADMISSION_JOB_WINDOW_KIND_RENDER_PRELUDE) ? 1u : 0u;
+}
+
+unsigned int AdmissionJobWindowXprocLeadRefusal(unsigned int Enabled,
+    unsigned int Barrier, const ADMISSION_JOB_WINDOW_JOB *Running,
+    const ADMISSION_JOB_WINDOW_JOB *Next) {
+  if (!Enabled) return ADMISSION_JOB_WINDOW_XPL_OFF;
+  /* exactly the class C1 admits; a same-process pair is OV2's */
+  if (Barrier != ADMISSION_JOB_WINDOW_BARRIER_COMPUTE_ON_3D ||
+      !AdmissionJobWindowCrossProcess(Running, Next) ||
+      Running->Kind != ADMISSION_JOB_WINDOW_KIND_RENDER ||
+      Next->Kind != ADMISSION_JOB_WINDOW_KIND_COMPUTE ||
+      Running->VmSlot == 0u || Next->VmSlot == 0u ||
+      Running->VmSlot == Next->VmSlot)
+    return ADMISSION_JOB_WINDOW_XPL_CLASS;
+  if (!Next->PrivateOnly) return ADMISSION_JOB_WINDOW_XPL_NOT_FLAGGED;
+  return ADMISSION_JOB_WINDOW_XPL_WAIVE;
+}
+
+unsigned int AdmissionJobWindowXprocLeadNote(
+    ADMISSION_JOB_WINDOW_XPROC_RECEIPT *Receipt, unsigned int Refusal,
+    unsigned int Fence, unsigned int Expected, unsigned int WaitValue) {
+  if (Receipt == 0) return 0u;
+  ++Receipt->LeadConsidered;
+  if (Refusal == ADMISSION_JOB_WINDOW_XPL_WAIVE) {
+    ++Receipt->LeadWaived;
+    Receipt->LastLeadFence = Fence;
+    Receipt->LastLeadExpected = Expected;
+    Receipt->LastLeadWaitValue = WaitValue;
+  } else if (Refusal < ADMISSION_JOB_WINDOW_XPL_REASONS) {
+    ++Receipt->LeadRefused[Refusal];
+  }
+  return Receipt->LeadConsidered <= 16u || (Receipt->LeadConsidered & 0xffu) == 0u
+      ? 1u : 0u;
+}
+
+unsigned int AdmissionJobWindowXprocKindClass(unsigned int Kind) {
+  return Kind == ADMISSION_JOB_WINDOW_KIND_RENDER
+             ? ADMISSION_JOB_WINDOW_XPROC_KIND_RENDER :
+         Kind == ADMISSION_JOB_WINDOW_KIND_RENDER_PRELUDE
+             ? ADMISSION_JOB_WINDOW_XPROC_KIND_PRELUDE :
+         Kind == ADMISSION_JOB_WINDOW_KIND_COMPUTE
+             ? ADMISSION_JOB_WINDOW_XPROC_KIND_COMPUTE
+             : ADMISSION_JOB_WINDOW_XPROC_KIND_OTHER;
+}
+
+/* The order of the 55 branch of AdmissionJobWindowKickRefusal. */
+void AdmissionJobWindowXprocNote55(ADMISSION_JOB_WINDOW_XPROC_RECEIPT *Receipt,
+    unsigned int Capabilities, const ADMISSION_JOB_WINDOW_JOB *Running,
+    const ADMISSION_JOB_WINDOW_JOB *Next) {
+  if (Receipt == 0 || Running == 0 || Next == 0) return;
+  if (!(Capabilities & (ADMISSION_JOB_WINDOW_CAP_CROSS_PROCESS |
+                        ADMISSION_JOB_WINDOW_CAP_XPROC_RENDER)))
+    ++Receipt->Refused55CapabilityOff;
+  else if (Running->Process == 0ULL || Next->Process == 0ULL)
+    ++Receipt->Refused55NoProcess;
+  else
+    ++Receipt->Refused55Kinds[AdmissionJobWindowXprocKindClass(Running->Kind)]
+                             [AdmissionJobWindowXprocKindClass(Next->Kind)];
+}
+
+void AdmissionJobWindowXprocRenderNote(ADMISSION_JOB_WINDOW_XPROC_RECEIPT *Receipt,
+    unsigned int Refusal, unsigned int ManagerReason,
+    const ADMISSION_JOB_WINDOW_JOB *Running, const ADMISSION_JOB_WINDOW_JOB *Next) {
+  if (Receipt == 0 || Running == 0 || Next == 0) return;
+  ++Receipt->RenderConsidered;
+  if (Refusal == 0u) {
+    ++Receipt->RenderAllowed;
+    return;
+  }
+  Receipt->RenderLastRefusal = Refusal;
+  Receipt->RenderLastRefusedFence = Next->Fence;
+  if (Refusal == ADMISSION_JOB_WINDOW_REFUSAL_CROSS_PROCESS_INELIGIBLE) {
+    ++Receipt->RenderRefusedSameSlot;
+  } else if (Refusal == 58u) {
+    if (ManagerReason >= ADMISSION_JOB_WINDOW_XPR_MANAGER_REASONS)
+      ManagerReason = ADMISSION_JOB_WINDOW_XPR_MANAGER_UNPROVEN;
+    ++Receipt->RenderRefusedManager[ManagerReason];
+    Receipt->RenderLastManagerReason = ManagerReason;
+  } else {
+    ++Receipt->RenderRefusedOther;
+  }
+}
+
+void AdmissionJobWindowXprocRenderKicked(
+    ADMISSION_JOB_WINDOW_XPROC_RECEIPT *Receipt,
+    const ADMISSION_JOB_WINDOW_JOB *Running, const ADMISSION_JOB_WINDOW_JOB *Next,
+    unsigned int RunningManagerSlot, unsigned int NextManagerSlot) {
+  if (Receipt == 0 || Running == 0 || Next == 0) return;
+  ++Receipt->RenderKicked;
+  Receipt->RenderLastFence = Next->Fence;
+  Receipt->RenderLastRunningFence = Running->Fence;
+  Receipt->RenderLastRunningSlot = Running->VmSlot;
+  Receipt->RenderLastNextSlot = Next->VmSlot;
+  Receipt->RenderLastRunningManagerSlot = RunningManagerSlot;
+  Receipt->RenderLastNextManagerSlot = NextManagerSlot;
+}
+
+void AdmissionJobWindowXprocRenderUndone(
+    ADMISSION_JOB_WINDOW_XPROC_RECEIPT *Receipt, unsigned int FellBack) {
+  if (Receipt == 0) return;
+  if (FellBack) ++Receipt->RenderFellBack; else ++Receipt->RenderFailed;
+}
+
+void AdmissionJobWindowXprocReceiptInitialize(
+    ADMISSION_JOB_WINDOW_XPROC_RECEIPT *Receipt) {
+  unsigned char *bytes = (unsigned char *)Receipt;
+  unsigned int i;
+  if (Receipt == 0) return;
+  for (i = 0u; i < (unsigned int)sizeof(*Receipt); ++i) bytes[i] = 0u;
+  Receipt->Version = ADMISSION_JOB_WINDOW_XPROC_RECEIPT_VERSION;
+  Receipt->Bytes = (unsigned int)sizeof(*Receipt);
+}
+
+unsigned int AdmissionJobWindowXprocNote(
+    ADMISSION_JOB_WINDOW_XPROC_RECEIPT *Receipt, unsigned int Refusal,
+    const ADMISSION_JOB_WINDOW_JOB *Running, const ADMISSION_JOB_WINDOW_JOB *Next) {
+  unsigned int i;
+  if (Receipt == 0 || Running == 0 || Next == 0) return 0u;
+  ++Receipt->Considered;
+  if (Refusal == 0u) {
+    ++Receipt->Allowed;
+  } else {
+    Receipt->LastRefusal = Refusal;
+    Receipt->LastRefusedFence = Next->Fence;
+    for (i = 0u; i < ADMISSION_JOB_WINDOW_XPROC_CODES; ++i) {
+      if (Receipt->RefusalCount[i] == 0u) Receipt->RefusalCode[i] = Refusal;
+      if (Receipt->RefusalCode[i] == Refusal) {
+        ++Receipt->RefusalCount[i];
+        break;
+      }
+    }
+    if (i == ADMISSION_JOB_WINDOW_XPROC_CODES) ++Receipt->RefusalOther;
+  }
+  return Receipt->Considered <= 16u || (Receipt->Considered & 0xffu) == 0u ? 1u : 0u;
+}
+
+void AdmissionJobWindowXprocKicked(ADMISSION_JOB_WINDOW_XPROC_RECEIPT *Receipt,
+    const ADMISSION_JOB_WINDOW_JOB *Running, const ADMISSION_JOB_WINDOW_JOB *Next) {
+  if (Receipt == 0 || Running == 0 || Next == 0) return;
+  ++Receipt->Kicked;
+  Receipt->LastFence = Next->Fence;
+  Receipt->LastRunningFence = Running->Fence;
+  Receipt->LastRunningSlot = Running->VmSlot;
+  Receipt->LastNextSlot = Next->VmSlot;
+}
+
+void AdmissionJobWindowXprocUndone(ADMISSION_JOB_WINDOW_XPROC_RECEIPT *Receipt,
+    unsigned int FellBack, unsigned int Fence, unsigned int Detail) {
+  if (Receipt == 0) return;
+  if (FellBack) ++Receipt->FellBack; else ++Receipt->Failed;
+  Receipt->LastUndoneFence = Fence;
+  Receipt->LastUndoneDetail = Detail;
 }
 
 unsigned int AdmissionJobWindowLeadQueue(unsigned int Barrier) {
@@ -355,6 +565,25 @@ void AdmissionJobWindowReceiptReported(ADMISSION_JOB_WINDOW_RECEIPT *Receipt,
                                        unsigned int Count) {
   if (!Receipt || Count == 0u) return;
   ++Receipt->Reported[Count < 3u ? Count : 2u];
+}
+
+void AdmissionJobWindowReceiptGateRefused(ADMISSION_JOB_WINDOW_RECEIPT *Receipt,
+                                          unsigned int FirstForFence) {
+  if (!Receipt) return;
+  ++Receipt->RefusedGate;
+  if (FirstForFence) ++Receipt->GateHolds;
+}
+
+void AdmissionJobWindowReceiptGateEnded(ADMISSION_JOB_WINDOW_RECEIPT *Receipt,
+                                        unsigned long long HoldUs,
+                                        unsigned int TimedOut) {
+  unsigned int us;
+  if (!Receipt) return;
+  us = HoldUs > 0xffffffffULL ? 0xffffffffu : (unsigned int)HoldUs;
+  if (TimedOut) ++Receipt->GateTimeout; else ++Receipt->GateSettled;
+  Receipt->GateHoldSumUs = 0xffffffffu - Receipt->GateHoldSumUs < us
+      ? 0xffffffffu : Receipt->GateHoldSumUs + us;
+  if (us > Receipt->GateHoldMaxUs) Receipt->GateHoldMaxUs = us;
 }
 
 void AdmissionJobWindowInitialize(ADMISSION_JOB_WINDOW *Window) {

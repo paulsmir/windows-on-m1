@@ -5,10 +5,25 @@ Receipts (REG_BINARY under the APPL0002 device key):
   Wom1GpuFault          v1, 168 bytes: firmware Timeout/Fault events, captured
                         before the firmware is resumed (first, first with a
                         valid FAULT_INFO, last).
-  Wom1GpuReset          v1 96 / v2 496 / v3 536 / v4 792 bytes: the last DxgkDdiResetEngine or
+  Wom1GpuReset          v1 96 / v2 496 / v3 536 / v4 792 / v5 1064 / v6 1144 /
+                        v7 1264 bytes: the last
+                        DxgkDdiResetEngine or
                         DxgkDdiResetFromTimeout and the state it found; v2
                         adds timing and the last 8 resets; v3 adds reset stages;
-                        v4 adds before/after quiesce queue retirement samples.
+                        v4 adds before/after quiesce queue retirement samples;
+                        v5 adds the failure class of the last reset (F1 halted
+                        and resumed, F2 RTKit crash, F3 silent) and the warm
+                        firmware restart record (TDR stage 2, drill-only);
+                        v6 adds the TDR-H0 halt observation of the last
+                        DxgkDdiResetFromTimeout (Wom1TdrHaltObserve=1): the
+                        RTKit 0x85 halt request, whether halt_count reached
+                        N + 1, and the firmware status words around it;
+                        v7 adds the TDR-3H-R1 host-halt recovery
+                        (Wom1TdrHaltRecover=1): whether the Timeout/Fault
+                        recovery routine resumed the acknowledged halt, the
+                        status words after the resume and at the end of the
+                        reset's wait, events after it, the hung queue's
+                        done/write/stamp and the outcome class.
   Wom1FirmwareRecovery  8 dwords (EXP1075/G4-recovery).
   Wom1GpuFaultPostResume v1/v2 184, v3 264, v4 312 bytes (rc77/Q13/Q15): at the end of each reset
                         wait, RegionC fault_control, SGX 0x17620/0x17630
@@ -37,6 +52,14 @@ Receipts (REG_BINARY under the APPL0002 device key):
                         PTEs, captured before recovery. Unknown capture state
                         is distinct from an absent mapping; CPU metadata only.
                         v2 freezes up to eight matching paging-ring records.
+  Wom1GpuHangStreamData v1, 2320 bytes (Wom1GpuHangStream=1): the hung job's
+                        process, stream addresses and lengths, and the first
+                        and last 256 bytes of each stream (first and latest
+                        captured job of the boot). The words are a program's
+                        content: printed only with --stream-words, never to
+                        be stored in a tracked file, and deleted from the
+                        device key once saved. The first package wrote it
+                        under the switch's own name; that is still read.
 Dump blackbox:
   --dbginfo HEX         the DxgkDdiCollectDbgInfo snapshot (v1 32 or v2 56
                         bytes; dxgkrnl trims trailing zero bytes) from the
@@ -69,12 +92,21 @@ MAPPING_LAST_NAME = 'Wom1GpuFaultMappingLast'
 POST_RESUME_NAME = 'Wom1GpuFaultPostResume'
 # rc82: whether the KMD reports soft faults to the UMD (Wom1SoftFaults = 1).
 SOFT_FAULTS_NAME = 'Wom1SoftFaultState'
+# The hung job's command streams (Wom1GpuHangStream = 1).
+HANG_NAME = 'Wom1GpuHangStreamData'
+HANG_SWITCH = 'Wom1GpuHangStream'
 NAMES = (FAULT_NAME, RESET_NAME, RECOVERY_NAME, OMITTED_NAME, MAPPING_NAME, MAPPING_LAST_NAME,
-         POST_RESUME_NAME, SOFT_FAULTS_NAME)
+         POST_RESUME_NAME, SOFT_FAULTS_NAME, HANG_NAME, HANG_SWITCH)
 RAW_NAMES = NAMES + (POOL_NAME,)
 
 FAULT_INFO_NOT_READ = 0xacce5515abad1dea
-EVENT_KINDS = {0: 'fault', 1: 'flag', 4: 'timeout'}
+# 0x85: the TDR-3H-R1 host halt (ADMISSION_TDR_HOST_HALT_EVENT_KIND), recorded
+# by the recovery routine like a firmware event; never a firmware event kind.
+EVENT_KINDS = {0: 'fault', 1: 'flag', 4: 'timeout', 0x85: 'host_halt'}
+# ADMISSION_GPU_FAULT_SKIP_*: why FAULT_INFO was not read; 0 also in packages
+# that did not record it.
+INFO_SKIPS = ('none', 'host-halt', 'not-halted', 'resume-given', 'switch-off', 'no-sgx',
+              'resetting')
 EVENT_FLAGS = (('resumed', 1), ('info_read', 2), ('info_valid', 4), ('job_known', 8))
 FAULT_REASONS = ('unmapped', 'af_fault', 'write_only', 'read_only', 'no_access')
 UNIT_LOW = ('DCMP', 'UL1C', 'CMP', 'GSL1', 'IAP', 'VCE', 'TE', 'RAS', 'VDM', 'PPP',
@@ -111,6 +143,55 @@ RECOVERY_SNAPSHOT_HEADER = struct.Struct('<5I')
 RECOVERY_QUEUE = struct.Struct('<9I')
 RECOVERY_SNAPSHOT_SIZE = RECOVERY_SNAPSHOT_HEADER.size + 3 * RECOVERY_QUEUE.size
 RESET_V4 = RESET_V3 + 2 * RECOVERY_SNAPSHOT_SIZE
+# v5: FailureClass, HaltCount, RtkitCrashed, MailboxValid, InboxControl,
+# OutboxControl, then ADMISSION_GPU_FW_RESTART_RECEIPT.
+RESET_V5_CLASS = struct.Struct('<6I')
+FW_RESTART = struct.Struct('<26I2Q32I')
+RESET_V5 = RESET_V4 + RESET_V5_CLASS.size + FW_RESTART.size
+# v6: ADMISSION_GPU_TDR_HALT_OBSERVE (render_gpu_fault.h): Observe, SkipReason,
+# Endpoint, Sent, SendStatus, Acked, AckMs, Polls, FirstChangeMs, WorkerWaitMs,
+# Before[4], After[4] (halt_count lo/hi, halted, resume), Reserved[2].
+HALT_OBSERVE = struct.Struct('<20I')
+RESET_V6 = RESET_V5 + HALT_OBSERVE.size
+HALT_OBSERVE_STATES = ('off', 'ran', 'skipped')
+HALT_SKIP_REASONS = ('none', 'state', 'status', 'busy', 'worker', 'recover',
+                     'already-halted', 'count-mismatch', 'job-ended',
+                     'halt-pending')
+# APPLE_AGX_ASC_RESULT (apple_agx_asc_transport.h)
+ASC_RESULTS = ('ok', 'invalid-argument', 'timeout', 'clock-regression', 'transport-failed')
+HALT_NOT_SENT = 0xffffffff
+# v7: ADMISSION_GPU_TDR_HALT_RECOVER (render_gpu_fault.h): Recover, SkipReason,
+# HostCount, Fence, ResumeWritten, RecoverMs, Outcome, QuiesceEnd, HaltedZeroMs,
+# ResumeClearMs, ReHaltMs, QuiesceEndMs, Samples, EventsAfter, LastEventKind,
+# HungQueue, HungDone, HungWrite, HungStamp, HungExpectedStamp, AfterResume[4],
+# AtQuiesceEnd[4], HungReadMask, QueueResult (TDR-3H-R1B:
+# AppleAgxG13QueueRuntimeRecoverHostHalt's result).
+HALT_RECOVER = struct.Struct('<30I')
+RESET_V7 = RESET_V6 + HALT_RECOVER.size
+HALT_RECOVER_STATES = ('off', 'ran', 'skipped')
+HALT_RECOVER_SKIPS = ('none', 'halt-not-sent', 'send-failed', 'not-acknowledged')
+HALT_RECOVER_OUTCOMES = ('none', 'pending', 'reset-succeeded', 'resumed-job-silent',
+                         'still-halted', 'not-acknowledged', 'skipped', 'unobserved')
+HALT_RECOVER_QUEUES = ('ta', '3d', 'compute')
+HALT_RECOVER_QUEUE_RESULTS = ('not-called', 'ok', 'invalid-state', 'reset-failed',
+                              'invalid-argument')
+RECOVER_NEVER = 0xffffffff
+RECOVER_EVENT_UNDECODED = 0xfffffffe
+FAILURE_CLASSES = ('none', 'F1', 'F2', 'F3')
+FW_RESTART_STAGES = ('none', 'owned', 'stop-warm', 'stop-proof', 'provider-destroy',
+                     'queue-lifetime', 'graph-rebuild', 'provider-initialize',
+                     'isr-reopen', 'start-warm', 'lifetime-fresh', 'complete')
+FW_RESTART_STOPS = ('none', 'orderly', 'forced')
+FW_RESTART_FLAGS = ('cpu_control_read', 'isr_closed', 'isr_reopened', 'warm_publish',
+                    'lifetime_fresh', 'forced_after_boot', 'status_before',
+                    'status_after', 'line_listed', 'inbox_read', 'outbox_read')
+FW_RESTART_REFUSALS = ('none', 'not-allowed', 'payload', 'state', 'faulted', 'busy',
+                       'worker')
+# apple_agx_retained_root_abi.h AGX_RR_*; a restart may send none of these.
+RR_COMMANDS = {1: 'PREPARE', 2: 'ACTIVATE', 3: 'MAP', 4: 'UNMAP', 5: 'QUERY', 6: 'CLOSE',
+               7: 'VERIFY_ABSENT', 8: 'QUERY_ARENA', 9: 'QUERY_TABLE_HASH'}
+RR_FORBIDDEN_IN_RESTART = (1, 2, 6)
+ASC_CPU_RUN = 1 << 4
 DBGINFO_V1 = 32
 DBGINFO_V2 = 56
 
@@ -149,7 +230,7 @@ def decode_fault_info(value):
 
 
 def decode_event(data, offset):
-    (sequence, kind, fence, pid, ms, halt_count, flags, _reserved,
+    (sequence, kind, fence, pid, ms, halt_count, flags, skip,
      context, info) = EVENT.unpack_from(data, offset)
     if sequence == 0:
         return None
@@ -163,6 +244,7 @@ def decode_event(data, offset):
         'flags': [name for name, bit in EVENT_FLAGS if flags & bit],
         'context': f'{context:#x}',
         'fault_info': decode_fault_info(info),
+        'fault_info_skipped': name_of(INFO_SKIPS, skip),
     }
 
 
@@ -233,14 +315,144 @@ def decode_retirement(data, offset):
     return result
 
 
+def decode_fw_restart(data, offset):
+    words = FW_RESTART.unpack_from(data, offset)
+    (restarts, succeeded, refused, reason, stage, status, stop, stop_ms, rebuild_ms,
+     boot_ms, total_ms, backend_stop, backend_start, fw_phase, fw_completed, fw_cleanup,
+     fw_last, provider, cpu_control, flags, rr_mask, rr_flags, mailbox_valid, crashed,
+     inbox, outbox, epoch_before, epoch_after) = words[:28]
+    if flags >> len(FW_RESTART_FLAGS):
+        raise ValueError('invalid firmware restart flags')
+    names = [name for bit, name in enumerate(FW_RESTART_FLAGS) if flags & (1 << bit)]
+    commands = [RR_COMMANDS.get(bit, f'unknown({bit})') for bit in range(32)
+                if rr_mask & (1 << bit)]
+    result = {
+        'restarts': restarts, 'succeeded': succeeded, 'refused': refused,
+        'refused_reason': name_of(FW_RESTART_REFUSALS, reason),
+        'stage': name_of(FW_RESTART_STAGES, stage), 'status': f'{status:#010x}',
+        'stop_kind': name_of(FW_RESTART_STOPS, stop),
+        'ms': {'stop': stop_ms, 'rebuild': rebuild_ms, 'boot': boot_ms, 'total': total_ms},
+        'backend_stop_result': backend_stop, 'backend_start_result': backend_start,
+        'firmware': {'phase': fw_phase, 'completed_mask': f'{fw_completed:#x}',
+                     'cleanup_mask': f'{fw_cleanup:#x}', 'last_result': fw_last},
+        'provider_state': f'{provider:#x}', 'flags': names,
+        # None = not read; never a guessed "stopped".
+        'cpu_run_after_stop': bool(cpu_control & ASC_CPU_RUN) if flags & 1 else None,
+        'cpu_control_after_stop': f'{cpu_control:#x}' if flags & 1 else None,
+        'inbox_control_after_stop': f'{inbox:#x}' if flags & 0x200 else None,
+        'outbox_control_after_stop': f'{outbox:#x}' if flags & 0x400 else None,
+        'retained_commands': commands,
+        'retained_forbidden_sent': [RR_COMMANDS[bit] for bit in RR_FORBIDDEN_IN_RESTART
+                                    if rr_mask & (1 << bit)],
+        'retained_flags': {'raw': f'{rr_flags:#x}', 'prepared': bool(rr_flags & 1),
+                           'active': bool(rr_flags & 2),
+                           'prefix_unchanged': bool(rr_flags & 4)},
+        'rtkit_at_entry': {'inbox_snapshot': bool(mailbox_valid & 1),
+                           'outbox_snapshot': bool(mailbox_valid & 2),
+                           'crashed': bool(crashed)},
+        'epoch_before': epoch_before, 'epoch_after': epoch_after,
+        # epoch_after is what the broker returned at the warm publish; 0 = the
+        # restart never got that far, which is not "unchanged".
+        'epoch_unchanged': (epoch_before == epoch_after) if epoch_after else None,
+        'firmware_status_before': ([f'{w:#x}' for w in words[28:44]]
+                                   if flags & 0x40 else None),
+        'firmware_status_after': ([f'{w:#x}' for w in words[44:60]]
+                                  if flags & 0x80 else None),
+    }
+    return result
+
+
+def decode_halt_status(words):
+    return {'halt_count': words[0] | (words[1] << 32), 'halted': words[2], 'resume': words[3]}
+
+
+def decode_halt_observe(data, offset):
+    words = HALT_OBSERVE.unpack_from(data, offset)
+    (state, skip, endpoint, sent, send_status, acked, ack_ms, polls, change_ms,
+     worker_ms) = words[:10]
+    if state >= len(HALT_OBSERVE_STATES) or skip >= len(HALT_SKIP_REASONS):
+        raise ValueError('invalid halt observation state')
+    result = {'observe': HALT_OBSERVE_STATES[state]}
+    if state == 0:
+        return result
+    result.update(skip_reason=HALT_SKIP_REASONS[skip], worker_wait_ms=worker_ms)
+    if state == 2:
+        return result
+    result.update(
+        endpoint=f'{endpoint:#x}', sent_n=sent,
+        message=f'{(0x85 << 48) | sent:#018x}',
+        send_status=(None if send_status == HALT_NOT_SENT
+                     else name_of(ASC_RESULTS, send_status)),
+        acked=bool(acked), ack_ms=ack_ms, polls=polls,
+        # None = no word changed during the poll; never a guessed time.
+        first_change_ms=None if change_ms == 0xffffffff else change_ms,
+        before=decode_halt_status(words[10:14]), after=decode_halt_status(words[14:18]))
+    return result
+
+
+def decode_halt_recover(data, offset):
+    words = HALT_RECOVER.unpack_from(data, offset)
+    (state, skip, host_count, fence, resumed, recover_ms, outcome, quiesce_end,
+     halted_zero_ms, resume_clear_ms, rehalt_ms, quiesce_end_ms, samples,
+     events, last_kind, queue, done, write, stamp, expected_stamp) = words[:20]
+    read_mask, queue_result = words[28], words[29]
+    if (state >= len(HALT_RECOVER_STATES) or skip >= len(HALT_RECOVER_SKIPS) or
+            outcome >= len(HALT_RECOVER_OUTCOMES) or
+            queue_result >= len(HALT_RECOVER_QUEUE_RESULTS)):
+        raise ValueError('invalid halt recovery state')
+    result = {'recover': HALT_RECOVER_STATES[state]}
+    if state == 0:
+        return result
+
+    def ms(value):
+        # None = never seen; never a guessed time.
+        return None if value == RECOVER_NEVER else value
+
+    result.update(
+        skip_reason=HALT_RECOVER_SKIPS[skip], host_count_n=host_count,
+        fence=f'{fence:#x}', resume_written=bool(resumed), recover_ms=recover_ms,
+        queue_result=HALT_RECOVER_QUEUE_RESULTS[queue_result],
+        outcome=HALT_RECOVER_OUTCOMES[outcome])
+    if state == 2:
+        if skip == 0:
+            raise ValueError('skipped halt recovery without a reason')
+        return result
+    if last_kind == RECOVER_NEVER:
+        last = None
+    elif last_kind == RECOVER_EVENT_UNDECODED:
+        last = 'undecoded'
+    else:
+        last = POST_EVENT_KINDS.get(last_kind, last_kind)
+    result.update(
+        after_resume=decode_halt_status(words[20:24]),
+        halted_zero_ms=ms(halted_zero_ms), resume_clear_ms=ms(resume_clear_ms),
+        rehalt_ms=ms(rehalt_ms), samples=samples,
+        events_after_resume={'count': events, 'last': last},
+        quiesce_end=(decode_halt_status(words[24:28]) if quiesce_end else None),
+        quiesce_end_ms=ms(quiesce_end_ms))
+    if queue == RECOVER_NEVER:
+        result['hung_queue'] = None
+    else:
+        result['hung_queue'] = {
+            'queue': name_of(HALT_RECOVER_QUEUES, queue),
+            'done': done if read_mask & 2 else None,
+            'write': write if read_mask & 4 else None,
+            'stamp': f'{stamp:#x}' if read_mask & 1 else None,
+            'expected_stamp': f'{expected_stamp:#x}'}
+    return result
+
+
 def decode_reset(data):
-    if len(data) not in (RESET.size, RESET_V2, RESET_V3, RESET_V4):
+    if len(data) not in (RESET.size, RESET_V2, RESET_V3, RESET_V4, RESET_V5, RESET_V6,
+                         RESET_V7):
         raise ValueError('unsupported Wom1GpuReset length')
     (version, size, resets, succeeded, entry, status, faulted, packet_state,
      packet_fence, active, completed, submitted, phase, aborted, quiesce,
      wait_ms, backend, provider, poll_guard, worker, halted, recoveries,
      context) = RESET.unpack_from(data)
-    if (version, size) not in ((1, RESET.size), (2, RESET_V2), (3, RESET_V3), (4, RESET_V4)) or size != len(data):
+    if (version, size) not in ((1, RESET.size), (2, RESET_V2), (3, RESET_V3), (4, RESET_V4),
+                               (5, RESET_V5), (6, RESET_V6),
+                               (7, RESET_V7)) or size != len(data):
         raise ValueError('unsupported Wom1GpuReset version')
     result = {
         'version': version, 'resets': resets, 'succeeded': succeeded,
@@ -278,6 +490,20 @@ def decode_reset(data):
         if version >= 4:
             result['retirement_before'] = decode_retirement(data, RESET_V3)
             result['retirement_after'] = decode_retirement(data, RESET_V3 + RECOVERY_SNAPSHOT_SIZE)
+        if version >= 5:
+            (failure, halt_count, crashed, mailbox_valid, inbox,
+             outbox) = RESET_V5_CLASS.unpack_from(data, RESET_V4)
+            result['failure_class'] = name_of(FAILURE_CLASSES, failure)
+            result['halt_count'] = halt_count
+            result['rtkit_crashed'] = bool(crashed)
+            result['inbox_control'] = f'{inbox:#x}' if mailbox_valid & 1 else None
+            result['outbox_control'] = f'{outbox:#x}' if mailbox_valid & 2 else None
+            result['firmware_restart'] = decode_fw_restart(
+                data, RESET_V4 + RESET_V5_CLASS.size)
+        if version >= 6:
+            result['tdr_halt_observe'] = decode_halt_observe(data, RESET_V5)
+        if version >= 7:
+            result['tdr_halt_recover'] = decode_halt_recover(data, RESET_V6)
     return result
 
 
@@ -412,11 +638,15 @@ def decode_pool(data):
     v12 (rc88) appends the background slab prefill and failed-attempt time;
     v13 (rc93) appends the large-page cache misses and the per-shape slab time;
     v14 (rc104) appends the floor wait and the live promised allocations;
-    v15 (rc109) appends the graphics policy segment 3 was sized from."""
+    v15 (rc109) appends the graphics policy segment 3 was sized from;
+    v16 (POOL-LADDER) appends the opt-in 256 KiB slab rung (removed again);
+    v17 appends the slabs held for a refused creation to v15;
+    v18 appends what Windows paged out of the pool and back;
+    v19 appends the used slots that were cleared before their next use."""
     if len(data) < 16:
         raise ValueError('truncated Wom1M2PoolDemand header')
     version, size, granule, last_window = struct.unpack_from('<4I', data)
-    if size != {7: 304, 8: 360, 9: 432, 10: 448, 11: 576, 12: 608, 13: 640, 14: 704, 15: 752}.get(version) or len(data) != size or granule != 65536:
+    if size != {7: 304, 8: 360, 9: 432, 10: 448, 11: 576, 12: 608, 13: 640, 14: 704, 15: 752, 16: 808, 17: 776, 18: 808, 19: 864}.get(version) or len(data) != size or granule != 65536:
         raise ValueError('unsupported Wom1M2PoolDemand version, length or granule')
     names = (
         'segment_bytes', 'committed_granules', 'peak_granules', 'commits',
@@ -439,7 +669,9 @@ def decode_pool(data):
                   event_sample={7: None, 8: 'post_failure', 9: 'admission_decision',
                                 10: 'admission_decision', 11: 'admission_decision',
                                 12: 'admission_decision', 13: 'admission_decision',
-                                14: 'admission_decision', 15: 'admission_decision'}[version])
+                                14: 'admission_decision', 15: 'admission_decision',
+                                16: 'admission_decision', 17: 'admission_decision',
+                                18: 'admission_decision', 19: 'admission_decision'}[version])
     if version >= 8:
         result['floor_refusals'], = struct.unpack_from('<Q', data, 304)
         fields = ('request_bytes', 'reserved_bytes', 'held_bytes', 'committed_bytes',
@@ -526,6 +758,54 @@ def decode_pool(data):
                      'reserve, capped by window/broker; base_segment_bytes = the default-formula '
                      'size (Wom1PoolPercent=0); growth past it needs HighMemoryCondition '
                      '(headroom_refusals)'))
+    result['held_slabs'] = None
+    if version >= 17:
+        held, window, drops = struct.unpack_from('<3Q', data, 752)
+        result['held_slabs'] = dict(
+            hold_bytes=held, window_waits=window, drop_retries=drops,
+            meaning=('hold_bytes: freed memory kept now for a refused creation; '
+                     'window_waits: one-step waits inside the fast-fail window; '
+                     'drop_retries: waiting creations that ended promises served'))
+    result['page_flow'] = None
+    if version >= 18:
+        out, back, flight, need = struct.unpack_from('<4Q', data, 776)
+        result['page_flow'] = dict(
+            paged_out_bytes=out, paged_in_bytes=back, in_flight_max=flight, need_max=need,
+            meaning=('completed transfers out of the pool and back; in_flight_max: most bytes '
+                     'coming back at one time; need_max: most bytes that came back before '
+                     'later page-outs completed for as much'))
+    result['cleared_slots'] = None
+    if version >= 19:
+        names = ('commit_granules', 'commit_us', 'ahead_granules', 'ahead_us',
+                 'ahead_us_max', 'ahead_failures', 'dirty_free_granules')
+        cleared = dict(zip(names, struct.unpack_from('<7Q', data, 808)))
+        for kind in ('commit', 'ahead'):
+            count = cleared[kind + '_granules']
+            cleared[kind + '_us_per_granule'] = (round(cleared[kind + '_us'] / count, 2)
+                                                 if count else None)
+        cleared['meaning'] = ('commit: used 64 KiB slots cleared inside a page-table update '
+                              '(the time is part of commit_us); ahead: cleared by the 500 ms '
+                              'worker; dirty_free: free slots not cleared yet')
+        result['cleared_slots'] = cleared
+    result['pool_ladder'] = None
+    if version == 16:
+        names = ('rung256_calls', 'rung256_ok', 'rung256_us', 'rung256_us_max',
+                 'rung256_fail_us', 'rung256_skipped', 'enabled')
+        ladder = dict(zip(names, struct.unpack_from('<7Q', data, 752)))
+        ladder['enabled'] = bool(ladder['enabled'])
+        large = result['large_pages']
+        chunked = result['slab_chunked']
+        ladder['rung256_ms_per_slab'] = (round((ladder['rung256_us'] - ladder['rung256_fail_us'])
+                                               / ladder['rung256_ok'] / 1000, 3)
+                                         if ladder['rung256_ok'] else None)
+        ladder['nonfast_ms_per_slab'] = (round((large['chunked_us'] + ladder['rung256_fail_us'])
+                                               / chunked / 1000, 3) if chunked else None)
+        ladder['meaning'] = ('POOL-LADDER (Wom1PoolLadder=1): 256 KiB rung between the 2 MiB and '
+                             '64 KiB slab attempts; rung256_us = all its calls, rung256_fail_us = '
+                             'unusable ones; rung256_skipped = slabs that reached 64 KiB in '
+                             'back-off; nonfast_ms_per_slab = (chunked_us + rung256_fail_us) / '
+                             'slab_chunked (failed 64 KiB attempts end the slab and are not in it)')
+        result['pool_ladder'] = ladder
     return result
 
 
@@ -701,7 +981,62 @@ def decode_soft_faults(data):
     }
 
 
-DECODERS = {MAPPING_NAME: decode_fault_mapping, MAPPING_LAST_NAME: decode_fault_mapping,
+HANG_STATUS = ('none', 'copied', 'unknown-job', 'lock-busy', 'not-a-running-job',
+               'page-tables-not-owned', 'no-gpu-page', 'no-windows-page', 'pages-differ',
+               'copy-failed')
+HANG_SOURCES = {1: 'firmware_event', 2: 'reset'}
+HANG_STREAM = struct.Struct('<5Q4I256s256s')
+HANG_CAPTURE = struct.Struct('<8I')
+
+
+def decode_hang(data, words=False):
+    capture_bytes = HANG_CAPTURE.size + 2 * HANG_STREAM.size
+    if len(data) != 16 + 2 * capture_bytes:
+        raise ValueError('unsupported Wom1GpuHangStreamData length')
+    version, size, captures, _ = struct.unpack_from('<4I', data, 0)
+    if (version, size) != (1, len(data)):
+        raise ValueError('unsupported Wom1GpuHangStreamData version')
+
+    def status(value):
+        if value >= len(HANG_STATUS):
+            raise ValueError('invalid hang stream status')
+        return HANG_STATUS[value]
+
+    def part(state, count, content):
+        result = {'status': status(state), 'bytes': count}
+        if words and count:
+            result['words'] = [f'{w:08x}' for w in
+                               struct.unpack_from(f'<{count // 4}I', content, 0)]
+        return result
+
+    def stream(offset):
+        (va, length, ipa, tail_va, fail_va, head_status, head_bytes, tail_status, tail_bytes,
+         head, tail) = HANG_STREAM.unpack_from(data, offset)
+        if va == 0:
+            return None
+        if head_bytes > 256 or tail_bytes > 256:
+            raise ValueError('invalid hang stream size')
+        return {'address': f'{va:#x}', 'length': length or None,
+                'memory': f'{ipa:#x}' if ipa else None,
+                'first_unproven_address': f'{fail_va:#x}' if fail_va else None,
+                'head': part(head_status, head_bytes, head),
+                'tail': dict(address=f'{tail_va:#x}', **part(tail_status, tail_bytes, tail))
+                        if tail_va else None}
+
+    def capture(offset):
+        sequence, source, kind, fence, pid, slot, state, _ = HANG_CAPTURE.unpack_from(data, offset)
+        return {'sequence': sequence, 'source': HANG_SOURCES.get(source, source),
+                'event': EVENT_KINDS.get(kind, kind) if source == 1 else None,
+                'fence': f'{fence:#x}', 'process_id': pid or None, 'vm_slot': slot,
+                'status': status(state), 'cdm': stream(offset + HANG_CAPTURE.size),
+                'vdm': stream(offset + HANG_CAPTURE.size + HANG_STREAM.size)}
+
+    return {'version': version, 'captures': captures,
+            'first': capture(16), 'last': capture(16 + capture_bytes)}
+
+
+DECODERS = {HANG_NAME: decode_hang, HANG_SWITCH: decode_hang,
+            MAPPING_NAME: decode_fault_mapping, MAPPING_LAST_NAME: decode_fault_mapping,
             OMITTED_NAME: decode_omitted_leaves, FAULT_NAME: decode_fault, RESET_NAME: decode_reset,
             RECOVERY_NAME: decode_recovery, POOL_NAME: decode_pool,
             POST_RESUME_NAME: decode_post_resume, SOFT_FAULTS_NAME: decode_soft_faults}
@@ -736,11 +1071,16 @@ def main():
     parser.add_argument('inputs', nargs='*', type=Path)
     parser.add_argument('--dbginfo', help='CollectDbgInfo snapshot bytes as hex')
     parser.add_argument('--enumtag', type=Path, help='cdb .enumtag output of a 0x116 dump')
+    parser.add_argument('--stream-words', action='store_true',
+                        help='also print the command words of Wom1GpuHangStreamData (keep them local)')
     args = parser.parse_args()
     result = {}
     for path in args.inputs:
         for name, data in read_receipts(path).items():
-            result[name] = DECODERS[name](data)
+            if name == HANG_SWITCH and len(data) == 4:
+                continue  # the switch itself, not a receipt
+            result[name] = (decode_hang(data, args.stream_words)
+                            if name in (HANG_NAME, HANG_SWITCH) else DECODERS[name](data))
     if args.dbginfo:
         result['CollectDbgInfo'] = decode_dbginfo(bytes.fromhex(re.sub(r'\s', '', args.dbginfo)))
     if args.enumtag:

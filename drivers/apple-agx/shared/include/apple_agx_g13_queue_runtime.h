@@ -111,6 +111,11 @@ typedef struct _APPLE_AGX_G13_QUEUE_RUNTIME_IO {
       APPLE_AGX_BACKEND_U32 PipeType,
       APPLE_AGX_BACKEND_U64 QueueInfoGpuAddress,
       APPLE_AGX_BACKEND_U32 EventValue);
+  /* Optional: asked when Recover failed for a Timeout or Fault. True only if
+   * the firmware runs and its latest halt was already resumed: the event is
+   * late or repeated and changes nothing. A Fault message has no counter of
+   * its own; the platform compares the firmware's halt count instead. */
+  APPLE_AGX_BACKEND_BOOL (*HaltResumed)(void *Context);
 } APPLE_AGX_G13_QUEUE_RUNTIME_IO;
 
 /* D3D-G1b: a TA submission may lead with a firmware Barrier work item
@@ -307,6 +312,18 @@ APPLE_AGX_G13_QUEUE_RUNTIME_RESULT AppleAgxG13QueueRuntimeCancel(
     APPLE_AGX_G13_QUEUE_RUNTIME *Runtime, APPLE_AGX_BACKEND_U32 Fence);
 APPLE_AGX_G13_QUEUE_RUNTIME_RESULT
 AppleAgxG13QueueRuntimeReset(APPLE_AGX_G13_QUEUE_RUNTIME *Runtime);
+/* Firmware restart (TDR-FIRMWARE-RESTART-RECOVERY.md 4.3, stage 2): is this
+ * runtime at the start of a queue lifetime the restarted firmware has never
+ * seen?  TRUE only when it is Ready with nothing pending, the next
+ * submission will carry InitBM and NewQueue on every queue, and every bound
+ * ring reads write == done == 0, i.e. the rings were rebuilt and no ring
+ * index of the previous firmware lifetime is carried over.
+ * AppleAgxG13QueueRuntimeReset does NOT produce this state: it rebases the
+ * write pointers onto the old done pointers, which is right inside one
+ * firmware lifetime and wrong across a restart.  Read-only; two ReadU32 per
+ * queue. */
+APPLE_AGX_BACKEND_BOOL AppleAgxG13QueueRuntimeLifetimeIsFresh(
+    const APPLE_AGX_G13_QUEUE_RUNTIME *Runtime);
 /* Worker-serialized, diagnostic only. Target 1=head, 2=successor; invalid,
  * stale, already retired or second arms are rejected. Release is called only
  * after Resetting has stopped the worker. Poll still proves physical retirement. */
@@ -326,6 +343,19 @@ APPLE_AGX_BACKEND_BOOL AppleAgxG13QueueRuntimeDrillRelease(
  * needed). */
 APPLE_AGX_G13_QUEUE_RUNTIME_RESULT AppleAgxG13QueueRuntimeForceChannelRecovery(
     APPLE_AGX_G13_QUEUE_RUNTIME *Runtime, APPLE_AGX_BACKEND_U32 *Issued);
+/* TDR-3H-R1B: the host halted the firmware (RTKit 0x85, acknowledged) while
+ * the pending job hangs without a firmware Timeout/Fault event. The same
+ * step as a Timeout/Fault recovery without the event: Io.Recover (clear the
+ * pending stamps, halted = 0, resume = 1) with the pending fence, then
+ * RecoveryPending, so the job retires only through PollRecovery (every
+ * published queue done == write) and never as a success without its stamps.
+ * No timeout-counter state (a host halt has none); no poll here: the next
+ * CheckTimeout/HandleEvent polls. InvalidState (Io.Recover not called): not
+ * submitted, no pending fence, no Io.Recover, channel recovery failed.
+ * ResetFailed: Io.Recover refused, no state changed. Entering with
+ * RecoveryPending already set (an earlier unretired recovery) is allowed. */
+APPLE_AGX_G13_QUEUE_RUNTIME_RESULT AppleAgxG13QueueRuntimeRecoverHostHalt(
+    APPLE_AGX_G13_QUEUE_RUNTIME *Runtime, APPLE_AGX_BACKEND_U32 EventKind);
 /* rc102: is the running job's completion available with its successor
  * slot occupied? (TakeCompletion then promotes the successor.) */
 APPLE_AGX_BACKEND_BOOL AppleAgxG13QueueRuntimeHasSuccessor(

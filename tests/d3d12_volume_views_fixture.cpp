@@ -35,7 +35,8 @@ int main() {
  uint8_t dimensions[128]={};dimensions[0]=DXBC_SRV_3D;pipe_sampler_view *views[128]={};unsigned count=0;
  assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&count,dimensions,nullptr)==S_OK);
  assert(captured.target==PIPE_TEXTURE_3D &&captured.u.tex.first_level==1 &&captured.u.tex.last_level==1 &&count==1);
- dimensions[0]=DXBC_SRV_OTHER;assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&count,dimensions,nullptr)==E_INVALIDARG);
+ dimensions[0]=DXBC_SRV_OTHER;views[0]=nullptr;assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&count,dimensions,nullptr)==S_OK && !views[0] && !count);
+ srvs[0].FirstLayer=1;assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&count,dimensions,nullptr)==E_INVALIDARG);srvs[0].FirstLayer=0; /* an invalid view stays an error */
  AGX_D3D12_UAV uv={};uv.Buffer=&buffer;uv.Texture=1;uv.Format=resource.format;uv.Level=1;uv.Layers=4;pipe_image_view image={};
  assert(uav_image(&uv,&image) &&image.resource==&native &&image.u.tex.last_layer==3);
  uv.FirstLayer=1;uv.Layers=3;assert(!uav_image(&uv,&image));

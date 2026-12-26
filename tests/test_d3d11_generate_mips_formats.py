@@ -112,7 +112,7 @@ int main(){
  creates=maps=unmaps=releases=blits=failmap=0;error=0;element=util_format_get_blocksize(f);
  GenMips(&d,&v);assert(!error && blits==2 && creates==2 && releases==2 && maps==4 && unmaps==4);
  creates=maps=unmaps=releases=blits=0;failmap=2;GenMips(&d,&v);assert(error && !blits && unmaps==1 && releases==1);failmap=0;
- for(unsigned bad:{INTEGER,DEPTH,UNSUPPORTED}){srv.format=bad;error=0;creates=0;GenMips(&d,&v);assert(error && creates==0);}
+ for(unsigned bad:{INTEGER,DEPTH,UNSUPPORTED}){srv.format=bad;error=0;creates=0;GenMips(&d,&v);assert(!error && creates==0 && !blits);} /* no effect, no lost device */
  srv.format=f;srv.u.tex.last_level=1;error=0;GenMips(&d,&v);assert(!error && creates==0);
  }
 }

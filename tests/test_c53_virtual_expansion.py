@@ -27,7 +27,6 @@ TEST = r'''
 typedef struct { uint64_t Allocation, Va, Bytes; unsigned Bound; } AGX_WIN32_GPUVA_BO;
 typedef struct { struct agx_bo *TileScratch; } AGX_WIN32_ASAHI_BACKEND;
 struct agx_bo { AGX_WIN32_GPUVA_BO View; unsigned Backings; struct agx_bo *Backing[8]; struct agx_bo *Table; };
-#define AGX_G4_WRITTEN_LIMIT 4u
 static const AGX_WIN32_GPUVA_BO *AgxWin32AsahiGpuvaBo(AGX_WIN32_ASAHI_BACKEND *b, struct agx_bo *bo) {
   (void)b; return bo && bo->View.Bound ? &bo->View : NULL; }
 static unsigned AgxWin32AsahiVirtualBackingCount(struct agx_bo *bo) { return bo ? bo->Backings : 0; }
@@ -58,12 +57,12 @@ int main(void) {
   count = 0;
   assert(!add_bo(&b, refs, &count, 3, &anchor));
   /* a written reserved buffer marks its backing BOs written, not the scratch */
-  const AGX_WIN32_GPUVA_BO *written[AGX_G4_WRITTEN_LIMIT]; unsigned n = 0;
-  assert(add_written(&b, written, &n, &anchor) && n == 3);
+  const AGX_WIN32_GPUVA_BO *written[4]; unsigned n = 0;
+  assert(add_written(&b, written, &n, 4, &anchor) && n == 3);
   assert(written[0]->Allocation == 10 && written[1]->Allocation == 20 && written[2]->Allocation == 30);
-  assert(add_written(&b, written, &n, &heap_a) && n == 3);
-  assert(add_written(&b, written, &n, &plain) && n == 4);
-  assert(!add_written(&b, written, &n, &(struct agx_bo){ .View = {50, 0, 0, 1} }));
+  assert(add_written(&b, written, &n, 4, &heap_a) && n == 3);
+  assert(add_written(&b, written, &n, 4, &plain) && n == 4);
+  assert(!add_written(&b, written, &n, 4, &(struct agx_bo){ .View = {50, 0, 0, 1} }));
   puts("c53 virtual expansion: PASS");
   return 0;
 }

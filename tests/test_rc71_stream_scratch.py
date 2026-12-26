@@ -263,7 +263,9 @@ def run_stream_harness(self, max_count=60000, defines=(), main=''):
                                 '-fsanitize=address,undefined', str(src), '-o', str(exe)],
                                capture_output=True, text=True)
         self.assertEqual(built.returncode, 0, built.stderr[-4000:])
-        ran = subprocess.run([str(exe)], capture_output=True, text=True)
+        # APPLE_AGX_D3D12_STREAM_KEEP off whatever its default is; tests/test_d3d12_stream_keep.py sets it in its main()
+        ran = subprocess.run([str(exe)], capture_output=True, text=True,
+                             env={**os.environ, 'APPLE_AGX_D3D12_STREAM_KEEP': '0'})
         self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr[-3000:])
         self.assertIn('RC71 stream scratch: PASS', ran.stdout)
         return ran.stdout

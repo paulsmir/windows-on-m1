@@ -34,6 +34,7 @@ struct OwnerLock { OwnerLock(AGX_D3D12_OWNER *) {} };
 static unsigned maps,marks;static pipe_resource created;static char cpu[16];
 static pipe_resource *create(pipe_screen *,const pipe_resource *r) {created=*r;return &created;}
 static void *AgxWin32AsahiBufferWriteMap(void *,pipe_resource *) {++maps;return cpu;}
+static pipe_resource *owner_resource_create(AGX_D3D12_OWNER *o,const pipe_resource *t) {return o->Screen->resource_create(o->Screen,t);}
 static uint64_t AgxWin32AsahiBufferGpuAddress(pipe_resource *) {return 0x10000;}
 static int AgxWin32AsahiBufferMarkValid(void *,pipe_resource *) {++marks;return 1;}
 static void AgxWin32AsahiResourceRelease(pipe_resource **) {assert(0);}

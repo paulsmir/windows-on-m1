@@ -15,6 +15,7 @@ extern "C" {
 #endif
 
 #define KMT_NATIVE_MAGIC 0x424b4741u
+#define KMT_NATIVE_MAX_ALLOCATIONS 4096u /* in one callback */
 #define KMT_STATUS_INVALID_PARAMETER ((NTSTATUS)0xc000000dL)
 #define KMT_STATUS_NOT_SUPPORTED ((NTSTATUS)0xc00000bbL)
 #define KMT_STATUS_INVALID_STATE ((NTSTATUS)0xc0000184L)
@@ -150,7 +151,7 @@ static BOOL owned(AGX_KMT_NATIVE_BRIDGE *b,D3DKMT_HANDLE handle) {
   BOOL found=FALSE;
   if(!b || b->Device.Magic!=ADMISSION_UMD_DEVICE_MAGIC || !handle) return FALSE;
   AcquireSRWLockShared(&b->Device.ScreenBufferLock);
-  for(UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_LIMIT;++i)
+  for(UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(&b->Device);++i)
     if(b->Device.ScreenBuffers[i].Active && b->Device.ScreenBuffers[i].KernelAllocation==handle) {
       found=TRUE; break;
     }
@@ -159,7 +160,7 @@ static BOOL owned(AGX_KMT_NATIVE_BRIDGE *b,D3DKMT_HANDLE handle) {
 }
 
 static ADMISSION_UMD_SCREEN_BUFFER *slot_locked(AGX_KMT_NATIVE_BRIDGE *b,D3DKMT_HANDLE handle) {
-  for(UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_LIMIT;++i)
+  for(UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(&b->Device);++i)
     if(b->Device.ScreenBuffers[i].Active && b->Device.ScreenBuffers[i].KernelAllocation==handle)
       return &b->Device.ScreenBuffers[i];
   return NULL;
@@ -229,7 +230,7 @@ static HRESULT make_resident_one(AGX_KMT_NATIVE_BRIDGE *b,D3DKMT_HANDLE handle) 
 }
 
 static HRESULT make_resident(AGX_KMT_NATIVE_BRIDGE *b,const D3DKMT_HANDLE *handles,UINT count) {
-  if(!b || b->OwnershipUncertain || !handles || !count || count>ADMISSION_UMD_SCREEN_BUFFER_LIMIT)
+  if(!b || b->OwnershipUncertain || !handles || !count || count>KMT_NATIVE_MAX_ALLOCATIONS)
     return reject(b,AgxKmtNativeResident);
   for(UINT i=0;i<count;++i) {
     HRESULT result=make_resident_one(b,handles[i]);
@@ -398,7 +399,7 @@ static HRESULT APIENTRY unlock_buffer(HANDLE context,const D3DDDICB_UNLOCK *args
   AGX_KMT_NATIVE_BRIDGE *b=bridge(context);
   D3DKMT_UNLOCK request={0};
   HRESULT result;
-  if(!b || !args || !args->NumAllocations || args->NumAllocations>ADMISSION_UMD_SCREEN_BUFFER_LIMIT ||
+  if(!b || !args || !args->NumAllocations || args->NumAllocations>KMT_NATIVE_MAX_ALLOCATIONS ||
       !args->phAllocations) return reject(b,AgxKmtNativeUnlock);
   for(UINT i=0;i<args->NumAllocations;++i)
     if(!owned(b,args->phAllocations[i])) return reject(b,AgxKmtNativeUnlock);
@@ -413,7 +414,7 @@ static HRESULT APIENTRY deallocate(HANDLE context,const D3DDDICB_DEALLOCATE *arg
   D3DKMT_DESTROYALLOCATION2 request={0};
   HRESULT result;
   if(!b || !args || args->hResource || !args->NumAllocations ||
-      args->NumAllocations>ADMISSION_UMD_SCREEN_BUFFER_LIMIT || !args->HandleList)
+      args->NumAllocations>KMT_NATIVE_MAX_ALLOCATIONS || !args->HandleList)
     return reject(b,AgxKmtNativeDeallocate);
   if(b->OwnershipUncertain) return record(b,AgxKmtNativeDeallocate,KMT_STATUS_INVALID_STATE,FALSE,args->HandleList[0],args->NumAllocations);
   for(UINT i=0;i<args->NumAllocations;++i)
@@ -433,7 +434,7 @@ static HRESULT APIENTRY deallocate(HANDLE context,const D3DDDICB_DEALLOCATE *arg
 static HRESULT APIENTRY render(HANDLE context,D3DDDICB_RENDER *args) {
   AGX_KMT_NATIVE_BRIDGE *b=bridge(context);
   D3DKMT_RENDER request={0};
-  D3DKMT_HANDLE handles[ADMISSION_UMD_SCREEN_BUFFER_LIMIT];
+  D3DKMT_HANDLE handles[KMT_NATIVE_MAX_ALLOCATIONS];
   APPLE_AGX_WIN32_COMMAND_VIEW view;
   HRESULT result;
   if(!b || !args || !b->ContextHandle || (UINT_PTR)args->hContext!=b->ContextHandle ||
@@ -607,7 +608,9 @@ unsigned AgxKmtNativeBridgeResidencyContractTest(void) {
   b->Magic=KMT_NATIVE_MAGIC;b->Thread=GetCurrentThreadId();b->DeviceHandle=3;b->PagingHandle=5;
   b->TimeoutMs=1;b->PagingFence=&pagingFence;b->MakeResident=residency_test_make;b->Evict=residency_test_evict;
   b->Device.Magic=ADMISSION_UMD_DEVICE_MAGIC;InitializeSRWLock(&b->Device.ScreenBufferLock);
-  slot=&b->Device.ScreenBuffers[0];slot->Active=TRUE;slot->KernelAllocation=7;
+  slot=AdmissionUmdSlotPeek(&b->Device.ScreenBuffers);
+  if(!slot) { HeapFree(GetProcessHeap(),0,b);return 1; }
+  AdmissionUmdSlotTake(&b->Device.ScreenBuffers,slot,1);slot->KernelAllocation=7;
   residency_test_make_calls=residency_test_evict_calls=0;residency_test_evict_fail=FALSE;
   RESIDENCY_CHECK(make_resident_one(b,7)==HRESULT_FROM_WIN32(WAIT_TIMEOUT));
   RESIDENCY_CHECK(slot->KmtResidencyHeld && slot->KmtPagingFence==9 && residency_test_make_calls==1);
@@ -635,6 +638,7 @@ unsigned AgxKmtNativeBridgeResidencyContractTest(void) {
   printf("NATIVE_KMT_RESIDENCY_TEST: errors=%u acquires=%u reuses=%u evicts=%u\n",errors,
       b->Receipt.ResidencyAcquires,b->Receipt.ResidencyReuses,b->Receipt.ResidencyEvicts);
 #undef RESIDENCY_CHECK
+  AdmissionUmdSlotTableFree(&b->Device.ScreenBuffers);
   HeapFree(GetProcessHeap(),0,b);
   return errors;
 }

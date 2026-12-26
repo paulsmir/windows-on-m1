@@ -1,0 +1,103 @@
+{
+ "note": "Extract of the git-ignored run folders named by required-formats-fl10.json: Windows x64 software runs on the builder, no GPU hardware. Built from source_commit plus uncommitted changes (tracked_diff_sha256); source_archive_sha256 is the exact source. Hashes are of the original files.",
+ "runs": {
+  "required-bc-family-green-20260920jc-x64": {
+   "architecture": "x64",
+   "build_exit": 0,
+   "exe_sha256": "7534d94ee42ac6135256e98d99810c39022cc03b0b24dc405601f3b7cd5076ae",
+   "execution_exit": 0,
+   "hardware": "NOT_RUN",
+   "result_sha256": "2d8c1fd1ea4d4f36be10b37c2ffd56bc35d980dd52c5373b0303bc08ead2000a",
+   "source_archive_sha256": "6972e712c6fc2c42fe1b3d47be0f8980df9ac8a03788e53018268866c08496d3",
+   "source_commit": "1a2888fa27f19b7c2fd9013d8921cafa4e05f859",
+   "test_log_sha256": "353974e993b30c84cf8c68108b788e3aac33d87ab0ece82425e3ce51117aa3ed",
+   "tracked_diff_sha256": "e3710cc17eca14ca604c8e47d207b6a0edb1937ad282af68ada03fe696940e50"
+  },
+  "required-color-widths-final-20260920ie-x64": {
+   "architecture": "x64",
+   "build_exit": 0,
+   "exe_sha256": "d11d56676797ccfcf5381c1694fc430f7415491acff0cc6c3d10fb42f3f5d53f",
+   "execution_exit": 0,
+   "hardware": "NOT_RUN",
+   "result_sha256": "70c3314635e31e954646a925da222a436fd59fbf6d216ffb1bc730e4977d3558",
+   "source_archive_sha256": "4303d08039298525c4490985fba9c78eba71b20d3b8699ce25b624cf0eae5b01",
+   "source_commit": "6d9ae70c233b4d4e9be4682c6b31bd3ca869e7f1",
+   "test_log_sha256": "873e09e049e9315b964613b489740910ed081e6d1b45c17b5f27ec4d57b94c54",
+   "tracked_diff_sha256": "2162ca08d6a5305987226e354a216a8dbf96d3dbf7798abd261bca650fb5e366"
+  },
+  "required-d32s8-green-20260920ih-x64": {
+   "architecture": "x64",
+   "build_exit": 0,
+   "exe_sha256": "b2caa9016aafd5887f3cfc509cc61d1656a9b0b8785e2bbb36cc97129d317473",
+   "execution_exit": 0,
+   "hardware": "NOT_RUN",
+   "result_sha256": "5f96381421811f93cafb0e499f8bc4ebe0680dfc18e39ccd0d7c599fbf6f5f16",
+   "source_archive_sha256": "7d4567f78fadf5948483a7b9ee3950f5becf8ebc668cb304e9ad88113884feaf",
+   "source_commit": "11d42caad24698b058f1c0abc188be6a471548f6",
+   "test_log_sha256": "537897e6a437a8ccca6c0de16c8e7ed1c164331f9c4c1e735d08380881f02ec3",
+   "tracked_diff_sha256": "1754910e15629208205374f7f3509dd685d8d2edde556db236743a32af2e95d7"
+  },
+  "required-lowered-textures-green-20260920kc-x64": {
+   "architecture": "x64",
+   "build_exit": 0,
+   "exe_sha256": "777ba273448128dd5247e9f610b47f818488e58ba7fbe8a1f59bcf5b77acfb1e",
+   "execution_exit": 0,
+   "hardware": "NOT_RUN",
+   "result_sha256": "0d2e5f71b67af1716c87fc0a65265f7780912a50d26a5e585d49945590113197",
+   "source_archive_sha256": "eddb288c84ad1984db9a272d9d03649681b567bdcf54741724e5393033d21b70",
+   "source_commit": "481df9b12c230c92012b9608e131c8019486fe7d",
+   "test_log_sha256": "990ec8f1f20ab8f80219f7154dc4b3915e527e844f70407d0963a5714e50ae37",
+   "tracked_diff_sha256": "f997a0cca375d96f4af558a4b2816edd7485bcb2c6eb3c6cf1948840ddae0a2a"
+  },
+  "required-packed-final-20260920jn-x64": {
+   "architecture": "x64",
+   "build_exit": 0,
+   "exe_sha256": "8894d7536e297fa6c89b6f1554f5ac3c10faa298f757baf45122d14089d48f48",
+   "execution_exit": 0,
+   "hardware": "NOT_RUN",
+   "result_sha256": "ce5681bb388b2f094021c6fb2488f48830478a36bf9522b2616c8747da2a0a47",
+   "source_archive_sha256": "6b55ba3d437c10e1a17a41a71dcdf26f0a8d411ac58651fa4d6038c8a16bdf8b",
+   "source_commit": "2cf1b6416488318c7b7127355d07d28297993ee9",
+   "test_log_sha256": "95a9b39aba1ffc921624804dbb28748a045e508c56db307a3dfc9ac7e3a33332",
+   "tracked_diff_sha256": "5b7dd8740e67d5a9eeb6f43c758246bed1568b347e38b06cd4fb2793e70e0039"
+  },
+  "required-subresource-final-20260920jz-x64": {
+   "architecture": "x64",
+   "build_exit": 0,
+   "exe_sha256": "795d86e2bcb659f4a79faf87db92b009b80b6b9d0d9d4fb510d459df13e7ec6e",
+   "execution_exit": 0,
+   "hardware": "NOT_RUN",
+   "result_sha256": "69f245e66c1968a886c31dc1853d9273384a8a4044134ffc40c5a502f86e85bf",
+   "source_archive_sha256": "e72e980b43b2cdaa94529cbccad657df37206e8c661d9e828598f8387e34fb36",
+   "source_commit": "bbd9fa98f4a77f0155a2cd2896c3119755af9a99",
+   "test_log_sha256": "9080a3190701097e91c9f3020e16475accae7498289fbc19fcb3f994db583b4e",
+   "tracked_diff_sha256": "e8075c7599cd655e0a15e054656d329f1ca5c3382a2b89b7ec2f9a21957f15f1"
+  },
+  "required-typeless-srgb-sample-20260920ix-x64": {
+   "architecture": "x64",
+   "build_exit": 0,
+   "exe_sha256": "44b3a5b3af10761d6c5625115be7cd1ffa5c7da5799e051174b3a81ae2bfb90b",
+   "execution_exit": 0,
+   "hardware": "NOT_RUN",
+   "result_sha256": "7c184ae1a282bcb8082f721549bd8772c9beba9ae1951872cf151fc16e34e746",
+   "source_archive_sha256": "b84a38e39a38f9dc3209bcae1a8ff14a6cdd345cdf8de44ef8255f32eecc65fb",
+   "source_commit": "e6b6e487c7f08e24ab67c493d0902f7c51725a7b",
+   "test_log_sha256": "6e42507bd849e4996d48b94d15132eadb692bba2b237ed697bce019a713b5b02",
+   "tracked_diff_sha256": "f7b165fdd6968c6a67cd62a55d29ab552a793040ecc4134c1c863c2634adec13"
+  },
+  "required-win8-formats-green-20260920jq-x64": {
+   "architecture": "x64",
+   "build_exit": 0,
+   "exe_sha256": "5a4a3f79d855dd11fb332fa42d954a0187eb7a3387ccc5561fc511170047209c",
+   "execution_exit": 0,
+   "hardware": "NOT_RUN",
+   "result_sha256": "4271f4bdf995cbe055d3cfe9fd02b2a843247c79b198c33f3af4d96731eba048",
+   "source_archive_sha256": "e3f4b7769a82d7ac1873f8dcfa3facdf389786d76a74a362981db3dd9c1f9de6",
+   "source_commit": "704436f21be717c2d0e3da969658afa2f009d489",
+   "test_log_sha256": "eb6c973a4b266bf3f30b2a41cb0173146120c9f8810b511a88bd4c2651ceedc7",
+   "tracked_diff_sha256": "cd338e04afbbb96ec6904312da7ec8a09f254ae84516105347a5a5b039a27bec"
+  }
+ },
+ "schema_version": 1,
+ "source": "investigation/evidence/AD04-runtime-closure/"
+}

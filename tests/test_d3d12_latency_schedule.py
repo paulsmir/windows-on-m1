@@ -74,7 +74,13 @@ class Projection(unittest.TestCase):
     def test_context_fields_are_appended(self):
         header = self.module.project_compiler_h((self.mesa / 'src/asahi/compiler/agx_compiler.h').read_text())
         body = header[header.index('typedef struct {\n   nir_shader *nir;'):header.index('} agx_context;')]
-        self.assertTrue(body.rstrip().endswith('unsigned windows_latency_blocks;'))
+        # the N6 diagnostic fields (APPLE_AGX_DIAG_CUT) follow the schedule fields, then the C-ROW skip counter and
+        # the LAYER-LICM fields (loop bookkeeping, chains), whose candidate counter ends the struct; nothing precedes
+        # Mesa's own
+        self.assertTrue(body.rstrip().endswith('unsigned windows_layer_candidates;'))
+        self.assertLess(body.index('unsigned windows_row_candidates;'), body.index('agx_block *windows_loop_pre[8];'))
+        self.assertLess(body.index('unsigned windows_latency_blocks;'), body.index('windows_diag_barrier'))
+        self.assertLess(body.index('unsigned windows_diag_code;'), body.index('unsigned windows_row_candidates;'))
 
     def test_closure_projects_the_units_beside_the_header(self):
         closure = load(CLOSURE, 'closure_latency')
@@ -84,10 +90,16 @@ class Projection(unittest.TestCase):
             for relative in self.module.FILES:
                 shutil.copy2(self.mesa / relative, include / Path(relative).name)
             units = [include / 'agx_compile.c', include / 'agx_pressure_schedule.c',
-                     include / 'agx_register_allocate.c', include / 'agx_insert_waits.c']
+                     include / 'agx_register_allocate.c', include / 'agx_insert_waits.c',
+                     include / 'agx_opt_promote_constants.c', include / 'agx_opt_jmp_none.c',
+                     include / 'agx_spill.c', include / 'agx_nir_lower_texture.c',
+                     include / 'agx_validate.c', include / 'agx_pack.c']
             provenance = closure.prepare_latency_schedule(units, include)
             self.assertEqual(set(provenance['files']), {'agx_compiler.h', 'agx_compile.c', 'agx_pressure_schedule.c',
-                                                        'agx_register_allocate.c', 'agx_insert_waits.c'})
+                                                        'agx_register_allocate.c', 'agx_insert_waits.c',
+                                                        'agx_opt_promote_constants.c', 'agx_opt_jmp_none.c',
+                                                        'agx_spill.c', 'agx_nir_lower_texture.c', 'agx_validate.c',
+                                                        'agx_pack.c'})
             for entry in provenance['files'].values():
                 self.assertNotEqual(entry['before_sha256'], entry['after_sha256'])
             self.assertIn('agx_win32_compile_function', (include / 'agx_compile.c').read_text())
@@ -96,6 +108,16 @@ class Projection(unittest.TestCase):
             shutil.copy2(self.mesa / 'src/asahi/compiler/agx_compile.c', elsewhere / 'agx_compile.c')
             with self.assertRaises(RuntimeError):
                 closure.prepare_latency_schedule([elsewhere / 'agx_compile.c', units[1]], include)
+
+    def test_closure_compiles_the_ordered_nir_passes(self):
+        closure = load(CLOSURE, 'closure_nir_order')
+        with tempfile.TemporaryDirectory() as tmp:
+            units, provenance = closure.prepare_nir_order(self.mesa, Path(tmp))
+            self.assertEqual({p.name for p in units}, {'nir_opt_preamble.c', 'nir_opt_reassociate.c'})
+            for path in units:
+                self.assertIn('agx_win32_ties_pinned', path.read_text())
+                self.assertNotEqual(provenance[path.name]['before_sha256'], provenance[path.name]['after_sha256'])
+        self.assertIn('runtime += nir_units', CLOSURE.read_text())
 
     def test_the_closure_projects_after_the_bitfield_header(self):
         text = CLOSURE.read_text()
@@ -132,6 +154,22 @@ def load_wait_distances(listing):
 class Compiled(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # the pinned compiler and the older guest receipts have none of EXP3218's defaults
+        words = patch.dict(os.environ, {'APPLE_AGX_WAIT_SINGLE_SLOT': '0', 'APPLE_AGX_WAIT_GLOBAL': '0',
+                                         'APPLE_AGX_JMP_NONE_COST': '19',
+                                         # and the EXP3244 defaults (REGISTER_KILL in test_d3d12_shared_load_cse,
+                                         # which imports this module)
+                                         'APPLE_AGX_RA_DEMAND': '0', 'APPLE_AGX_NARROW_TEX': '0',
+                                         'APPLE_AGX_SCHED_TIGHT': '0', 'APPLE_AGX_SHARED_MIX': '0',
+                                         'APPLE_AGX_SCHED_ORDER': '0', 'APPLE_AGX_KNOWN_SELECT': '0',
+                                         'APPLE_AGX_REPEAT_BARRIER': '0', 'APPLE_AGX_FLUSH_ONCE': '0',
+                                         'APPLE_AGX_ABS_MINMAX': '0',
+                                         'APPLE_AGX_LOOP_PRODUCT': '0',
+                                         # and INDEX_KILL
+                                         'APPLE_AGX_SHARED_INDEX': '0', 'APPLE_AGX_NEST_IF': '0',
+                                         'APPLE_AGX_STORE_DIRECT': '0'})
+        words.start()
+        cls.addClassCleanup(words.stop)
         cls.tool = load(ROOT / 'tools/agx_shader_cost.py', 'agx_shader_cost')
         cls.tmp = tempfile.TemporaryDirectory(prefix='latency-schedule-')
         try:

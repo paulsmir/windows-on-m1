@@ -30,6 +30,10 @@ ap.add_argument("--ans-direct", action="store_true",
                 help="ANS_NATIVE only: the EBS handoff cold-boots ANS to the Asahi hand-off state and "
                      "passes the controller to the guest driver (no EL2 broker, no EL2 write window); "
                      "exclusive with a manifest write window")
+ap.add_argument("--ans-production-fd-sha256",
+                help="ANS_NATIVE + --ans-direct only: ordinary production launch of the native SSD "
+                     "(no qualification manifest); the payload firmware must hash to this value. "
+                     "Explicit on the command line, never taken from the environment.")
 ap.add_argument("--qualification-manifest", type=pathlib.Path)
 ap.add_argument("--qualification-sha256")
 ap.add_argument("--qualified-m1n1", type=pathlib.Path)
@@ -87,6 +91,10 @@ ap.add_argument("--snapshot-devnodes", metavar="SPEC",
 ap.add_argument("--snapshot-modules", metavar="SPEC",
                 help="read-only diagnostic: on each SIGINT snapshot, list kernel loaded modules "
                      "(PsLoadedModuleList RVA,BaseDllName offset,Flags offset)")
+ap.add_argument("--host-request", type=pathlib.Path, metavar="FILE",
+                help="on SIGUSR1, stop the guest, run FILE's requests through the proxy "
+                     "(tools/host_request.py: refuse N, drop N, status), rename it to FILE.done "
+                     "and resume the guest; without this option SIGUSR1 is not handled")
 ap.add_argument("--contract-output", type=pathlib.Path,
                 help="write four CRC-framed launch-contract checkpoints")
 args = ap.parse_args()
@@ -96,7 +104,25 @@ os.environ.pop("WOM1_ANS_WRITE_WINDOW", None)
 os.environ.pop("WOM1_ANS_DIRECT", None)
 qualification_paths = None
 ans_write_window = None
-if args.storage_mode == "ANS_NATIVE":
+if args.storage_mode == "ANS_NATIVE" and args.ans_production_fd_sha256 is not None:
+    # 2026-11-08: production ANS-DIRECT (GPU experiments and normal recovery). Mirrors the ANS013-R1
+    # launch-gpu-ans.sh contract without the qualification manifest: explicit flags + pinned firmware.
+    import hashlib
+    if not args.ans_direct:
+        ap.error("--ans-production-fd-sha256 requires --ans-direct")
+    if any((args.qualification_manifest, args.qualification_sha256, args.qualified_m1n1,
+            args.confirm_experiment, args.require_execution_confirmation, args.qualified_vuart)):
+        ap.error("--ans-production-fd-sha256 is exclusive with qualification arguments")
+    if args.payload is None:
+        ap.error("--ans-production-fd-sha256 requires the firmware payload")
+    pinned = args.ans_production_fd_sha256.strip().lower()
+    actual = hashlib.sha256(pathlib.Path(args.payload).read_bytes()).hexdigest()
+    if len(pinned) != 64 or actual != pinned:
+        ap.error(f"ANS production firmware hash mismatch: {actual} != {pinned}")
+    os.environ["WOM1_ANS_DIRECT"] = "1"
+elif args.ans_production_fd_sha256 is not None:
+    ap.error("--ans-production-fd-sha256 requires --storage-mode ANS_NATIVE")
+elif args.storage_mode == "ANS_NATIVE":
     from tools.ans_qualification import validate_launch, write_window_env, direct_mode, OVERRIDES
     root = pathlib.Path(__file__).resolve().parent
     try:
@@ -267,6 +293,22 @@ if os.environ.get("WOM1_PCPU_PSTATE"):
           f"{requested_pstate(_after)} ({PCPU_MHZ[_requested]} MHz), "
           f"raw 0x{_before:x} -> 0x{_after:x}")
 u = ProxyUtils(p, heap_size=(64 if expanded_ram else 768) * 1024 * 1024)
+# EXP2246: DRAM controller mode follows the P-cluster operating point like macOS
+# (tools/j313_cpufreq.py apply_dramcfg): mcc dramcfg-data[0] while the P-cluster
+# is at or above pmgr mcx-fast-pcpu-frequency.  Default since EXP2246 (CPU DRAM
+# latency -8 % at P12, GPU neutral); WOM1_DRAMCFG_FOLLOW_PSTATE=0 is a diagnostic
+# opt-out.  Below the threshold (default P7) nothing is written.
+if os.environ.get("WOM1_DRAMCFG_FOLLOW_PSTATE", "1") != "0":
+    from tools.j313_cpufreq import PCPU_MHZ, apply_dramcfg, dramcfg_fast_wanted
+    _mcc = u.adt["/arm-io/mcc"]
+    _pcpu_mhz = PCPU_MHZ[int(os.environ.get("WOM1_PCPU_PSTATE") or 7)]
+    _threshold = getattr(u.adt["/arm-io/pmgr"], "mcx_fast_pcpu_frequency", None)
+    _fast = dramcfg_fast_wanted(_pcpu_mhz, _threshold)
+    _rows = apply_dramcfg(p, _mcc.get_reg(2)[0], int(_mcc._properties["dcs_num_channels"]),
+                          list(_mcc.dramcfg_data), _fast)
+    print(f"DRAMCFG: P-cluster {_pcpu_mhz} MHz, fast threshold {_threshold} MHz -> "
+          f"{'FAST' if _fast else 'boot values'}; ch0 0x{_rows[0][1]:x}/0x{_rows[0][2]:x} -> "
+          f"0x{_rows[0][3]:x}/0x{_rows[0][4]:x} on {len(_rows)} channels")
 hv = HV(iface, p, u)
 
 # Pin the guest's physical base so the load address stops moving between boots.
@@ -398,13 +440,34 @@ def request_snapshot_reboot(signum, frame):
 
 signal.signal(signal.SIGTERM, request_snapshot_reboot)
 
+host_request_pending = False
+
+def request_host_request(signum, frame):
+    global host_request_pending
+    host_request_pending = True
+    hv._handle_sigint(signum, frame)
+
+if args.host_request:
+    signal.signal(signal.SIGUSR1, request_host_request)
+
 def unattended_control(*_args, **_kwargs):
     # The C side prints lock-free per-vCPU records before attempting its SMP
     # rendezvous.  Do not issue nested proxy commands from this handler: a
     # partially wedged guest cannot service them reliably.  A diagnostic signal
     # is deliberately non-destructive; recovery/reboot is a separate explicit
     # operation so repeated snapshots can prove whether CPUs still advance.
-    global snapshot_reboot_requested
+    global snapshot_reboot_requested, host_request_pending
+    if host_request_pending and not snapshot_reboot_requested:
+        # A host request is an ordinary proxy exchange with a healthy guest;
+        # it takes no snapshot and never changes recovery policy.
+        host_request_pending = False
+        from tools.host_request import consume as host_request_consume
+        try:
+            for line in host_request_consume(args.host_request, hv.p):
+                print(line)
+        except Exception as error:
+            print(f"HOST_REQUEST error: {error}")
+        return EXC_RET.HANDLED
     if snapshot_reboot_requested:
         snapshot_reboot_requested = False
         print("HOST CONTROL: diagnostic snapshot captured; rebooting Air")
@@ -546,6 +609,12 @@ def configure_display_consumers():
         print(f"Asynchronous framebuffer stream enabled: {fb.size / (1 << 20):.2f} MiB/frame")
     capture_contract(2, 3)
     capture_contract(3, 4)
+    # EXP2248: ACPI CPPC register page (m1n1 hv_cppc.c, P_HV_MAP_CPPC 0xc30) that the
+    # Mu DSDT _CPC points to; Windows FxPPM then requests cluster P-states.
+    if os.environ.get("WOM1_CPPC") == "1":
+        if p.request(0xc30) != 1:
+            raise RuntimeError("m1n1 rejected the CPPC register page (P_HV_MAP_CPPC)")
+        print("CPPC: _CPC register page mapped (m1n1 hv_cppc.h HV_CPPC_BASE)")
 
 hv.pre_guest_start = configure_display_consumers
 

@@ -33,6 +33,18 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def switch_default(source, name):
+    """What the driver source declares for an environment switch that is unset or no exact word: True when only "0" turns
+    it off, False when only "1" turns it on. Any other reading of the variable is an error, not a default."""
+    text = (ROOT / source).read_text(encoding='latin1')
+    at = text.index(f'getenv("{name}");')
+    rule = re.match(r'\s*\w+ = ([^;]+);', text[at + len(f'getenv("{name}");'):]).group(1)
+    word = re.search(r'\w+', rule).group()
+    forms = {f"{word} && {word}[0] == '1' && !{word}[1]": False, f"!{word} || {word}[0] != '0' || {word}[1]": True}
+    assert rule in forms, (name, rule)
+    return forms[rule]
 DXBC = ROOT / "drivers/apple-agx/mesa/dxbc"
 FIXTURES = ROOT / "tests/fixtures/dxbc"
 TRANSLATED = {"vs40": "MESA_SHADER_VERTEX", "ps40": "MESA_SHADER_FRAGMENT",
@@ -58,7 +70,12 @@ TRANSLATED = {"vs40": "MESA_SHADER_VERTEX", "ps40": "MESA_SHADER_FRAGMENT",
               "hs50p": "MESA_SHADER_TESS_CTRL",
               # C37: a pass-through hull shader and a domain shader whose
               # control points carry SV_Position
-              "hs50pos": "MESA_SHADER_TESS_CTRL", "ds50pos": "MESA_SHADER_TESS_EVAL"}
+              "hs50pos": "MESA_SHADER_TESS_CTRL", "ds50pos": "MESA_SHADER_TESS_EVAL",
+              # SV_RenderTargetArrayIndex and SV_ViewportArrayIndex written by
+              # a vertex shader and read by the pixel shader
+              "vs50layer": "MESA_SHADER_VERTEX", "ps50layer": "MESA_SHADER_FRAGMENT",
+              # SV_StencilRef (oStencilRef), SM 5.0
+              "ps50stencil": "MESA_SHADER_FRAGMENT"}
 # tessellation stages, class linkage / doubles / evaluation, SM 5.1 ranges
 REFUSED = ["ps50", "ps51"]
 # the shaders the D3D smoke tools compile at run time (tools/dxbc/extract-smoke-shaders.py)
@@ -178,6 +195,45 @@ class DxbcToNir(unittest.TestCase):
         self.assertIn("TRANSLATED stage MESA_SHADER_COMPUTE", result.stdout)
         sizes = re.findall(r"32x(\d) +%\d+ = @image_size .*image_dim=2D, image_array=(\w+)", result.stdout)
         self.assertEqual(sorted(sizes), [("2", "false"), ("2", "false"), ("3", "true")])
+
+    def test_video_processor_shader_reads_its_constants_beside_the_application(self):
+        # WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? The driver's own
+        # compute shader (agx_d3d11_video.cpp) runs between the application's
+        # dispatches with its constants in slot 15: a load left at slot 0
+        # would read the application's constants. It must also translate, and
+        # read the typed target it blends with.
+        result = subprocess.run([str(self.binary), str(FIXTURES / "cs50video.dxbc"), "--move-cb0-to-15",
+                                 "--print"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout[-2000:] + result.stderr[-3000:])
+        self.assertIn("MOVED 1", result.stdout)
+        self.assertRegex(result.stdout, r"TRANSLATED stage MESA_SHADER_COMPUTE .* textures 2 .* images 1 block 8x8x1 ")
+        slots = re.findall(r"@load_ubo \(%\d+ \((0x[0-9a-f]+)\)", result.stdout)
+        self.assertGreater(len(slots), 8)
+        self.assertEqual({int(slot, 16) for slot in slots}, {15}, result.stdout[-3000:])
+        self.assertIn("@image_load", result.stdout)
+
+    def test_buffer_srvs_read_as_whole_shader_buffer_loads_under_srv1(self):
+        # WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? OPTWIN 2026-11-13: a
+        # float4 ld_structured / ld_raw on a buffer SRV became four 1-dword
+        # texel fetches (4x the requests of Apple's one 16-byte load). Under
+        # DXBC_BINDING_SRV_SSBO (SRV-1) each such read must be ONE 4-wide
+        # read-only shader-buffer load at slot 16 + t, with no texel fetch;
+        # without the flag the D3D12 path keeps the texel-buffer form.
+        on = subprocess.run([str(self.binary), str(FIXTURES / "cs50.dxbc"), "--d3d12", "--d3d12-srv-ssbo", "--print"],
+                            capture_output=True, text=True, timeout=60)
+        self.assertEqual(on.returncode, 0, on.stdout[-2000:] + on.stderr[-2000:])
+        loads = re.findall(r"(\d+)x?(\d*)\s+%\d+ = @load_ssbo \(%\d+ \((0x[0-9a-f]+)\)", on.stdout)
+        srv = sorted((int(slot, 16), int(width or 1)) for _, width, slot in
+                     [(b, w, s) for b, w, s in loads] if int(slot, 16) >= 16)
+        self.assertEqual(srv, [(16, 4), (17, 4)], on.stdout[-3000:])
+        self.assertNotRegex(on.stdout, r"\)txf ")
+        # EXP2389: the owner's UAV slot check refused shader buffer 16 + t
+        # (E_NOTIMPL at CreateCompute -> device removed); both checks must pass
+        self.assertIn("OWNER_DIMENSIONS srv 1 uav 1", on.stdout)
+        off = subprocess.run([str(self.binary), str(FIXTURES / "cs50.dxbc"), "--d3d12", "--print"],
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(off.returncode, 0)
+        self.assertEqual(len(re.findall(r"\)txf ", off.stdout)), 8)
 
     def test_miniengine_sm51_shaders_translate_through_the_d3d12_bindings(self):
         # WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? EXP1839: MiniEngine
@@ -579,6 +635,24 @@ class DxbcToNir(unittest.TestCase):
                 result = self.run_fixture(name)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr[-3000:])
                 self.assertIn(f"TRANSLATED stage {stage}", result.stdout)
+
+    def test_pixel_shader_writes_the_stencil_reference(self):
+        # ShaderSpecifiedStencilRef: oStencilRef must reach the output Asahi's
+        # zs_emit takes the stencil value from; SM 5.1 as D3D12 sees it.
+        out = subprocess.run([str(self.binary), str(FIXTURES / "ps51stencil.dxbc"), "--d3d12", "--print-final"],
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stdout[-300:] + out.stderr[-500:])
+        self.assertRegex(out.stdout, r"store_output.*FRAG_RESULT_STENCIL")
+
+    def test_vertex_shader_selects_the_layer_and_viewport(self):
+        # VPAndRTArrayIndexFromAnyShader...: agx_compile sets nonzero_viewport
+        # and writes_layer_viewport from these outputs; without them every
+        # primitive lands in layer 0 and viewport 0.
+        out = subprocess.run([str(self.binary), str(FIXTURES / "vs50layer.dxbc"), "--print-final"],
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr[-500:])
+        for slot in ("VARYING_SLOT_LAYER", "VARYING_SLOT_VIEWPORT"):
+            self.assertRegex(out.stdout, r"store_output.*%s" % slot)
 
     def test_typed_uavs_reach_asahi_as_indexed_images(self):
         # EXP1304: the first FL 11_0 device died in its cs_5_0 case with

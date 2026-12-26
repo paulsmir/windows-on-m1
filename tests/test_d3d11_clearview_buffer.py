@@ -18,17 +18,21 @@ class ClearViewBuffer(unittest.TestCase):
         compile_run(prefix + r'''
 using LONG=int;
 #define D3D10DDI_HT_RENDERTARGETVIEW 1
+#define D3D10DDI_HT_DEPTHSTENCILVIEW 77
 #define D3D11DDI_HT_UNORDEREDACCESSVIEW 2
 #define E_INVALIDARG -3
 #define MIN2(a,b) std::min(a,b)
 #define MAX2(a,b) std::max(a,b)
 struct D3D10DDI_HRENDERTARGETVIEW {RenderTargetView*pDrvPrivate; operator RenderTargetView*()const{return pDrvPrivate;}};
-struct D3D11DDI_HUNORDEREDACCESSVIEW {void*pDrvPrivate;};
+struct D3D11DDI_HUNORDEREDACCESSVIEW {void*pDrvPrivate;};struct D3D10DDI_HDEPTHSTENCILVIEW {void*pDrvPrivate;};
 struct D3D10_DDI_RECT {int left,top,right,bottom;};
 static unsigned whole;
 static void clear(pipe_context*,pipe_resource*,unsigned offset,unsigned size,const void*pixel,int element){
  assert(element==4);++calls;for(unsigned i=offset/4;i<(offset+size)/4;++i)memcpy(&bytes[i],pixel,4);
 }
+struct DepthStencilView {pipe_surface surface;};
+static DepthStencilView*CastDepthStencilView(D3D10DDI_HDEPTHSTENCILVIEW h){return (DepthStencilView*)h.pDrvPrivate;}
+static bool AgxD3d10WindowsClearDepthRect(pipe_context*,pipe_surface*,double,unsigned,unsigned,unsigned,unsigned){assert(false);return false;}
 static void refuse(Device*,const char*,int e,UINT){error=e;}
 static bool AgxD3d10WindowsClearRenderTargetRect(pipe_context*,pipe_surface*,pipe_color_union*,unsigned,unsigned,unsigned,unsigned){assert(false);return false;}
 static bool AgxD3d11ClearUavView(Device*,D3D11DDI_HUNORDEREDACCESSVIEW,const float*,const D3D10_DDI_RECT*,UINT){assert(false);return false;}

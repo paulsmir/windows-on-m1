@@ -40,6 +40,20 @@ struct agx_win32_stream_params {
    uint64_t feedback;
 } PACKED;
 
+/* ONE-LAUNCH (APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=1, default off): the counted draws of one pass that share a
+ * launcher share ONE dispatch. The launch reads its grid from `grid` (indirect global: groups of the kernel's
+ * 32 work-items), so the CPU can append draws to the table until the launcher is submitted. Work-item g serves
+ * draw k with base[k] <= g < base[k + 1] as that draw's work-item g - base[k]; items past base[draws] do
+ * nothing. Every draw keeps its own params block and outputs, so its stream is the one its own launch wrote. */
+#define AGX_WIN32_STREAM_MULTI_MAX 8u
+struct agx_win32_stream_multi {
+   uint32_t grid[3];
+   uint32_t draws;
+   uint32_t base[AGX_WIN32_STREAM_MULTI_MAX + 1u];
+   uint32_t reserved;
+   uint64_t params[AGX_WIN32_STREAM_MULTI_MAX];
+} PACKED;
+
 /* rc89 feedback words, written by work-item 0 of each dispatch with
  * atomics (several dispatches and batches share them): the largest GPU
  * count clamped to MaxCount, the dispatches whose count exceeded their

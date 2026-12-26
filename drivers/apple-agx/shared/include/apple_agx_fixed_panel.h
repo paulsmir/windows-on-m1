@@ -107,6 +107,11 @@ typedef struct _APPLE_AGX_FIXED_PANEL {
   APPLE_AGX_SCANOUT_U64 DeferredOffset;
   APPLE_AGX_SCANOUT_BOOL DeferredValid;
   APPLE_AGX_FIXED_PANEL_OWNERSHIP Ownership;
+  /* S2: set by the owner between Initialize and Start (opt-in switch).
+   * Start then negotiates ABI V3 when the broker advertises
+   * CAP_TWO_LAYERS; FALSE (Initialize's default) never touches a V3
+   * register.  The negotiated state is Scanout.TwoLayers. */
+  APPLE_AGX_SCANOUT_BOOL RequestTwoLayers;
 } APPLE_AGX_FIXED_PANEL;
 
 APPLE_AGX_FIXED_PANEL_RESULT AppleAgxFixedPanelInitialize(
@@ -138,16 +143,42 @@ APPLE_AGX_SCANOUT_BOOL AppleAgxFixedPanelScaledSourceSupported(
 APPLE_AGX_FIXED_PANEL_RESULT AppleAgxFixedPanelSetVisible(
     APPLE_AGX_FIXED_PANEL *Panel, APPLE_AGX_SCANOUT_U32 SourceId,
     APPLE_AGX_SCANOUT_BOOL Visible);
+/* The black picture of a hidden source: one zeroed square of this size at a
+ * 64 KiB-aligned pool offset, unscaled in the middle of the panel; the area
+ * outside a layer is DCP's black background, as around a letterboxed mode.
+ * Needs no visible source.  A two-layer client also takes slot 1 off. */
+#define APPLE_AGX_FIXED_PANEL_BLACK_EXTENT 64u
+#define APPLE_AGX_FIXED_PANEL_BLACK_STRIDE (APPLE_AGX_FIXED_PANEL_BLACK_EXTENT * 4u)
+#define APPLE_AGX_FIXED_PANEL_BLACK_BYTES \
+  (APPLE_AGX_FIXED_PANEL_BLACK_STRIDE * APPLE_AGX_FIXED_PANEL_BLACK_EXTENT)
+APPLE_AGX_SCANOUT_BOOL AppleAgxFixedPanelBlackSupported(
+    const APPLE_AGX_FIXED_PANEL *Panel);
+APPLE_AGX_FIXED_PANEL_RESULT AppleAgxFixedPanelQueueBlack(
+    APPLE_AGX_FIXED_PANEL *Panel, APPLE_AGX_SCANOUT_U64 SurfaceOffset,
+    APPLE_AGX_SCANOUT_U64 *Sequence);
+
 APPLE_AGX_SCANOUT_BOOL AppleAgxFixedPanelTakeDeferred(
     APPLE_AGX_FIXED_PANEL *Panel, APPLE_AGX_SCANOUT_U64 *SegmentOffset);
 APPLE_AGX_FIXED_PANEL_RESULT AppleAgxFixedPanelPresent(
     APPLE_AGX_FIXED_PANEL *Panel, APPLE_AGX_SCANOUT_U32 SegmentId,
     APPLE_AGX_SCANOUT_U64 SegmentOffset,
     APPLE_AGX_SCANOUT_U64 DeadlineMs, APPLE_AGX_SCANOUT_U32 *SwapId);
+/* The checks of a present alone: is this surface the committed mode's? */
+APPLE_AGX_FIXED_PANEL_RESULT AppleAgxFixedPanelCheckPresent(
+    const APPLE_AGX_FIXED_PANEL *Panel, APPLE_AGX_SCANOUT_U32 SegmentId,
+    APPLE_AGX_SCANOUT_U64 SegmentOffset);
 APPLE_AGX_FIXED_PANEL_RESULT AppleAgxFixedPanelQueuePresent(
     APPLE_AGX_FIXED_PANEL *Panel, APPLE_AGX_SCANOUT_U32 SegmentId,
     APPLE_AGX_SCANOUT_U64 SegmentOffset,
     APPLE_AGX_SCANOUT_U64 *Sequence);
+/* S2: queue one V3 commit (1 or 2 records) on the started, committed and
+ * visible panel.  BrokerRejected leaves the refusal code in
+ * Scanout.LastBrokerResult. */
+APPLE_AGX_FIXED_PANEL_RESULT AppleAgxFixedPanelQueueCommitLayers(
+    APPLE_AGX_FIXED_PANEL *Panel, const APPLE_AGX_SCANOUT_LAYER *Layers,
+    APPLE_AGX_SCANOUT_U32 Count, APPLE_AGX_SCANOUT_U64 *Sequence);
+APPLE_AGX_SCANOUT_BOOL AppleAgxFixedPanelTwoLayers(
+    const APPLE_AGX_FIXED_PANEL *Panel);
 APPLE_AGX_FIXED_PANEL_RESULT AppleAgxFixedPanelStop(
     APPLE_AGX_FIXED_PANEL *Panel, APPLE_AGX_SCANOUT_U64 DeadlineMs);
 

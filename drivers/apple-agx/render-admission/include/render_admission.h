@@ -2,6 +2,7 @@
 #define APPLE_AGX_RENDER_ADMISSION_H
 
 #include "apple_agx_vsync.h"
+#include "apple_agx_brightness.h"
 
 #include <ntddk.h>
 #include <windef.h>
@@ -20,6 +21,7 @@
 #include "render_objects.h"
 #include "render_memory.h"
 #include "render_allocation.h"
+#include "render_local_charge.h"
 #include "render_pool_probe.h"
 #include "render_pool_demand.h"
 #include "render_pool_slab.h"
@@ -45,6 +47,7 @@
 #include "render_visible_scanout.h"
 #include "render_submit_trace.h"
 #include "render_submission.h"
+#include "render_gdi_job.h"
 #include "render_backend_image.h"
 #include "render_dynamic_overlay.h"
 #include "render_dynamic_dma.h"
@@ -53,6 +56,7 @@
 #include "render_qualification.h"
 #include "render_output_queue.h"
 #include "render_gpu_fault.h"
+#include "render_g4_refusal.h"
 #include "apple_agx_wddm_feature_contract.h"
 #include "apple_agx_scheduler.h"
 #include "apple_agx_platform_provider.h"
@@ -68,13 +72,29 @@
 #include "apple_agx_rtkit_session.h"
 #include "apple_agx_fixed_panel.h"
 #include "apple_agx_post_display_route.h"
+
+/* PD-1c (KMD-D2): the one KMD panel-geometry source the post-display route and
+ * release check against. LIMITATION: it is initialised from the J313 constants;
+ * the panel geometry is still J313-literal in scanout_windows.c (fixed-panel
+ * commit, scanout checks), gdi_windows.c and display.c (mode list). Follow-up:
+ * panel geometry from firmware data (ADT/ACPI), one source for scanout, GDI and
+ * the mode list (PORTABILITY, M2..M5). */
+static inline const APPLE_AGX_PANEL_LIMITS *AdmissionPanelLimits(void) {
+  static const APPLE_AGX_PANEL_LIMITS limits = {
+      APPLE_AGX_SCANOUT_J313_WIDTH, APPLE_AGX_SCANOUT_J313_HEIGHT};
+  return &limits;
+}
 #include "j313_agx_abi_admission.generated.h"
+#include "mpo_contract.h"
+#include "mpo_layers.h"
+#include "mpo_hold.h"
 
 #define ADMISSION_POOL_TAG 'mRGA'
 #define ADMISSION_DMA_BUFFER_SIZE 0x50000u
 #define ADMISSION_ALLOCATION_LIST_SIZE 64u
 #define ADMISSION_PATCH_LIST_SIZE 64u
 #define ADMISSION_GDI_DMA_PRIVATE_SIZE 0x51000u
+C_ASSERT(sizeof(ADMISSION_GDI_SUBMISSION) <= ADMISSION_GDI_DMA_PRIVATE_SIZE);
 #define ADMISSION_GDI_ALLOCATION_LIST_SIZE 256u
 #define ADMISSION_GDI_PATCH_LIST_SIZE 256u
 #define ADMISSION_MAX_PAGING_RECORDS 64u
@@ -136,6 +156,370 @@ typedef struct _ADMISSION_DISPLAY_MODES_RECEIPT {
   volatile LONG CommittedWidth, CommittedHeight, CommittedStride, CommittedFormat;
   volatile LONG CommittedScaling, SourceVisible, DisplayActive;
 } ADMISSION_DISPLAY_MODES_RECEIPT;
+
+/* Wom1HiddenSourceReceipt (device key, written with the display modes): what
+ * the panel showed while the source was hidden.  HiddenFlips were reported to
+ * dxgkrnl at a vertical sync without reaching DCP. */
+#define ADMISSION_HIDDEN_SOURCE_RECEIPT_VERSION 2
+/* Wom1ShowAfterFlipMs, absent = the first. */
+#define ADMISSION_SCANOUT_SHOW_DELAY_MS 500u
+#define ADMISSION_SCANOUT_SHOW_DELAY_MAX_MS 5000u
+typedef struct _ADMISSION_HIDDEN_SOURCE_RECEIPT {
+  volatile LONG Version, Bytes, Enabled, Ready;
+  volatile LONG BlackSwaps, BlackLatches, BlackFailures, BlackTimeouts;
+  volatile LONG HiddenFlips, HiddenBusy;
+  volatile LONG HeldShown, HeldFailures, HeldDropped;
+  /* v2.  ShowCalls: SetVidPnSourceVisibility(TRUE) came after a source mode
+   * commit; ForcedShows: it did not within ShowDelayMs of the first flip;
+   * LateShowCalls: it came after that.  LastShowWaitMs: from the first flip
+   * to either, 0 if the call came before any flip. */
+  volatile LONG ShowDelayMs, ShowCalls, ForcedShows, LateShowCalls;
+  volatile LONG LastShowWaitMs;
+} ADMISSION_HIDDEN_SOURCE_RECEIPT;
+
+/* S2 receipt (Wom1MpoReceipt, device key): the two-plane MPO path.  Written
+ * with Wom1DisplayModesReceipt and touched only while the Wom1MpoTwoPlanes
+ * switch is effective (switch absent or nonzero AND broker CAPABILITIES bit 9 AND the
+ * REG_NEGOTIATED read-back); all zero otherwise.  Counters are interlocked
+ * at any IRQL. */
+#define ADMISSION_MPO_RECEIPT_VERSION 9u /* v9: tail ... Ids, HOLD-2 (H2*), CUR-1 v2, HOLD-3 (H3*), HOLD-3b, HOLD-3c, RQ-1 */
+#define ADMISSION_MPO_RECEIPT_REASONS 40u
+/* Key: clip width (12 bits) | height << 12 | format class << 24 |
+ * blend << 28; 0 = free row.  Origin/DstSize: x | y << 16. */
+#define ADMISSION_MPO_CLIP_ROWS 12u
+typedef struct _ADMISSION_MPO_CLIP_ROW {
+  volatile LONG Key, Count, Supported, HandleChanges;
+  volatile LONG LastOrigin, LastDstSize;
+} ADMISSION_MPO_CLIP_ROW;
+/* Origin/Size: x | y << 16; Info: format class | blend << 8 |
+ * handle changed << 16 | Check3 reason << 24; Alpha: max alpha | count
+ * of nonzero-alpha pixels << 8; Ticks: the copy pass; Qpc: low 32 bits. */
+#define ADMISSION_MPO_CLIP_SAMPLES 24u
+#define ADMISSION_MPO_CLIP_FIXED 8u
+typedef struct _ADMISSION_MPO_CLIP_SAMPLE {
+  volatile LONG Origin, Size, Info, Alpha, Crc32, Ticks, Qpc;
+} ADMISSION_MPO_CLIP_SAMPLE;
+#define ADMISSION_MPO_FORM_TWO 1
+#define ADMISSION_MPO_FORM_LONE 2
+#define ADMISSION_MPO_FORM_ONE 3   /* DWM-only: one layer record or V2 */
+typedef struct _ADMISSION_MPO_RECEIPT {
+  volatile LONG Version, Bytes;
+  /* Start: switch value seen, CAP_TWO_LAYERS seen, negotiation read back. */
+  volatile LONG SwitchSet, BrokerAdvertised, Effective, ContractVersion;
+  volatile LONG CapsCalls, Check3Calls, Check3Supported, Check3Unsupported;
+  volatile LONG LastCheck3Reason, LastCheck3FailingPlane, LastCheck3Planes;
+  /* Unsupported Check3 answers by ADMISSION_MPO_REASON (0 unused). */
+  volatile LONG Check3Reasons[ADMISSION_MPO_RECEIPT_REASONS];
+  volatile LONG Set3Calls, TwoPlaneCommits, RemovalCommits, V2Presents;
+  volatile LONG PlaneOffCompletions, TwoPlaneLatches, RemovalLatches;
+  /* Set3 refused before the broker: table (a plane Check3 accepted no
+   * longer qualifies with its placement), or an arrangement no Check3
+   * answer admits (LayerIndex 1 alone, malformed planes). */
+  volatile LONG Set3TableRefusals, LastSet3TableReason, Set3Refusals;
+  volatile LONG Busy, NotVisible, TransportFailures;
+  /* Contract defect: the broker refused a commit the table accepted. */
+  volatile LONG BrokerRefusals, LastBrokerRefusal, LastRefusalCount;
+  APPLE_AGX_SCANOUT_LAYER LastRefusalRecords[2];
+  /* ---- version 2 (A1.2): slot 1 removed before a hide / mode commit ---- */
+  volatile LONG Slot1Retires, Slot1RetireFailures, Slot1RetireRefusals;
+  volatile LONG LastSlot1RetireStage;  /* ADMISSION_MPO_RETIRE_STAGE_* */
+  /* ---- version 3 (STRETCH-1): scaled planes ---- */
+  /* Start: broker bit 8 with two-layer scan-out effective.  Caps: the last
+   * DxgkDdiGetMultiPlaneOverlayCaps answer (StretchRGB, factor bits). */
+  volatile LONG ScalingSupported, CapsStretchRgb;
+  volatile LONG CapsMaxStretchBits, CapsMaxShrinkBits;
+  /* Check3 answers that involved a scaled plane, and the last one's
+   * reason (0 = supported), StretchQuality, source and destination sizes
+   * (Width | Height << 16) and per-axis factor (destination * 1000 /
+   * source). */
+  volatile LONG Check3ScaledSupported, Check3ScaledRefused;
+  volatile LONG LastScaledReason, LastScaledStretchQuality;
+  volatile LONG LastScaledSourceSize, LastScaledDestinationSize;
+  volatile LONG LastScaledFactorX, LastScaledFactorY;
+  /* Set3: two-plane commits with a scaled plane; one-plane layer-record
+   * commits (AdmissionMpoEvaluateOne), and those of them that scale. */
+  volatile LONG ScaledTwoPlaneCommits, OnePlaneRecordCommits;
+  volatile LONG ScaledOnePlaneCommits;
+  /* ---- version 4 (CUR-1 receipt, behaviour unchanged): Check3 calls
+   * whose top plane (highest LayerIndex of two) is clipped (ClipRect !=
+   * DstRect).  Rows keyed by clip size, format class and blend; per row
+   * the count, supported answers, top-plane allocation changes since the
+   * previous clipped Check3, and the last clip origin and destination
+   * size.  ClipOnePlane: a one-plane Check3 with a clipped plane. */
+  volatile LONG ClipChecks, ClipHandleChanges, ClipOverflow, ClipOnePlane;
+  volatile LONG LastClipHandle;
+  ADMISSION_MPO_CLIP_ROW ClipRows[ADMISSION_MPO_CLIP_ROWS];
+  /* Wom1MpoClipRead = 1 (opt-in): for a refused clipped top plane of at
+   * most 64x64 the clip block is read through the local segment's CPU
+   * view at Check3 (PASSIVE).  NotPlaced: the allocation's local-segment
+   * placement is unknown (no user-process page-table update seen) or
+   * the block lies outside the view; NotEligible: scaled, larger than
+   * 64x64 or not 32 bpp.  Read time (QPC ticks, the copy pass only) for
+   * 1x1 clips and for the other clips separately: count/min/max/sum.
+   * Zero1x1/NonZero1x1: 1x1 reads with alpha 0 / not 0.  Straight: reads
+   * with any colour channel above alpha (straight, not premultiplied). */
+  volatile LONG ClipReadSwitch, ClipReads, ClipNotPlaced, ClipNotEligible;
+  volatile LONG ClipZero1x1, ClipNonZero1x1, ClipStraight, QpcFrequencyKhz;
+  volatile LONG ReadTicks1x1[4], ReadTicksOther[4];
+  /* First ADMISSION_MPO_CLIP_FIXED samples kept, the rest a ring;
+   * at most one sample per 250 ms. */
+  volatile LONG ClipSampleCount, ClipLastSampleMs;
+  ADMISSION_MPO_CLIP_SAMPLE ClipSamples[ADMISSION_MPO_CLIP_SAMPLES];
+  /* NP-2: Set3-side publish requests by the IRQL Set3 ran at (above /
+   * at-or-below DISPATCH_LEVEL), the highest IRQL seen, publishes the
+   * work item made. */
+  volatile LONG PublishAboveDispatch, PublishAtOrBelowDispatch;
+  volatile LONG Set3MaxIrql, PublishWorkerRuns;
+  /* STRETCH-1b: Set3's raw StretchQuality per scaled plane (0, 1, 2,
+   * other) and the last value (Check3's is LastScaledStretchQuality);
+   * Set3 table refusals while the last Check3 answer was supported (a
+   * contract defect) and the last such reason. */
+  volatile LONG Set3StretchQuality[4], LastSet3StretchQuality;
+  volatile LONG Set3RefusedAfterSupport, LastSet3RefusedAfterSupportReason;
+  /* S3-C: PresentIds (low 32 bits) of the last Busy Set3 (layer slots 0/1
+   * of its completion list) and of the next successful Set3; per Busy, did
+   * the next success carry one of the refused ids (re-issued) or not
+   * (superseded). */
+  volatile LONG LastBusyPresentId, LastBusyPresentId1, BusyOutstanding;
+  volatile LONG NextSuccessPresentId, BusyThenSameLatched, BusyThenSuperseded;
+  /* S3-B: Set3 answers DEVICE_BUSY for every runtime obstacle (dxgkrnl's
+   * Set3 thunk retries only SUCCESS/DEVICE_BUSY; anything else is offered
+   * again forever, EXP2374).  Per cause: no runtime / stopping (row I), not
+   * visible (E1), not qualified (E4), transport (E5, last result), broker
+   * rejected (E3, a defect: records kept), table invariant at Set3 counted
+   * by Set3TableRefusals (D1/G2), build invariant (D2/G1), the V2 path's
+   * runtime statuses (H2, last status).  Consecutive Busy answers with no
+   * accepted Set3 between them (current, maximum) are the freeze detector. */
+  volatile LONG S3BusyNoRuntime, S3BusyNotVisible, S3BusyNotQualified;
+  volatile LONG S3BusyTransport, LastTransportResult, S3BusyBrokerRejected;
+  volatile LONG S3BusyBuild, S3BusyLegacy, LastLegacyStatus;
+  volatile LONG ConsecutiveBusy, MaxConsecutiveBusy;
+  /* FS-1: one-plane Check3 answers for LayerIndex 1 alone, lone-plane
+   * commits (scaled), the scan-out form after the last accepted commit
+   * (ADMISSION_MPO_FORM_*) and transitions into / out of the lone form. */
+  volatile LONG LoneChecksSupported, LoneChecksRefused;
+  volatile LONG LoneCommits, ScaledLoneCommits, LastForm, ToLone, FromLone;
+  /* HOLD-1: flips merged into the held set (SUCCESS), refused while held
+   * (same layer pending or not acceptable: DEVICE_BUSY), the hold's
+   * try-lock contended, held sets committed by the latch / vertical tick,
+   * commits retried at the next tick, sets dropped (a non-retry failure). */
+  volatile LONG HoldMerges, HoldBusy, HoldContended;
+  volatile LONG HoldCommits, HoldCommitRetries, HoldDropped;
+  /* HOLD-1: PresentIds per LayerIndex (0/1) in every Set3 answered
+   * SUCCESS, and per LayerIndex reported to dxgkrnl in a
+   * CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2 interrupt.  Accepted - Reported at
+   * the end of an arm is the flips in flight (queued + held) or lost ids. */
+  volatile LONG AcceptedIds0, AcceptedIds1, ReportedIds0, ReportedIds1;
+  /* HOLD-2: Set3 outcomes (joined an empty / a pending set), commits by
+   * source (commit DPC after dxgkrnl's pass, latch handler, vertical tick),
+   * commits carrying both layers, the longest first-Set3-to-commit delay. */
+  volatile LONG H2Set3MergedFirst, H2Set3MergedSecond;
+  volatile LONG H2CommitsFromDpc, H2CommitsFromLatch, H2CommitsFromTick;
+  volatile LONG H2TwoLayerCommits, H2MaxSet3ToCommitUs;
+  /* CUR-1 v2 scan-out scratch (render_memory.h): segment-2 size VidMm is
+   * told and the DCP pool size (KiB), scratch pool offset (KiB), Ready = the
+   * region was zeroed at scan-out start and read back zero; the bytes that
+   * did not read back zero. */
+  volatile LONG VidMmSegment2Kib, PoolKib, ScratchOffsetKib;
+  volatile LONG ScratchReady, ScratchNonZeroBytes;
+  /* CUR-1 v2 Set3: two-plane commits showing a scratch / a crop, scratch
+   * writes skipped (all-zero over all-zero), copy time in QPC ticks
+   * (count, min, max, sum; the read + fill + barrier). */
+  volatile LONG ScratchCommits, CropCommits, ScratchSkippedWrites;
+  volatile LONG ScratchCopyTicks[4];
+  /* HOLD-3: commits at the frame deadline / by the DPC after the deadline,
+   * timer arms, deadline error (actual - planned, us: n, min, max, sum),
+   * swaps whose latch missed the vblank after the commit (HOLD-3c: more
+   * than Lead + Period/2 after it; v7 used 1.5 frames and was blind), the lead
+   * in use (us), and the Set3 phase after the last vsync per layer
+   * (L0 / L1, 2 ms bins, the last bin = 16 ms and later). */
+  volatile LONG H3CommitsDeadline, H3CommitsLate, H3TimerArms;
+  volatile LONG H3DeadlineErrN, H3DeadlineErrMinUs, H3DeadlineErrMaxUs, H3DeadlineErrSumUs;
+  volatile LONG H3MissedVblanks, H3LeadUs;
+  volatile LONG H3PhaseL0[9], H3PhaseL1[9];
+  /* HOLD-3b: sets pending when a latch arrived (handed to the deadline,
+   * never committed by the latch), same-layer DEVICE_BUSY per layer, vsyncs
+   * after which a layer still had an accepted flip not on screen (count and
+   * longest run): the direct detector of the every-other-vsync regime. */
+  volatile LONG H3HeldAtLatch, H3SameLayerBusyL0, H3SameLayerBusyL1;
+  volatile LONG H3NoLatchFramesL0, H3NoLatchFramesL1;
+  volatile LONG H3MaxNoLatchRunL0, H3MaxNoLatchRunL1;
+  /* HOLD-3c: missed vblanks whose commit came from the deadline timer (the
+   * lead's own misses; H3MissedVblanks counts every source), deadline
+   * decisions taken without a fresh latch reference (committed at once),
+   * the smallest commit-to-latch of a swap that made its vblank and the
+   * largest time from a commit to the latch it missed (us; the scan-out
+   * floor lies between them), ticks that set the reference (tick - learned
+   * tick-to-latch offset, frames without a latch), the learned offset (us)
+   * and the tick/latch pairs rejected outside the Period/4 window. */
+  volatile LONG H3MissedDeadline, H3StaleReference;
+  volatile LONG H3MadeMinUs, H3MissMaxUs;
+  volatile LONG H3TickReference, H3TickOffsetUs, H3TickPairsRejected;
+  /* RQ-1 (v9, after HOLD-3c): swaps the broker failed after acceptance (IRQ_ERROR, RESULT !=
+   * OK, RECEIPT == the pending sequence), re-submissions, failed swaps that
+   * latched on a retry, failed swaps whose PresentIds were reported after
+   * the last try, the last failure's broker result, and IRQ_ERRORs that were
+   * not about the pending present (a RELEASE failure, a stale error). */
+  volatile LONG SwapFailures, SwapRetries, SwapRetryLatched;
+  volatile LONG SwapRetryExhaustedReported, LastSwapFailureResult, ForeignErrors;
+} ADMISSION_MPO_RECEIPT;
+/* C1 step 1 (instrumentation only): Wom1QueryInterface, the first
+ * ADMISSION_QUERY_INTERFACE_RECORDS DxgkDdiQueryInterface requests in call
+ * order with the status answered, written by the call itself at
+ * PASSIVE_LEVEL (dispmprt.h DXGKDDI_QUERY_INTERFACE).  Calls counts every
+ * request; NullArguments those without a QUERY_INTERFACE or GUID pointer
+ * (their record carries a zero GUID). */
+#define ADMISSION_QUERY_INTERFACE_RECEIPT_VERSION 1u
+#define ADMISSION_QUERY_INTERFACE_RECORDS 16u
+typedef struct _ADMISSION_QUERY_INTERFACE_RECORD {
+  GUID InterfaceType;
+  USHORT Size;
+  USHORT Version;
+  ULONG DeviceUid;
+  LONG Status;
+  ULONG Order; /* 1-based call ordinal */
+} ADMISSION_QUERY_INTERFACE_RECORD;
+typedef struct _ADMISSION_QUERY_INTERFACE_RECEIPT {
+  volatile LONG Version, Bytes;
+  volatile LONG Calls, Recorded, NullArguments, Reserved;
+  ADMISSION_QUERY_INTERFACE_RECORD Records[ADMISSION_QUERY_INTERFACE_RECORDS];
+} ADMISSION_QUERY_INTERFACE_RECEIPT;
+/* Wom1ColorTestReceipt: the switch Wom1ColorTest as read, the client's answer
+ * (0 = stored, 0xffffffff = the broker lacks the capability), the broker's
+ * result code, and what DCP said (0 not sent yet, 1 taken, 2 refused). */
+#define ADMISSION_COLOR_TEST_MAX_READS 64u
+typedef struct _ADMISSION_COLOR_TEST {
+  ULONG Version;
+  ULONG Bytes;
+  ULONG Requested;
+  ULONG StoreResult;
+  ULONG BrokerResult;
+  ULONG DcpStatus;
+  ULONG DcpReturn;
+  ULONG StatusReads;
+} ADMISSION_COLOR_TEST;
+
+/* C1 step 3: Wom1BrightnessReceipt, published at PASSIVE_LEVEL on bind, on every
+ * SetBrightness and on stop.  Receipt only. */
+#define ADMISSION_BRIGHTNESS_RECEIPT_VERSION 2u
+typedef struct _ADMISSION_BRIGHTNESS_RECEIPT {
+  volatile LONG Version, Bytes;
+  /* Bind: QueryInterface admitted (v1 / v2) or refused (not started, no
+   * CAP_BRIGHTNESS, broker read failed, bad range). */
+  volatile LONG BindsV1, BindsV2, BindRefusals, LastBindStatus;
+  volatile LONG References, Exposed;
+  /* Broker registers at the bind (millinits) and the seeded level. */
+  volatile LONG MinMnits, MaxMnits, TargetMnits, AppliedMnits, BootMnits;
+  volatile LONG Level;
+  /* Callbacks; submissions by outcome (ADMISSION_BRIGHTNESS_SUBMIT_*). */
+  volatile LONG Sets, Gets, SetRefusals;
+  volatile LONG Stored, Pending, Busy, Failed, Latches;
+  volatile LONG LastSubmitMnits, LastFailure;
+  /* v2: the switch Wom1Brightness; the level Windows set last, read from
+   * Wom1BrightnessLevel at the scan-out start (0 = none), and what became of
+   * it (ADMISSION_BRIGHTNESS_SUBMIT_*); swaps the broker failed. */
+  volatile LONG Enabled, SavedLevel, SavedOutcome, SwapFailures;
+} ADMISSION_BRIGHTNESS_RECEIPT;
+/* Outcome of one SET_BRIGHTNESS through the scan-out runtime. */
+#define ADMISSION_BRIGHTNESS_SUBMIT_FAILED 0u
+#define ADMISSION_BRIGHTNESS_SUBMIT_STORED 1u  /* broker took it, no swap */
+#define ADMISSION_BRIGHTNESS_SUBMIT_PENDING 2u /* one swap until its latch */
+#define ADMISSION_BRIGHTNESS_SUBMIT_BUSY 3u    /* nothing queued; retry */
+/* C1 step 3: DXGK_BRIGHTNESS_INTERFACE v1/v2 state (brightness_windows.c).
+ * Lock (DISPATCH_LEVEL) guards Range, State and Level; Rundown keeps the
+ * callbacks and the DPC out of a stopped device; Exposed is 1 between a
+ * successful bind and AdmissionBrightnessStop.  Enabled: the switch
+ * Wom1Brightness (REG_DWORD, 1 = on, absent = off) of this start.  Owed: a
+ * request met the held present gate; whatever frees the gate queues the DPC. */
+typedef struct _ADMISSION_BRIGHTNESS {
+  KSPIN_LOCK Lock;
+  EX_RUNDOWN_REF Rundown;
+  BOOLEAN RundownWaited;
+  volatile LONG Enabled;
+  volatile LONG Owed;
+  volatile LONG Exposed;
+  volatile LONG References;
+  APPLE_AGX_BRIGHTNESS_RANGE Range;
+  APPLE_AGX_BRIGHTNESS_COALESCER State;
+  UCHAR Level;
+  ADMISSION_BRIGHTNESS_RECEIPT Receipt;
+} ADMISSION_BRIGHTNESS;
+/* HOLD-2 receipt: Wom1MpoTiming, the last ADMISSION_MPO_TIMING_ENTRIES Set3
+ * outcomes, commits (by source) and latches with QPC, CPU and IRQL. */
+#define ADMISSION_MPO_TIMING_VERSION 1u
+#define ADMISSION_MPO_TIMING_ENTRIES 512u
+#define ADMISSION_MPO_TIMING_SET3_FIRST 1u
+#define ADMISSION_MPO_TIMING_SET3_SECOND 2u
+#define ADMISSION_MPO_TIMING_SET3_BUSY 3u
+#define ADMISSION_MPO_TIMING_COMMIT_DPC 4u
+#define ADMISSION_MPO_TIMING_COMMIT_LATCH 5u
+#define ADMISSION_MPO_TIMING_COMMIT_TICK 6u
+#define ADMISSION_MPO_TIMING_LATCH 7u
+#define ADMISSION_MPO_TIMING_COMMIT_DEADLINE 8u
+/* Reported at a vsync without a latch: hidden source or plane off (EXP3273). */
+#define ADMISSION_MPO_TIMING_REPORT_UNSCANNED 9u
+typedef struct _ADMISSION_MPO_TIMING_ENTRY {
+  ULONGLONG Qpc;
+  ULONG Id;          /* low 32 bits of the first PresentId */
+  UCHAR Kind, Cpu, Irql, Mask;
+} ADMISSION_MPO_TIMING_ENTRY;
+typedef struct _ADMISSION_MPO_TIMING {
+  ULONG Version;
+  volatile LONG Next;
+  LONGLONG Frequency;
+  ADMISSION_MPO_TIMING_ENTRY Entries[ADMISSION_MPO_TIMING_ENTRIES];
+} ADMISSION_MPO_TIMING;
+#define ADMISSION_MPO_RETIRE_STAGE_HIDE 1u
+#define ADMISSION_MPO_RETIRE_STAGE_COMMIT 2u
+
+/* S2-1b: Wom1MpoGateReceipt (device key, receipt-only).  Where the plane
+ * capability is lost: every DRIVERCAPS answer (first and last), the MPO
+ * caps / Check3 DDIs counted ungated and never zeroed, StartDevice and
+ * scanout starts, Effective transitions, and every QueryAdapterInfo type.
+ * Lives in the context from AddDevice (zeroed there only). */
+#define ADMISSION_MPO_GATE_RECEIPT_VERSION 1u
+#define ADMISSION_MPO_GATE_QUERY_TYPES 64u
+typedef struct _ADMISSION_MPO_GATE_CAPS {
+  LONG Valid, Mpo, DirectFlip, MaxOverlayPlanes;
+  LONG WddmVersion, Status, Zeroed, Reserved;
+  LONGLONG Qpc;
+} ADMISSION_MPO_GATE_CAPS;
+typedef struct _ADMISSION_MPO_GATE_RECEIPT {
+  volatile LONG Version, Bytes;
+  volatile LONG StartDeviceCount, ScanoutStartCount, DrvCapsQueryCount;
+  volatile LONG EffectiveTransitions, LastEffectiveClearReason;
+  volatile LONG CapsCallsAll, Check3CallsAll, CapsLastVidPnSourceId;
+  volatile LONG CapsLastMaxPlanes, StopDeviceCount;
+  LONGLONG QpcFrequency, StartEntryQpc, StartExitQpc, MpoEffectiveSetQpc;
+  volatile LONGLONG CapsFirstQpc, Check3FirstQpc;
+  ADMISSION_MPO_GATE_CAPS FirstDrvCaps, LastDrvCaps;
+  /* index = DXGKQAITYPE; the last slot counts every type >= 63 */
+  volatile LONG QueryTypeCounts[ADMISSION_MPO_GATE_QUERY_TYPES];
+  volatile LONG QueryRefusalBitmap[2];
+} ADMISSION_MPO_GATE_RECEIPT;
+#define ADMISSION_MPO_GATE_CLEAR_STOP 1u
+
+/* PresentIds to report, with their LayerIndex, at the latch of a flip. */
+typedef struct _ADMISSION_MPO_COMPLETION {
+  ULONG Count;
+  ULONG LayerIndex[2];
+  ULONGLONG PresentId[2];
+} ADMISSION_MPO_COMPLETION;
+
+/* Current state of one MPO plane (LayerIndex 0 or 1), as the last accepted
+ * Set3 left it.  A Set3 lists only the planes it changes; the others keep
+ * this state (Microsoft Learn, "Hardware flip queue": flips reference a
+ * subset of planes, "planes affected by the flip"). */
+typedef struct _ADMISSION_MPO_PLANE_STATE {
+  ULONG Valid;
+  ULONG Enabled;
+  ADMISSION_MPO_PLANE_INPUT Input;
+  UINT PrimarySegment;
+  LONGLONG PrimaryAddress;
+  HANDLE hAllocation;
+  ULONG FlipImmediate;
+  ULONG FlipOnNextVSync;
+} ADMISSION_MPO_PLANE_STATE;
 
 typedef enum _ADMISSION_START_STAGE {
   AdmissionStartNone = 0,
@@ -394,6 +778,8 @@ typedef struct _ADMISSION_QUEUE_FAULT_SNAPSHOT {
 #define ADMISSION_CPU_PACKET_PRESENT 2u
 /* EXP1003: completes in order with no work (residency touch). */
 #define ADMISSION_CPU_PACKET_NOP 3u
+/* A GDI job for the CPU, or only its fence (no data). Never refused. */
+#define ADMISSION_CPU_PACKET_GDI 4u
 typedef struct _ADMISSION_CPU_PACKET {
   ULONG Fence, Kind, Bytes;
   LONGLONG SubmitQpc; /* EXP1052 receipt: SubmitCommand time. */
@@ -401,6 +787,7 @@ typedef struct _ADMISSION_CPU_PACKET {
   union {
     ADMISSION_PAGING_RECORD Paging[ADMISSION_MAX_PAGING_RECORDS];
     UCHAR Present[ADMISSION_PRESENT_BLT_DMA_MAX];
+    ADMISSION_GDI_SUBMISSION Gdi;
   } Data;
 } ADMISSION_CPU_PACKET;
 
@@ -585,12 +972,23 @@ typedef struct _ADMISSION_G3_LEAF_HISTORY_SNAPSHOT {
  * SubmitCommandVirtual waited for the render slot, by the first busy
  * ReadyEx predicate: [0] 4 backend submitted, [1] 8 worker finishing,
  * [2] 16 slot occupied, [3] other. QPC units. */
+/* v2 (receipt-only, R9 A.6): why a G4 submission was not admissible to the
+ * pending queue at its one decision (AdmissionG4PendingAdmissible), the
+ * first failing predicate in code order, and how often the context limit
+ * failed while the context's oldest fence had already been reported to
+ * dxgkrnl but not yet retired (ADMISSION_CONTEXT.SubmitReportedFence).
+ * Requeued: waits that ended on the deferred path (Wom1SubmitRequeue). */
+#include "render_submit_path.h"
 typedef struct _ADMISSION_SUBMIT_PATH {
   ULONG Version, Bytes;
   volatile LONG Immediate, Deferred, Binds, Reserved;
   volatile LONG Waits[4];
   volatile LONG64 WaitQpc[4];
   volatile LONG64 MaxWaitQpc;
+  /* v2: [reason - 1] */
+  volatile LONG NotAdmissible[ADMISSION_SUBMIT_NOT_REASONS];
+  volatile LONG ContextLimitReported;
+  volatile LONG Requeued;
 } ADMISSION_SUBMIT_PATH;
 #define ADMISSION_G4_PENDING_CAPACITY 2u
 typedef enum _ADMISSION_G4_PENDING_STATE {
@@ -630,10 +1028,54 @@ typedef struct _ADMISSION_G4_PENDING {
   /* G2 HW2b: a present blt compute entry binds this job instead. */
   BOOLEAN Present;
   ADMISSION_PRESENT_COMPUTE PresentJob;
+  APPLE_AGX_GDI_JOB GdiJob; /* PresentJob.Gdi points here */
 } ADMISSION_G4_PENDING;
+
+/* F1-k start policy runtime (lifecycle.c, apple_agx_start_policy.h).
+ * Policy: Wom1StartPolicy as parsed at the last start attempt. PendingOwned:
+ * that attempt persisted Wom1StartPending (cleared when StartDevice
+ * returns). The T-second healthy-start KTIMER queues WorkItem from Dpc;
+ * TimerState 0 idle, 1 armed, 2 work queued; Idle is signalled whenever no
+ * timer, DPC or work item is outstanding. Initialized/WorkItem exist only
+ * after a policy-1 start was allowed. */
+typedef struct _ADMISSION_START_POLICY_RUNTIME {
+  ULONG Policy;
+  ULONG PendingOwned;
+  ULONG Initialized;
+  volatile LONG TimerState;
+  KTIMER Timer;
+  KDPC Dpc;
+  KEVENT Idle;
+  PIO_WORKITEM WorkItem;
+} ADMISSION_START_POLICY_RUNTIME;
+
+/* Wom1DeviceGate v1, 64 bytes, REG_BINARY. Live devices and the last refusal
+ * of DxgkDdiCreateDevice; the refusal fields stay after later successes.
+ * Receipt only: two refusals at once may mix their Refused* words. */
+typedef struct _ADMISSION_DEVICE_GATE_RECEIPT {
+  ULONG Version, Bytes;
+  ULONG Live, Peak, Created, Destroyed;
+  volatile LONG Refused;
+  ULONG RefusedReason; /* ADMISSION_DEVICE_GATE_* */
+  ULONG RefusedStatus, RefusedFlags, RefusedProcessId, RefusedLive;
+  ULONGLONG RefusedQpc, Qpc;
+} ADMISSION_DEVICE_GATE_RECEIPT;
+C_ASSERT(sizeof(ADMISSION_DEVICE_GATE_RECEIPT) == 64);
+
+/* Wom1PagingDiscard v1, 48 bytes, REG_BINARY, written by
+ * DxgkDdiRestartFromTimeout: the built paging records Windows never submitted
+ * across adapter resets (built before the reset, built in its cleanup). */
+typedef struct _ADMISSION_PAGING_DISCARD_RECEIPT {
+  ULONG Version, Bytes;
+  ULONG Resets, Restarts;
+  ULONG LastAtReset, LastAtRestart, Total, Reserved;
+  ULONGLONG Seq, Qpc;
+} ADMISSION_PAGING_DISCARD_RECEIPT;
+C_ASSERT(sizeof(ADMISSION_PAGING_DISCARD_RECEIPT) == 48);
 
 typedef struct _ADMISSION_CONTEXT {
   ADMISSION_OBJECT_ADAPTER ObjectAdapter;
+  ADMISSION_DEVICE_GATE_RECEIPT DeviceGate;
   ADMISSION_MEMORY_CONTRACT Memory;
   PVOID MemoryRuntime;
   /* M2-f2: segment-3 pool (Windows memory the KMD allocated at start). */
@@ -648,10 +1090,31 @@ typedef struct _ADMISSION_CONTEXT {
   /* M2-f3: segment 3 backed on demand (pool_windows.c); NULL for the fixed
    * pool or no pool. */
   PVOID PoolDemand;
+  /* KMD-D1 (A5-F1b): previous-instance record receipt of this start and the
+   * once-only confirmation at the first non-system CreateDevice. */
+  volatile LONG PoolRestartConfirmed;
+  ULONG PoolRestartState; /* 0 absent, 1 valid, 2 corrupt, 3 write failed */
+  ULONGLONG PoolRestartShare, PoolRestartPrevious, PoolRestartBase;
   /* RC13: boot-only opt-in; GPU-only General may spill to system backing. */
   BOOLEAN SysmemSpill;
   /* RC23: requested policy only; eligible creates refuse until bridge exists. */
   BOOLEAN SysmemShadow;
+  /* Wom1PresentStagingOff=1: refuse the staging surface of redirected
+   * presents as before the fix (one comparison only). */
+  BOOLEAN PresentStagingOff;
+  /* Wom1PresentSkipOff=1: a present that finds the CPU queue busy or a page
+   * unmapped fails its submission as before (one comparison only). */
+  BOOLEAN PresentSkipOff;
+  /* D1: segment-2-only presentation bytes per process, guarded by the lock
+   * (render_local_charge.h). Wom1LocalChargeOff=1: recorded, never refused. */
+  BOOLEAN LocalChargeOff;
+  /* Wom1GdiAccel=1: GDI hardware acceleration, one contract: the caps
+   * (lifecycle.c), the GDI surfaces with their resource data (allocation_
+   * windows.c) and GPU-only present blts into them (present_windows.c).
+   * GdiAccel is the effective switch, GdiAccelRequested the registry's. */
+  BOOLEAN GdiAccelRequested, GdiAccel;
+  KSPIN_LOCK LocalChargeLock;
+  ADMISSION_LOCAL_CHARGE_TABLE LocalCharge;
   /* Sequence number of the last encoded paging record. */
   volatile LONG64 PagingRecordSeq;
   PVOID PlatformRuntime;
@@ -663,6 +1126,8 @@ typedef struct _ADMISSION_CONTEXT {
   DXGK_DEVICE_INFO DeviceInformation;
   APPLE_AGX_LOCAL_RESERVE_RECEIPT LocalReserveReceipt;
   DXGK_DISPLAY_INFORMATION PostDisplayInformation;
+  /* The POST surface while the scan-out runs (bugcheck_display_windows.c). */
+  PVOID BugcheckSurface;
   BOOLEAN InterfaceValid;
   BOOLEAN Started;
   BOOLEAN DisplayActive;
@@ -726,6 +1191,12 @@ typedef struct _ADMISSION_CONTEXT {
 #endif
   volatile LONG G3PrivateFailureClaim;
   APPLE_AGX_G3_PRIVATE_FAILURE G3PrivateFailure;
+  /* Wom1G4PreflightRefusal and Wom1G4BeginRefusal (render_g4_refusal.h).
+   * Written: the Count last put into the registry. */
+  struct _ADMISSION_G4_REFUSAL_SLOT {
+    volatile LONG Claim, Count, Written;
+    ADMISSION_G4_REFUSAL First;
+  } G4PreflightRefusal, G4BeginRefusal;
   volatile LONG G4SubmitFailureClaim;
   volatile LONG G4SubmitFailureCount;
   /* EXP1901N receipt-only (Wom1G4BindRefusal, published with
@@ -786,12 +1257,35 @@ typedef struct _ADMISSION_CONTEXT {
   volatile LONG InterruptAckCount;
   volatile LONG LastInterruptStatus;
   volatile LONG DpcCount;
+  /* IRQ-completion step 1 (investigation/analysis/KMD-IRQ-COMPLETION.md):
+   * translated vectors of the synthetic scanout edge and, when the ACPI
+   * device lists it (Mu AGX_MAILBOX_IRQ), of the ASC mailbox recv-not-empty
+   * level line. MailboxInterruptVector == 0 keeps today's single-line ISR. */
+  ULONG ScanoutInterruptVector;
+  ULONG MailboxInterruptVector;
+  /* The platform runtime as the mailbox ISR and DPC may use it: set with the
+   * ASC mapping when the line is listed, cleared under the interrupt lock
+   * (and queued DPCs flushed) before the ASC loses power, its mapping, or
+   * the runtime is freed. They never reach the runtime through
+   * PlatformRuntime, which is cleared without that synchronization. */
+  PVOID volatile MailboxIsrRuntime;
+  /* Receipt-only ISR census: calls per MessageNumber (0..2, 3 = other),
+   * mailbox-handled calls, the MessageNumbers that carried mailbox work,
+   * scanout-handled calls. Learn how dxgkrnl numbers two line interrupts. */
+  volatile LONG IrqIsrByMessage[4];
+  volatile LONG IrqMailboxHandled;
+  volatile LONG IrqMailboxMessageMask;
+  volatile LONG IrqScanoutHandled;
   KSPIN_LOCK PagingLock;
   PIO_WORKITEM PagingWorkItem;
   KEVENT PagingIdle;
   /* R161: records encoded by BuildPagingBuffer but not yet handed to
    * SubmitCommand; their memory effects are still pending. */
   volatile LONG PagingRecordsUnsubmitted;
+  /* Records up to this Seq were built before the last adapter reset ended:
+   * no longer counted above, also when Windows submits one later. */
+  ULONGLONG PagingDiscardedSeq;
+  ADMISSION_PAGING_DISCARD_RECEIPT PagingDiscard;
   ADMISSION_PAGING_RECORD PagingRecords[ADMISSION_MAX_PAGING_RECORDS];
   ULONG PagingRecordCount;
   ULONG PresentCopyBytes;
@@ -799,6 +1293,9 @@ typedef struct _ADMISSION_CONTEXT {
   ULONG CpuQueueHead, CpuQueueCount, DispatchedFence;
   ADMISSION_CPU_PACKET CpuQueue[APPLE_AGX_SCHEDULER_QUEUE_CAPACITY];
   UCHAR PresentCopyCommand[ADMISSION_PRESENT_BLT_DMA_MAX];
+  /* The dispatched ADMISSION_CPU_PACKET_GDI; GdiCpuBytes 0: none. */
+  ULONG GdiCpuBytes;
+  ADMISSION_GDI_SUBMISSION GdiCpuJob;
   ULONGLONG PresentCopyFaultVa;
   ULONG PresentCopyFaultWrite;
   volatile LONG PresentTransferState;
@@ -855,9 +1352,39 @@ typedef struct _ADMISSION_CONTEXT {
   ULONG LiveAdditivePaging, PagingActiveNode;
   /* GC (experiment): Wom1GpuPrivateCached = 1 and the broker capability. */
   ULONG GpuPrivateCached;
+  /* MP-1 coverage receipt (Wom1GpuGcReceipt, every build): 16 KiB leaf
+   * groups published, by class: [0] written cached (local segment, GPU-only,
+   * GpuPrivateCached on), [1] GPU-only local but coherent (switch off),
+   * [2] local CPU-visible / presentation / written primary, [3] system
+   * segment; allocations >= 16 MiB: [4] cached, [5] coherent; [6] the last
+   * such allocation's size in MiB, [7] its flags (CpuVisible | Presentation
+   * << 1 | WrittenPrimary << 2 | GPU-only eligible << 3 | segment << 8). */
+  volatile LONG GcLeaves[8];
+  /* MP-2 placement receipt (Wom1GpuPlacementReceipt, every build): the last
+   * ADMISSION_MP2_RECORDS allocations of >= 64 MiB that published leaves:
+   * KMD handle (low 32 bits), size in MiB, segments seen (bit per segment id),
+   * 16 KiB groups published, physically contiguous runs in publication order
+   * (guest IPA), the largest run in groups, the first group's IPA, counts of
+   * the group frame number (IPA >> 14) mod 16, and a bitmap of it mod 1024
+   * (the mod 64 / 256 distributions follow offline). Paging is serialized. */
+  struct {
+    ULONG Handle, SizeMib, Segments, Groups, Runs, LargestRun, Current;
+    ULONGLONG FirstIpa, LastIpa;
+    ULONG Mod16[16];
+    ULONG Bitmap1024[32];
+  } Mp2[4];
+  volatile LONG Mp2Next;
   /* V1 (experiment): Wom1G3RetainedSlots = 1 (REG_DWORD), read once at
    * start: per-process VM slots kept between jobs (gpuva_g3_private.h). */
   ULONG G3RetainedSlots;
+  /* C1: Wom1CrossProcessPairs = 1 and its prerequisites, set at start with
+   * ADMISSION_JOB_WINDOW_CAP_CROSS_PROCESS: BeginSuccessorJob may begin a
+   * compute successor of another process on its own retained lease. */
+  ULONG G3CrossProcessPairs;
+  /* K1: Wom1CrossProcessRenderPairs = 1 on top of C1, set at start with
+   * ADMISSION_JOB_WINDOW_CAP_XPROC_RENDER: the successor of another process
+   * may also be a native render with a private scene. */
+  ULONG G3CrossProcessRenderPairs;
   volatile LONG PagingAdapterResetting;
   ULONG PagingNodeHead, PagingNodeCount, PagingNodeDispatchedFence;
   ADMISSION_CPU_PACKET PagingNodeQueue[APPLE_AGX_SCHEDULER_QUEUE_CAPACITY];
@@ -867,12 +1394,32 @@ typedef struct _ADMISSION_CONTEXT {
    * ADMISSION_G4_PENDING). The worker binds the head into RenderPacket. */
   ADMISSION_G4_PENDING G4Pending[ADMISSION_G4_PENDING_CAPACITY];
   ULONG G4PendingHead, G4PendingCount;
+  /* The job BackendImage.Present.Gdi points to while one is bound. */
+  APPLE_AGX_GDI_JOB GdiBoundJob;
+  volatile LONG GdiJobs[AdmissionGdiJobCounters];
+  /* A GDI fence that was accepted and has no packet of its own (the last
+   * resort of AdmissionCpuQueueSubmit), until it is reported; 0: none. */
+  ULONG GdiLostFence;
+  /* The one being reported, 0: none. Set under SchedulerLock; until its
+   * report is out nothing starts on node 0 and no preemption is claimed. */
+  volatile LONG GdiLostReporting;
+  volatile LONG64 GdiJobsQpc;
   /* rc90 build-ahead: fence of the head entry bound (Prebound, or Binding/
    * Dropped while the worker binds or unbinds it) into BackendImage while
    * RenderPacket still holds the running job; 0 = none. Worker-owned,
    * under SchedulerLock. */
   ULONG G4PrebindFence;
   ADMISSION_SUBMIT_PATH SubmitPath;
+  /* Receipt-only (SubmitPath v2): the fence the completion worker has
+   * reported to dxgkrnl and not yet retired from its context; 0 = none.
+   * Written by the worker (cleared under SchedulerLock with the retire),
+   * compared under SchedulerLock by the submit decision. */
+  volatile LONG SubmitReportedFence;
+  /* F-A2 (R9 A.8): REG_DWORD Wom1SubmitRequeue = 1, read at start, default
+   * 0. A submission that was not admissible keeps testing admissibility
+   * while it waits and then takes the deferred path
+   * (AdmissionG4SubmitAwait); 0: it waits for "ready and empty" only. */
+  ULONG SubmitRequeue;
   ADMISSION_BACKEND_IMAGE BackendImage;
   /* EXP1105: Prepare image of the objects a G4 job changes. */
   ADMISSION_BACKEND_IMAGE_SNAPSHOT BackendSnapshot;
@@ -897,11 +1444,24 @@ typedef struct _ADMISSION_CONTEXT {
    * Q2c (AGX_WIN32_DEVICE_FEATURE_INDEPENDENT_SUBQUEUE): the compute parser
    * then admits a VdmBarrier NONE envelope. */
   volatile LONG GpuIndependentSubqueue;
+  /* N4c-v2: nonzero while the started runtime runs Wom1Ov2CrossLead = 1 on
+   * Q2c (AGX_WIN32_DEVICE_FEATURE_OV2_CROSS_LEAD): the compute parser admits
+   * the same VdmBarrier NONE envelope. */
+  volatile LONG GpuOv2CrossLead;
+  /* C2a: nonzero while the started runtime runs Wom1CrossProcessPrivateLead
+   * = 1 (AGX_WIN32_DEVICE_FEATURE_PRIVATE_ONLY_COMPUTE): the compute parser
+   * then admits APPLE_AGX_G4_COMPUTE_PRIVATE_ONLY in the envelope header. */
+  volatile LONG GpuPrivateOnlyCompute;
   /* OV5 step 2: nonzero while the started runtime runs Wom1Ov5TaWaiver = 1
    * with the 3D-queue Barrier path available
    * (AGX_WIN32_DEVICE_FEATURE_RENDER_TA_INDEPENDENT): the render parser
    * then admits a CdmBarrier NONE render header. */
   volatile LONG GpuRenderTaIndependent;
+  /* ... and nonzero once that feature was published in this start: the switch
+   * is read again while the runtime runs, and a process that saw the feature
+   * keeps sending such headers after it is switched off. The parser admits
+   * them; without the waiver the render keeps its TA lead Barrier. */
+  volatile LONG GpuRenderTaAccepted;
   volatile LONG FeatureReadyMask;
   /* EXP1321 receipt-only: broker failure count last staged (Wom1G3BrokerFailures). */
   volatile LONG64 G3BrokerFailuresStaged;
@@ -930,6 +1490,67 @@ typedef struct _ADMISSION_CONTEXT {
   BOOLEAN TdrDrillAllowed;
   BOOLEAN GpuFaultDrillAllowed;
   volatile LONG TdrDrillPid, TdrDrillJobs, TdrDrillFence;
+  /* Firmware restart drill (ADMISSION_FW_RESTART_DRILL): device value
+   * Wom1FwRestartDrillAllowed = 1, read once at runtime start. */
+  BOOLEAN FwRestartDrillAllowed;
+  /* S2: two-plane MPO (Wom1MpoTwoPlanes); untouched unless effective. */
+  ADMISSION_MPO_RECEIPT Mpo;
+  ADMISSION_MPO_GATE_RECEIPT MpoGate;
+  /* EXP2357 (a): interrupt time of the last periodic Wom1MpoReceipt publish. */
+  volatile LONG64 MpoPublishTime100ns;
+  /* NP-1 (EXP2365): while DWM presents only through Set3 (two planes) no
+   * DdiPresent runs, so the periodic publish stalled.  Set3 (IRQL up to
+   * PROFILE_LEVEL - 1) queues this work item at most once a second when it
+   * runs at <= DISPATCH_LEVEL; the item publishes at PASSIVE_LEVEL.
+   * Allocated at scanout start with the MPO receipt, drained and freed at
+   * scanout stop.  Receipt-only. */
+  PIO_WORKITEM MpoPublishWork;
+  volatile LONG MpoPublishQueued;
+  KEVENT MpoPublishIdle;
+  /* NP-2 (EXP2373: no Set3-side publish in steady windowed GM; dxgkrnl
+   * calls Set3 above DISPATCH_LEVEL there): above DISPATCH_LEVEL the
+   * request goes through this DPC, which queues the work item. */
+  KDPC MpoPublishDpc;
+  /* HOLD-1: the held plane set (mpo_hold.h) and its plane states; the
+   * try-lock serialises Set3 and the scan-out ISR without waiting. */
+  ADMISSION_MPO_HOLD MpoHold;
+  ADMISSION_MPO_PLANE_STATE MpoHoldNext[2];
+  volatile LONG MpoHoldLock;
+  /* HOLD-2: the commit DPC (queued from Set3 when no swap is outstanding),
+   * its readiness, the QPC of the first Set3 of the pending set, and the
+   * timing ring. */
+  KDPC MpoCommitDpc;
+  volatile LONG MpoCommitDpcReady;
+  LONGLONG MpoHoldFirstQpc;
+  ADMISSION_MPO_TIMING MpoTiming;
+  /* HOLD-3: the frame-deadline commit timer (high resolution), armed only
+   * while a set is pending; the last vsync / latch, the last commit and the
+   * planned deadline (QPC); the panel period and the lead (QPC). */
+  PEX_TIMER MpoDeadlineTimer;
+  volatile LONG MpoDeadlineArmed;
+  volatile LONG64 MpoLastVsyncQpc;
+  volatile LONG64 MpoLastCommitQpc;
+  volatile LONG MpoLastCommitSource; /* HOLD-3c: ADMISSION_MPO_TIMING_COMMIT_* */
+  ADMISSION_MPO_PHASE MpoPhase;      /* HOLD-3c: ISR-serialized frame phase */
+  LONGLONG MpoDeadlineQpc;
+  LONGLONG MpoPeriodQpc;
+  LONGLONG MpoLeadQpc;
+  ULONG MpoLeadUs;
+  LONG MpoNoLatchRun[2];             /* HOLD-3b: current runs per layer */
+  /* CUR-1 v2: which scan-out scratch DCP scans (mpo_layers.h). */
+  ADMISSION_MPO_SCRATCH_STATE MpoScratch;
+  ULONGLONG MpoScratchPoolOffset;   /* scratch 0; scratch 1 = + STEP */
+  PUCHAR MpoScratchCpu;             /* write-combined view of scratch 0 */
+  /* CUR-1c: cached copy of the visible block (read once from the pool). */
+  UCHAR MpoScratchStage[ADMISSION_MPO_SCRATCH_BYTES];
+  ADMISSION_MPO_PLANE_STATE MpoPlanes[2];
+  ADMISSION_HIDDEN_SOURCE_RECEIPT HiddenSource;
+  ADMISSION_START_POLICY_RUNTIME StartPolicy;
+  /* C1 step 1: DxgkDdiQueryInterface receipt (Wom1QueryInterface). */
+  ADMISSION_QUERY_INTERFACE_RECEIPT QueryInterfaceReceipt;
+  /* C1 step 3: brightness interface (brightness_windows.c). */
+  ADMISSION_BRIGHTNESS Brightness;
+  ADMISSION_COLOR_TEST ColorTest;
 } ADMISSION_CONTEXT;
 
 typedef struct _ADMISSION_DEVICE {
@@ -1003,6 +1624,9 @@ typedef struct _ADMISSION_ALLOCATION_HANDLE {
   /* EXP1060: a classless allocation created with presentation resource data
    * (a swapchain or primary surface); the copy escape may access it. */
   ULONG Presentation;
+  /* ADMISSION_PRESENT_RESOURCE_SRGB_ENCODED: a LinearToSrgb present of this
+   * source is a plain copy. */
+  ULONG SrgbEncoded;
   /* rc110 (EXP2049): the only allocations the scanout gates accept: a plain
    * linear description (the D3D11 UMD's AIL-linear textures, the D3D12
    * presentation storage and the standard allocations the KMD describes
@@ -1010,6 +1634,9 @@ typedef struct _ADMISSION_ALLOCATION_HANDLE {
    * scans; never an R105 native resource, whose layout the Mesa layer owns
    * (twiddled or compressed). */
   ULONG ScanoutCapable;
+  /* The Mesa layer owns the layout (a class BO or an R105 native resource):
+   * the description is no picture, so no present blt may touch it. */
+  ULONG NativeLayout;
   /* Created-with refresh rate reported by DxgkDdiDescribeAllocation. */
   UINT PrimaryRefreshNumerator;
   UINT PrimaryRefreshDenominator;
@@ -1017,6 +1644,16 @@ typedef struct _ADMISSION_ALLOCATION_HANDLE {
   ADMISSION_POOL_PLACEMENT PoolPlacement;
   /* M2-f5: segment-3 pages reserved for this allocation at creation. */
   ULONGLONG PoolReserved;
+  /* D1: what LocalCharge counts for this allocation; slot 0: nothing. */
+  ULONGLONG LocalChargeBytes;
+  ULONG LocalChargeSlot;
+  /* Wom1GdiAccel: the D3DKMDT_GDISURFACETYPE of a GDI surface, else 0, and
+   * the segment it was given (the receipt's counts). */
+  ULONG GdiType, GdiSegment;
+  /* CUR-1 receipt: 1 + the local-segment (segment 2) offset of the
+   * allocation's base from the last user-process page-table update that
+   * mapped it consistently there; 0 unknown.  Receipt input only. */
+  volatile LONGLONG LocalPlacement;
 #ifdef APPLE_AGX_NATIVE_STAGING
   PVOID NativeStagingBinding;
 #endif
@@ -1046,6 +1683,7 @@ typedef struct _ADMISSION_OPEN_ALLOCATION {
   ULONG Win32Generation;
   ULONG Win32ClassId;
   ULONG Win32Flags;
+  ULONG NativeLayout;
 } ADMISSION_OPEN_ALLOCATION;
 
 /* Observational only; fixed process slots preserve the standard client's result. */
@@ -1335,6 +1973,11 @@ void AdmissionRecordQuery(_In_opt_ PDEVICE_OBJECT DeviceObject,
                           _In_ ULONG OutputDataSize, _In_ NTSTATUS Status,
                           _In_reads_bytes_opt_(OutputDataSize)
                               const VOID *OutputData);
+/* A5-D1: receipt-only ring of QUERYSEGMENT4 answers per device instance. */
+void AdmissionRecordQuerySegment4(_In_opt_ PDEVICE_OBJECT DeviceObject,
+                                  ULONG Instance,
+                                  _In_ const DXGKARG_QUERYADAPTERINFO *Query,
+                                  NTSTATUS Status);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
 void AdmissionRecordGpuvaG3Query(_In_opt_ PDEVICE_OBJECT DeviceObject,
                                  _In_ const DXGKARG_QUERYADAPTERINFO *Query,
@@ -1350,6 +1993,10 @@ void AdmissionRecordGpuvaG3CreateInput(
 void AdmissionRecordGpuvaG3DeviceInput(
     _In_opt_ PDEVICE_OBJECT DeviceObject,
     _In_opt_ const DXGKARG_CREATEDEVICE *Args, KIRQL CurrentIrql);
+void AdmissionRecordPagingDiscard(_In_ ADMISSION_CONTEXT *Context);
+void AdmissionRecordDeviceGate(
+    _Inout_opt_ struct _ADMISSION_CONTEXT *Context,
+    _In_opt_ const DXGKARG_CREATEDEVICE *Args, ULONG Reason, NTSTATUS Status);
 void AdmissionRecordGpuvaG3ContextInput(
     _In_opt_ PDEVICE_OBJECT DeviceObject,
     _In_opt_ const DXGKARG_CREATECONTEXT *Args, KIRQL CurrentIrql);
@@ -1403,6 +2050,7 @@ void AdmissionRecordGpuvaG3BrokerFailures(
 void AdmissionRenderCorrelationSubmitFailureWindows(
     _In_opt_ ADMISSION_CONTEXT *Context);
 void AdmissionRecordG4SubmitFailure(_In_opt_ ADMISSION_CONTEXT *Context);
+void AdmissionRecordG4Refusals(_In_opt_ ADMISSION_CONTEXT *Context);
 void AdmissionRecordG4PreemptOverlap(_In_opt_ ADMISSION_CONTEXT *Context);
 void AdmissionRecordG3CopyQueryFailure(_In_opt_ ADMISSION_CONTEXT *Context);
 void AdmissionRecordG3LeafHistory(_In_opt_ ADMISSION_CONTEXT *Context);
@@ -1477,8 +2125,113 @@ void AdmissionRecordG3Reservation(_In_opt_ ADMISSION_CONTEXT *Context,
  * reason 0 GPU .. 9 GPU refused, last reason, last fence). */
 #define ADMISSION_G2_PRESENT_PATH_REASONS 10u
 #define ADMISSION_G2_PRESENT_PATH_RECEIPT_WORDS (3u + ADMISSION_G2_PRESENT_PATH_REASONS)
+/* Receipt Wom1LocalCharge (D1), ULONG words: 0 version 1, 1 Wom1LocalCharge-
+ * Off, 2-3 QPC, then ULONGLONG values: 4 refusal limit (segment 2), 6 highest
+ * segment-2-only presentation bytes of one process, 8 its id, 10 highest
+ * scan-out primary bytes of one process, 12 its id, 14 bytes of render targets
+ * placed in the pool, 16 of those that fell back to segment 2; then ULONG: 18
+ * refusals, 19 uncounted (table full), 20 pool count, 21 fallback count.
+ * Created since driver start, not live. At most every 2 s unless Now. */
+#define ADMISSION_LOCAL_CHARGE_RECEIPT_WORDS 22u
+void AdmissionRecordLocalCharge(_In_opt_ ADMISSION_CONTEXT *Context,
+                                _In_ BOOLEAN Now);
+/* Wom1GdiJobs: version 1, then the AdmissionGdiJob* counters. */
+void AdmissionRecordGdiJobs(_In_opt_ ADMISSION_CONTEXT *Context);
 void AdmissionRecordG2PresentPath(_In_opt_ ADMISSION_CONTEXT *Context,
     _In_reads_(ADMISSION_G2_PRESENT_PATH_RECEIPT_WORDS) const ULONG *Values);
+/* Receipt Wom1PresentStaging: redirected (blt-model) presents, end to end.
+ * Words: 0 version 1, 1 Wom1PresentStagingOff, 2-3 QPC of the write, 4-15 a
+ * count per event below, then the last refusal of each of three kinds
+ * (16-31 surface description, 32-47 blt, 48-63 copy not made): reason, status,
+ * detail. The reason of a copy is its Wom1G2PresentPath reason, or 10: a CPU
+ * copy found a page unmapped. Skipped counts blts to every destination. A
+ * skipped copy also has: detail 8 the pictures this destination has missed in
+ * a row (1 and growing: a frozen window), 9 the longest such run, 10-11 the
+ * destination address.
+ * Description detail: standard allocation type, width, height. Blt and copy
+ * detail: source type, format, width, height, destination type, format,
+ * width, height, and for a blt the right and bottom of the source and
+ * destination rectangle and the sub-rect count. Refused blts are counted for
+ * every destination, done ones only for a staging surface. Written at driver
+ * start, at the first of each event and then at most every 2 s. No flip
+ * reaches it. */
+typedef enum _ADMISSION_PRESENT_STAGING_EVENT {
+  AdmissionPresentStagingStart = 0,   /* clears the counts */
+  AdmissionPresentStagingDescribed,   /* two per surface: size, then data */
+  AdmissionPresentStagingDescribeRefused,
+  AdmissionPresentStagingCreatedPool,
+  AdmissionPresentStagingCreatedLocal,
+  AdmissionPresentStagingCreateRefused,
+  AdmissionPresentStagingBltBuilt,
+  AdmissionPresentStagingBltRefused,
+  AdmissionPresentStagingGpuQueued,   /* the copy runs as a GPU job */
+  AdmissionPresentStagingGpuConverted, /* of these, with a format change */
+  AdmissionPresentStagingSkipped,     /* fence completed, nothing copied: the
+                                       * window keeps its last frame */
+  AdmissionPresentStagingCopyFailed,  /* submission refused */
+  AdmissionPresentStagingEventCount
+} ADMISSION_PRESENT_STAGING_EVENT;
+#define ADMISSION_PRESENT_STAGING_DESCRIBE_TYPE 1u /* type not supported */
+#define ADMISSION_PRESENT_STAGING_DESCRIBE_DATA 2u /* arguments or data */
+#define ADMISSION_PRESENT_STAGING_DESCRIBE_OFF 3u  /* switched off */
+/* Blt reasons: ADMISSION_PRESENT_BLT_* (render_present.h), or */
+#define ADMISSION_PRESENT_STAGING_BLT_ARGUMENTS 16u
+#define ADMISSION_PRESENT_STAGING_BLT_HANDLE 17u
+#define ADMISSION_PRESENT_STAGING_BLT_SEGMENT 18u
+#define ADMISSION_PRESENT_STAGING_BLT_BUFFER 19u
+#define ADMISSION_PRESENT_STAGING_BLT_LAYOUT 20u /* a native (not linear) one */
+/* Reason of a skipped copy beside the Wom1G2PresentPath reasons (0-9). */
+#define ADMISSION_PRESENT_STAGING_CPU_COPY 10u
+#define ADMISSION_PRESENT_STAGING_LAST_WORDS 16u
+#define ADMISSION_PRESENT_STAGING_RECEIPT_WORDS \
+  (4u + 12u + 3u * ADMISSION_PRESENT_STAGING_LAST_WORDS)
+void AdmissionNotePresentStaging(_In_opt_ ADMISSION_CONTEXT *Context,
+    _In_ ADMISSION_PRESENT_STAGING_EVENT Event, _In_ ULONG Reason,
+    _In_ NTSTATUS Status, _In_reads_opt_(DetailCount) const ULONG *Detail,
+    _In_ ULONG DetailCount);
+/* DXGK_PRESENTATIONCAPS.SupportKernelModeCommandBuffer promises that every
+ * command of the WDK reaches the GPU through DxgkDdiRenderGdi (this driver's
+ * contexts use GPU virtual addresses). Without that code Wom1GdiAccel=1 has
+ * no effect but its receipt. The change that registers the DDI sets this. */
+#ifndef ADMISSION_GDI_RENDER_IMPLEMENTED
+#define ADMISSION_GDI_RENDER_IMPLEMENTED 0
+#endif
+/* Receipt Wom1GdiSurface: GDI surfaces and the present blts into them.
+ * ULONG words: 0 version 1, 1 the switch (bit 0 requested, bit 1 effective),
+ * 2-3 QPC of the write; from 4 four words per type TEXTURE, STAGING_CPU-
+ * VISIBLE, STAGING, LOOKUPTABLE, EXISTINGSYSMEM: described, created, refused,
+ * live; ULONGLONG from 24: live bytes in segment 1, 2, 3, then the highest of
+ * each (to word 35); 36, 37 the 16 KiB groups of STAGING_CPUVISIBLE surfaces
+ * mapped for the GPU and left out (scattered 4 KiB system pages); 38-43 the
+ * present events below; 44-49 last refused surface: type, format, width,
+ * height, status, creation flags; 50-59 last present refused, skipped or
+ * failed: reason, status, source type, format, width, height, destination
+ * the same. Written at driver start, at the first of each count, at a refusal
+ * and otherwise at most every 2 s. */
+typedef enum _ADMISSION_GDI_EVENT {
+  AdmissionGdiStart = 0,          /* clears the counts */
+  AdmissionGdiDescribed,          /* of a surface: Detail[0..3], [5] flags */
+  AdmissionGdiCreated,
+  AdmissionGdiRefused,
+  AdmissionGdiDestroyed,
+  AdmissionGdiPresentBuilt,
+  AdmissionGdiPresentRefused,
+  AdmissionGdiPresentQueued,      /* one GPU job, no lock, no CPU copy */
+  AdmissionGdiPresentConverted,   /* of these, with a format change */
+  AdmissionGdiPresentSkipped,     /* fence completed, nothing copied */
+  AdmissionGdiPresentFailed,
+  AdmissionGdiEventCount
+} ADMISSION_GDI_EVENT;
+#define ADMISSION_GDI_TYPES 5u
+#define ADMISSION_GDI_RECEIPT_WORDS 60u
+/* Surface events: Type, Segment and Bytes; present events: Detail as in
+ * AdmissionNotePresentStaging. */
+void AdmissionNoteGdiSurface(_In_opt_ ADMISSION_CONTEXT *Context,
+    _In_ ADMISSION_GDI_EVENT Event, _In_ ULONG Type, _In_ ULONG Segment,
+    _In_ ULONGLONG Bytes, _In_ NTSTATUS Status,
+    _In_reads_opt_(DetailCount) const ULONG *Detail, _In_ ULONG DetailCount);
+/* One published (Mapped) or omitted 16 KiB group; any IRQL, never writes. */
+void AdmissionNoteGdiGroup(_In_ BOOLEAN Mapped);
 /* G2 HW3 receipt: what DxgkDdiPresent Blt receives on a virtual-addressing,
  * non-system context (an OpenGL ICD's D3DKMTPresent as dxgkrnl redirects it,
  * or a D3D process's blt). Wom1G2PresentDdi: version, calls, refusals, last
@@ -1520,6 +2273,31 @@ _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionMemoryPoolStart(_Inout_ ADMISSION_CONTEXT *Context);
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionMemoryPoolStop(_Inout_opt_ ADMISSION_CONTEXT *Context);
+/* The stop error picture (bugcheck_display_windows.c, opt-in). */
+DXGKDDI_SYSTEM_DISPLAY_ENABLE AdmissionDdiSystemDisplayEnable;
+DXGKDDI_SYSTEM_DISPLAY_WRITE AdmissionDdiSystemDisplayWrite;
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionBugcheckDisplayRegister(_In_ PUNICODE_STRING RegistryPath,
+                                      _Inout_ DRIVER_INITIALIZATION_DATA *Initialization);
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionBugcheckDisplayMap(_Inout_ ADMISSION_CONTEXT *Context);
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionBugcheckDisplayUnmap(_Inout_ ADMISSION_CONTEXT *Context);
+/* Write-combined map of the POST surface; refused inside Windows RAM. */
+_IRQL_requires_(PASSIVE_LEVEL)
+ULONG AdmissionPostSurfaceMap(_In_ ULONGLONG Pa, _In_ ULONGLONG Bytes,
+                              _Outptr_result_maybenull_ PVOID *Cpu);
+/* Any IRQL: the broker client of the running scan-out. */
+BOOLEAN AdmissionScanoutClientCopy(_In_ ADMISSION_CONTEXT *Context,
+                                   _Out_ APPLE_AGX_SCANOUT_CLIENT *Client);
+/* RQ-1 (EXP3181): no reclaim timer, DPC or work item runs after this
+ * returns; state and pages stay (AdmissionMemoryPoolStop frees them).
+ * FALSE: a work item still ran after the bounded wait. */
+_IRQL_requires_(PASSIVE_LEVEL)
+BOOLEAN AdmissionMemoryPoolQuiesce(_Inout_opt_ ADMISSION_CONTEXT *Context);
+/* KMD-D1: the first non-system CreateDevice of this instance (PASSIVE_LEVEL):
+ * confirms the started pool size in the previous-instance record. */
+VOID AdmissionMemoryPoolRestartConfirm(_Inout_ ADMISSION_CONTEXT *Context);
 /* M2-f7: the largest General-class BO (segment 3's size while the pool is
  * mapped, else the legacy 16 MiB); reported to the UMD and enforced by
  * CreateAllocation. */
@@ -1535,10 +2313,12 @@ VOID AdmissionMemoryPoolUnlock(_In_ ADMISSION_CONTEXT *Context);
  * has executed. */
 VOID AdmissionMemoryPoolNoteRecord(_In_opt_ ADMISSION_CONTEXT *Context,
                                    _Inout_ ADMISSION_PAGING_RECORD *Record);
-/* Every record up to Seq has executed; releases what became releasable. */
+/* Every record up to Seq has executed; releases what became releasable.
+ * PagedOut and PagedIn are the bytes that left and entered the pool with them. */
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionMemoryPoolExecuted(_In_opt_ ADMISSION_CONTEXT *Context,
-                                 ULONGLONG Seq);
+                                 ULONGLONG Seq, ULONGLONG PagedOut,
+                                 ULONGLONG PagedIn);
 /* DestroyAllocation: the placement ends. */
 VOID AdmissionMemoryPoolForget(_In_opt_ ADMISSION_CONTEXT *Context,
                                _Inout_ ADMISSION_POOL_PLACEMENT *Placement);
@@ -1566,6 +2346,17 @@ _IRQL_requires_max_(APC_LEVEL)
 BOOLEAN AdmissionMemoryPoolTvbTake(_In_opt_ ADMISSION_CONTEXT *Context,
                                    _Inout_ ADMISSION_POOL_PRIVATE *Lease,
                                    _Out_ ULONGLONG *GuestIpa);
+/* Allocates the slabs that Granules further TvbTake calls lack, in parallel
+ * (Wom1PoolParallel). TRUE: some wait in the pool; after the takes,
+ * TvbStockEnd returns what is left. FALSE: nothing to end. */
+_IRQL_requires_max_(APC_LEVEL)
+BOOLEAN AdmissionMemoryPoolTvbStock(_In_opt_ ADMISSION_CONTEXT *Context,
+                                    _In_ ULONGLONG Granules);
+_IRQL_requires_max_(APC_LEVEL)
+VOID AdmissionMemoryPoolTvbStockEnd(_In_opt_ ADMISSION_CONTEXT *Context);
+/* Receipt-only: writes Wom1PoolParallelReceipt; skips a busy pool lock. */
+VOID AdmissionMemoryPoolParallelExport(_In_opt_ ADMISSION_CONTEXT *Context,
+                                       _In_opt_ HANDLE Key);
 _IRQL_requires_max_(APC_LEVEL)
 BOOLEAN AdmissionMemoryPoolTvbGive(_In_opt_ ADMISSION_CONTEXT *Context,
                                    _Inout_ ADMISSION_POOL_PRIVATE *Lease);
@@ -1576,6 +2367,10 @@ void AdmissionRecordM2PoolProbe(_In_opt_ ADMISSION_CONTEXT *Context,
 void AdmissionRecordM2PoolDemand(
     _In_opt_ ADMISSION_CONTEXT *Context,
     _In_ const ADMISSION_POOL_DEMAND_RECEIPT *Receipt);
+/* POOL-PROBE receipt Wom1PoolAllocProbe (staged; written by a work item). */
+void AdmissionRecordM2PoolAllocProbe(
+    _In_opt_ ADMISSION_CONTEXT *Context,
+    _In_ const ADMISSION_POOL_ALLOC_PROBE_RECEIPT *Receipt);
 void AdmissionRecordGpuvaG3SystemShapes(
     _In_opt_ ADMISSION_CONTEXT *Context,
     _In_reads_(ADMISSION_G3_SYSTEM_SHAPE_COUNT)
@@ -1622,6 +2417,12 @@ NTSTATUS AdmissionPresentSubmitTraced(_In_ ADMISSION_CONTEXT *Context,
 NTSTATUS AdmissionPresentSubmitVirtual(_In_ ADMISSION_CONTEXT *Adapter,
     _In_ ADMISSION_RENDER_CONTEXT *Context,
     _In_ const DXGKARG_SUBMITCOMMANDVIRTUAL *Args);
+/* The status a finished CPU copy reports: STATUS_SUCCESS for one that found a
+ * page unmapped and wrote nothing (counted as a skipped picture). */
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS AdmissionPresentCopyOutcome(_In_ ADMISSION_CONTEXT *Context,
+    _In_reads_bytes_(Bytes) const VOID *Command, _In_ UINT Bytes,
+    _In_ ULONGLONG BytesCopied, _In_ NTSTATUS Status);
 #endif
 /* Failure evidence is required in normal builds as well as qualification. */
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -1923,15 +2724,26 @@ NTSTATUS AdmissionCpuQueueSubmit(_In_ ADMISSION_CONTEXT *Context,
     _In_ const DXGKARG_SUBMITCOMMAND *Args, ULONG Kind,
     _In_reads_bytes_(Bytes) const VOID *Data, UINT Bytes);
 void AdmissionDispatchQueuedWork(_In_ ADMISSION_CONTEXT *Context);
+/* A CPU packet not yet done draws a GDI job of this render context. Such a
+ * packet does not set the context's FenceOutstanding. */
+BOOLEAN AdmissionGdiCpuHoldsContext(_In_ ADMISSION_CONTEXT *Context,
+                                    _In_ const VOID *RenderContext);
 void AdmissionPagingQueueActive(_In_ ADMISSION_CONTEXT *Context);
 /* Caller holds PagingLock. */
 void AdmissionPagingUpdateIdleLocked(_In_ ADMISSION_CONTEXT *Context);
 void AdmissionPagingNoteEncoded(_In_ ADMISSION_CONTEXT *Context, _In_ UINT Records);
 BOOLEAN AdmissionPagingQuiescent(_In_ ADMISSION_CONTEXT *Context);
+void AdmissionPagingDiscardUnsubmitted(_Inout_ ADMISSION_CONTEXT *Context,
+                                       _In_ BOOLEAN Restart);
 NTSTATUS AdmissionMemoryRuntimeExecutePresent(_In_ ADMISSION_CONTEXT *Context,
     _In_reads_bytes_(Bytes) const VOID *Command, UINT Bytes,
     _Out_ ULONGLONG *BytesCopied);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+/* Reports GdiLostFence to Windows once every fence before it has ended and
+ * been reported. IRQL <= DISPATCH_LEVEL, no lock held. */
+void AdmissionSchedulerEndLostFence(_Inout_ ADMISSION_CONTEXT *Context);
+void AdmissionGpuvaG3DrawGdi(_In_ ADMISSION_CONTEXT *Adapter,
+                             _Inout_ ADMISSION_GDI_SUBMISSION *Submission);
 NTSTATUS AdmissionGpuvaG3ExecutePresentVirtual(_In_ ADMISSION_CONTEXT *Adapter,
     _In_ ADMISSION_RENDER_CONTEXT *Context,
     _In_reads_bytes_(Bytes) const VOID *Command, UINT Bytes,
@@ -1950,6 +2762,44 @@ void AdmissionRecordMemoryQualification(
     _In_ const ADMISSION_MEMORY_QUALIFICATION *Qualification);
 NTSTATUS AdmissionInterruptStart(_Inout_ ADMISSION_CONTEXT *Context);
 NTSTATUS AdmissionInterruptStop(_Inout_ ADMISSION_CONTEXT *Context);
+/* DIRQL: dismiss the ASC mailbox level line: pop the outbox FIFO until EMPTY
+ * (into the platform runtime's ring while armed, dropped otherwise; see
+ * render_mailbox_isr.h).  FALSE = nothing was popped (not ours). */
+BOOLEAN AdmissionPlatformMailboxInterrupt(_Inout_ ADMISSION_CONTEXT *Context,
+                                          ULONG MessageNumber);
+
+/* Wom1IrqRx receipt (REG_BINARY): the step-1 census, extended by v2 and v3. */
+typedef struct _ADMISSION_IRQ_RX_RECEIPT {
+  ULONG Version, Bytes;
+  ULONG ScanoutVector, MailboxVector;
+  ULONG Armed;
+  ULONG IsrByMessage[4];
+  ULONG MailboxHandled, MailboxMessageMask, ScanoutHandled;
+  ULONG IsrEmptyCalls;      /* mailbox line fired with an empty FIFO */
+  ULONG IsrMessages;        /* messages the ISR moved into the ring */
+  ULONG RingDrops;          /* ring full: message lost (must stay 0) */
+  ULONG RingConsumed;       /* ring entries the worker consumed */
+  ULONG WorkerSyncPops;     /* worker found the ring empty: synchronized FIFO pops */
+  ULONG WorkerSyncPopHits;  /* ... that found messages (interrupt missed or raced) */
+  ULONG RingHighWater;
+  /* v2 (step 2, Wom1IrqCompletion): the ISR queues the DPC, the DPC sets the
+   * poll wait event; the worker waits instead of spinning/sleeping. */
+  ULONG IrqCompletionOn;
+  ULONG DpcQueued;          /* ISR -> DxgkCbQueueDpc requests */
+  ULONG DpcWakes;           /* DPC -> KeSetEvent(JobPollTimerEvent) */
+  ULONG WaitEarly;          /* poll waits ended by the wake before the timer */
+  ULONG WaitTimeout;        /* poll waits ended by the timer (fallback) */
+  ULONG WaitSkipped;        /* a wake was already pending: re-polled at once */
+  /* v3 (default-on plan): the level line is dismissed in every state. */
+  ULONG Discarded;          /* popped and dropped while not armed (no consumer) */
+  ULONG Overflow;           /* sticky: a message was dropped at a full ring;
+                             * the worker faulted the transport (engine reset) */
+} ADMISSION_IRQ_RX_RECEIPT;
+#define ADMISSION_IRQ_RX_RECEIPT_VERSION 3u
+
+/* DISPATCH_LEVEL (DxgkDdiDpcRoutine): wake the job worker's poll wait when
+ * Wom1IrqCompletion is on and the mailbox ISR queued this DPC. */
+VOID AdmissionPlatformMailboxDpc(_Inout_ ADMISSION_CONTEXT *Context);
 NTSTATUS AdmissionDdiQuerySegment4(
     _In_ ADMISSION_CONTEXT *Context,
     _In_ const DXGKARG_QUERYADAPTERINFO *QueryAdapterInfo);
@@ -2020,11 +2870,18 @@ NTSTATUS AdmissionMemoryRuntimeLocalView(
 NTSTATUS AdmissionMemoryRuntimeScanoutView(
     _Inout_ ADMISSION_CONTEXT *Context,
     _Out_ ADMISSION_SCANOUT_MEMORY_VIEW *View);
+/* CUR-1 v2: the driver-owned scan-out scratch (render_memory.h). */
+NTSTATUS AdmissionMemoryRuntimeScanoutScratch(
+    _Inout_ ADMISSION_CONTEXT *Context,
+    _Out_ ADMISSION_SCANOUT_MEMORY_VIEW *View,
+    _Out_ ULONGLONG *PoolOffset);
 NTSTATUS AdmissionMemoryRuntimeExecutePaging(
     _Inout_ ADMISSION_CONTEXT *Context,
     _In_ const ADMISSION_PAGING_RECORD *Record);
 NTSTATUS AdmissionPagingStart(_Inout_ ADMISSION_CONTEXT *Context);
 NTSTATUS AdmissionPagingStop(_Inout_ ADMISSION_CONTEXT *Context);
+/* RQ-1: refuse new paging work and wait (bounded) for the worker. */
+BOOLEAN AdmissionPagingQuiesce(_Inout_ ADMISSION_CONTEXT *Context);
 VOID AdmissionPagingDpc(_Inout_ ADMISSION_CONTEXT *Context);
 NTSTATUS AdmissionSchedulerStart(_Inout_ ADMISSION_CONTEXT *Context);
 NTSTATUS AdmissionSchedulerStop(_Inout_ ADMISSION_CONTEXT *Context);
@@ -2048,6 +2905,9 @@ NTSTATUS AdmissionPlatformRuntimeStart(
     _Inout_ ADMISSION_CONTEXT *Context);
 NTSTATUS AdmissionPlatformRuntimeStop(
     _Inout_ ADMISSION_CONTEXT *Context);
+/* RQ-1: refuse new jobs, wait (bounded) for the worker, stop the job thread
+ * and the job poll timer. The firmware, mailbox and mappings stay. */
+BOOLEAN AdmissionPlatformRuntimeQuiesce(_Inout_ ADMISSION_CONTEXT *Context);
 /* Read while SchedulerLock protects work-item reservation transitions. */
 BOOLEAN AdmissionPlatformRenderWorkerScheduled(_In_ ADMISSION_CONTEXT *Context);
 VOID AdmissionSchedulerWorkerFinished(_Inout_ ADMISSION_CONTEXT *Context);
@@ -2063,8 +2923,24 @@ VOID AdmissionPlatformRuntimeSlotChanged(_In_opt_ ADMISSION_CONTEXT *Context);
 BOOLEAN AdmissionPlatformRuntimeAwaitWork(
     _In_ ADMISSION_CONTEXT *Context, _In_ ULONG TimeoutMs,
     _Out_opt_ ULONG *FailedPredicate);
+/* F-A2: the same bounded wait with an optional predicate, tested on every
+ * pass after SlotEvent was cleared (PASSIVE_LEVEL, no lock held): TRUE with
+ * *Admitted set when it holds, although the runtime is not "ready and
+ * empty". Admissible NULL is AdmissionPlatformRuntimeAwaitWork. */
+typedef BOOLEAN (*ADMISSION_AWAIT_ADMISSIBLE)(ADMISSION_CONTEXT *Context,
+                                              PVOID Argument);
+BOOLEAN AdmissionPlatformRuntimeAwaitWorkEx(
+    _In_ ADMISSION_CONTEXT *Context, _In_ ULONG TimeoutMs,
+    _Out_opt_ ULONG *FailedPredicate,
+    _In_opt_ ADMISSION_AWAIT_ADMISSIBLE Admissible, _In_opt_ PVOID Argument,
+    _Out_opt_ BOOLEAN *Admitted);
 BOOLEAN AdmissionPlatformRuntimeSubmit(
     _Inout_ ADMISSION_CONTEXT *Context);
+/* Arrival wake (Wom1JobArrivalWake, render_job_ahead.h): a G4 submission
+ * (Fence) was queued; wakes a polling worker once for an unbound head.
+ * IRQL <= DISPATCH_LEVEL; the caller holds no scheduler lock. */
+VOID AdmissionPlatformRuntimeArrival(_Inout_ ADMISSION_CONTEXT *Context,
+    _In_ ULONG Fence);
 /* Phase 5a: the runtime can take work later (started, not stopping,
  * resetting or failed); a busy slot or worker is not a refusal. WorkerBusy
  * reports a scheduled worker or a submitted backend job. */
@@ -2098,6 +2974,17 @@ ULONG AdmissionPlatformRuntimeUnheldKicked(_In_ ADMISSION_CONTEXT *Context);
  * phases, worker, firmware halted flag, recoveries). */
 VOID AdmissionPlatformRuntimeResetState(_In_ ADMISSION_CONTEXT *Context,
     _Inout_ ADMISSION_GPU_RESET_RECEIPT *Receipt);
+/* TDR-H0: bound of the wait for the idle worker and of the halt_count poll. */
+#define ADMISSION_TDR_HALT_OBSERVE_WAIT_MS 1000u
+#define ADMISSION_TDR_HALT_OBSERVE_POLL_MS 1000u
+#define ADMISSION_TDR_HALT_OBSERVE_SEND_MS 100u
+/* TDR-H0, PASSIVE_LEVEL, DxgkDdiResetFromTimeout entry only. Returns at once
+ * and touches nothing unless the device value Wom1TdrHaltObserve was 1 at
+ * runtime start. Otherwise: owns the idle worker (Resetting), sends the host
+ * halt request, polls halt_count, records Observe, releases Resetting. It
+ * never resumes the firmware. */
+VOID AdmissionPlatformRuntimeTdrHaltObserve(_Inout_ ADMISSION_CONTEXT *Context,
+    _Inout_ ADMISSION_GPU_TDR_HALT_OBSERVE *Observe);
 /* Any IRQL, no locks: backend phase | provider phase << 8 | last poll guard
  * << 16 | WorkScheduled << 24 | Resetting << 25 | Stopping << 26. */
 ULONG AdmissionPlatformRuntimeDebugState(_In_ ADMISSION_CONTEXT *Context);
@@ -2114,6 +3001,22 @@ NTSTATUS AdmissionPlatformCalibrateGpuClock(_In_ ADMISSION_CONTEXT *Context,
 /* G4-r3 TDR drill escape (ADMISSION_TDR_DRILL), in the caller's process. */
 NTSTATUS AdmissionPlatformTdrDrillEscape(_Inout_ ADMISSION_CONTEXT *Context,
     _In_ const DXGKARG_ESCAPE *Args);
+/* TDR stage 2b (TDR-FIRMWARE-RESTART-RECOVERY.md 8.3 with the section 9
+ * corrections). PASSIVE_LEVEL. One orderly warm restart of the firmware:
+ * ASC CPU and RTKit session stopped and booted again, initdata graph and
+ * queue provider rebuilt, power domains and the retained UAT root left as
+ * they are (no PREPARE, ACTIVATE, CLOSE or power command). Accepted only
+ * with nothing in flight (no job, packet, worker or reset); refused
+ * otherwise without touching anything. A failure after the runtime was
+ * taken leaves SchedulerFaulted set and the runtime stopped for the
+ * ordinary teardown. No reset DDI calls this yet: its only caller is the
+ * drill escape below. Wom1GpuReset v5 (Restart) records every call. */
+NTSTATUS AdmissionPlatformRuntimeRestart(_Inout_ ADMISSION_CONTEXT *Context);
+/* Firmware restart drill escape (ADMISSION_FW_RESTART_DRILL): refused with
+ * STATUS_NOT_SUPPORTED unless the device value Wom1FwRestartDrillAllowed
+ * was 1 at runtime start. */
+NTSTATUS AdmissionPlatformFwRestartDrillEscape(
+    _Inout_ ADMISSION_CONTEXT *Context, _In_ const DXGKARG_ESCAPE *Args);
 NTSTATUS AdmissionGpuvaG3FaultDrillEscape(_Inout_ ADMISSION_CONTEXT *Context,
     _In_ const DXGKARG_ESCAPE *Args);
 BOOLEAN AdmissionGpuvaG3FaultDrillApply(_Inout_ ADMISSION_CONTEXT *Context,
@@ -2137,6 +3040,10 @@ NTSTATUS AdmissionDynamicRenderBuild(
     _Out_ ULONGLONG *AllocationBytes);
 NTSTATUS AdmissionScanoutStart(_Inout_ ADMISSION_CONTEXT *Context);
 NTSTATUS AdmissionScanoutStop(_Inout_ ADMISSION_CONTEXT *Context);
+/* RQ-1: the vsync tick timer, its DPC, the MPO commit DPC with the HOLD-3
+ * deadline timer and the MPO publish DPC/work item are stopped; scan-out
+ * ownership and mappings stay. Idempotent; PASSIVE_LEVEL. */
+VOID AdmissionScanoutQuiesce(_Inout_ ADMISSION_CONTEXT *Context);
 /* D3D-FS1: TRUE for A8R8G8B8, and for A8B8G8R8 when the hypervisor scans
  * out RGBA8888 (APPLE_AGX_SCANOUT_CAP_RGBA8888). */
 /* rc110 receipt: the qualified broker's ABI version and capabilities. */
@@ -2179,6 +3086,10 @@ NTSTATUS AdmissionScanoutCommit(
     _In_ D3DKMDT_VIDPN_PRESENT_PATH_SCALING Scaling);
 NTSTATUS AdmissionScanoutSetVisible(
     _Inout_ ADMISSION_CONTEXT *Context, _In_ BOOLEAN Visible);
+/* An allocation ends (Destroyed) or VidMm moves its content: a picture held
+ * for a hidden source is no longer shown from it. */
+VOID AdmissionScanoutForget(_Inout_opt_ ADMISSION_CONTEXT *Context,
+                            _In_opt_ HANDLE Allocation, _In_ BOOLEAN Destroyed);
 NTSTATUS AdmissionScanoutQueuePresent(
     _Inout_ ADMISSION_CONTEXT *Context,
     _In_ const DXGKARG_SETVIDPNSOURCEADDRESS *Args);
@@ -2189,6 +3100,133 @@ VOID AdmissionScanoutTagMpoFlip(_Inout_ ADMISSION_CONTEXT *Context,
 VOID AdmissionScanoutClearMpoFlip(_Inout_ ADMISSION_CONTEXT *Context);
 NTSTATUS AdmissionScanoutMpoPlaneOff(_Inout_ ADMISSION_CONTEXT *Context,
                                      _In_ ULONGLONG PresentId);
+/* S2 (all inert unless AdmissionScanoutMpoEffective). */
+/* TRUE iff the Wom1MpoTwoPlanes switch was not 0 at StartDevice (absent =
+ * on, C2/C5 opt-out), the broker
+ * advertised CAPABILITIES bit 9 and REG_NEGOTIATED read back 0x200. */
+BOOLEAN AdmissionScanoutMpoEffective(_In_opt_ ADMISSION_CONTEXT *Context);
+/* STRETCH-1: effective AND the broker advertised CAP_SCALED_SOURCE (bit 8):
+ * a layer record's source size may differ from its destination's. */
+BOOLEAN AdmissionScanoutMpoScaledSource(_In_opt_ ADMISSION_CONTEXT *Context);
+/* C2 (MPO contract version 9): the committed source mode's panel placement
+ * (PresentWidth/Height and PresentDestOrigin/Size of the committed panel
+ * state) as an MPO mode map.  FALSE before a commit.  Any IRQL. */
+BOOLEAN AdmissionScanoutMpoModeMap(_In_opt_ ADMISSION_CONTEXT *Context,
+                                   _Out_ ADMISSION_MPO_MODE_MAP *Map);
+/* Pool view for plane placement: segment base, pool bytes. */
+BOOLEAN AdmissionScanoutMpoPool(_In_ ADMISSION_CONTEXT *Context,
+                                _Out_ ULONGLONG *SegmentBase,
+                                _Out_ ULONGLONG *PoolBytes);
+/* Slot 1 may be on screen: the driver queued a two-layer commit whose
+ * removal has not latched, or REG_ACTIVE_LAYERS bit 1 is set. */
+BOOLEAN AdmissionScanoutMpoSlot1MayShow(_In_ ADMISSION_CONTEXT *Context);
+/* HOLD-1: no scan-out commit is outstanding (the scan-out gate is free);
+ * readable at any IRQL. */
+BOOLEAN AdmissionScanoutMpoGateFree(_In_ ADMISSION_CONTEXT *Context);
+/* HOLD-1: commit the held plane set; scan-out ISR context (device IRQL). */
+VOID AdmissionMpoCommitPending(_In_ ADMISSION_CONTEXT *Context);
+/* HOLD-2: the one commit path with its source (ADMISSION_MPO_TIMING_COMMIT_*). */
+VOID AdmissionMpoCommitPendingSource(_In_ ADMISSION_CONTEXT *Context,
+                                     _In_ ULONG Source);
+VOID AdmissionMpoTimingRecord(_In_opt_ ADMISSION_CONTEXT *Context, _In_ ULONG Kind,
+                              _In_ ULONG Mask, _In_ ULONGLONG Id);
+/* Scan-out start / stop (PASSIVE). */
+VOID AdmissionMpoCommitDpcStart(_In_opt_ ADMISSION_CONTEXT *Context);
+VOID AdmissionMpoCommitDpcStop(_In_opt_ ADMISSION_CONTEXT *Context);
+/* HOLD-3: a latch (Latch TRUE) or a vertical tick seen by the scan-out ISR. */
+VOID AdmissionMpoNoteLatch(_In_ ADMISSION_CONTEXT *Context);
+VOID AdmissionMpoNoteTick(_In_ ADMISSION_CONTEXT *Context);
+/* HOLD-3b: the latch handler (Latch TRUE) and the vertical tick hand a held
+ * set to the commit DPC (deadline rule); they never commit it. */
+VOID AdmissionMpoQueueCommit(_In_ ADMISSION_CONTEXT *Context, _In_ BOOLEAN Latch);
+/* HOLD-3b receipt: after each MPO vsync notification (scan-out ISR). */
+VOID AdmissionMpoNoteNotify(_In_ ADMISSION_CONTEXT *Context);
+/* Queue one V3 commit (Count 1 = removal, 2 = two planes); Completion is
+ * reported at its latch.  PrimaryAddress is the LayerIndex 0 surface
+ * (CRTC_VSYNC physical address bookkeeping). */
+NTSTATUS AdmissionScanoutMpoCommit(
+    _Inout_ ADMISSION_CONTEXT *Context,
+    _In_reads_(Count) const APPLE_AGX_SCANOUT_LAYER *Records,
+    _In_ ULONG Count, _In_ const ADMISSION_MPO_COMPLETION *Completion,
+    _In_ LONGLONG PrimaryAddress);
+/* The PresentIds of the next V2 flip (QueuePresent/QueueDeferred carry
+ * them to its latch); replaces AdmissionScanoutTagMpoFlip's single id. */
+VOID AdmissionScanoutTagMpoFlipSet(
+    _Inout_ ADMISSION_CONTEXT *Context,
+    _In_ const ADMISSION_MPO_COMPLETION *Completion);
+VOID AdmissionScanoutMpoAllPlanesOff(_Inout_ ADMISSION_CONTEXT *Context);
+/* Planes switched off without a swap: completes on the next vsync. */
+NTSTATUS AdmissionScanoutMpoPlaneOffSet(
+    _Inout_ ADMISSION_CONTEXT *Context,
+    _In_ const ADMISSION_MPO_COMPLETION *Completion);
+/* mpo_windows.c: the effective-only Set3 path. */
+NTSTATUS AdmissionMpoSetVidPnSourceAddress3(
+    _Inout_ ADMISSION_CONTEXT *Context,
+    _Inout_ DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 *Args);
+/* Wom1MpoReceipt (PASSIVE_LEVEL; only while effective). */
+void AdmissionRecordMpo(_In_ ADMISSION_CONTEXT *Context);
+/* device_values_windows.c: the display functions' device-key values. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+ULONG AdmissionDeviceDword(_In_opt_ ADMISSION_CONTEXT *Context,
+                           _In_z_ PCWSTR ValueName, _In_ ULONG Default);
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS AdmissionDeviceValueWrite(_In_opt_ ADMISSION_CONTEXT *Context,
+                                   _In_z_ PCWSTR ValueName, _In_ ULONG Type,
+                                   _In_reads_bytes_(Bytes) const VOID *Data,
+                                   _In_ ULONG Bytes);
+/* C1 step 3 (brightness_windows.c).  QueryInterface: DXGK_BRIGHTNESS_
+ * INTERFACE (GUID_DEVINTERFACE_BRIGHTNESS, version 1) and _2
+ * (GUID_DEVINTERFACE_BRIGHTNESS_2, version 2) with exact Size, only on a
+ * started device whose broker advertises CAP_BRIGHTNESS; everything else
+ * (BRIGHTNESS_3 included) is STATUS_NOT_SUPPORTED. */
+VOID AdmissionBrightnessInitialize(_Inout_ ADMISSION_CONTEXT *Context);
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS AdmissionBrightnessQueryInterface(_In_opt_ ADMISSION_CONTEXT *Context,
+                                           _In_opt_ PQUERY_INTERFACE Query);
+/* Fail-closed from here on; waits for running callbacks.  PASSIVE_LEVEL. */
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionBrightnessStop(_Inout_ ADMISSION_CONTEXT *Context);
+/* Latch completion and the coalesced resend; DISPATCH_LEVEL. */
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID AdmissionBrightnessDpc(_Inout_ ADMISSION_CONTEXT *Context);
+_IRQL_requires_(PASSIVE_LEVEL)
+void AdmissionRecordBrightness(_In_ ADMISSION_CONTEXT *Context);
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionScanoutColorTestRefresh(_Inout_ ADMISSION_CONTEXT *Context);
+/* Scan-out runtime side (scanout_windows.c). */
+NTSTATUS AdmissionScanoutBrightnessInfo(
+    _In_ ADMISSION_CONTEXT *Context,
+    _Out_ APPLE_AGX_SCANOUT_BRIGHTNESS *Brightness);
+_IRQL_requires_max_(DISPATCH_LEVEL)
+ULONG AdmissionScanoutBrightnessSubmit(_Inout_ ADMISSION_CONTEXT *Context,
+                                       _In_ ULONG Mnits);
+_IRQL_requires_max_(DISPATCH_LEVEL)
+ULONG AdmissionScanoutBrightnessTakeOutcome(_Inout_ ADMISSION_CONTEXT *Context);
+/* Return values of TakeOutcome. */
+#define ADMISSION_BRIGHTNESS_SWAP_NONE 0u
+#define ADMISSION_BRIGHTNESS_SWAP_LATCHED 1u
+#define ADMISSION_BRIGHTNESS_SWAP_FAILED 2u
+_IRQL_requires_max_(DISPATCH_LEVEL)
+BOOLEAN AdmissionScanoutPresentGateFree(_In_ ADMISSION_CONTEXT *Context);
+/* C1 step 1: records one DxgkDdiQueryInterface request and the status it
+ * is answered with; publishes Wom1QueryInterface at PASSIVE_LEVEL. */
+_IRQL_requires_(PASSIVE_LEVEL)
+void AdmissionRecordQueryInterface(_In_opt_ ADMISSION_CONTEXT *Context,
+                                   _In_opt_ const QUERY_INTERFACE *Query,
+                                   _In_ NTSTATUS Status);
+void AdmissionRecordMpoPeriodic(_In_opt_ ADMISSION_CONTEXT *Context);
+/* NP-1: queue the periodic MPO publish from a path that may run above
+ * PASSIVE_LEVEL (Set3); no-op above DISPATCH_LEVEL or without the work item. */
+void AdmissionQueueMpoPublish(_In_opt_ ADMISSION_CONTEXT *Context);
+/* NP-1: allocate (scanout start, PASSIVE) / drain and free (scanout stop,
+ * PASSIVE) the Set3-side publish work item. */
+_IRQL_requires_(PASSIVE_LEVEL)
+void AdmissionMpoPublishStart(_In_opt_ ADMISSION_CONTEXT *Context);
+_IRQL_requires_(PASSIVE_LEVEL)
+void AdmissionMpoPublishStop(_In_opt_ ADMISSION_CONTEXT *Context);
+/* S2-1b: Wom1MpoGateReceipt (PASSIVE_LEVEL; ignored above). */
+void AdmissionRecordMpoGate(_In_ ADMISSION_CONTEXT *Context);
+LONGLONG AdmissionMpoGateQpc(_In_ ADMISSION_CONTEXT *Context);
 NTSTATUS AdmissionScanoutSetTimelinePaused(_Inout_ ADMISSION_CONTEXT *Context,
                                           _In_ BOOLEAN Paused);
 VOID AdmissionScanoutDpc(_Inout_ ADMISSION_CONTEXT *Context);
@@ -2239,7 +3277,67 @@ VOID AdmissionRecordVisibleScanout(
 
 DXGKDDI_ADD_DEVICE AdmissionDdiAddDevice;
 DXGKDDI_START_DEVICE AdmissionDdiStartDevice;
+/* F1-k: the registered StartDevice: AdmissionDdiStartDevice plus the start
+ * policy's return handling (lifecycle.c). */
+DXGKDDI_START_DEVICE AdmissionDdiStartDeviceGated;
 DXGKDDI_STOP_DEVICE AdmissionDdiStopDevice;
+/* PD-1c (KMD-D2): one stop path for StopDevice (Caller 2), the post-display
+ * release (26) and failed-start teardown (0xF); RemoveDevice records Caller 3. */
+#define ADMISSION_STOP_CALLER_STOP 2u
+#define ADMISSION_STOP_CALLER_RELEASE 26u
+#define ADMISSION_STOP_CALLER_REMOVE 3u
+#define ADMISSION_STOP_CALLER_START_FAILED 0xFu
+#define ADMISSION_STOP_FILL_DONE 0u
+#define ADMISSION_STOP_FILL_RAM_SKIP 1u
+#define ADMISSION_STOP_FILL_MAP_FAIL 2u
+#define ADMISSION_STOP_FILL_NA 3u
+#define ADMISSION_STOP_SOURCE_POST 0u
+#define ADMISSION_STOP_SOURCE_NONE 3u
+typedef struct _ADMISSION_STOP_EVENT {
+  ULONG Caller, TargetIdIn, MappedTargetId, Status;
+  APPLE_AGX_RELEASE_INFO Info;
+  ULONG SurfaceSource, FrameBufferState, FillResult, FillUs;
+  ULONG OwnershipBefore, BrokerReleaseResult;
+  /* RQ-1 (EXP3181, Wom1StopReceipt v2): ADMISSION_STOP_REFUSED_* of a
+   * refused stop/remove in bits 0-7; ADMISSION_STOP_DETAIL_QUIESCED and
+   * _PINNED; quiesce failures (ADMISSION_STOP_QUIESCE_*) in bits 16-23. */
+  ULONG Detail, DetailReserved;
+} ADMISSION_STOP_EVENT;
+#define ADMISSION_STOP_CALLER_UNLOAD 0x10u
+#define ADMISSION_STOP_REFUSED_DEVICE_COUNT 1u
+#define ADMISSION_STOP_REFUSED_G3 2u
+#define ADMISSION_STOP_REFUSED_SCANOUT 3u
+#define ADMISSION_STOP_REFUSED_PAGING 4u
+#define ADMISSION_STOP_REFUSED_PLATFORM 5u
+#define ADMISSION_STOP_REFUSED_SCHEDULER 6u
+#define ADMISSION_STOP_REFUSED_BACKEND 7u
+#define ADMISSION_STOP_REFUSED_MEMORY 8u
+#define ADMISSION_STOP_REFUSED_INTERRUPT 9u
+#define ADMISSION_STOP_REFUSED_OBJECTS 10u
+#define ADMISSION_STOP_REFUSED_B1 11u
+#define ADMISSION_STOP_DETAIL_QUIESCED 0x100u
+#define ADMISSION_STOP_DETAIL_PINNED 0x200u
+#define ADMISSION_STOP_QUIESCE_POOL 0x10000u
+#define ADMISSION_STOP_QUIESCE_PAGING 0x20000u
+#define ADMISSION_STOP_QUIESCE_PLATFORM 0x40000u
+#define ADMISSION_STOP_QUIESCE_CORRELATION 0x80000u
+/* RQ-1: DriverEntry hands over the driver object; a quiesce that could not
+ * prove every callback finished pins it for good (the image then never
+ * unloads). */
+VOID AdmissionRememberDriverObject(_In_ PDRIVER_OBJECT DriverObject);
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS AdmissionStopDeviceInternal(_Inout_ ADMISSION_CONTEXT *Context,
+                                     _Inout_ ADMISSION_STOP_EVENT *Event);
+/* 3085: DriverEntry keeps the service key path for the stop-ring mirror. */
+VOID AdmissionRememberServicePath(_In_ PUNICODE_STRING RegistryPath);
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionRecordStopReceipt(_In_opt_ PDEVICE_OBJECT DeviceObject,
+                                _In_ const ADMISSION_STOP_EVENT *Event);
+/* PD-1c (KMD-D2): body of DxgkDdiStopDeviceAndReleasePostDisplayOwnership. */
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS AdmissionScanoutReleasePostDisplay(
+    _Inout_ ADMISSION_CONTEXT *Context, _In_ D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
+    _Out_ PDXGK_DISPLAY_INFORMATION DisplayInfo);
 DXGKDDI_REMOVE_DEVICE AdmissionDdiRemoveDevice;
 DXGKDDI_DISPATCH_IO_REQUEST AdmissionDdiDispatchIoRequest;
 DXGKDDI_INTERRUPT_ROUTINE AdmissionDdiInterruptRoutine;
@@ -2278,6 +3376,11 @@ DXGKDDI_QUERYVIDPNHWCAPABILITY AdmissionTraceDdiQueryVidPnHWCapability;
 DXGKDDI_SETVIDPNSOURCEADDRESS AdmissionDdiSetVidPnSourceAddress;
 DXGKDDI_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3
     AdmissionDdiSetVidPnSourceAddressWithMultiPlaneOverlay3;
+/* S2 (mpo_windows.c): registered always; dxgkrnl calls them only while
+ * DRIVERCAPS.SupportMultiPlaneOverlay is TRUE (R22). */
+DXGKDDI_CHECKMULTIPLANEOVERLAYSUPPORT3
+    AdmissionDdiCheckMultiPlaneOverlaySupport3;
+DXGKDDI_GETMULTIPLANEOVERLAYCAPS AdmissionDdiGetMultiPlaneOverlayCaps;
 DXGKDDI_STOP_DEVICE_AND_RELEASE_POST_DISPLAY_OWNERSHIP
 AdmissionDdiStopDeviceAndReleasePostDisplayOwnership;
 DXGKDDI_NOTIFY_ACPI_EVENT AdmissionDdiNotifyAcpiEvent;
@@ -2313,6 +3416,11 @@ BOOLEAN AdmissionGpuvaG3PrivateReset(ADMISSION_CONTEXT *);
 BOOLEAN AdmissionGpuvaG3CompleteJobTimestamp(ADMISSION_CONTEXT *,
     ADMISSION_RENDER_CONTEXT *, ULONG Fence, ULONGLONG TimestampVa,
     ULONGLONG TimestampEndNs);
+/* Receipt-only: writes Wom1BrokerRunReceipt; skips a busy G3 lock. */
+VOID AdmissionGpuvaG3BrokerRunExport(ADMISSION_CONTEXT *, HANDLE Key);
+/* Applies Wom1PagingIndexGrow, Wom1PagingLeafBuffer and Wom1PrivateSceneFit and writes their
+ * receipts; all wait for the next export when the G3 lock is busy. */
+VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *, HANDLE Key);
 /* L1 receipt-only: enables the G3 lock profile on its first call and writes
  * Wom1G3LockProfile (and Wom1G3LockProfileHot when Dense) into Key. */
 VOID AdmissionGpuvaG3LockProfileExport(ADMISSION_CONTEXT *, HANDLE Key,
@@ -2321,6 +3429,8 @@ VOID AdmissionGpuvaG3LockProfileExport(ADMISSION_CONTEXT *, HANDLE Key,
 __declspec(noinline) VOID AdmissionGpuvaG3PrivateCancel(ADMISSION_RENDER_CONTEXT *, ULONG, BOOLEAN);
 VOID AdmissionGpuvaG3PrivatePreempt(ADMISSION_RENDER_CONTEXT *, ULONG);
 BOOLEAN AdmissionGpuvaG3PrivateReported(ADMISSION_CONTEXT *, ADMISSION_RENDER_CONTEXT *, ULONG);
+VOID AdmissionGpuvaG3CaptureHangStreams(ADMISSION_CONTEXT *,
+    ADMISSION_GPU_HANG_CAPTURE *);
 VOID AdmissionGpuvaG3CaptureFaultMapping(ADMISSION_CONTEXT *,
     const ADMISSION_GPU_FAULT_EVENT *, ADMISSION_GPU_FAULT_MAPPING *);
 /* Phase 5a: bind the head pending submission into the empty render slot
@@ -2380,6 +3490,7 @@ DXGKDDI_CONTROLINTERRUPT AdmissionDdiControlInterrupt;
 DXGKDDI_CREATECONTEXT AdmissionDdiCreateContext;
 DXGKDDI_DESTROYCONTEXT AdmissionDdiDestroyContext;
 DXGKDDI_RENDERKM AdmissionDdiRenderKm;
+DXGKDDI_RENDERGDI AdmissionDdiRenderGdi;
 DXGKDDI_QUERYDEPENDENTENGINEGROUP AdmissionDdiQueryDependentEngineGroup;
 DXGKDDI_QUERYENGINESTATUS AdmissionDdiQueryEngineStatus;
 DXGKDDI_RESETENGINE AdmissionDdiResetEngine;
@@ -2405,12 +3516,15 @@ NTSTATUS AdmissionGpuvaG3AttachContext(ADMISSION_RENDER_CONTEXT *Context,
 /* G2 HW2b: give the context's process its present arena when it is idle;
  * failure leaves the process without one (receipt Wom1G2PresentArena). */
 NTSTATUS AdmissionGpuvaG3EnsurePresentArena(ADMISSION_RENDER_CONTEXT *Context);
+/* The same for the arena of a GDI context (apple_agx_gdi_job.h). */
+NTSTATUS AdmissionGpuvaG3EnsureGdiArena(ADMISSION_RENDER_CONTEXT *Context);
 /* G2 HW2b: queue a GPUVA present blt as a KMD compute job in the presenting
- * process's VM. STATUS_NOT_SUPPORTED leaves the present to the CPU path. */
+ * process's VM. STATUS_NOT_SUPPORTED: no job was queued and the fence is unclaimed.
+ * *Path is the Wom1G2PresentPath reason. */
 NTSTATUS AdmissionGpuvaG3SubmitPresentCompute(ADMISSION_CONTEXT *Adapter,
     ADMISSION_RENDER_CONTEXT *Context, const DXGKARG_SUBMITCOMMANDVIRTUAL *Args,
     const ADMISSION_PRESENT_BLT_COMMAND *Command,
-    const APPLE_AGX_GDI_RECT *Rects, ULONG RectCount);
+    const APPLE_AGX_GDI_RECT *Rects, ULONG RectCount, _Out_ ULONG *Path);
 VOID AdmissionGpuvaG3DetachContext(ADMISSION_RENDER_CONTEXT *Context);
 VOID AdmissionGpuvaG3NoteAllocationPaging(ADMISSION_CONTEXT *Context,
                                           HANDLE Allocation, ULONG Operation,

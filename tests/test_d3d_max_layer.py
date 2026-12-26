@@ -131,11 +131,19 @@ class MaxLayerProjection(unittest.TestCase):
         cls.tmp.cleanup()
 
     def test_d3d_contexts_run_the_pass_right_before_texture_lowering(self):
-        body = function_body(self.state, 'agx_shader_initialize')
+        # The passes are in a function of their own since the pass store:
+        # d3d_robust reaches it at creation and when the passes run late.
+        body = function_body(self.state, 'agx_win32_shader_passes')
+        create = function_body(self.state, 'agx_shader_initialize')
+        self.assertEqual(create.count('agx_win32_shader_passes(dev, so, nir, support_lod_bias, robust, d3d_robust);'), 1)
+        self.assertIn('(d3d_robust ? AGX_WIN32_PASS_D3D : 0);', create)
+        self.assertIn('so->windows_passes & AGX_WIN32_PASS_D3D);',
+                      function_body(self.state, 'agx_win32_shader_passes_again'))
         call = re.search(r'if \(d3d_robust\)\s+NIR_PASS\(_, nir, agx_win32_lower_d3d_layer_clamp\);\s+'
                          r'NIR_PASS\(_, nir, agx_nir_lower_texture\);', body)
         self.assertTrue(call, 'layer clamp call')
         self.assertEqual(body.count('agx_win32_lower_d3d_layer_clamp'), 1)
+        self.assertEqual(self.state.count('NIR_PASS(_, nir, agx_win32_lower_d3d_layer_clamp)'), 1)
 
 
 if __name__ == '__main__':

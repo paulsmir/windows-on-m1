@@ -13,6 +13,7 @@ projection with unsigned bit-fields; no overflowing enum bit-field may remain.
 """
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+import os
 import re
 import shutil
 import subprocess
@@ -27,7 +28,8 @@ VALUE = re.compile(r"(\w+)\s*=\s*(0x[0-9a-fA-F]+|\d+)")
 
 
 def local(*parts):
-    for base in (ROOT / ".local", ROOT.parents[1] / ".local"):
+    trees = [Path(os.environ["AGX_LOCAL_TREE"])] if "AGX_LOCAL_TREE" in os.environ else []
+    for base in (*trees, ROOT / ".local", ROOT.parents[1] / ".local"):
         path = base.joinpath(*parts)
         if path.exists():
             return path
@@ -130,6 +132,89 @@ class AgxEnumBitfieldsMsAbi(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("changes value from 5 to -3", result.stderr)
         self.assertEqual(result.stderr.count("changes value"), 1)
+
+    def scanner(self):
+        spec = spec_from_file_location("enum_bitfield_scan", SCRIPT.with_name("enum_bitfield_scan.py"))
+        module = module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_every_overflowing_field_of_the_windows_build_is_a_repaired_one(self):
+        scanner, mesa = self.scanner(), local("reference", "mesa")
+        generated = local("accelerated-desktop-ad03", "mesa-build", "src")
+        roots = [mesa / "src" / d for d in ("asahi/compiler", "asahi/lib", "asahi/layout", "asahi/libagx", "asahi/genxml",
+                                            "compiler", "util", "poly", "mesa", "gallium/include", "gallium/auxiliary",
+                                            "gallium/drivers/asahi", "gallium/frontends/wgl")]
+        found = scanner.scan([*roots, generated / "asahi", generated / "compiler", generated / "util/format"])
+        shader_info = SCRIPT.with_name("project-shader-info-abi.py").read_text()
+        self.assertEqual({(Path(f).name, field) for f, _, field, _, _ in filter(scanner.overflows, found)},
+                         {("agx_compiler.h", f) for _, f, _ in self.closure.SIGNED_ENUM_BITFIELDS} |
+                         {("agx_linker.h", f) for f in ("rgb_func", "rgb_src_factor", "rgb_dst_factor", "alpha_func",
+                                                        "alpha_src_factor", "alpha_dst_factor", "overlap")} |
+                         {("shader_info.h", f) for f in re.findall(r'"unsigned (\w+):\d;"', shader_info)})
+        # all of them were evaluated, pipe_format included
+        self.assertEqual([entry for entry in found if entry[4] is None or entry[3] is None], [])
+        self.assertIn(("p_state.h", "format", 12), {(Path(f).name, n, w) for f, _, n, w, _ in found})
+
+    def test_own_code_has_no_enum_bitfield(self):
+        found = self.scanner().scan([ROOT / "drivers"])
+        self.assertEqual([e for e in found if "/windows-overlay/" not in e[0]], [])
+
+    def test_the_build_refuses_a_new_signed_field(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            project, native, evidence, mesa, generated = (tmp / n for n in ("p", "n", "e", "m", "g"))
+            good = "enum k { A, B = 5 };\ntypedef enum { C = 3 } t;\nstruct s { unsigned a : 3; enum k b : 4; t c : 3; };\n"
+            places = (evidence / "agx_ir.h", native / "src/x.h", mesa / "src/compiler/nir/nir.h",
+                      project / "drivers/apple-agx/mesa/winsys/w.h", generated / "g.h")
+            for place in places:
+                place.parent.mkdir(parents=True, exist_ok=True)
+                place.write_text(good)
+            raw = native / "src/asahi/compiler/agx_compiler.h"  # the copy the evidence directory replaces
+            raw.parent.mkdir(parents=True)
+            raw.write_text("enum k { A, B = 5 };\nstruct r { enum k b : 3; };\n")
+
+            def check():
+                return self.closure.refuse_signed_enum_bitfields(project, native, evidence, mesa, [generated])
+            self.assertEqual(check()["checked"], 10)
+            for place in places:
+                for bad in ("struct q { enum k f : 3; };", "struct q { t f : 2; };", "struct q { t e : 3, f : 2; };",
+                            "enum u { U = UNKNOWN }; struct q { enum u f : 8; };"):
+                    place.write_text(good + bad)
+                    with self.assertRaisesRegex(RuntimeError, r"lose values under the MSVC ABI.* f:"):
+                        check()
+                place.write_text(good)
+        text = SCRIPT.read_text()
+        self.assertLess(text.index("manifest['enum_bitfields'] = refuse_signed_enum_bitfields("),
+                        text.index("command_file = build / 'compile_commands.json'"))
+
+    @unittest.skipIf(shutil.which("clang") is None, "clang not available")
+    def test_windows_abi_keeps_every_value_of_the_projected_header(self):
+        """the header's own declarations, compiled for Windows: a store of the largest value of each field"""
+        def compiles(text):
+            fields = {f: re.search(r"^\s*((?:enum \w+|unsigned)\s+%s\s*:\s*%d);" % (f, w), text, re.M).group(1)
+                      for _, f, w in self.closure.SIGNED_ENUM_BITFIELDS}
+            unit = ""
+            for enum, field, _ in self.closure.SIGNED_ENUM_BITFIELDS:
+                unit += ("enum %s { %s_0, %s_MAX = %d };\nstruct s_%s { %s; };\nvoid f_%s(struct s_%s *p) { p->%s = %s_MAX; }\n"
+                         % (enum, field, field, self.maxima[enum], field, fields[field], field, field, field, field))
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "u.c"
+                path.write_text(unit)
+                return subprocess.run(["clang", "--target=aarch64-pc-windows-msvc", "-ffreestanding", "-fsyntax-only",
+                                       "-Werror=bitfield-constant-conversion", str(path)], capture_output=True, text=True)
+        old = compiles(self.header)
+        self.assertNotEqual(old.returncode, 0)
+        self.assertEqual(old.stderr.count("changes value"), 5, old.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            unit = Path(tmp) / "home/agx_pack.c"
+            unit.parent.mkdir()
+            for header in self.compiler_dir.glob("*.h"):
+                shutil.copy2(header, unit.parent / header.name)
+            unit.write_text("")
+            _, include, _ = self.closure.prepare_unsigned_bitfield_header([unit], Path(tmp) / "out")
+            new = compiles((include / "agx_compiler.h").read_text())
+        self.assertEqual(new.returncode, 0, new.stderr)
 
     def test_the_closure_compiles_against_the_projection(self):
         text = SCRIPT.read_text()

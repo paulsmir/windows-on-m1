@@ -62,7 +62,7 @@ typedef struct {void *DeviceHandle;NTSTATUS (*DxgkCbSynchronizeExecution)(void*,
 typedef struct {int PagingLock,SchedulerLock,InterfaceValid;volatile LONG SchedulerInitialized,SchedulerFaulted,SchedulerDpcPending;
  volatile LONG PagingPending,PagingDpcPending,PagingDpcsActive;unsigned DispatchedFence,CpuQueueHead,CpuQueueCount;
  int BackendImage;PACKET RenderPacket;INTERFACE Interface;APPLE_AGX_SCHEDULER Scheduler, PagingScheduler; ULONG LiveAdditivePaging, PagingActiveNode, PagingNodeHead, PagingNodeCount; LONG PagingWorkersActive;
- ULONG PreemptBeganMs,PreemptBeganFence;volatile LONG PreemptRefusals;} ADMISSION_CONTEXT;
+ ULONG GdiLostFence;volatile LONG GdiLostReporting;ULONG PreemptBeganMs,PreemptBeganFence;volatile LONG PreemptRefusals;} ADMISSION_CONTEXT;
 typedef struct {ADMISSION_CONTEXT *Context;APPLE_AGX_PREEMPTION Preemption; ULONG Node;} ADMISSION_PREEMPTION_NOTIFICATION;
 static ADMISSION_CONTEXT *current;
 static int locks,injectAfterUnlock,injectInsideNotify,interrupts,dpcs,dispatches,syncFails;
@@ -93,6 +93,8 @@ static int AdmissionRenderPacketDiscardQueued(PACKET *p,unsigned f){(void)p;(voi
 static int AdmissionBackendImageReleaseSubmission(int *b,unsigned f){(void)b;(void)f;assert(0);return 0;}
 static void AdmissionCpuQueueReleaseContextsLocked(ADMISSION_CONTEXT *a){(void)a;assert(locks==2);}
 static void AdmissionPagingUpdateIdleLocked(ADMISSION_CONTEXT *a){(void)a;assert(locks==2);}
+/* No GDI fence is lost here. */
+static void AdmissionSchedulerEndLostFence(ADMISSION_CONTEXT *a){(void)a;assert(0);}
 static void AdmissionDispatchQueuedWork(ADMISSION_CONTEXT *a){(void)a;assert(!locks);++dispatches;}
 static NTSTATUS synchronize(void *d,BOOLEAN(*fn)(void*),void *arg,ULONG message,BOOLEAN *result){
  (void)d;assert(!locks && message==0);

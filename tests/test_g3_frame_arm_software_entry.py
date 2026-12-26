@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 import unittest
 
+import umd_slot_mock  # umd_slot_array.h is on the include path
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -99,8 +101,9 @@ struct RuntimeHandle { HANDLE handle; };
 struct ADMISSION_UMD_ADAPTER {RuntimeHandle RuntimeAdapter;};
 struct Callbacks { HRESULT (*pfnEscapeCb)(HANDLE,D3DDDICB_ESCAPE*); };
 struct ScreenBuffer { bool Active; UINT KernelAllocation; ULONGLONG CanonicalGpuVa; };
+#include "umd_slot_array.h"
 struct ADMISSION_UMD_DEVICE {
- int ScreenBufferLock; ScreenBuffer ScreenBuffers[2]; bool DwmFrameArmAttempted;
+ int ScreenBufferLock; ADMISSION_UMD_SLOT_ARRAY<ScreenBuffer,2> ScreenBuffers; bool DwmFrameArmAttempted;
  UINT DwmFrameLastAllocation; ULONGLONG DwmFrameLastVa; UINT DwmFrameArmAttempts;
  Callbacks *KernelCallbacks; ADMISSION_UMD_ADAPTER *Adapter;
  RuntimeHandle RuntimeDevice; HANDLE KernelContext;
@@ -125,6 +128,10 @@ static bool AdmissionDwmFrameClaim(ADMISSION_CONTEXT*){return claim;}
 static void AdmissionDwmFrameRelease(ADMISSION_CONTEXT*){}
 static ADMISSION_G3_PROCESS *AdmissionGpuvaG3FindProcess(ADMISSION_G3_STATE *s,HANDLE h){return h==s->Process?s->Process:nullptr;}
 static void AdmissionUmdDiagnostic(const char*,HRESULT,UINT*,size_t){}
+enum { AgxWaitFrameArmEscape };
+static int umdWaits=0;
+static unsigned AdmissionUmdWaitBegin(unsigned){++umdWaits;return 1;}
+static void AdmissionUmdWaitEnd(unsigned){--umdWaits;}
 static const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *AdmissionG3CopyPte(ADMISSION_G3_PROCESS *,ULONGLONG){return nullptr;}
 static LONG InterlockedCompareExchange(LONG *p,LONG value,LONG expected){LONG old=*p;if(old==expected)*p=value;return old;}
 static LONG InterlockedIncrement(LONG *p){return ++*p;}
@@ -155,7 +162,7 @@ int main(int argc,char **argv) {
   ADMISSION_UMD_DEVICE d{};d.KernelCallbacks=&cb;d.Adapter=&a;
   d.RuntimeDevice.handle=&kd;d.KernelContext=&context;
   assert(AdmissionUmdGpuvaFrameArm(&d,0x80,0x10000)==0x10000);
-  assert(lastFlags==0 && blocked==0);assert(d.DwmFrameArmAttempted);
+  assert(lastFlags==0 && blocked==0 && umdWaits==0);assert(d.DwmFrameArmAttempted);
   assert(adapter.DwmFrameProbe.Entries[0].Allocation==0x80);
   assert(adapter.DwmFrameProbe.Entries[0].GraphProcessId==99);
   assert(adapter.DwmFrameProbe.Entries[0].CanonicalGpuVa==0x10000);

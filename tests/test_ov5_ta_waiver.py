@@ -69,7 +69,7 @@ PARSER_PROBE = r'''
 #include <string.h>
 #include "apple_agx_g4_submit.h"
 typedef struct {
-  APPLE_AGX_G4_PRIVATE_HEADER header;
+  APPLE_AGX_G4_PRIVATE_HEADER_V2 v2;
   APPLE_AGX_G4_NATIVE_HEADER attachments;
   APPLE_AGX_G4_ATTACHMENT attachment;
   APPLE_AGX_G4_NATIVE_HEADER render;
@@ -88,15 +88,22 @@ static int any(void *c, unsigned long long va, unsigned int bytes, int write,
 }
 static void render(APPLE_AGX_G4_NATIVE_RENDER *r) {
   r->VdmCtrlStreamBase = 0x40000ULL; r->WidthPx = 32u; r->HeightPx = 32u; r->Layers = 1u;
-  r->UtileWidthPx = 32u; r->UtileHeightPx = 32u; r->Samples = 1u; r->SampleSizeBytes = 4u;
+  r->UtileWidthPx = 32u; r->UtileHeightPx = 32u; r->Samples = 1u; r->SampleSizeBytes = 8u;
+  r->Flags = 1u << 2; r->IspScissorBase = 0x40000ULL; r->IspDbiasBase = 0x40000ULL;
 }
 static int plain(unsigned short vdm, unsigned short cdm, unsigned flags, int *ta) {
-  PLAIN p; APPLE_AGX_G4_SUBMIT_VIEW v; APPLE_AGX_G4_FAILURE f; int r;
+  PLAIN p; APPLE_AGX_G4_SUBMIT_VIEW v; APPLE_AGX_G4_FAILURE f; int r; unsigned i;
   memset(&p, 0, sizeof(p));
-  p.header.Magic = APPLE_AGX_G4_PRIVATE_MAGIC; p.header.Version = 1u;
-  p.header.HeaderBytes = sizeof(p.header);
-  p.header.CommandBytes = (unsigned)(sizeof(p) - sizeof(p.header));
-  p.header.CommandVa = 0x20000ULL;
+  p.v2.Base.Magic = APPLE_AGX_G4_PRIVATE_MAGIC;
+  p.v2.Base.Version = APPLE_AGX_G4_PRIVATE_VERSION_PROCESS_VA;
+  p.v2.Base.HeaderBytes = sizeof(p.v2);
+  p.v2.Base.CommandBytes = (unsigned)(sizeof(p) - sizeof(p.v2));
+  p.v2.Base.CommandVa = 0x20000ULL;
+  p.v2.Base.Reserved = APPLE_AGX_G4_COLOR_BGRA8;
+  for (i = 0; i < APPLE_AGX_G4_PROCESS_RANGE_COUNT; ++i) {
+    p.v2.Process[i].Va = 0x100000ULL + i * 0x400000ULL; p.v2.Process[i].Bytes = 0x10000u;
+  }
+  p.v2.Process[2].Bytes = 0x400000u; p.v2.Process[3].Bytes = 0x20000u;
   p.attachments.Type = APPLE_AGX_G4_FRAGMENT_ATTACHMENTS;
   p.attachments.Size = sizeof(p.attachment);
   p.attachments.VdmBarrier = 0xffffu; p.attachments.CdmBarrier = 0xffffu;
@@ -105,12 +112,12 @@ static int plain(unsigned short vdm, unsigned short cdm, unsigned flags, int *ta
   p.render.VdmBarrier = vdm; p.render.CdmBarrier = cdm;
   render(&p.payload);
   r = (int)AppleAgxG4ParseSubmitFlagsEx(&p, sizeof(p), sizeof(p), 0x20000ULL,
-      p.header.CommandBytes, flags, any, 0, &v, &f);
+      p.v2.Base.CommandBytes, flags, any, 0, &v, &f);
   *ta = v.TaIndependent;
   /* the v5 entry point (the KMD's submit and preflight) agrees */
   {
     int r5 = (int)AppleAgxG4ParseSubmitComputeFlagsEx(&p, sizeof(p), sizeof(p),
-        0x20000ULL, p.header.CommandBytes, 0x7fa0u, flags, any, 0, &v, &f);
+        0x20000ULL, p.v2.Base.CommandBytes, 0x7fa0u, flags, any, 0, &v, &f);
     assert(r5 == r && v.TaIndependent == *ta);
   }
   return r;
@@ -404,6 +411,12 @@ int main(void) {
   }
   AdmissionJobWindowOv5WaiverReceiptInitialize(&rc);
   assert(rc.Version == ADMISSION_JOB_WINDOW_OV5W_RECEIPT_VERSION && rc.Bytes == sizeof(rc));
+  /* EXP2292: held back only while a compute with a timestamp block has not started */
+  assert(rc.Deferred == 0u);
+  assert(AdmissionJobWindowOv5WaiverDefer(ADMISSION_JOB_WINDOW_OV5W_WAIVE, 1u, 0ull) == 1u);
+  assert(AdmissionJobWindowOv5WaiverDefer(ADMISSION_JOB_WINDOW_OV5W_WAIVE, 1u, 5ull) == 0u);
+  assert(AdmissionJobWindowOv5WaiverDefer(ADMISSION_JOB_WINDOW_OV5W_WAIVE, 0u, 0ull) == 0u);
+  assert(AdmissionJobWindowOv5WaiverDefer(ADMISSION_JOB_WINDOW_OV5W_CLASS, 1u, 0ull) == 0u);
   assert(AdmissionJobWindowOv5WaiverNote(&rc, ADMISSION_JOB_WINDOW_OV5W_WAIVE, 77, 0x300, 0x4200, 0xa840) == 1u);
   assert(AdmissionJobWindowOv5WaiverNote(&rc, ADMISSION_JOB_WINDOW_OV5W_CLASS, 78, 0, 0, 0) == 1u);
   assert(AdmissionJobWindowOv5WaiverNote(&rc, ADMISSION_JOB_WINDOW_OV5W_COMPUTE_WORK, 79, 0, 0, 0) == 1u);
@@ -433,8 +446,8 @@ class KmdDecision(unittest.TestCase):
             # only with switch, kick, TA_ON_COMPUTE (0 = every class), Q2c, compute
             'available 1 1 0 0 0 0 0',
             'receipt 5 1 0 1 1 1 77 300 4200 a840',
-            # Version, Bytes, Considered, Waived, Placed, Refused[9], Last x4
-            'bytes %d' % (4 * (5 + 9 + 4))])
+            # Version, Bytes, Considered, Waived, Placed, Refused[9], Last x4, Deferred
+            'bytes %d' % (4 * (5 + 9 + 4 + 1))])
 
 
 def section(text, start):
@@ -442,9 +455,9 @@ def section(text, start):
 
 
 class KmdWiring(unittest.TestCase):
-    def test_switch_default_off_read_once_at_start(self):
+    def test_switch_default_off_read_at_start_and_while_running(self):
         text = WORKER.read_text()
-        self.assertEqual(text.count('L"Wom1Ov5TaWaiver"'), 1)
+        self.assertEqual(text.count('L"Wom1Ov5TaWaiver"'), 2)  # start, and AdmissionOv5SwitchReread
         self.assertIn('runtime->Ov5WaiverSwitch =\n'
                       '      AdmissionPlatformSwitchEnabled(Context, L"Wom1Ov5TaWaiver") ? TRUE : FALSE;',
                       text)
@@ -490,7 +503,9 @@ class KmdWiring(unittest.TestCase):
         g3 = G3.read_text()
         self.assertTrue(g3.startswith('#include "render_ov2.h"\n#include "render_ov5.h"\n'))
         flags = section(g3, 'static unsigned int AdmissionG4RenderParseFlags(')
-        self.assertIn('adapter->GpuRenderTaIndependent', flags)
+        # a process that saw the feature keeps sending TA-independent headers after the switch went off
+        self.assertIn('adapter->GpuRenderTaAccepted', flags)
+        self.assertNotIn('GpuRenderTaIndependent', flags)
         self.assertIn('APPLE_AGX_G4_PARSE_RENDER_TA_INDEPENDENT', flags)
         self.assertLess(g3.index('static unsigned int AdmissionG4RenderParseFlags('),
                         g3.index('ADMISSION_G4_RENDER_PARSE_FLAGS(adapter)'))
@@ -537,7 +552,7 @@ class KmdWiring(unittest.TestCase):
 
     def test_kick_decision_uses_the_pure_rule(self):
         text = WORKER.read_text()
-        self.assertEqual(text.count('AdmissionJobWindowOv5WaiverRefusal(1u,'), 1)
+        self.assertEqual(text.count('AdmissionJobWindowOv5WaiverRefusal(1u,'), 2)  # the kick decision and the EXP2292 deferral
         self.assertEqual(text.count('runtime->Ov5Waive = TRUE;'), 1)
         kick = text[text.index('unsigned int ov5w = AdmissionJobWindowOv5WaiverRefusal(1u,'):]
         self.assertLess(kick.index('runtime->Ov5Waive = TRUE;'),
@@ -547,12 +562,105 @@ class KmdWiring(unittest.TestCase):
     def test_receipt_export_is_throttled_and_unflushed(self):
         export = section(WORKER.read_text(), 'static VOID AdmissionJobTimingExportWindows(')
         self.assertEqual(export.count('L"Wom1Ov5WaiverReceipt"'), 2)
-        alone = export[export.index('if (!runtime->JobDiagnostics && runtime->Ov5Waiver) {'):]
+        self.assertEqual(export.count('(runtime->Ov5Waiver || runtime->Ov5WaiverReceipt.Considered != 0u)) {'), 2)
+        alone = export[export.index('      (runtime->Ov5Waiver || runtime->Ov5WaiverReceipt.Considered != 0u)) {'):]
         alone = alone[:alone.index('#endif')]
         self.assertIn('2ULL * (ULONGLONG)frequency.QuadPart', alone)
         self.assertIn('ov5w.Placed = runtime->Provider.QueueProvider.TaLeadWaivedPlaced;', alone)
         self.assertNotIn('ZwFlushKey', export)
-        self.assertIn('!runtime->Ov5Waiver && !runtime->Ov5DrillEnabled) ||', export)
+        self.assertIn('!runtime->Ov5Waiver && !runtime->Ov5DrillEnabled &&\n       (runtime->GpuPerfOff || runtime->GpuPerf.Samples == 0u)) ||', export)
+
+    def test_deferral_precedes_the_pending_head_claim(self):
+        """EXP2292: returning after AdmissionG4PendingKickLocked lost the head and hung the next job."""
+        body = section(WORKER.read_text(), 'static BOOLEAN AdmissionJobWindowKickWindows(')
+        defer, claim = body.index('AdmissionJobWindowOv5WaiverDefer('), body.index('AdmissionG4PendingKickLocked(')
+        self.assertLess(defer, claim)
+        self.assertIn('if (refusal == 0u && !ov5Defer) {', body)
+        self.assertLess(body.index('KeReleaseSpinLock(&adapter->PagingLock', claim), body.index('if (ov5Defer) {'))
+
+    def test_switch_follows_the_registry_in_one_boot(self):
+        """the real AdmissionOv5SwitchReread / AdmissionOv5Publish: at most one read in two seconds, only where the
+        runtime can waive, the feature and the waiver move together, the parser keeps accepting after off"""
+        text = WORKER.read_text()
+        code = text[text.index('static VOID AdmissionOv5Publish('):]
+        code = code[:code.index('#endif')]
+        program = r"""
+#include <assert.h>
+#include <stddef.h>
+typedef long LONG; typedef unsigned char BOOLEAN; typedef unsigned long long ULONGLONG;
+typedef struct { long long QuadPart; } LARGE_INTEGER; typedef const wchar_t *PCWSTR;
+#define VOID void
+#define TRUE 1
+#define FALSE 0
+#define PASSIVE_LEVEL 0
+typedef struct { volatile LONG GpuRenderTaIndependent, GpuRenderTaAccepted; } ADMISSION_CONTEXT;
+typedef struct { volatile LONG Ov5Available, Stopping; BOOLEAN Ov5Waiver, Ov5NoFeature, Ov5StartHeld;
+  ULONGLONG Ov5SwitchQpc; } ADMISSION_PLATFORM_RUNTIME;
+static long long now = 5; static int irql, reads; static BOOLEAN value;
+static int KeGetCurrentIrql(void) { return irql; }
+static LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *f) { LARGE_INTEGER n = {now}; f->QuadPart = 10; return n; }
+static LONG InterlockedExchange(volatile LONG *p, LONG v) { LONG o = *p; *p = v; return o; }
+static LONG InterlockedCompareExchange(volatile LONG *p, LONG v, LONG c) { LONG o = *p; if (o == c) *p = v; return o; }
+static BOOLEAN AdmissionPlatformSwitchEnabled(ADMISSION_CONTEXT *c, PCWSTR n) { (void)c; (void)n; ++reads; return value; }
+CODE
+int main(void) {
+  ADMISSION_CONTEXT c = {0, 0}; ADMISSION_PLATFORM_RUNTIME r = {0};
+#define STEP(t) (now = (t), AdmissionOv5SwitchReread(&c, &r))
+  value = 1; STEP(5); assert(!reads && !r.Ov5Waiver);                 /* the runtime cannot waive */
+  r.Ov5Available = 1; irql = 2; STEP(6); assert(!reads); irql = 0;
+  r.Stopping = 1; STEP(6); assert(!reads); r.Stopping = 0;
+  STEP(7); assert(reads == 1 && r.Ov5Waiver && c.GpuRenderTaIndependent == 1 && c.GpuRenderTaAccepted == 1);
+  value = 0; r.Ov5StartHeld = 1; STEP(26); assert(reads == 1 && r.Ov5Waiver);   /* 1.9 s */
+  STEP(27); assert(reads == 2 && !r.Ov5Waiver && !r.Ov5StartHeld);
+  assert(c.GpuRenderTaIndependent == 0 && c.GpuRenderTaAccepted == 1);           /* old processes stay parsable */
+  value = 1; r.Ov5NoFeature = 1; STEP(47); assert(r.Ov5Waiver && c.GpuRenderTaIndependent == 0);
+  return 0;
+}
+"""
+        def run(body):
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td)
+                (p / 't.c').write_text(program.replace('CODE', body))
+                b = subprocess.run(['clang', '-Wall', '-Werror', '-fsanitize=address,undefined', str(p / 't.c'),
+                                    '-o', str(p / 't')], capture_output=True, text=True)
+                self.assertEqual(b.returncode, 0, b.stderr)
+                return subprocess.run([str(p / 't')], capture_output=True, text=True).returncode
+        self.assertEqual(run(code), 0)
+        for old, new in (('now - runtime->Ov5SwitchQpc < 2ULL', 'now - runtime->Ov5SwitchQpc < 0ULL'),
+                         ('InterlockedCompareExchange(&runtime->Ov5Available, 0, 0) == 0', '0'),
+                         ('InterlockedCompareExchange(&runtime->Stopping, 0, 0) != 0', '0'),
+                         ('    InterlockedExchange(&Context->GpuRenderTaIndependent, 0);\n', ''),
+                         ('    InterlockedExchange(&Context->GpuRenderTaAccepted, 1);\n', ''),
+                         ('runtime->Ov5NoFeature ? 0 : 1', '1')):
+            self.assertEqual(code.count(old), 1, old)
+            self.assertNotEqual(run(code.replace(old, new)), 0, old)
+
+    def test_switch_starts_and_stops_with_the_runtime(self):
+        text = WORKER.read_text()
+        start = text[text.index('NTSTATUS AdmissionPlatformRuntimeStart('):]
+        start, fail = start[:start.index('\nFail:')], start[start.index('\nFail:'):]
+        # the worker may read the switch only after start's own last write of the feature
+        self.assertGreater(start.rindex('InterlockedExchange(&runtime->Ov5Available, (LONG)'),
+                           start.rindex('GpuRenderTaIndependent'))
+        self.assertIn('if (runtime->Ov5Waiver) InterlockedExchange(&Context->GpuRenderTaAccepted, 1);', start)
+        self.assertIn('InterlockedExchange(&Context->GpuRenderTaAccepted, 0);', start)
+        self.assertIn('InterlockedExchange(&Context->GpuRenderTaAccepted, 0);', fail[:fail.index('\n}\n')])
+        stop = section(text, 'NTSTATUS AdmissionPlatformRuntimeStop(')
+        destroy = stop.index('AdmissionPlatformDestroy(runtime)')
+        self.assertLess(stop.index('InterlockedExchange(&runtime->Ov5Available, 0);'), destroy)
+        self.assertIn('InterlockedExchange(&Context->GpuRenderTaIndependent, 0);', stop[destroy:])
+
+    def test_deferred_kick_polls_soon(self):
+        """after a deferral the worker must look again before the compute job is over"""
+        text = WORKER.read_text()
+        self.assertIn('#define ADMISSION_OV5_START_POLL_US 50u', text)
+        kick = section(text, 'static BOOLEAN AdmissionJobWindowKickWindows(')
+        self.assertLess(kick.index('runtime->Ov5StartHeld = FALSE;'), kick.index('return FALSE;'))
+        self.assertIn('runtime->Ov5StartHeld = TRUE;\n    return FALSE;', kick)
+        self.assertEqual(text.count('runtime->Ov5StartHeld = TRUE;'), 1)
+        cap = text.index('      if (runtime->Ov5StartHeld)\n        sleepCapUs = ADMISSION_OV5_START_POLL_US;')
+        plan = text.index('action = AdmissionJobPollPlan(&runtime->JobPoll, elapsedUs,', cap)
+        self.assertLess(plan, text.index('if (runtime->Ov5StartHeld && waitUs > ADMISSION_OV5_START_POLL_US)', plan))
 
     def test_msvc_w4_traps(self):
         """C4201 nameless unions/structs in the new receipt; BOOLEAN from a

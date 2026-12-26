@@ -14,7 +14,7 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
   context on any colour buffer but COLOR0, so a draw pass could not take the
   clears of its other render targets; it must accept COLORn exactly when
   colour buffer n's nibble of color_clear_mask is whole, and keep refusing
-  stencil without depth and partial masks.
+  partial masks (stencil without depth is a clear of one plane).
 - clear_absorb_plan (agx_d3d12_windows.cpp) may turn clears into one
   pipe->clear on the draw framebuffer only when that equals running them one
   by one on one-layer framebuffers: whole level, one layer, exactly one
@@ -58,7 +58,9 @@ union pipe_color_union { float f[4]; };
 struct pipe_scissor_state { int unused; };
 struct pipe_context { int unused; };
 struct agx_batch { int entered; };
-struct agx_context { struct pipe_context base; bool any_faults; struct agx_batch batch; };
+struct agx_context { struct pipe_context base; bool any_faults, windows_sample_used; struct agx_batch batch; };
+/* no SetSamplePositions here: tests/test_d3d12_sample_positions.py */
+static void agx_win32_sample_positions(struct agx_context *ctx) { (void)ctx; assert(0); }
 static unsigned bodies, body_buffers;
 static struct agx_context *agx_context(struct pipe_context *p) { return (struct agx_context *)p; }
 static bool agx_render_condition_check(struct agx_context *ctx) { (void)ctx; return true; }
@@ -92,10 +94,11 @@ int main(void) {
   /* rc76: a draw pass's four render targets and its depth-stencil at once */
   assert(run((0xfu << 2) | PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL, 0xffffffffu));
   assert(run(PIPE_CLEAR_COLOR0 << 7, 0xf0000000u));
-  /* a colour buffer whose nibble is not whole, stencil alone */
+  /* stencil alone: refusing it faulted the context (D3D clears one plane) */
+  assert(run(PIPE_CLEAR_STENCIL, 0));
+  /* a colour buffer whose nibble is not whole */
   assert(!run(PIPE_CLEAR_COLOR0 << 1, 0xf));
   assert(!run(PIPE_CLEAR_COLOR0 | (PIPE_CLEAR_COLOR0 << 1), 0x7f));
-  assert(!run(PIPE_CLEAR_STENCIL, 0));
   assert(!run(1u << 10, 0xffffffffu));
   return 0;
 }
@@ -220,7 +223,7 @@ int main() {
     AGX_D3D12_DRAW_CLEAR c = rtv(&p.buf[0], DXGI_FORMAT_R8G8B8A8_UNORM, 0.0f);
     assert(plan(p, &c, 1, &buffers, &color, &z, &s) == AGX_D3D12_ABSORB_ATTACHMENT);
   }
-  { /* depth-stencil: stencil alone is refused by the Windows agx_clear */
+  { /* depth-stencil: stencil alone keeps its one-layer path */
     Pass p; AGX_D3D12_DRAW_CLEAR c = dsv(&p.dbuf, DXGI_FORMAT_D24_UNORM_S8_UINT, 2u, 0.0f, 1u);
     assert(plan(p, &c, 1, &buffers, &color, &z, &s) == AGX_D3D12_ABSORB_STENCIL);
     AGX_D3D12_DRAW_CLEAR two[2] = {c, dsv(&p.dbuf, DXGI_FORMAT_D24_UNORM_S8_UINT, 1u, -1.0f, 0u)};
@@ -404,9 +407,9 @@ class ClearAbsorbWiring(unittest.TestCase):
         self.assertLess(absorb_fn.index('pipe->clear(pipe, buffers'), own)
         self.assertLess(own, absorb_fn.index('owner->DrawClearsAbsorbed = count;'))
         wrapper = block(owner, 'extern "C" HRESULT AgxD3d12OwnerDrawWithClears(')
-        self.assertLess(wrapper.index('owner->DrawClears = clears;'), wrapper.index('HRESULT hr = AgxD3d12OwnerDraw(owner, draw);'))
+        self.assertLess(wrapper.index('owner->DrawClears = clears;'), wrapper.index('HRESULT hr = draw ? AgxD3d12OwnerDraw(owner, draw) : S_OK;'))
         # a draw that returned before binding its framebuffer still has its clears run
-        tail = wrapper[wrapper.index('HRESULT hr = AgxD3d12OwnerDraw(owner, draw);'):]
+        tail = wrapper[wrapper.index('HRESULT hr = draw ? AgxD3d12OwnerDraw(owner, draw) : S_OK;'):]
         self.assertIn('if (owner->DrawClears) {', tail)
         self.assertIn('run_draw_clears(owner, clears, count)', tail)
         run = block(owner, 'static HRESULT run_draw_clears(')
@@ -426,7 +429,7 @@ class ClearAbsorbWiring(unittest.TestCase):
         self.assertIn('end - c > kDeferredClears', run)
         replay = block(ddi, 'static HRESULT ReplayAndSubmit(')
         loop = replay[replay.index('UINT deferred_first = 0'):replay.index('QueryPerformanceCounter(&replayed);')]
-        self.assertIn('ClearAbsorbEnabled() ? DeferredClearRun(list, c, &draw_index) : 0u', loop)
+        self.assertIn('ClearAbsorbEnabled() && c >= plain_end ? DeferredClearRun(list, c, &draw_index) : 0u', loop)
         # deferred clears skip their own branch and go to that draw only
         self.assertLess(loop.index('if (c >= deferred_first && c < deferred_end) {'), loop.index('command.kind == kCommandClear) {'))
         self.assertIn('if (deferred_end > deferred_first && c == deferred_draw) {', loop)

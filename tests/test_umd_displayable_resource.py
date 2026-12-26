@@ -17,7 +17,12 @@ class DisplayableResourceTests(unittest.TestCase):
         source = (RENDER / 'umd/src/umd.c').read_text()
         flags = source[source.index('resourceData.Flags ='):]
         flags = flags[:flags.index(';')]
-        self.assertIn('description.Displayable', flags)
+        # BP-1: the gating moved into umd_primary_backbuffer.h, whose host
+        # test (test_umd_primary_backbuffer.py) executes it
+        self.assertIn('primary.WrittenPrimary', flags)
+        mapping = source[source.index('primary = AdmissionUmdPrimaryMap('):]
+        mapping = mapping[:mapping.index(';')]
+        self.assertIn('description.Displayable', mapping)
 
     def test_observed_bgra_displayable_buffer_preserves_storage_contract(self):
         source = (RENDER / 'umd/src/umd.c').read_text()
@@ -42,15 +47,18 @@ typedef unsigned UINT;
 #define DXGI_FORMAT_B8G8R8A8_UNORM_SRGB 91u
 #define DXGI_FORMAT_R8G8B8A8_UNORM 28u
 #define DXGI_FORMAT_A8_UNORM 65u
+#define DXGI_FORMAT_B8G8R8X8_UNORM 88u
 #define D3D10_DDI_BIND_SHADER_RESOURCE 8u
 #define D3D10_DDI_BIND_RENDER_TARGET 32u
 #define D3D10_DDI_BIND_PRESENT 128u
 #define D3D10_DDI_RESOURCE_MISC_SHARED 2u
 #define D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT 8u
 #define D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE 0x20000u
-#define D3DKMDT_GDISURFACE_TEXTURE 2u
+#define D3DKMDT_GDISURFACE_TEXTURE 1u /* d3dkmdt.h */
 #define D3DDDIFMT_A8R8G8B8 21u
 #define D3DDDIFMT_A8B8G8R8 32u
+#define D3DDDIFMT_X8R8G8B8 22u
+#define D3DDDIFMT_X8B8G8R8 33u
 struct Mip { unsigned TexelWidth,TexelHeight,TexelDepth; };
 typedef struct {
  struct Mip *pMipInfoList;
@@ -59,6 +67,7 @@ typedef struct {
  struct {unsigned Count,Quality;} SampleDesc;
  void *pInitialDataUP,*pPrimaryDesc;
 } D3D11DDIARG_CREATERESOURCE;
+static int RgbaPrimary=1;static int AdmissionUmdRgbaPrimaryEnabled(void){return RgbaPrimary;}
 '''
         replay = r'''
 int main(void) {

@@ -18,6 +18,8 @@ import subprocess
 import tempfile
 import unittest
 
+import umd_slot_mock  # umd_slot_array.h is on the include path
+
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / 'drivers/apple-agx/render-admission/umd/src/umd_gpuva_windows.c'
 
@@ -90,7 +92,8 @@ static HRESULT ev(HANDLE,const D3DDDICB_EVICT*e){if(before_evict)before_evict();
   last_evicted_count=e->NumAllocations;for(UINT i=0;i<e->NumAllocations;++i)last_evicted[i]=e->AllocationList[i];return evict_result;}
 static void AdmissionUmdDiagnostic(const char*,HRESULT,const UINT*,UINT){}
 struct CB { HRESULT(*pfnMakeResidentCb)(HANDLE,D3DDDI_MAKERESIDENT*); HRESULT(*pfnEvictCb)(HANDLE,const D3DDDICB_EVICT*); };
-struct ADMISSION_UMD_DEVICE { UINT SubmissionWindow; HRESULT GpuvaFailure; UINT Magic; SLOT ScreenBuffers[16]; uint64_t NextRenderFence; SRWLOCK ScreenBufferLock; BOOL DrawTerminal,ScreenClosing,BorrowedContext; HANDLE PagingQueue; CB*KernelCallbacks; struct{HANDLE handle;}RuntimeDevice; };
+#include "umd_slot_array.h"
+struct ADMISSION_UMD_DEVICE { UINT SubmissionWindow; HRESULT GpuvaFailure; UINT Magic; ADMISSION_UMD_SLOT_ARRAY<SLOT,16> ScreenBuffers; uint64_t NextRenderFence; SRWLOCK ScreenBufferLock; BOOL DrawTerminal,ScreenClosing,BorrowedContext; HANDLE PagingQueue; CB*KernelCallbacks; struct{HANDLE handle;}RuntimeDevice; };
 static void va_record(const void*,UINT,unsigned long long,D3DKMT_HANDLE,unsigned long long,unsigned long long,HRESULT){}
 #define ADMISSION_UMD_WATCH_WINDOWS
 #include "umd_va_watch.h"
@@ -264,7 +267,7 @@ class PersistentResidency(unittest.TestCase):
             for(const char *value:values) {
               if(value) setenv("APPLE_AGX_D3D12_DISABLE_TRIM",value,1);
               else unsetenv("APPLE_AGX_D3D12_DISABLE_TRIM");
-              memset(d.ScreenBuffers,0,sizeof(d.ScreenBuffers));
+              memset(d.ScreenBuffers.Slot,0,sizeof(d.ScreenBuffers.Slot));
               for(unsigned i=0;i<2;++i) {
                 SLOT &s=d.ScreenBuffers[i];s.Active=TRUE;s.Token=10+i;
                 s.KernelAllocation=0x100+i;s.StagingAllocation=0x200+i;

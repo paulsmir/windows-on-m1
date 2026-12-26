@@ -84,5 +84,68 @@ static NTSTATUS batch_one(ADMISSION_CONTEXT *a, DXGKARG_ESCAPE *e) {
         guard.NativeAllocationGuard().compile_run(fixture, graph=True)
 
 
+    def test_umd_proves_a_set_larger_than_one_escape_in_parts(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? More than
+        BATCH_MAX held buffers refused the submission, which ends the device.
+        In parts: no entry may be left out or proved in place of another, a
+        failure in a later part must name its own slot, and an earlier ready
+        part alone must never authorize the submission.
+        """
+        from test_umd_async_render_completion import function
+        fixture = guard.UMD_FIXTURE[:guard.UMD_FIXTURE.index('int main() {')]
+        for old, new in (
+                ('ADMISSION_UMD_SCREEN_BUFFER,4>', 'ADMISSION_UMD_SCREEN_BUFFER,10001>'),
+                ('SCREEN_BUFFER_SCAN(d) 4u', 'SCREEN_BUFFER_SCAN(d) 10001u'),
+                (' && q->Allocation!=4', ''),
+                ('b->Count==2 && ', 'b->Count && b->Count<=APPLE_AGX_G3_NATIVE_QUERY_BATCH_MAX && '),
+                ('  q->Ready=q->Allocation!=bad;', """
+  assert(q->GpuVa==0x10000ull*q->Allocation);
+  assert(e->PrivateDriverDataSize>=(size_t)((char *)(q+1)-(char *)b));
+  ++seen[q->Allocation];q->Reserved2=100u+q->Allocation;
+  if(q->Allocation==read_only && q->Write) {q->Reason=APPLE_AGX_G3_NATIVE_QUERY_READ_ONLY;b->FailedIndex=i;return S_OK;}
+  q->Ready=q->Allocation!=bad;"""),
+                ('static HRESULT escape_cb(', 'static unsigned seen[10003], read_only;\nstatic HRESULT escape_cb(')):
+            self.assertEqual(fixture.count(old), 1, old)
+            fixture = fixture.replace(old, new)
+        fixture += r"""
+static ADMISSION_UMD_DEVICE d;
+static void run(unsigned count) {
+ memset(seen,0,sizeof(seen));escapes=queries=touches=0;
+ for(unsigned i=1;i<10001;++i) {auto &s=d.ScreenBuffers[i];s={};s.Active=s.CopyHeld=i<=count;
+  s.KernelAllocation=i+1;s.CanonicalGpuVa=0x10000ull*(i+1);s.Bytes=65536;s.SubmissionHolds=1;s.Flags=8;}
+}
+static void proved(unsigned count,unsigned times) {
+ for(unsigned i=1;i<=count;++i) assert(seen[i+1]==times && d.ScreenBuffers[i].NativeReadyToken==101u+i);
+ for(unsigned i=count+1;i<10001;++i) assert(!seen[i+1] && !d.ScreenBuffers[i].NativeReadyToken);
+}
+int main() {
+ (void)submit;(void)hold;
+ CALLBACKS cbks={cb,signal_cb,escape_cb};ADAPTER a={ADMISSION_UMD_ADAPTER_MAGIC,{9}};
+ d.Adapter=&a;d.KernelCallbacks=&cbks;d.KernelContext=7;d.RuntimeDevice.handle=3;d.RenderSyncObject=8;uploads=1;
+ const unsigned max=APPLE_AGX_G3_NATIVE_QUERY_BATCH_MAX;bad=0;
+ for(unsigned n: {max-1,max,max+1,2*max,2*max+1,10000u}) {
+  run(n);assert(native_held_ready(&d,0x10000) && escapes==(n+max-1)/max);proved(n,1);
+ }
+ // every held slot needs an entry: the list and its indices share one block
+ {run(10000);auto &s=d.ScreenBuffers[0];s=d.ScreenBuffers[1];s.KernelAllocation=10002;s.CanonicalGpuVa=0x10000ull*10002;
+  assert(native_held_ready(&d,0x10000) && escapes==3 && s.NativeReadyToken==10102u);
+  for(unsigned i=1;i<=10000;++i) assert(d.ScreenBuffers[i].NativeReadyToken==101u+i);
+  s={};}
+ // the last part has one buffer that is not backed
+ run(2*max+1);bad=2*max+2;assert(!native_held_ready(&d,0x10000) && touches==1 && escapes==6);
+ for(unsigned i=1;i<=2*max+1;++i) assert(!d.ScreenBuffers[i].NativeReadyToken);
+ // a deferred page in the second part: one touch, then the whole set again
+ run(10000);bad=max+500;deferred=true;assert(native_held_ready(&d,0x10000) && touches==1 && escapes==5);deferred=false;
+ for(unsigned i=1;i<=10000;++i) assert(seen[i+1]==(i+1<=max+500 ? 2u : 1u));
+ // a read-only view in the third part loses its own write flag, no other's
+ bad=0;read_only=2*max+100;run(10000);assert(native_held_ready(&d,0x10000) && escapes==6 && !touches);
+ for(unsigned i=1;i<=10000;++i) assert(d.ScreenBuffers[i].Flags==(i+1==read_only ? 0u : 8u));
+ assert(!allocations && !locks && !submits);
+}
+"""
+        funcs = '\n'.join(function(guard.UMD.read_text(), n) for n in ('native_held_ready', 'submit'))
+        guard.NativeAllocationGuard().compile_run(fixture.replace('@@FUNCS@@', funcs), cpp=True)
+
+
 if __name__ == '__main__':
     unittest.main()

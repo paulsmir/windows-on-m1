@@ -1,0 +1,35 @@
+#ifndef RENDER_G4_REFUSAL_H
+#define RENDER_G4_REFUSAL_H
+
+/* Two receipts of jobs the submit parser refused outside of
+ * DxgkDdiSubmitCommandVirtual (that one has Wom1G4SubmitFailure). Counters
+ * only: nothing reads them back to decide anything.
+ *   Wom1G4PreflightRefusal: a UMD's check before SubmitCommandCb. The parser
+ *     refused the envelope; the job was never submitted.
+ *   Wom1G4BeginRefusal: the worker's BeginJob, which proves an accepted job
+ *     again when it starts. The scheduler stops after such a refusal.
+ * Both are absent in a guest that never had one. A value stays in the registry
+ * across boots, and WrittenMs changes with every write: compare the bytes with
+ * a copy taken before the run. */
+#define ADMISSION_G4_REFUSAL_VERSION 1u
+
+typedef struct _ADMISSION_G4_REFUSAL {
+  unsigned int Version, Bytes;
+  unsigned int Total;       /* refusals since the driver started */
+  unsigned int WrittenMs;   /* interrupt time of this registry write */
+  /* The first refusal since the driver started. */
+  unsigned int Refusal;     /* begin: AdmissionGpuvaG3BeginJobAs's 1..11 */
+  unsigned int Fence;       /* begin: the job's fence; preflight: 0 */
+  unsigned int Pid;
+  unsigned int Envelope;    /* AGX4 header version, 0 = no native envelope */
+  unsigned int ParseResult; /* APPLE_AGX_G4_PARSE_RESULT, 0 = the parser agreed */
+  /* APPLE_AGX_G4_FAILURE. Subsite 3: Ordinal is the rule number of
+   * apple_agx_g4_render_rules.h. */
+  unsigned int Subsite, Kind, Ordinal;
+  unsigned long long Va;
+  unsigned int AccessBytes, Write;
+} ADMISSION_G4_REFUSAL;
+typedef char ADMISSION_G4_REFUSAL_SIZE[
+    sizeof(ADMISSION_G4_REFUSAL) == 64u ? 1 : -1];
+
+#endif

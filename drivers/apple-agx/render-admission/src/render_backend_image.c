@@ -426,6 +426,19 @@ APPLE_AGX_BOOL AdmissionBackendImageBindG4Compute(
   return APPLE_AGX_TRUE;
 }
 
+APPLE_AGX_BOOL AdmissionPresentComputeValid(
+    const ADMISSION_PRESENT_COMPUTE *Present) {
+  APPLE_AGX_GDI_ARENA arena;
+  if (Present->Gdi == 0)
+    return AppleAgxPresentValidate(&Present->Arena, (int)Present->Fill,
+        &Present->Source, &Present->SourceRect, &Present->Destination,
+        &Present->DestinationRect, Present->Rects, Present->RectCount)
+        ? APPLE_AGX_TRUE : APPLE_AGX_FALSE;
+  arena = AdmissionPresentGdiArena(Present);
+  return AppleAgxGdiJobValidate(&arena, Present->Gdi) ? APPLE_AGX_TRUE
+                                                      : APPLE_AGX_FALSE;
+}
+
 APPLE_AGX_BOOL AdmissionBackendImageBindPresentCompute(
     ADMISSION_BACKEND_IMAGE *Image, APPLE_AGX_U32 Fence,
     const ADMISSION_PRESENT_COMPUTE *Present) {
@@ -433,9 +446,7 @@ APPLE_AGX_BOOL AdmissionBackendImageBindPresentCompute(
       Image->Ready != APPLE_AGX_TRUE || Image->BoundFence != 0u ||
       Image->G4Native || Image->G4Compute || Image->PresentCompute ||
       Image->NativeBound || Image->JobReady || Image->JobFence != 0u ||
-      !AppleAgxPresentValidate(&Present->Arena, (int)Present->Fill,
-          &Present->Source, &Present->SourceRect, &Present->Destination,
-          &Present->DestinationRect, Present->Rects, Present->RectCount))
+      !AdmissionPresentComputeValid(Present))
     return APPLE_AGX_FALSE;
   memcpy(&Image->Present, Present, sizeof(*Present));
   Image->TimestampPublishVa = 0ULL;

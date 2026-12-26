@@ -807,15 +807,19 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiSetVidPnSourceVisibility(
     return STATUS_INVALID_PARAMETER;
   AdmissionDisplayRingRecord(context, 1u, 0u,
       SetVidPnSourceVisibility->Visible ? 1u : 0u, 0ULL, 0ULL);
+  /* A flip in between finds a hidden panel either way, so it is held. */
+  if (SetVidPnSourceVisibility->Visible)
+    context->SourceVisible = TRUE;
   if (!NT_SUCCESS(AdmissionScanoutSetVisible(
           context, SetVidPnSourceVisibility->Visible ? TRUE : FALSE)))
     return STATUS_DEVICE_HARDWARE_ERROR;
   context->SourceVisible = SetVidPnSourceVisibility->Visible ? TRUE : FALSE;
+  AdmissionScanoutColorTestRefresh(context);
   InterlockedIncrement(&context->DisplayModes.VisibilityCalls);
   InterlockedExchange(&context->DisplayModes.LastVisible,
                       context->SourceVisible ? 1 : 0);
-  /* Show a primary that dxgkrnl set while the source was hidden. A busy
-   * queue keeps the deferred address for the next visibility change. */
+  /* Show the picture dxgkrnl set while the source was hidden; behind an
+   * outstanding swap it goes out at that swap's latch. */
   if (context->SourceVisible)
     (void)AdmissionScanoutQueueDeferred(context);
   return STATUS_SUCCESS;
@@ -1300,6 +1304,17 @@ AdmissionDdiSetVidPnSourceAddressWithMultiPlaneOverlay3(
   DXGKARG_SETVIDPNSOURCEADDRESS legacy;
   NTSTATUS status;
 
+  /* S2: two planes only while Wom1MpoTwoPlanes is effective; otherwise
+   * everything below is unchanged. */
+  if (context != NULL && Args != NULL &&
+      AdmissionScanoutMpoEffective(context)) {
+    AdmissionDisplayRingRecord(context, 4u,
+        Args->PlaneCount != 0u && Args->ppPlanes != NULL &&
+                Args->ppPlanes[0] != NULL
+            ? Args->ppPlanes[0]->InputFlags.Value : 0u,
+        Args->PlaneCount | 0x1000u, 0ULL, 0ULL);
+    return AdmissionMpoSetVidPnSourceAddress3(context, Args);
+  }
   if (context == NULL || Args == NULL || Args->VidPnSourceId != 0 ||
       Args->PlaneCount > 1u ||
       (Args->PlaneCount != 0u && Args->ppPlanes == NULL))
@@ -1337,18 +1352,18 @@ AdmissionDdiSetVidPnSourceAddressWithMultiPlaneOverlay3(
   return status;
 }
 
+/* PD-1c (KMD-D2): the release contract lives with the scanout owner
+ * (scanout_windows.c AdmissionScanoutReleasePostDisplay): returned target is the
+ * active internal panel, the surface is cleared, then the shared stop path. */
 _Use_decl_annotations_ NTSTATUS
 AdmissionDdiStopDeviceAndReleasePostDisplayOwnership(
     PVOID MiniportDeviceContext, D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
     PDXGK_DISPLAY_INFORMATION DisplayInfo) {
   ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)MiniportDeviceContext;
 
-  if (context == NULL || DisplayInfo == NULL || TargetId != 0)
+  if (context == NULL || DisplayInfo == NULL)
     return STATUS_INVALID_PARAMETER;
-  if (context->PostDisplayInformation.Width == 0u)
-    return STATUS_NOT_SUPPORTED;
-  *DisplayInfo = context->PostDisplayInformation;
-  return AdmissionDdiStopDevice(context);
+  return AdmissionScanoutReleasePostDisplay(context, TargetId, DisplayInfo);
 }
 
 static VOID AdmissionDwmRecordCommit(

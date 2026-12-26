@@ -37,6 +37,14 @@ typedef struct _APPLE_AGX_GPUVA_V5_CLIENT {
     /* Q22c discovery receipt only; no extra query and no admission input. */
     unsigned int LiveAdditiveQueried, LiveAdditiveAnswered;
     AGX_GPUVA_V5_RESPONSE LiveAdditiveCaps;
+    /* Largest AGX_GPUVA_V5_MAP_RUN page count, 0 while runs are not used
+     * (AppleAgxGpuvaV5ClientEnableRuns), and receipt-only counts: runs that
+     * completed at least one page, the pages they completed, and pages
+     * offered in a run that went back to the single calls. */
+    unsigned int RunPages;
+    unsigned long long Runs, RunMappedPages, RunFallbackPages;
+    /* Receipt only: calls after which the graph's broker state is unknown. */
+    unsigned long long UncertainCalls;
 } APPLE_AGX_GPUVA_V5_CLIENT;
 
 bool AppleAgxGpuvaV5ClientInit(APPLE_AGX_GPUVA_V5_CLIENT *,
@@ -55,4 +63,12 @@ bool AppleAgxGpuvaV5ClientDetachMailbox(APPLE_AGX_GPUVA_V5_CLIENT *);
 bool AppleAgxGpuvaV5ClientHasPrivateCached(APPLE_AGX_GPUVA_V5_CLIENT *client);
 bool AppleAgxGpuvaV5ClientHasLiveAdditive(APPLE_AGX_GPUVA_V5_CLIENT *);
 bool AppleAgxGpuvaV5ClientHasSysmem(APPLE_AGX_GPUVA_V5_CLIENT *);
+/* Use MAP_RUN when the broker has it; needs the attached mailbox. An older
+ * broker refuses the one query (not entered in Calls or Failures, so those
+ * receipts stay comparable), and every page keeps its single calls. */
+bool AppleAgxGpuvaV5ClientEnableRuns(APPLE_AGX_GPUVA_V5_CLIENT *);
+/* Write page index (below RunPages) of the next MAP_RUN into the mailbox. */
+void AppleAgxGpuvaV5ClientRunEntry(APPLE_AGX_GPUVA_V5_CLIENT *,
+                                   unsigned int index, unsigned long long ipa,
+                                   unsigned long long generation);
 #endif

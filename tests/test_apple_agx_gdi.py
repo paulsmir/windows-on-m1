@@ -1,5 +1,6 @@
 from pathlib import Path
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -26,20 +27,49 @@ class AppleAgxGdiContractTests(unittest.TestCase):
             subprocess.run(command, check=True, cwd=ROOT)
             subprocess.run([str(binary)], check=True, cwd=ROOT)
 
-    def test_windows_renderkm_fails_before_dma_shadow_mutation(self):
+    def test_baseline_driver_renderkm_is_inert(self):
         windows = ROOT / "drivers" / "apple-agx" / "windows" / "src"
-        gdi = (windows / "gdi_windows.c").read_text()
-        adapter = (windows / "adapter.c").read_text()
+        source = (windows / "fail_closed.c").read_text()
+        macro = source[source.index("#define APPLE_AGX_FAIL_CLOSED_2("):]
+        macro = macro[:macro.index("\n\n")].replace("\\\n", " ")
+        self.assertEqual(
+            macro[macro.index("{") + 1 : macro.rindex("}")].split(),
+            ["APPLE_AGX_UNUSED(arg1);", "APPLE_AGX_UNUSED(arg2);",
+             "return", "STATUS_NOT_SUPPORTED;"])
+        self.assertEqual(
+            source.count("APPLE_AGX_FAIL_CLOSED_2(AppleAgxDdiRenderKm,"), 1)
+        # Fail closed entries promise nothing: no GDI capability is reported.
+        for path in windows.glob("*.c"):
+            text = path.read_text()
+            self.assertNotIn("SupportKernelModeCommandBuffer", text, path.name)
+            self.assertNotIn("AppleAgxDmaShadow", text, path.name)
+
+    def test_windows_renderkm_fails_before_dma_shadow_mutation(self):
+        gdi = (ROOT / "drivers" / "apple-agx" / "render-admission" / "src" /
+               "gdi_windows.c").read_text()
         render = gdi[
-            gdi.index("_Use_decl_annotations_ NTSTATUS AppleAgxDdiRenderKm") :
-            gdi.index("_Use_decl_annotations_ NTSTATUS AppleAgxDdiPatch")
+            gdi.index("_Use_decl_annotations_ NTSTATUS AdmissionDdiRenderKm(") :
+            gdi.index("_Use_decl_annotations_ NTSTATUS AdmissionDdiPatch(")
         ]
-        semantic_gate = render.index(
-            "APPLE_AGX_EXP208_SUPPORTED_GDI_PRIMITIVE_MASK == 0u"
-        )
-        self.assertLess(semantic_gate, render.index("AppleAgxDmaShadowOpen"))
-        self.assertIn("return STATUS_NOT_SUPPORTED;", render[semantic_gate:])
-        self.assertIn("SupportKernelModeCommandBuffer = 0", adapter)
+        # First writer of the DMA buffer, then the first writer of the shadow.
+        prepare = render.index("AdmissionGdiPrepareColorFill(")
+        shadow = render.index("AppleAgxDmaShadowInitialize(")
+        self.assertLess(prepare, shadow)
+        self.assertLess(shadow, render.index("AppleAgxDmaShadowAppend("))
+        gates = render[:prepare]
+        order = [gates.index(text) for text in (
+            "return STATUS_INVALID_PARAMETER;",
+            "command->OpCode != DXGK_GDIOP_COLORFILL",
+            "command->Command.ColorFill.Rop != DXGK_GDIROPCF_PATCOPY",
+            "return STATUS_NOT_SUPPORTED;",
+            "AppleAgxDmaShadowIsVirgin(",
+            "return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;")]
+        self.assertEqual(order, sorted(order))
+        self.assertNotIn("return STATUS_NOT_SUPPORTED;", render[prepare:])
+        # No refusal comes after a write through the output pointers.
+        self.assertIsNone(re.search(r"Args->\w+\s*(=(?!=)|\+=|-=)|"
+                                    r"(\+\+|--)Args->", gates))
+        self.assertNotRegex(gates, r"Rtl(Zero|Copy|Fill)Memory\([^;]*Args->p(Dma|Patch)")
 
 
 if __name__ == "__main__":

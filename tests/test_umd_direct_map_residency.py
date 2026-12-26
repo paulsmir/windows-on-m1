@@ -21,7 +21,7 @@ enum { AppleAgxWin32BufferCpuRead=1, AppleAgxWin32BufferCpuWrite=2, AppleAgxWin3
 #define APPLE_AGX_GPUVA_WINSYS 1
 #define E_INVALIDARG ((HRESULT)0x80070057u)
 #define DXGI_ERROR_DEVICE_HUNG ((HRESULT)0x887a0006u)
-static unsigned locks,unlocks,waits;
+static unsigned locks,unlocks,waits;static int lock_outside;
 static bool fail_wait,fail_lock,fail_unlock,null_lock,rename_lock;
 static unsigned expected_waits;
 static unsigned data[8];
@@ -47,7 +47,7 @@ static int touch_device(ADMISSION_UMD_DEVICE *d,uint64_t) {
 }
 
 static HRESULT lock_cb(HANDLE,D3DDDICB_LOCK *r) {
- ++locks;auto &s=current->ScreenBuffers[0];
+ ++locks;auto &s=current->ScreenBuffers[0];assert(lock_outside);
  assert(s.Resident && s.Transition && !s.Mapped && "Lock before protected residency");
  assert(waits==expected_waits && "Lock before paging completion");
  try_trim();if(rename_lock)++r->hAllocation;r->pData=fail_lock || null_lock?NULL:data;return fail_lock?E_FAIL:S_OK;
@@ -62,6 +62,20 @@ static int AdmissionUmdGpuvaPrepareCpuMap(ADMISSION_UMD_DEVICE *,uint64_t) { ret
 static int AdmissionUmdGpuvaPrepareDirectMap(ADMISSION_UMD_DEVICE *,uint64_t) { return 1; }
 static int AdmissionUmdGpuvaFinishDirectMap(ADMISSION_UMD_DEVICE *,uint64_t) { return 1; }
 static void AdmissionUmdStagingInvalidate(int *) {}
+static unsigned lock_receipts; /* each lock, with its buffer, before the slot can go */
+static long long slow_begin() { lock_receipts=locks;return 5; }
+static void slow_end(void *d,unsigned kind,unsigned site,unsigned long long token,long long start) {
+ assert(d==current && kind==AgxSlowWaitLock && !site && token==10 && start==5 && current->ScreenBuffers[0].Transition);
+ assert(locks==lock_receipts+1);lock_receipts=locks;
+}
+#define AdmissionUmdSlowWaitBegin slow_begin
+#define AdmissionUmdSlowWaitEnd slow_end
+/* the thread of the spares leaves the owner's lock around the call of Windows alone */
+static int wait_outside(void *d,int leave) {
+ assert(d==current && lock_receipts==locks && current->ScreenBuffers[0].Transition && lock_outside!=leave);
+ lock_outside=leave;return 1;
+}
+#define AdmissionUmdWaitOutside wait_outside
 @@PRODUCTION@@
 static void try_trim() {
  UINT trimmed=99;assert(trim_residency(current,1,&trimmed)==0 && !trimmed);
@@ -89,6 +103,7 @@ int main() {
    int ok=AdmissionUmdScreenMapBuffer(&d,10,4,4,1,&address);
    if(scenario==0 || scenario==3 || scenario==7 || scenario==10 || scenario==11) {
      assert(ok && address==data+1 && s.Mapped && !s.Transition && s.Resident);
+     assert(lock_receipts==1);
      assert(made==(scenario==11?0u:1u) && locks==1 && waits==expected_waits);
      assert(s.CpuAccess.Maps==1 && s.CpuAccess.Locks==1 && s.CpuAccess.ActiveLocks==1);
      try_trim();assert(evicted==0);
@@ -257,12 +272,12 @@ int main() {
         prefix = prefix.replace('r->PagingFenceValue=7;return E_PENDING;', 'r->NumAllocations=accepted_count;r->PagingFenceValue=returned_fence;return residency_status;')
         prefix = prefix.replace('uint64_t CanonicalGpuVa,Bytes,LastUseFence;',
                                 'uint64_t CanonicalGpuVa,Bytes,LastUseFence; void *LockedBase; UINT LockedAccess,MapEpoch,Flags,FailedCpuLock; int Sync;')
-        prefix = prefix.replace('struct CB {', '''struct D3DDDICB_LOCK { D3DKMT_HANDLE hAllocation; struct { UINT LockEntire,ReadOnly,WriteOnly; } Flags; void *pData; };
+        prefix = prefix.replace('struct CB {', '''struct D3DDDICB_LOCK { D3DKMT_HANDLE hAllocation; struct { UINT LockEntire,ReadOnly,WriteOnly,Value; } Flags; void *pData; };
 struct D3DDDICB_UNLOCK { UINT NumAllocations; D3DKMT_HANDLE *phAllocations; };
 struct CB {''')
         prefix = prefix.replace('HRESULT(*pfnEvictCb)(HANDLE,const D3DDDICB_EVICT*);',
                                 'HRESULT(*pfnEvictCb)(HANDLE,const D3DDDICB_EVICT*); HRESULT(*pfnLockCb)(HANDLE,D3DDDICB_LOCK*); HRESULT(*pfnUnlockCb)(HANDLE,D3DDDICB_UNLOCK*);')
-        prefix = prefix.replace('UINT Magic; SLOT ScreenBuffers', 'HRESULT LastScreenError; BOOL DirectCpuPool; ADAPTER *Adapter; HANDLE KernelContext; UINT Magic; SLOT ScreenBuffers')
+        prefix = prefix.replace('UINT Magic; ADMISSION_UMD_SLOT_ARRAY<SLOT,16> ScreenBuffers', 'HRESULT LastScreenError; BOOL DirectCpuPool; ADAPTER *Adapter; HANDLE KernelContext; UINT Magic; ADMISSION_UMD_SLOT_ARRAY<SLOT,16> ScreenBuffers')
         prefix = prefix.replace('struct CB {', 'struct ADAPTER { UINT Magic; struct { HANDLE handle; } RuntimeAdapter; };\nstruct D3DDDICB_ESCAPE { HANDLE hDevice,hContext; void *pPrivateDriverData; UINT PrivateDriverDataSize; };\nstruct CB {')
         prefix = prefix.replace('HRESULT(*pfnUnlockCb)(HANDLE,D3DDDICB_UNLOCK*);', 'HRESULT(*pfnUnlockCb)(HANDLE,D3DDDICB_UNLOCK*); HRESULT(*pfnEscapeCb)(HANDLE,D3DDDICB_ESCAPE*);')
         prefix += '#include "apple_agx_g3_copy_abi.h"\n#define ADMISSION_UMD_ADAPTER_MAGIC 0x66u\n#define AppleAgxG3WalkLeafAbsent 1u\n#define AppleAgxG3WalkLeafNotPublished 2u\n'

@@ -94,7 +94,7 @@ static void test_accepts_every_offered_mode_pair_only(void) {
   ADMISSION_UMD_DIRECT_FLIP_RESOURCE candidate;
   unsigned int index;
 
-  assert(APPLE_AGX_FIXED_PANEL_MODE_COUNT == 11u);
+  assert(APPLE_AGX_FIXED_PANEL_MODE_COUNT == 17u);
   assert(AppleAgxFixedPanelModeIndex(2560u, 1600u) == 0u);
   for (index = 0u; index < APPLE_AGX_FIXED_PANEL_MODE_COUNT; ++index) {
     current = mode_resource(AppleAgxFixedPanelModeSizes[index][0],

@@ -1,3 +1,4 @@
+import unittest
 from pathlib import Path
 
 
@@ -36,3 +37,9 @@ def test_windows_autoboot_driver_is_packaged_and_mapping_independent():
 if __name__ == "__main__":
     test_windows_autoboot_driver_is_packaged_and_mapping_independent()
     print("test_mu_windows_autoboot: ok")
+
+
+def load_tests(loader, tests, pattern):
+    """`python3 -m unittest` finds only TestCase classes by itself."""
+    return unittest.TestSuite(unittest.FunctionTestCase(test) for test in (
+        test_windows_autoboot_driver_is_packaged_and_mapping_independent,))

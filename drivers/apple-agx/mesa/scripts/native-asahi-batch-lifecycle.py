@@ -67,7 +67,14 @@ def project_sources(out,project,overlays):
     * one owner draw and keyed to the original resource so native lowering
     * can replace the IB without inheriting its offset. */
    struct pipe_resource *windows_indirect_index_resource;
-   unsigned windows_indirect_index_offset;''')
+   unsigned windows_indirect_index_offset;
+   /* SetSamplePositions: the packed word and its sample count, 0 = the
+    * standard positions. Used stays set after the first call: batches with
+    * other positions may still be open. */
+   uint32_t windows_sample_word;
+   uint8_t windows_sample_count;
+   bool windows_sample_used;''')
+    h=replace(h,'void agx_batch_init_state(struct agx_batch *batch);','void agx_batch_init_state(struct agx_batch *batch);\nvoid agx_win32_sample_positions(struct agx_context *ctx);')
     # EXP1070: on Windows every perf_debug message (flush/sync reasons,
     # shadowing, fallbacks) is counted per process, whatever AGX_DBG_PERF says.
     h,n=re.subn(r'#define perf_debug\(dev, \.\.\.\)[^\n]*\\\n(?:[^\n]*\\\n)*[^\n]*while \(0\)\n',
@@ -331,8 +338,52 @@ extern __declspec(thread) uint64_t agx_win32_scratch_page_va;
    }
    return agx_map_gpu(rsrc) + offset;''')+s[b:]
     s=replace(s,'#include "agx_win32_pipeline.inc"','#include "agx_win32_pipeline.inc"\n#include "agx_win32_asahi_batch.h"')
+    sample_count='''
+/* The sample count of the positions in force; 0, the standard ones, for
+ * u_blitter's own draws: clears, copies and resolves cover whole pixels. */
+static unsigned
+agx_win32_sample_count(const struct agx_context *ctx)
+{
+   return ctx->blitter && ctx->blitter->running ? 0 : ctx->windows_sample_count;
+}
+'''
+    s=replace(s,'#include "agx_win32_asahi_batch.h"','#include "agx_win32_asahi_batch.h"\n#include "agx_win32_sample_positions.h"\n'+sample_count)
+    s=replace(s,'''   batch->uniforms.ppp_multisamplectl =
+      agx_default_sample_positions(batch->tilebuffer_layout.nr_samples);''','''   batch->uniforms.ppp_multisamplectl = AgxWin32SamplePositionsWord(
+      batch->tilebuffer_layout.nr_samples, agx_win32_sample_count(batch->ctx),
+      batch->ctx->windows_sample_word,
+      agx_default_sample_positions(batch->tilebuffer_layout.nr_samples));''')
     a,b=function(s,'agx_draw_vbo');decl=s.rfind('static void',0,a);signature=s[decl:a]
     renamed=signature.replace('agx_draw_vbo(','agx_draw_vbo_windows_body(')
+    sample_positions='''/* Before an application's draw or clear takes its batch: ends a batch that
+ * drew with other positions. A draw of u_blitter joins the batch as it is:
+ * its caller (agx_clear) may hold that batch. */
+void
+agx_win32_sample_positions(struct agx_context *ctx)
+{
+   if (ctx->blitter && ctx->blitter->running)
+      return;
+   struct agx_batch *batch = agx_get_batch(ctx);
+   if (!batch || !batch->initialized)
+      return;
+   unsigned samples = batch->tilebuffer_layout.nr_samples;
+   uint32_t wanted = AgxWin32SamplePositionsWord(
+      samples, agx_win32_sample_count(ctx), ctx->windows_sample_word,
+      agx_default_sample_positions(samples));
+   switch (AgxWin32SamplePositionsStep(batch->initialized, batch->draws,
+                                       batch->uniforms.ppp_multisamplectl, wanted)) {
+   case AGX_WIN32_SAMPLES_REWRITE:
+      batch->uniforms.ppp_multisamplectl = wanted;
+      break;
+   case AGX_WIN32_SAMPLES_SPLIT:
+      agx_flush_batch_for_reason(ctx, batch, "Sample positions");
+      break;
+   default:
+      break;
+   }
+}
+
+'''
     wrapper=signature+'''{
    struct agx_context *ctx = agx_context(pctx);
    AgxWin32AsahiPublishPages(agx_device(pctx->screen));
@@ -380,6 +431,10 @@ extern __declspec(thread) uint64_t agx_win32_scratch_page_va;
    ctx->windows_draw_bindings = NULL;
    agx_legalize_feedback_loops(ctx);
    agx_legalize_xfb(ctx);
+   /* Like the legalization, before the application's bindings: it may end
+    * the batch they would join. */
+   if (unlikely(ctx->windows_sample_used) && !ctx->any_faults)
+      agx_win32_sample_positions(ctx);
    bool bound = !ctx->any_faults &&
                 (!bindings || bindings(ctx->windows_draw_bindings_data));
    ctx->windows_draw_bindings = bindings;
@@ -437,7 +492,7 @@ extern int AgxWin32AsahiDrawPhasesOn;
 #define AGX_WIN32_DRAW_PHASE(i) ((void)0)
 #endif
 '''
-    s=s[:decl]+phase_decl+signature.rstrip()+';\n'+renamed+drawbody+'\n'+wrapper+s[b:]
+    s=s[:decl]+phase_decl+signature.rstrip()+';\n'+renamed+drawbody+'\n'+sample_positions+wrapper+s[b:]
     # A graphics GS batch temporarily owns the real CDM encoder. Switch the
     # active capture scope only around the upstream preraster launches.
     a,b=function(s,'agx_launch_gs_prerast');part=s[a:b]
@@ -758,14 +813,14 @@ agx_flush(struct pipe_context *pctx,''')
     * Partial masks never reach pipe->clear (st/mesa clears with quads), and
     * the Asahi body ignores both masks. EXP1148: a GL glClear(COLOR|DEPTH)
     * was refused by the former D3D10-shaped guard and faulted the context.
-    * Accepted: COLOR0..7, DEPTH and STENCIL-with-DEPTH, alone or together;
+    * Accepted: COLOR0..7, DEPTH and STENCIL, alone or together (a clear of
+    * one depth-stencil plane loads the other, as on Linux);
     * each colour buffer cleared needs its whole nibble of color_clear_mask.
     * rc76: the D3D12 owner clears several attachments of a draw pass in one
     * call (agx_clear's per-buffer loop: every COLORn is a fast clear of
     * cbufs[n] with its own clamped colour, or a u_blitter quad). */
    const unsigned supported = PIPE_CLEAR_COLOR | PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL;
-   bool shape = buffers && !(buffers & ~supported) &&
-                (!(buffers & PIPE_CLEAR_STENCIL) || (buffers & PIPE_CLEAR_DEPTH));
+   bool shape = buffers && !(buffers & ~supported);
    bool color_ok = true;
    for (unsigned rt = 0; rt < PIPE_MAX_COLOR_BUFS; ++rt)
       if ((buffers & (PIPE_CLEAR_COLOR0 << rt)) &&
@@ -778,6 +833,11 @@ agx_flush(struct pipe_context *pctx,''')
     * retire it). A clear it skips touches no state. */
    if (!ctx->any_faults && unlikely(!agx_render_condition_check(ctx)))
       return;
+   /* The draw this clear precedes may have other sample positions. The batch
+    * must end here: agx_clear holds it across its slow clears' draws and
+    * writes the fast ones into it afterwards. */
+   if (unlikely(ctx->windows_sample_used) && !ctx->any_faults)
+      agx_win32_sample_positions(ctx);
    if (ctx->any_faults || !shape || !color_ok || !depth_ok || !stencil_ok ||
        !color || scissor_state) { ctx->any_faults = true; return; }
    struct agx_batch *batch = agx_get_batch(ctx);
@@ -851,9 +911,9 @@ AgxWin32AsahiScreenCreate(AGX_WIN32_ASAHI_BACKEND *backend, AGX_WIN32_SCREEN *wi
    agx_screen->dev.user_timestamp_to_ns.num = 1u;
    agx_screen->dev.user_timestamp_to_ns.den = 1u;
    /* EXP1162: GoldSrc picked a 4x multisampled GL framebuffer as soon as
-    * the screen advertised one; the OpenGL ICD keeps advertising none.
-    * D3D-G5: the D3D UMD (Backend.Multisample) advertises 2x/4x, which the
-    * KMD encodes (utile_config log2, tib_blocks). */
+    * the screen advertised one, before the KMD encoded any.
+    * D3D-G5: an owner that sets Backend.Multisample advertises 2x/4x, which
+    * the KMD encodes (utile_config log2, tib_blocks). */
    if (!backend->Multisample) agx_screen->dev.debug |= AGX_DBG_NOMSAA;
    /* The Linux driver's ASAHI_MESA_DEBUG=nocompress (agx_open_device, which
     * this Windows screen does not call): no lossless compression for the
@@ -1004,7 +1064,10 @@ AgxWin32AsahiScreenCreate(AGX_WIN32_ASAHI_BACKEND *backend, AGX_WIN32_SCREEN *wi
         save(path,text)
     project_query_timeline(out, save)
     project_d3d_robustness(out,save)
+    project_crawl_bindful(out,save)
     project_soft_faults(out,save)
+    project_compile_outside(out,save)
+    project_pass_store(out,save)
     project_wait_timing(out,save)
 
 
@@ -1162,6 +1225,125 @@ agx_begin_query''')
 #endif
 }'''
     query = query[:a] + part + query[b:]
+    # GPU-COLD-3 §9 (T): a ResolveQueryData range of timestamp queries with ONE launch
+    # (agx_win32_query_timestamp.cl libagx_win32_query_timestamp_range); same sources, seeds,
+    # flushes, BO references and destination writes as n single resolves above.
+    query += '''
+#ifdef APPLE_AGX_GPUVA_WINSYS
+/* n (2..AGX_WIN32_QUERY_TIMESTAMP_RANGE_MAX) timestamp queries into n consecutive U64 at offset of prsrc.
+ * 1 = recorded, 0 = not taken (any query not a GPU timestamp or over its source cap, or no compute batch):
+ * the caller then resolves each query as before. A pool failure marks the context fault like the
+ * single path. */
+int
+AgxWin32AsahiQueryResolveTimestampRange(struct pipe_context *pipe, struct pipe_query **queries,
+                                        unsigned n, struct pipe_resource *prsrc, unsigned offset)
+{
+   struct agx_context *ctx = agx_context(pipe);
+   if (n < 2 || n > AGX_WIN32_QUERY_TIMESTAMP_RANGE_MAX || !prsrc)
+      return 0;
+   for (unsigned i = 0; i < n; ++i) {
+      struct agx_query *q = (struct agx_query *)queries[i];
+      if (!q || q->type != PIPE_QUERY_TIMESTAMP || q->windows_timestamp_count > AGX_MAX_BATCHES)
+         return 0;
+   }
+   for (unsigned i = 0; i < n; ++i)
+      flush_query_writers(ctx, (struct agx_query *)queries[i], "timestamp range");
+   struct agx_batch *batch = agx_get_compute_batch(ctx);
+   if (!batch)
+      return 0;
+   agx_batch_init_state(batch);
+   agx_dirty_all(ctx);
+   struct agx_resource *rsrc = agx_resource(prsrc);
+   struct agx_win32_query_timestamp_range_desc desc[AGX_WIN32_QUERY_TIMESTAMP_RANGE_MAX];
+   for (unsigned i = 0; i < n; ++i) {
+      struct agx_query *q = (struct agx_query *)queries[i];
+      uint64_t addresses[AGX_MAX_BATCHES];
+      for (unsigned s = 0; s < q->windows_timestamp_count; ++s) {
+         struct agx_bo *bo = q->windows_timestamp_bos[s];
+         agx_batch_add_bo(batch, bo);
+         addresses[s] = bo->va->addr;
+      }
+      uint64_t sources = 0;
+      if (q->windows_timestamp_count) {
+         sources = agx_pool_upload_aligned(&batch->pool, addresses,
+             q->windows_timestamp_count * sizeof(uint64_t), 8);
+         if (!sources) {
+            AgxWin32AsahiMarkContextFault(ctx, 41u);
+            return 0;
+         }
+      }
+      desc[i].addresses_gpu = sources;
+      desc[i].seed = q->windows_timestamp_seed;
+      desc[i].destination_gpu = agx_map_gpu(rsrc) + offset + 8ull * i;
+      desc[i].count = q->windows_timestamp_count;
+      desc[i].pad = 0;
+   }
+   const uint64_t descriptors = agx_pool_upload_aligned(&batch->pool, desc, n * sizeof(desc[0]), 8);
+   if (!descriptors) {
+      AgxWin32AsahiMarkContextFault(ctx, 43u);
+      return 0;
+   }
+   agx_batch_writes_range(batch, rsrc, offset, 8u * n);
+   libagx_win32_query_timestamp_range(batch, agx_1d(n), AGX_BARRIER_ALL, descriptors, n);
+   return 1;
+}
+
+/* GPU-COLD-3 §9 (T), pipeline statistics: n (2..AGX_WIN32_QUERY_TIMESTAMP_RANGE_MAX) single-value statistics
+ * queries (PIPE_QUERY_PIPELINE_STATISTICS_SINGLE, the owner's 11 per D3D12 statistics query) copied as U64 into n
+ * consecutive U64 at offset with ONE launch. The range kernel with one source and seed 0 writes max(0, *source) =
+ * *source: exactly libagx_copy_query_gl's U64 copy (bool_size 0) of query->ptr.gpu. Same writer flush and query
+ * reference as the single path (agx_get_query_result_resource_gpu). 1 = recorded, 0 = not taken. */
+int
+AgxWin32AsahiQueryResolveCopyRange(struct pipe_context *pipe, struct pipe_query **queries,
+                                   unsigned n, struct pipe_resource *prsrc, unsigned offset)
+{
+   struct agx_context *ctx = agx_context(pipe);
+   if (n < 2 || n > AGX_WIN32_QUERY_TIMESTAMP_RANGE_MAX || !prsrc)
+      return 0;
+   for (unsigned i = 0; i < n; ++i) {
+      struct agx_query *q = (struct agx_query *)queries[i];
+      if (!q || q->type != PIPE_QUERY_PIPELINE_STATISTICS_SINGLE)
+         return 0;
+   }
+   for (unsigned i = 0; i < n; ++i)
+      flush_query_writers(ctx, (struct agx_query *)queries[i], "statistics range");
+   struct agx_batch *batch = agx_get_compute_batch(ctx);
+   if (!batch)
+      return 0;
+   agx_batch_init_state(batch);
+   agx_dirty_all(ctx);
+   struct agx_resource *rsrc = agx_resource(prsrc);
+   uint64_t sources[AGX_WIN32_QUERY_TIMESTAMP_RANGE_MAX];
+   for (unsigned i = 0; i < n; ++i) {
+      struct agx_query *q = (struct agx_query *)queries[i];
+      /* Resolve readers must prevent CPU reset/free just like query writers. */
+      agx_add_query_to_batch(batch, q);
+      sources[i] = q->ptr.gpu;
+   }
+   const uint64_t source_array = agx_pool_upload_aligned(&batch->pool, sources, n * sizeof(sources[0]), 8);
+   if (!source_array) {
+      AgxWin32AsahiMarkContextFault(ctx, 43u);
+      return 0;
+   }
+   struct agx_win32_query_timestamp_range_desc desc[AGX_WIN32_QUERY_TIMESTAMP_RANGE_MAX];
+   for (unsigned i = 0; i < n; ++i) {
+      desc[i].addresses_gpu = source_array + 8ull * i;
+      desc[i].seed = 0;
+      desc[i].destination_gpu = agx_map_gpu(rsrc) + offset + 8ull * i;
+      desc[i].count = 1;
+      desc[i].pad = 0;
+   }
+   const uint64_t descriptors = agx_pool_upload_aligned(&batch->pool, desc, n * sizeof(desc[0]), 8);
+   if (!descriptors) {
+      AgxWin32AsahiMarkContextFault(ctx, 43u);
+      return 0;
+   }
+   agx_batch_writes_range(batch, rsrc, offset, 8u * n);
+   libagx_win32_query_timestamp_range(batch, agx_1d(n), AGX_BARRIER_ALL, descriptors, n);
+   return 1;
+}
+#endif
+'''
     save(qp, query)
 
 
@@ -1211,6 +1393,364 @@ agx_has_soft_fault(struct agx_device *dev)
 
    agx_compile_shader_nir(nir, &key, &compiled->b);
 ''')+state[b:]
+    save(sp,state)
+
+
+def project_compile_outside(out,save):
+    """ASYNC_PSO: name the parts of a shader's creation that touch only that
+    shader (the NIR passes of agx_shader_initialize and the compiler). An owner
+    whose compile may run beside other work leaves its lock there
+    (winsys/agx_d3d12_windows.cpp owner_compile_outside); buffers, variant
+    tables, statistics and debug notes stay outside the brackets."""
+    sp='src/gallium/drivers/asahi/agx_state.c';state=(out/sp).read_text()
+    a,b=function(state,'agx_compile_nir')
+    head=state.rindex('\n\n',0,a)+1
+    body=replace(state[a:b],'''   if (agx_win32_soft_faults(dev))
+''','''   agx_win32_compile_outside(1);
+   if (agx_win32_soft_faults(dev))
+''')
+    body=replace(body,'''   agx_compile_shader_nir(nir, &key, &compiled->b);
+''','''   agx_compile_shader_nir(nir, &key, &compiled->b);
+   agx_win32_compile_outside(0);
+''')
+    state=state[:head]+'''
+void (*AgxWin32CompileOutsideHook)(int leave);
+static void
+agx_win32_compile_outside(int leave)
+{
+   void (*hook)(int) = AgxWin32CompileOutsideHook;
+   if (hook)
+      hook(leave);
+}
+'''+state[head:a]+body+state[b:]
+    call='''   agx_shader_initialize(dev, so, nir, ctx->support_lod_bias, ctx->robust,
+                         ctx->windows_d3d_robust);
+'''
+    if state.count(call)!=2:
+        raise RuntimeError('Native shader initialization callers changed')
+    state=state.replace(call,'   agx_win32_compile_outside(1);\n'+call+'   agx_win32_compile_outside(0);\n')
+    save(sp,state)
+
+
+def project_pass_store(out,save):
+    """EXP3286: the NIR passes of agx_shader_initialize run once per different
+    shader, not once per pipeline (winsys/agx_win32_variant_cache.h
+    agx_win32_pass_store_*). A creation whose input was seen before takes the
+    record of that run (the hash the variant store is asked with, and the facts
+    the passes left in the shader); the passes run from the kept input NIR only
+    when agx_compile_variant needs their result.
+
+    The key is BLAKE3 over all that the passes read: the serialized input NIR,
+    the context's three robustness/bias flags, the device's debug flags, its
+    crawl-bindful and soft-fault answers. agx_nir_options is one constant and
+    the environment switches are constant in the process, as for the variant
+    store. Geometry shaders are left out: their variants are not stored either.
+    APPLE_AGX_D3D12_PASS_CACHE=0 runs the passes at every creation;
+    APPLE_AGX_D3D12_PASS_CACHE_CHECK=1 runs them at every hit too and compares
+    all of the record. Every library with this agx_state.c has the store, the
+    switches and the receipt: the D3D10/11/12 UMDs and the OpenGL ICDs."""
+    hp='src/gallium/drivers/asahi/agx_state.h'
+    save(hp,replace((out/hp).read_text(),"""   uint8_t nir_blake3[BLAKE3_KEY_LEN];
+
+""","""   uint8_t nir_blake3[BLAKE3_KEY_LEN];
+   /* AGX_WIN32_PASS_*: how the passes run on early_serialized_nir */
+   uint8_t windows_passes;
+
+"""))
+    sp='src/gallium/drivers/asahi/agx_state.c';state=(out/sp).read_text()
+    state=replace(state,'#include "agx_win32_soft_fault.h"\n',
+        '#include "agx_win32_disk_cache.h"\n#include "agx_win32_soft_fault.h"\n#include "agx_win32_variant_cache.h"\n'
+        '#include "c11/threads.h"\n#include "util/mesa-blake3.h"\n')
+    a,b=function(state,'agx_shader_initialize')
+    whole=state[a:b]
+    split='   /* We need to lower robustness before bindings, since robustness lowering\n'
+    if whole.count(split)!=1: raise RuntimeError('Native lifecycle anchor mismatch: shader passes')
+    at=whole.index(split)
+    head=state.rindex('\n\n',0,a)+2
+    passes=whole[at:]
+    state=state[:head]+"""#define AGX_WIN32_PASS_LOD_BIAS 1u
+#define AGX_WIN32_PASS_ROBUST   2u
+#define AGX_WIN32_PASS_D3D      4u
+
+/* The passes of agx_shader_initialize: they write only so and nir. */
+static void
+agx_win32_shader_passes(struct agx_device *dev, struct agx_uncompiled_shader *so,
+                        nir_shader *nir, bool support_lod_bias, bool robust,
+                        bool d3d_robust)
+{
+"""+passes+"""
+
+/* What agx_win32_shader_passes leaves in so, without the NIR. */
+struct agx_win32_pass_record {
+   uint8_t nir_blake3[BLAKE3_KEY_LEN];
+   uint8_t info[sizeof(((struct agx_uncompiled_shader *)0)->info)];
+   uint32_t xfb_strides[4];
+   uint32_t type;
+   uint32_t crawl_bindful; /* receipt: samples step A moved */
+   uint8_t has_xfb_info, uses_bindless_samplers;
+   uint8_t zero[2];
+};
+/* Records are compared as bytes: no byte may be padding, whose value the
+ * compiler is free to change. A new field of info belongs into this sum. */
+static_assert(sizeof(((struct agx_uncompiled_shader *)0)->info) ==
+                 2 * sizeof(uint64_t) + 4 * sizeof(uint8_t) + 3 * sizeof(uint32_t),
+              "info has no padding");
+static_assert(sizeof(struct agx_win32_pass_record) ==
+                 BLAKE3_KEY_LEN + sizeof(((struct agx_uncompiled_shader *)0)->info) +
+                    6 * sizeof(uint32_t) + 4 * sizeof(uint8_t),
+              "a pass record has no padding");
+static_assert(sizeof(struct agx_win32_pass_record) <= AGX_WIN32_PASS_RECORD_BYTES,
+              "a pass record fits the store");
+static_assert(sizeof(((struct agx_win32_pass_record *)0)->xfb_strides) ==
+                 sizeof(((struct agx_uncompiled_shader *)0)->xfb_strides),
+              "all strides are kept");
+
+/* Read once, by several creating threads at a time. */
+static bool agx_win32_pass_store_on, agx_win32_pass_store_checks;
+static void
+agx_win32_pass_store_read(void)
+{
+   const char *value = getenv("APPLE_AGX_D3D12_PASS_CACHE");
+   agx_win32_pass_store_on = !(value && value[0] == '0' && !value[1]);
+   value = getenv("APPLE_AGX_D3D12_PASS_CACHE_CHECK");
+   agx_win32_pass_store_checks = value && value[0] == '1' && !value[1];
+}
+
+static once_flag agx_win32_pass_store_once = ONCE_FLAG_INIT;
+static bool
+agx_win32_pass_store_enabled(void)
+{
+   call_once(&agx_win32_pass_store_once, agx_win32_pass_store_read);
+   return agx_win32_pass_store_on;
+}
+
+static bool
+agx_win32_pass_store_check(void)
+{
+   call_once(&agx_win32_pass_store_once, agx_win32_pass_store_read);
+   return agx_win32_pass_store_checks;
+}
+
+static void
+agx_win32_pass_record_fill(struct agx_win32_pass_record *record,
+                           const struct agx_uncompiled_shader *so, unsigned crawl_bindful)
+{
+   memset(record, 0, sizeof(*record));
+   memcpy(record->nir_blake3, so->nir_blake3, sizeof(record->nir_blake3));
+   memcpy(record->info, &so->info, sizeof(record->info));
+   memcpy(record->xfb_strides, so->xfb_strides, sizeof(record->xfb_strides));
+   record->type = (uint32_t)so->type;
+   record->crawl_bindful = crawl_bindful;
+   record->has_xfb_info = so->has_xfb_info;
+   record->uses_bindless_samplers = so->uses_bindless_samplers;
+}
+
+static void
+agx_win32_pass_record_apply(struct agx_uncompiled_shader *so,
+                            const struct agx_win32_pass_record *record)
+{
+   memcpy(so->nir_blake3, record->nir_blake3, sizeof(so->nir_blake3));
+   memcpy(&so->info, record->info, sizeof(so->info));
+   memcpy(so->xfb_strides, record->xfb_strides, sizeof(so->xfb_strides));
+   so->type = (mesa_shader_stage)record->type;
+   so->has_xfb_info = record->has_xfb_info;
+   so->uses_bindless_samplers = record->uses_bindless_samplers;
+}
+
+/* A record of an earlier run, whose checksum does not say who wrote it
+ * (agx_win32_disk_cache.h): what is later a size, a count or an index is within
+ * the state it indexes. */
+static bool
+agx_win32_pass_record_valid(const struct agx_win32_pass_record *record, mesa_shader_stage stage)
+{
+   struct agx_uncompiled_shader so;
+   memcpy(&so.info, record->info, sizeof(so.info));
+   if (record->type != (uint32_t)stage || record->has_xfb_info > 1 ||
+       record->uses_bindless_samplers > 1 || record->zero[0] || record->zero[1])
+      return false;
+   for (unsigned i = 0; i < ARRAY_SIZE(record->xfb_strides); ++i)
+      if (record->xfb_strides[i] > (record->has_xfb_info ? 2048u : 0u))
+         return false;
+   return so.info.cull_distance_size <= 8 &&
+          *(const uint8_t *)&so.info.has_edgeflags <= 1 &&
+          *(const uint8_t *)&so.info.uses_fbfetch <= 1 &&
+          *(const uint8_t *)&so.info.windows_uses_draw_id <= 1 &&
+          so.info.nr_bindful_textures <= PIPE_MAX_SHADER_SAMPLER_VIEWS &&
+          so.info.nr_bindful_images <= PIPE_MAX_SHADER_IMAGES;
+}
+
+static bool
+agx_win32_pass_key(struct agx_device *dev, const struct agx_uncompiled_shader *so,
+                   mesa_shader_stage stage, uint8_t key[BLAKE3_KEY_LEN])
+{
+   if (stage == MESA_SHADER_GEOMETRY || so->early_serialized_nir.out_of_memory ||
+       !agx_win32_pass_store_enabled())
+      return false;
+   const AGX_WIN32_ASAHI_BACKEND *windows = dev->windows_private;
+   const uint64_t state[] = {
+      so->windows_passes,
+      dev->debug,
+      windows && windows->D3dCrawlBindful ? 1u : 0u,
+      agx_win32_soft_faults(dev) ? 1u : 0u,
+      so->early_serialized_nir.size,
+   };
+   struct mesa_blake3 hash;
+   _mesa_blake3_init(&hash);
+   _mesa_blake3_update(&hash, state, sizeof(state));
+   _mesa_blake3_update(&hash, so->early_serialized_nir.data, so->early_serialized_nir.size);
+   _mesa_blake3_final(&hash, key);
+   return true;
+}
+
+/* The passes once more, from the kept input NIR, into a copy of so whose
+ * results start empty: some passes only ever set a field, and a value from the
+ * record would hide the difference. */
+static void
+agx_win32_shader_passes_again(struct agx_device *dev, const struct agx_uncompiled_shader *so,
+                              struct agx_uncompiled_shader *fresh,
+                              struct agx_win32_pass_record *record)
+{
+   const unsigned moved = agx_win32_crawl_bindful_count; /* counted at the hit */
+   struct blob_reader reader;
+   *fresh = *so;
+   memset(&fresh->serialized_nir, 0, sizeof(fresh->serialized_nir));
+   memset(record, 0, sizeof(*record));
+   agx_win32_pass_record_apply(fresh, record);
+   blob_reader_init(&reader, so->early_serialized_nir.data, so->early_serialized_nir.size);
+   nir_shader *nir = nir_deserialize(NULL, &agx_nir_options, &reader);
+   agx_win32_shader_passes(dev, fresh, nir, so->windows_passes & AGX_WIN32_PASS_LOD_BIAS,
+                           so->windows_passes & AGX_WIN32_PASS_ROBUST,
+                           so->windows_passes & AGX_WIN32_PASS_D3D);
+   ralloc_free(nir);
+   agx_win32_pass_record_fill(record, fresh, agx_win32_crawl_bindful_count - moved);
+   agx_win32_crawl_bindful_count = moved;
+}
+
+/* Runs the passes a stored record stood for: a variant must be compiled. They
+ * work on a copy: another user of so may run while the owner's lock is left. */
+static void
+agx_win32_shader_passes_late(struct agx_device *dev, struct agx_uncompiled_shader *so)
+{
+   struct agx_uncompiled_shader fresh;
+   struct agx_win32_pass_record kept, now;
+   agx_win32_compile_outside(1);
+   agx_win32_shader_passes_again(dev, so, &fresh, &now);
+   agx_win32_compile_outside(0);
+   if (so->serialized_nir.data) { /* the other user was first */
+      blob_finish(&fresh.serialized_nir);
+      return;
+   }
+   agx_win32_pass_record_fill(&kept, so, now.crawl_bindful);
+   const bool differ = memcmp(&now, &kept, sizeof(now)) != 0;
+   agx_win32_pass_store_late(differ);
+   so->serialized_nir = fresh.serialized_nir;
+   if (differ)
+      agx_win32_pass_record_apply(so, &now);
+}
+
+"""+state[head:a]+whole[:at]+"""   so->windows_passes = (support_lod_bias ? AGX_WIN32_PASS_LOD_BIAS : 0) |
+                        (robust ? AGX_WIN32_PASS_ROBUST : 0) |
+                        (d3d_robust ? AGX_WIN32_PASS_D3D : 0);
+   uint8_t key[BLAKE3_KEY_LEN];
+   struct agx_win32_pass_record record;
+   const bool keep = agx_win32_pass_key(dev, so, nir->info.stage, key);
+   bool found = keep && agx_win32_pass_store_get(key, &record, sizeof(record));
+   if (keep && !found) { /* an earlier run of the program made it */
+      size_t size = 0;
+      void *kept = agx_win32_disk_get(AGX_WIN32_DISK_PASSES, key, sizeof(key), &size);
+      if (kept && size == sizeof(record)) {
+         memcpy(&record, kept, sizeof(record));
+         found = agx_win32_pass_record_valid(&record, nir->info.stage);
+      }
+      if (found)
+         agx_win32_pass_store_put(key, &record, sizeof(record));
+      else if (kept)
+         agx_win32_disk_reject();
+      free(kept);
+   }
+   if (found) {
+      bool differ = false;
+      if (agx_win32_pass_store_check()) {
+         struct agx_uncompiled_shader fresh;
+         struct agx_win32_pass_record now;
+         agx_win32_shader_passes_again(dev, so, &fresh, &now);
+         blob_finish(&fresh.serialized_nir);
+         differ = memcmp(&now, &record, sizeof(now)) != 0;
+         agx_win32_pass_store_late(differ);
+      }
+      if (!differ) {
+         agx_win32_pass_record_apply(so, &record);
+         agx_win32_crawl_bindful_count += record.crawl_bindful;
+         return;
+      }
+   }
+
+   const unsigned moved = agx_win32_crawl_bindful_count;
+   agx_win32_shader_passes(dev, so, nir, support_lod_bias, robust, d3d_robust);
+   if (!keep || so->serialized_nir.out_of_memory)
+      return;
+   agx_win32_pass_record_fill(&record, so, agx_win32_crawl_bindful_count - moved);
+   agx_win32_pass_store_put(key, &record, sizeof(record));
+   agx_win32_disk_put(AGX_WIN32_DISK_PASSES, key, sizeof(key), &record, sizeof(record));
+}"""+state[b:]
+    a,b=function(state,'agx_compile_variant')
+    head=state.rindex('\n\n',0,a)+2
+    state=state[:head]+"""static void agx_win32_shader_passes_late(struct agx_device *dev,
+                                         struct agx_uncompiled_shader *so);
+
+"""+state[head:a]+replace(state[a:b],"""   struct blob_reader reader;
+   blob_reader_init(&reader, so->serialized_nir.data, so->serialized_nir.size);
+""","""   if (!so->serialized_nir.data)
+      agx_win32_shader_passes_late(dev, so);
+
+   struct blob_reader reader;
+   blob_reader_init(&reader, so->serialized_nir.data, so->serialized_nir.size);
+""")+state[b:]
+    save(sp,state)
+
+
+def project_crawl_bindful(out,save):
+    """T5b step A (winsys/agx_win32_d3d_texture_crawl.h
+    agx_win32_d3d_crawl_bindful): after agx_nir_lower_texture has built the
+    descriptor crawls, a sample whose binding-pass handle names table entry
+    c < 16 takes texture state register c again.  Only a backend with
+    D3dCrawlBindful (the D3D12 owner under APPLE_AGX_D3D12_CRAWL_BINDFUL=1)
+    runs it; agx_win32_crawl_bindful_take() returns, and clears, the samples
+    moved on this thread since the last call (the owner's compile receipt).
+    """
+    sp='src/gallium/drivers/asahi/agx_state.c';state=(out/sp).read_text()
+    a,b=function(state,'agx_shader_initialize')
+    state=state[:a]+replace(state[a:b],'''   NIR_PASS(_, nir, agx_nir_lower_texture);
+''','''   NIR_PASS(_, nir, agx_nir_lower_texture);
+   /* T5b step A (agx_win32_d3d_texture_crawl.h) */
+   {
+      const AGX_WIN32_ASAHI_BACKEND *windows_bindful = dev->windows_private;
+      if (windows_bindful && windows_bindful->D3dCrawlBindful)
+         NIR_PASS(_, nir, agx_win32_d3d_crawl_bindful, so->info.nr_bindful_textures,
+                  &agx_win32_crawl_bindful_count);
+   }
+''')+state[b:]
+    sig='\nagx_shader_initialize(struct agx_device *dev'
+    if state.count(sig)!=1: raise RuntimeError('Native lifecycle anchor mismatch: agx_shader_initialize')
+    head=state.rindex('\n\n',0,state.index(sig))+1
+    state=state[:head]+'''
+#ifdef _MSC_VER
+#define AGX_WIN32_BINDFUL_TLS __declspec(thread)
+#else
+#define AGX_WIN32_BINDFUL_TLS _Thread_local
+#endif
+/* T5b step A: samples agx_win32_d3d_crawl_bindful moved on this thread */
+static AGX_WIN32_BINDFUL_TLS unsigned agx_win32_crawl_bindful_count;
+
+unsigned agx_win32_crawl_bindful_take(void);
+unsigned
+agx_win32_crawl_bindful_take(void)
+{
+   const unsigned count = agx_win32_crawl_bindful_count;
+   agx_win32_crawl_bindful_count = 0;
+   return count;
+}
+'''+state[head:]
     save(sp,state)
 
 

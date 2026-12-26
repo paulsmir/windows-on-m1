@@ -4,10 +4,12 @@ import subprocess
 import tempfile
 import unittest
 
+from m1n1_tree import m1n1_path
+
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "m1n1_windows/src/hv_agx_local_reserve.c"
-TEST = ROOT / "m1n1_windows/tests/hv_agx_local_reserve_test.c"
+SOURCE = m1n1_path("src/hv_agx_local_reserve.c")
+TEST = m1n1_path("tests/hv_agx_local_reserve_test.c")
 
 
 class LocalReserveSelectorTest(unittest.TestCase):

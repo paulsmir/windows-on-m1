@@ -41,6 +41,19 @@ LOWERED={'DXGI_FORMAT_A8_UNORM','DXGI_FORMAT_R32G32B32_TYPELESS','DXGI_FORMAT_R3
  'DXGI_FORMAT_R32G32B32_UINT','DXGI_FORMAT_R32G32B32_SINT','DXGI_FORMAT_R8G8_B8G8_UNORM',
  'DXGI_FORMAT_G8R8_G8B8_UNORM'}
 
+EVIDENCE='fixtures/required-formats-evidence.json'
+def evidence_runs(root):
+    """Tracked extract of the run folders the contract names (the folders are git-ignored)."""
+    value=json.loads((root/EVIDENCE).read_text())
+    if value.get('schema_version')!=1: raise ValueError('evidence schema')
+    return value['source'],value['runs']
+
+def evidence_passed(path,source,runs):
+    if not isinstance(path,str) or not path.startswith(source): return False
+    run=runs.get(path[len(source):])
+    return (isinstance(run,dict) and run.get('build_exit')==0 and run.get('execution_exit')==0
+      and all(len(run.get(k,''))==n for k,n in (('source_commit',40),('exe_sha256',64),('test_log_sha256',64))))
+
 def validate(value,root:Path):
     if value.get('schema_version')!=1 or value.get('feature_level')!='D3D_FEATURE_LEVEL_10_0' or value.get('ddi')!='D3D10_0_DDI_INTERFACE_VERSION': raise ValueError('identity')
     if value.get('optional_msaa') is not False or value.get('optional_xr_bias') is not False: raise ValueError('optional policy')
@@ -53,6 +66,7 @@ def validate(value,root:Path):
     lock=json.loads((root/'drivers/apple-agx/mesa/mesa-source.lock.json').read_text())
     if value.get('mesa_commit')!=lock.get('commit'): raise ValueError('mesa commit')
     if not isinstance(value.get('mapping_source'),str) or not value['mapping_source']: raise ValueError('mapping source')
+    source,runs=evidence_runs(root)
     observed_lowered=set()
     for e in entries:
       for key in ('families','representations','required_uses','evidence'):
@@ -60,10 +74,10 @@ def validate(value,root:Path):
       if not set(e['required_uses'])<=ALLOWED_USES: raise ValueError(f'{e["format"]} use')
       if any('lowered' in r for r in e['representations']): observed_lowered.add(e['format'])
       for evidence in e['evidence']:
-        if not (root/evidence).is_dir(): raise ValueError(f'{e["format"]} evidence')
+        if not evidence_passed(evidence,source,runs): raise ValueError(f'{e["format"]} evidence')
     if observed_lowered!=LOWERED: raise ValueError('lowered set')
     sub=value.get('subresource_evidence')
-    if not isinstance(sub,str) or not (root/sub).is_dir(): raise ValueError('subresource evidence')
+    if not evidence_passed(sub,source,runs): raise ValueError('subresource evidence')
     return {'formats':len(entries),'lowered':len(observed_lowered),'optional_msaa':False,'optional_xr_bias':False}
 
 def main():

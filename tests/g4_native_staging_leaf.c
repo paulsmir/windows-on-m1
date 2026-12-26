@@ -65,7 +65,10 @@ typedef struct { PFN_NUMBER *Pfn; } MDL, *PMDL;
 typedef struct {
   struct { ULONG Magic; struct { ULONGLONG Size; } Description; } Object;
   PVOID NativeStagingBinding;
+  ULONG GdiType;
 } ADMISSION_ALLOCATION_HANDLE;
+#define ADMISSION_ALLOCATION_TYPE_GDI_STAGING_CPUVISIBLE 2u
+static void AdmissionNoteGdiGroup(int mapped) {(void)mapped;abort();}
 typedef struct _DXGK_PTE {
   union {
     struct {
@@ -109,6 +112,8 @@ typedef struct {
   ADMISSION_OMITTED_LEAVES OmittedLeaves;
   ADMISSION_NATIVE_PTE_REFUSAL NativePteRefusal;
   ULONGLONG SystemGroups[8], UnpublishedGroups[32];
+  APPLE_AGX_GPUVA_G3_LEAF_WORK LeafWork;
+  struct { UINT RunPages; } Client;
 } STATE;
 typedef struct {
   GRAPH Graph;
@@ -132,6 +137,11 @@ static NTSTATUS AdmissionG3PoolPlace(ADMISSION_CONTEXT *a,
     ADMISSION_G3_PROCESS *p, const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *u,
     APPLE_AGX_GPUVA_G3_LOGICAL_PTE *ptes, UINT first, UINT count) {
   (void)a; (void)p; (void)u; (void)ptes; (void)first; (void)count; return 0;
+}
+static void AdmissionG3NoteLocalPlacement(ADMISSION_CONTEXT *a,
+    ADMISSION_G3_PROCESS *p, const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *u,
+    APPLE_AGX_GPUVA_G3_LOGICAL_PTE *ptes, UINT first, UINT count) {
+  (void)a; (void)p; (void)u; (void)ptes; (void)first; (void)count;
 }
 static void AdmissionG3PoolPagingRefs(ADMISSION_CONTEXT *a,
     APPLE_AGX_GPUVA_G3_LOGICAL_PTE *old, APPLE_AGX_GPUVA_G3_LOGICAL_PTE *next,
@@ -167,6 +177,15 @@ static int AppleAgxGpuvaG3GraphTryLeafBackingEx(GRAPH *g, ULONGLONG table,
   return AppleAgxGpuvaG3GraphTryLeafBacking(g,table,index,ipa,write,kind,unavailable);
 }
 static BOOLEAN AdmissionG3LeafGpuPrivate(const void *update) {(void)update;return FALSE;}
+static const ADMISSION_ALLOCATION_HANDLE *AdmissionG3LeafHandle(
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *update) {
+  const ADMISSION_ALLOCATION_HANDLE *handle=update->hAllocation;
+  return handle && handle->Object.Magic==ADMISSION_ALLOCATION_OBJECT_MAGIC ? handle : NULL;
+}
+/* GC scope (not part of the containment replay: the stub leaves are never cached) */
+static bool AdmissionG3GcSegment(const void *adapter,unsigned segment) {(void)adapter;(void)segment;return true;}
+/* MP-1 coverage receipt: not part of the containment replay */
+static void AdmissionG3GcCount(void *adapter,const void *update,const void *process,unsigned segment,bool gpu_private,unsigned long long ipa) {(void)adapter;(void)update;(void)process;(void)segment;(void)gpu_private;(void)ipa;}
 static NTSTATUS AdmissionG3RejectPaging(ADMISSION_G3_PAGING_FAILURE *f,
     UINT branch, UINT index, const DXGK_PTE *pte, ULONGLONG ipa, NTSTATUS status) {
   (void)f;(void)branch;(void)index;(void)pte;(void)ipa; return status;
@@ -183,6 +202,14 @@ static void AdmissionRecordG3NativePteRefusal(ADMISSION_CONTEXT *a,
     const ADMISSION_NATIVE_PTE_REFUSAL *r) {
   if (!a || r->Version != ADMISSION_NATIVE_PTE_REFUSAL_VERSION) abort();
   ++staged; last_staged=*r;
+}
+/* No MAP_RUN in this replay (tests/g3_broker_run_replay.c covers it). */
+#define AGX_GPUVA_V5_RUN_PAGES 48u
+static unsigned AppleAgxGpuvaG3GraphMapRun(GRAPH *g, ULONGLONG table,
+    unsigned index, const unsigned long long *ipa, unsigned count, bool write,
+    unsigned kind, bool gpu_private, bool *refused) {
+  (void)g;(void)table;(void)index;(void)ipa;(void)count;(void)write;(void)kind;
+  (void)gpu_private;(void)refused;abort();return 0u;
 }
 #include "native.inc"
 #include "leaf.inc"

@@ -46,7 +46,7 @@ struct pipe_draw_info { unsigned instance_count; };
 struct pipe_draw_indirect_info { bool count_from_stream_output; };
 struct pipe_draw_start_count_bias { unsigned start, count; int index_bias; };
 struct agx_batch { bool capsule; int entered; unsigned draws; };
-struct agx_context { struct pipe_context base; int (*windows_draw_bindings)(void *); void *windows_draw_bindings_data; bool any_faults; struct agx_batch *batch;
+struct agx_context { struct pipe_context base; bool windows_sample_used; int (*windows_draw_bindings)(void *); void *windows_draw_bindings_data; bool any_faults; struct agx_batch *batch;
                      bool predicate_written; bool predicate_passes; };
 static struct agx_batch slots[2];
 static unsigned bodies;
@@ -67,6 +67,8 @@ static bool agx_render_condition_check(struct agx_context *ctx) {
 }
 static void agx_legalize_feedback_loops(struct agx_context *ctx) { (void)ctx; }
 static void agx_legalize_xfb(struct agx_context *ctx) { (void)ctx; }
+/* no SetSamplePositions here: tests/test_d3d12_sample_positions.py */
+static void agx_win32_sample_positions(struct agx_context *ctx) { (void)ctx; assert(0); }
 static void AgxWin32AsahiBatchTraceDraw(struct agx_context *c, struct agx_batch *b, unsigned p) { (void)c; (void)b; (void)p; }
 static int AgxWin32AsahiBatchDrawAllowed(struct agx_context *ctx, const struct pipe_draw_info *info,
     unsigned drawid, const struct pipe_draw_indirect_info *indirect,

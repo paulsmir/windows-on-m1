@@ -175,6 +175,9 @@ static void receipt(const char*,HRESULT,UINT,UINT,UINT){}
 static unsigned long long AgxWin32AsahiContextNewestFence(pipe_context*){return newest;}
 static int AgxWin32AsahiContextFaulted(pipe_context*){return faulted;}
 static void AgxWin32AsahiContextCdmBarriers(pipe_context*,UINT out[4]){out[0]=out[1]=out[2]=out[3]=0;} // rc101 receipt
+static void owner_access_set_receipt(void){} // ACCESS-SET receipt
+static unsigned AgxWin32AsahiContextCdmJobs(pipe_context*,UINT out[13]){for(int i=0;i<13;++i)out[i]=0;return 0;} // BAR1 receipt
+static unsigned AgxWin32AsahiContextCdmKinds(pipe_context*,UINT out[25]){for(int i=0;i<25;++i)out[i]=0;return 0;} // LAUNCH-KINDS receipt
 static int AgxWin32AsahiContextRetire(pipe_context*,unsigned ms){assert(ms==5000);calls.push_back(3);return retired;}
 static HRESULT AgxD3d12QueueWaitForOwner(void*,HANDLE device,HANDLE context,unsigned object,unsigned long long value){
  assert(device==(HANDLE)1 && context==(HANDLE)2 && object==7 && value==newest);
@@ -242,8 +245,11 @@ int main() {
         execute = body(ddi, 'static VOID APIENTRY ExecuteCommandLists(')
         self.assertNotIn('WaitForSingleObject', HEADER.read_text())
         self.assertNotIn('WaitForSynchronizationObjectFromCpu', HEADER.read_text())
-        self.assertIn('AgxD3d12OwnerSubmitForQueue(owner, queue->context)', ddi)
-        self.assertIn('option[0] == \'1\'', ddi)
+        # C84: only a deferred replay names another context (test_d3d12_queue_ingress)
+        self.assertIn('AgxD3d12OwnerSubmitForQueue(owner, wait_context ? wait_context : queue->context)', ddi)
+        # EXP3289: the default without any variable is the GPU wait; only "0" turns it off
+        self.assertRegex(ddi, r'enabled = !\(GetEnvironmentVariableA\("APPLE_AGX_D3D12_GPU_WAIT", option, '
+                              r"sizeof\(option\)\) == 1 &&\s+option\[0\] == '0'\);")
         self.assertIn('ReplayAndSubmit(queue, count, lists)', execute)
         owner = (ROOT / 'drivers/apple-agx/mesa/winsys/agx_d3d12_windows.cpp').read_text()
         submit = body(owner, 'static HRESULT submit_owner(')

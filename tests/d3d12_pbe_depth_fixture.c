@@ -8,6 +8,42 @@
 #include "util/u_helpers.h"
 static unsigned pbe_checks,pbe_failures;
 static void check_pbe(bool condition,const char *why){++pbe_checks;if(!condition){++pbe_failures;printf("PBE_FAIL %s\n",why);}}
+#ifdef CHECK_BUFFER_VIEWS
+/* element i of a view must lie at resource + offset + i * size: what the shader computes from both descriptor halves.
+ * The shader (lower_buffer_texture) compares the index with buffer_size_sw, then adds buffer_offset_sw and reads texel
+ * (x % width, x / width): the count must stay the view's own, and the last element must lie inside the 2D texture. */
+static void check_buffers(void){
+ const enum pipe_format formats[]={PIPE_FORMAT_R8_UINT,PIPE_FORMAT_R16_UINT,PIPE_FORMAT_R32_UINT,PIPE_FORMAT_R32G32_UINT,
+   PIPE_FORMAT_R32G32B32_UINT,PIPE_FORMAT_R32G32B32A32_UINT};
+ unsigned bad=0,ends=0,views=0;uint32_t aligned=2166136261u;
+ for(unsigned f=0;f<6;f++) {
+  const unsigned size=util_format_get_blocksize(formats[f]);
+  for(unsigned first=0;first<40;first++)for(unsigned n=0;n<4;n++) {
+   const unsigned counts[]={1,9,AGX_TEXTURE_BUFFER_WIDTH,AGX_TEXTURE_BUFFER_MAX_SIZE},count=MIN2(counts[n],0xffffffffu/size);
+   struct agx_va va={.addr=0x20000000ull};struct agx_bo bo={.va=&va};struct agx_resource tex={0};tex.bo=&bo;
+   tex.base.target=PIPE_BUFFER;tex.base.format=PIPE_FORMAT_R8_UNORM;tex.base.width0=0x40000000;tex.base.height0=tex.base.depth0=tex.base.array_size=1;
+   tex.base.nr_samples=tex.base.nr_storage_samples=1;
+   struct pipe_image_view image={.resource=&tex.base,.format=formats[f],.access=PIPE_IMAGE_ACCESS_READ_WRITE,.shader_access=PIPE_IMAGE_ACCESS_READ_WRITE};
+   image.u.buf.offset=first*size;image.u.buf.size=count*size;
+   struct pipe_sampler_view sampler=util_image_to_sampler_view(&image);struct agx_texture_packed read={0};struct agx_pbe_packed write={0};
+   agx_pack_texture(&read,&tex,formats[f],&sampler);agx_unpack(NULL,&read,TEXTURE,t);
+   const uint64_t want=va.addr+(uint64_t)first*size;
+   bad+=t.address+(uint64_t)t.buffer_offset_sw*size!=want;
+   const uint64_t last=MIN2((uint64_t)count+t.buffer_offset_sw,AGX_TEXTURE_BUFFER_MAX_SIZE)-1;
+   ends+=t.buffer_size_sw!=count||t.width!=AGX_TEXTURE_BUFFER_WIDTH||last/t.width>=t.height;
+   const bool keeps=!(first*size%16); /* an aligned view: its descriptors are compared with the unchanged packer's */
+   for(unsigned b=0;keeps&&b<sizeof(read);b++)aligned=(aligned^((const uint8_t *)&read)[b])*16777619u;
+   ++views;
+   if(size==12)continue; /* no 12-byte typed UAV */
+   agx_batch_upload_pbe(NULL,&write,&image,false,false,false,false);agx_unpack(NULL,&write,PBE,p);
+   bad+=p.buffer+(uint64_t)p.buffer_offset_sw*size!=want;
+   ends+=p.width!=t.width||last/p.width>=p.height;
+   for(unsigned b=0;keeps&&b<sizeof(write);b++)aligned=(aligned^((const uint8_t *)&write)[b])*16777619u;
+  }
+ }
+ printf("BUFFER_VIEWS views=%u bad=%u ends=%u aligned=%08x\n",views,bad,ends,aligned);
+}
+#endif
 static void check_3d(void){
  const enum pipe_format formats[]={PIPE_FORMAT_R32_UINT,PIPE_FORMAT_R8G8B8A8_UNORM};
  for(unsigned f=0;f<2;f++) {
@@ -91,6 +127,9 @@ int main(void)
   }
  }
  check_pbe(cases==18,"all eighteen unchanged non3D controls");check_3d();
+#ifdef CHECK_BUFFER_VIEWS
+ check_buffers();
+#endif
  printf("C1436_PBE_BASE_DEPTH checks=%u failures=%u\n",pbe_checks,pbe_failures);
  if(pbe_failures)return 1;
  printf("C24_ACTUAL_DESCRIPTOR_PACK_PASS cases=%u C23_NONARRAY_BYTE_IDENTICAL=YES CPU_ONLY_NO_SUBMISSION\n",cases);

@@ -13,6 +13,7 @@ import tempfile
 import unittest
 
 from test_d3d12_latency_schedule import ROOT, load
+from test_d3d12_shared_load_cse import REGISTER_KILL
 
 
 class SharedStoreVectorize(unittest.TestCase):
@@ -28,6 +29,7 @@ class SharedStoreVectorize(unittest.TestCase):
     def compile(self, setting, mode=0, loads='1', source=None):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith('APPLE_AGX_') and k != 'AGX_MESA_DEBUG'}
+        env.update(REGISTER_KILL)
         if setting is not None:
             env['APPLE_AGX_SHARED_STORE_VECTORIZE'] = setting
         env['APPLE_AGX_SHARED_LOAD_VECTORIZE'] = loads

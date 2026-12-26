@@ -42,7 +42,9 @@ class NativeOwner(unittest.TestCase):
 
     def test_gpu_copy(self):
         text = OWNER.read_text()
-        copy = body(text, 'extern "C" HRESULT AgxD3d12OwnerCopy(')
+        self.assertIn('return owner_copy_buffer(owner, dst, dst_offset, src, src_offset, bytes, 1);',
+                      body(text, 'extern "C" HRESULT AgxD3d12OwnerCopy('))
+        copy = body(text[text.rindex('static HRESULT owner_copy_buffer('):], 'static HRESULT owner_copy_buffer(')
         self.assertIn('->resource_copy_region(', copy)
         self.assertNotIn('AgxWin32AsahiBufferCopy', text)
         self.assertIn('bytes > dst->Bytes - dst_offset', copy)
@@ -64,11 +66,27 @@ class NativeOwner(unittest.TestCase):
                       body(text, 'extern "C" HRESULT AgxD3d12OwnerCreateCompute('))
         create = body(text, 'extern "C" HRESULT AgxD3d12OwnerCreateComputeFlags(')
         # C44: DXBC tokens or a DXIL program part, one translation entry
-        self.assertIn('translate_shader(tokens, MESA_SHADER_COMPUTE,', create)
-        self.assertIn('&compute->Bindings, 0u, 0u, NULL, &error)', create)
-        translate = body(text, 'static struct nir_shader *translate_shader(')
-        self.assertIn('return dxbc_translate_tokens_bindings_xfb(tokens, options, shader_binding_limits(), bindings,', translate)
-        self.assertIn('agx_dxil_to_nir(tokens, static_cast<size_t>(tokens[1]) * 4u, shader_binding_limits(), options, &dxil)', translate)
+        self.assertIn('translate_compute(pipe, tokens, compute)', create)
+        shader = body(text, 'static struct nir_shader *translate_compute(')
+        self.assertIn('translate_shader(tokens, MESA_SHADER_COMPUTE,', shader)
+        self.assertIn('&compute->Bindings, 0u, 0u, NULL, &error)', shader)
+        # EXP3286: the store's miss path; translate_shader looks a repeated program up first
+        translate = body(text, 'static struct nir_shader *translate_shader_now(')
+        # SRV-1: shader_binding_limits() plus only DXBC_BINDING_SRV_SSBO (APPLE_AGX_D3D12_SRV_SSBO)
+        self.assertIn('return dxbc_translate_tokens_bindings_xfb(tokens, options, dxbc_binding_limits(), bindings,', translate)
+        limits = body(text, 'static const uint32_t *dxbc_binding_limits(')
+        self.assertIn('const uint32_t *limits = shader_binding_limits();', limits)
+        self.assertIn('flagged[DXBC_BINDING_SRV] |= DXBC_BINDING_SRV_SSBO;', limits)
+        # tier 3: both frontends read CBV ranges through the heap, or DXBC shaders contradict the reported tier
+        for tier3 in (limits, body(text, 'static const uint32_t *dxil_binding_limits(')):
+            self.assertIn('if (g_direct_heaps) flagged[DXBC_BINDING_CBV] |= DXBC_BINDING_HEAP_RANGES;', tier3)
+        # on by default (EXP3221), off with =0
+        self.assertIn("sizeof(value)) != 1 || value[0] != '0';", body(text, 'static bool srv1_ssbo('))
+        # T5b B2: the DXIL frontend gets shader_binding_limits() plus only the SRV slot-order flag
+        self.assertIn('agx_dxil_to_nir(tokens, static_cast<size_t>(tokens[1]) * 4u, dxil_binding_limits(), options, &dxil)', translate)
+        dxil_limits = body(text, 'static const uint32_t *dxil_binding_limits(')
+        self.assertIn('const uint32_t *limits = shader_binding_limits();', dxil_limits)
+        self.assertIn('flagged[DXBC_BINDING_SRV] |= DXBC_BINDING_SRV_STATIC_FIRST;', dxil_limits)
         # C65G/C65V: min/max emulation only for a PSO's min/max variant (the
         # creating call's AGX_D3D12_SHADER_MINMAX); the default limits carry
         # no DXBC_BINDING_MINMAX
@@ -81,7 +99,8 @@ class NativeOwner(unittest.TestCase):
         self.assertIn('dxbc_nir_compute_info(', create)
         self.assertIn('->create_compute_state(', create)
         dispatch = body(text, 'extern "C" HRESULT AgxD3d12OwnerDispatch(')
-        order = [dispatch.index(k) for k in ('bind_stage(pipe, MESA_SHADER_COMPUTE, cbvs, srvs, uavs, views, &view_count, compute->SrvDimensions, compute->UavDimensions)',
+        order = [dispatch.index(k) for k in ('bind_stage(pipe, MESA_SHADER_COMPUTE, cbvs, srvs, uavs, views, &view_count, compute->SrvDimensions, compute->UavDimensions,\n'
+                                             '                                     AGX_D3D12_SRV_SLOTS, compute->Unchecked.Cbvs,',
                                              'bind_compute_state', 'launch_grid',
                                              'unbind_stage(pipe, MESA_SHADER_COMPUTE, views, view_count)')]
         self.assertEqual(order, sorted(order))
@@ -92,7 +111,7 @@ class NativeOwner(unittest.TestCase):
         self.assertIn('uavs[i].Offset >= buffer->Bytes', stage_b)
         self.assertIn('pipe->set_shader_images(pipe, stage, 0, AGX_D3D12_UAV_SLOTS, 0, images);', stage_b)
         unbind = body(text, 'static void unbind_stage(')
-        self.assertIn('pipe->set_shader_buffers(pipe, stage, 0, 2 * AGX_D3D12_UAV_SLOTS, NULL, 0);', unbind)
+        self.assertIn('pipe->set_shader_buffers(pipe, stage, 0, DXBC_NIR_SRV_SSBO_SLOT + DXBC_NIR_MAX_SRV_SSBOS, NULL, 0);', unbind)
         self.assertIn('pipe->set_shader_images(pipe, stage, 0, 0, AGX_D3D12_UAV_SLOTS, NULL);', unbind)
         draw_fn = body(text, 'extern "C" HRESULT AgxD3d12OwnerDraw(')
         self.assertIn('draw->Ps.Uavs, ps_views, &ps_view_count', draw_fn)
@@ -104,7 +123,8 @@ class NativeOwner(unittest.TestCase):
         self.assertIn('room < 65536ull ? room : 65536ull', stage)
         self.assertIn('if (srvs[i].Texture) {', stage)
         self.assertIn('FormatTranslate(srvs[i].Format, FALSE) : PIPE_FORMAT_R32_UINT', stage)
-        order = [dispatch.index(k) for k in ('bind_stage(pipe, MESA_SHADER_COMPUTE, cbvs, srvs, uavs, views, &view_count, compute->SrvDimensions, compute->UavDimensions)',
+        order = [dispatch.index(k) for k in ('bind_stage(pipe, MESA_SHADER_COMPUTE, cbvs, srvs, uavs, views, &view_count, compute->SrvDimensions, compute->UavDimensions,\n'
+                                             '                                     AGX_D3D12_SRV_SLOTS, compute->Unchecked.Cbvs,',
                                              'launch_grid', 'unbind_stage(pipe, MESA_SHADER_COMPUTE, views, view_count)')]
         self.assertEqual(order, sorted(order))
         self.assertNotIn('templ.format = PIPE_FORMAT_R32_UINT;', dispatch)
@@ -142,9 +162,12 @@ class NativeOwner(unittest.TestCase):
         self.assertLess(layers.index('pipe->set_framebuffer_state(pipe, &fb);'), layers.index('pipe->clear(pipe, buffers'))
         self.assertIn('++owner->PendingDraws;', layers)
         # EXP1882: the Windows agx_clear faults the context on a scissor; a
-        # whole-surface rect clears unscissored, a partial one is refused
+        # whole-surface rect clears unscissored, a partial one is drawn by the
+        # blitter (test_d3d12_clear_rects)
         self.assertNotIn('pipe_scissor_state', layers)
-        self.assertIn('AdmissionUmdDiagnostic("measure-d3d12-clear-rect", E_NOTIMPL', layers)
+        self.assertIn('AgxWin32AsahiClearRenderTargetRect(pipe, &slice, color', layers)
+        self.assertIn('AgxWin32AsahiClearDepthStencilRect(pipe, &slice, buffers', layers)
+        self.assertNotIn('E_NOTIMPL', layers)
         # C57: integer views take the FLOAT[4] clear color converted (Asahi
         # reads pipe_color_union.ui/.i for them)
         self.assertIn('const int integer = clear_integer_kind(view_format);', clear)
@@ -159,11 +182,13 @@ class NativeOwner(unittest.TestCase):
         create = body(text, 'extern "C" HRESULT AgxD3d12OwnerCreateGraphics(')
         self.assertIn('rast.scissor = 1;', create)
         self.assertIn('rast.clip_halfz = 1;', create)
-        self.assertIn('translate_shader(tokens, stage,', body(text, 'static void *create_shader('))
+        self.assertIn('translate_stage(pipe, tokens, stage,', body(text, 'static void *create_shader('))
+        self.assertIn('translate_shader(tokens, stage,', body(text, 'static struct nir_shader *translate_stage('))
         self.assertIn('&graphics->VsBindings', create)
         self.assertIn('&graphics->PsBindings', create)
         draw = body(text, 'extern "C" HRESULT AgxD3d12OwnerDraw(')
-        self.assertIn('viewport.scale[1] = -hh;', draw)
+        self.assertIn('d3d_viewport(draw->Viewport)', draw)
+        self.assertIn('viewport.scale[1] = -hh;', body(text, 'static struct pipe_viewport_state d3d_viewport('))
         self.assertIn('elements[r].src_stride = draw->Vb[slot].Stride;', draw)
         self.assertIn('->draw_vbo(', draw)
         # C6c: per-stage constant buffers / SRVs bound before draw_vbo and
@@ -209,6 +234,14 @@ class NativeOwner(unittest.TestCase):
         prepare = body(text, 'extern "C" HRESULT AgxD3d12OwnerPreparePresent(')
         self.assertLess(prepare.index('owner->Context->blit(owner->Context, &blit);'),
                         prepare.index('AgxWin32AsahiContextFlushForPresent('))
+        # DXGI defines half-float buffers as linear: storing them without the
+        # sRGB encoding shows a dark picture. An engine's own half-float render
+        # target must not get a presentation allocation and a blit.
+        self.assertIn('blit.dst.format = record->Converted->format == PIPE_FORMAT_R16G16B16A16_FLOAT ? '
+                      'PIPE_FORMAT_R8G8B8A8_SRGB', prepare)
+        self.assertRegex((OWNER.parents[2] / 'd3d12/agx_d3d12_ddi.cpp').read_text(),
+                         r'resource_arg->Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&\s+'
+                         r'\(heap_arg->Flags & D3D12DDI_HEAP_FLAG_PRIMARY\) != 0 && FloatBackBuffers\(\)')
         create = body(text, 'extern "C" HRESULT AgxD3d12OwnerCreatePresentationTexture(')
         self.assertLess(create.index('format = DXGI_FORMAT_R8G8B8A8_UNORM;'), create.index('create.Format = format;'))
         self.assertIn('record->Converted ? record->Converted : record->RenderResource', create)
@@ -268,7 +301,7 @@ int main() {
         # far corner, rounded up, within the 16384 render window.
         ddi = (ROOT / 'drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp').read_text()
         record = body(ddi, 'static void RecordDraw(')
-        self.assertIn(': list->rtvs && !list->rtv[0].heap && list->dsv.kind != kDescriptorDsv ? 5u', record)
+        self.assertIn('draw.rtvs = DrawTargets(list);', record)  # null views only: no target
         owner = OWNER.read_text()
         helper = body(owner, 'static unsigned no_attachment_extent(')
         draw = body(owner, 'extern "C" HRESULT AgxD3d12OwnerDraw(')
@@ -302,7 +335,7 @@ int main() {
                                OWNER.with_suffix('.h').read_text())
         self.assertEqual(limit.group(1), owner_limit.group(1))
         resolve = body(ddi, 'static UINT ResolveRoot(')
-        predicate = re.search(r'if \((p.shader_register >= kSrvSlots)\) return 5u;', resolve)
+        predicate = re.search(r'if \((p.shader_register >= kSrvSlots)\) continue;', resolve)
         self.assertIsNotNone(predicate)
         source = r"""
 static const unsigned kSrvSlots = LIMIT;
@@ -332,7 +365,7 @@ int main() {
         owner = OWNER.read_text()
         self.assertIn('out->Valid = static_cast<uint16_t>(1u | (dxbc_minmax_bits(sampler->Filter) << 8));', owner)
         ddi = (ROOT / 'drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp').read_text()
-        walk = body(ddi, 'static HRESULT SetStageHeapWalk(AGX_D3D12_OWNER *owner, unsigned stage, const AgxD3d12Dispatch *b, AgxD3d12HeapScratch **scratch,\n                                bool *minmax) {')
+        walk = body(ddi, 'static HRESULT SetStageHeapWalk(AGX_D3D12_OWNER *owner, unsigned stage, const AgxD3d12Dispatch *b, AgxD3d12HeapScratch **scratch,\n                                bool *minmax, JobRangeSink table) {')
         self.assertIn('if (((h.samplers[h.binding.SamplerCount].Valid >> 8) & 3u) >= 2u) *minmax = true;', walk)
         variant = body(ddi, 'static void *MinmaxVariant(')
         self.assertIn('same = SUCCEEDED(hr) && SameGraphicsSlots(v->graphics, pso->graphics);', variant)
@@ -341,9 +374,9 @@ int main() {
         slot = body(ddi, 'static bool SlotMinmax(')
         self.assertIn('dxbc_minmax_bits(b.samplers[s].Filter)', slot)
         draw = body(ddi, 'static __declspec(noinline) HRESULT ReplayDraw(')
-        self.assertIn('if (minmax || slots)\n        if (void *variant = MinmaxVariant(owner, d.pso, key, false))', draw)
+        self.assertIn('void *const variant = MinmaxVariant(owner, d.pso, key, false);', draw)
         dispatch = body(ddi, 'static __declspec(noinline) HRESULT ReplayDispatch(')
-        self.assertIn('const void *variant = minmax || slots ? MinmaxVariant(owner, dispatch.pso, key, true) : nullptr;', dispatch)
+        self.assertIn('const void *variant = minmax || slots || key.checked ? MinmaxVariant(owner, dispatch.pso, key, true) : nullptr;', dispatch)
         self.assertIn('wrap_slot_minmax(nir, stage);', owner)
         self.assertIn('wrap_slot_minmax(nir, MESA_SHADER_COMPUTE);', owner)
 

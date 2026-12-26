@@ -355,20 +355,28 @@ unsigned long long AdmissionPoolPressureBudget(unsigned long long RequestedMs) {
       RequestedMs : ADMISSION_POOL_PRESSURE_MAX_BUDGET_MS;
 }
 
-unsigned long long AdmissionPoolPressureNextWait(ADMISSION_POOL_PRESSURE *Pressure,
-                                                 unsigned long long NowMs,
-                                                 unsigned long long ChargedMs) {
-  unsigned long long left;
-  if (Pressure == 0 || Pressure->BudgetMs == 0u ||
-      ChargedMs >= Pressure->BudgetMs)
-    return 0u;
-  /* Only a creation that has not waited yet looks at the window: one that
-   * is already waiting keeps its budget. */
-  if (ChargedMs == 0u && NowMs < Pressure->FastFailUntilMs) {
+unsigned long long AdmissionPoolPressureGrant(ADMISSION_POOL_PRESSURE *Pressure,
+                                              unsigned long long NowMs,
+                                              int *InWindow) {
+  *InWindow = 0;
+  if (Pressure == 0 || Pressure->BudgetMs == 0u) return 0u;
+  if (NowMs >= Pressure->FastFailUntilMs) return Pressure->BudgetMs;
+  *InWindow = 1;
+  if (Pressure->WindowStepsLeft == 0u) {
     ++Pressure->FastFails;
     return 0u;
   }
-  left = Pressure->BudgetMs - ChargedMs;
+  --Pressure->WindowStepsLeft;
+  ++Pressure->WindowWaits;
+  return Pressure->BudgetMs < ADMISSION_POOL_PRESSURE_STEP_MS ?
+      Pressure->BudgetMs : ADMISSION_POOL_PRESSURE_STEP_MS;
+}
+
+unsigned long long AdmissionPoolPressureNextWait(unsigned long long GrantMs,
+                                                 unsigned long long ChargedMs) {
+  unsigned long long left;
+  if (ChargedMs >= GrantMs) return 0u;
+  left = GrantMs - ChargedMs;
   return left < ADMISSION_POOL_PRESSURE_STEP_MS ? left :
                                                   ADMISSION_POOL_PRESSURE_STEP_MS;
 }
@@ -376,16 +384,99 @@ unsigned long long AdmissionPoolPressureNextWait(ADMISSION_POOL_PRESSURE *Pressu
 void AdmissionPoolPressureDone(ADMISSION_POOL_PRESSURE *Pressure,
                                unsigned long long NowMs,
                                unsigned long long ChargedMs,
-                               unsigned long long WallMs, int Reserved) {
+                               unsigned long long WallMs, int InWindow,
+                               int Reserved, int Dropped) {
   if (Pressure == 0 || ChargedMs == 0u) return;
   ++Pressure->Waits;
   Pressure->WaitMs += WallMs;
   if (WallMs > Pressure->WaitMsMax) Pressure->WaitMsMax = WallMs;
   if (Reserved) {
     ++Pressure->Recovered;
-    Pressure->FastFailUntilMs = 0u;
-  } else {
+    if (Dropped) ++Pressure->DropRetries;
+    else Pressure->FastFailUntilMs = 0u;
+  } else if (!InWindow) {
     ++Pressure->TimedOut;
     Pressure->FastFailUntilMs = NowMs + ADMISSION_POOL_PRESSURE_FAST_FAIL_MS;
+    Pressure->WindowStepsLeft = ADMISSION_POOL_PRESSURE_WINDOW_STEPS;
   }
+}
+
+unsigned long long AdmissionPoolDemandRestartBytes(
+    unsigned long long SegmentBytes, unsigned long long ShareBytes,
+    unsigned long long PreviousBytes) {
+  unsigned long long cap;
+  if (PreviousBytes == 0u) return SegmentBytes;
+  if (ShareBytes <= PreviousBytes ||
+      ShareBytes - PreviousBytes <= ADMISSION_POOL_POLICY_SEGMENT_MARGIN)
+    return 0u;
+  cap = ShareBytes - PreviousBytes - ADMISSION_POOL_POLICY_SEGMENT_MARGIN;
+  cap -= cap % ADMISSION_POOL_DEMAND_SIZE_STEP;
+  if (SegmentBytes < cap) cap = SegmentBytes;
+  return cap < ADMISSION_POOL_DEMAND_MIN_BYTES ? 0u : cap;
+}
+
+/* KMD-D1: previous-instance record (see render_pool_demand.h). */
+static int AdmissionPoolRestartUsable(const ADMISSION_POOL_RESTART_RECORD *Record,
+                                      int Valid, unsigned long long ShareBytes) {
+  return Record != 0 && Valid &&
+         Record->Version == ADMISSION_POOL_RESTART_RECORD_VERSION &&
+         Record->Bytes == (unsigned int)sizeof(*Record) &&
+         Record->ShareBytes == ShareBytes;
+}
+
+unsigned long long AdmissionPoolRestartPrevious(
+    const ADMISSION_POOL_RESTART_RECORD *Record, int Valid,
+    unsigned long long ShareBytes, unsigned long long BaseBytes) {
+  if (Record == 0) return 0u;
+  if (!AdmissionPoolRestartUsable(Record, Valid, ShareBytes)) return BaseBytes;
+  return Record->ConfirmedBytes > Record->UnconfirmedMaxBytes
+             ? Record->ConfirmedBytes : Record->UnconfirmedMaxBytes;
+}
+
+void AdmissionPoolRestartOnStart(ADMISSION_POOL_RESTART_RECORD *Record,
+                                 unsigned int State, unsigned long long ShareBytes,
+                                 unsigned long long BaseBytes,
+                                 unsigned long long Chosen) {
+  if (Record == 0) return;
+  if (!AdmissionPoolRestartUsable(Record, State == ADMISSION_POOL_RESTART_VALID,
+                                  ShareBytes)) {
+    Record->Version = ADMISSION_POOL_RESTART_RECORD_VERSION;
+    Record->Bytes = (unsigned int)sizeof(*Record);
+    Record->ShareBytes = ShareBytes;
+    Record->ConfirmedBytes = 0u;
+    /* A present but unusable record hid the last budgeted size: keep the
+     * conservative base as a floor until an instance confirms. */
+    Record->UnconfirmedMaxBytes =
+        State == ADMISSION_POOL_RESTART_ABSENT ? 0u : BaseBytes;
+    Record->Instances = 0u;
+    Record->UnconfirmedStarts = 0u;
+  }
+  Record->BaseBytes = BaseBytes;
+  if (Chosen > Record->UnconfirmedMaxBytes) Record->UnconfirmedMaxBytes = Chosen;
+  ++Record->Instances;
+  ++Record->UnconfirmedStarts;
+}
+
+void AdmissionPoolRestartOnConfirm(ADMISSION_POOL_RESTART_RECORD *Record,
+                                   unsigned long long Own) {
+  if (Record == 0 || Record->Version != ADMISSION_POOL_RESTART_RECORD_VERSION)
+    return;
+  Record->ConfirmedBytes = Own;
+  Record->UnconfirmedMaxBytes = 0u;
+  Record->UnconfirmedStarts = 0u;
+}
+
+void AdmissionPoolPageInEncoded(ADMISSION_POOL_PAGE_FLOW *Flow, unsigned long long Bytes) {
+  Flow->InFlight += Bytes;
+  if (Flow->InFlight > Flow->InFlightMax) Flow->InFlightMax = Flow->InFlight;
+  Flow->Need += Bytes;
+  if (Flow->Need > Flow->NeedMax) Flow->NeedMax = Flow->Need;
+}
+
+void AdmissionPoolPageExecuted(ADMISSION_POOL_PAGE_FLOW *Flow, unsigned long long OutBytes,
+                               unsigned long long InBytes) {
+  Flow->OutBytes += OutBytes;
+  Flow->InBytes += InBytes;
+  Flow->InFlight -= InBytes < Flow->InFlight ? InBytes : Flow->InFlight;
+  Flow->Need -= OutBytes < Flow->Need ? OutBytes : Flow->Need;
 }

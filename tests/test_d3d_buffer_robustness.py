@@ -37,6 +37,7 @@ from test_dxbc_to_nir import host_flags
 
 ROOT = Path(__file__).resolve().parents[1]
 WINSYS = ROOT / "drivers/apple-agx/mesa/winsys"
+DXBC = ROOT / "drivers/apple-agx/mesa/dxbc"
 FIXTURE = ROOT / "tests/d3d_buffer_robustness_fixture.c"
 
 
@@ -49,6 +50,9 @@ class D3dBufferAccessLowering(unittest.TestCase):
             raise unittest.SkipTest("host Mesa build not available")
         cls.tmp = tempfile.TemporaryDirectory(prefix="d3d-robustness-")
         binary = Path(cls.tmp.name) / "d3d_buffer_robustness_fixture"
+        source = (DXBC / "dxbc_to_nir.c").read_text()
+        (Path(cls.tmp.name) / "mark_root_views.inc").write_text(
+            source[source.index("static bool\ndxbc_nir_mark_root_view("):source.index("bool\ndxbc_nir_move_constant_buffer(")])
         libs = [build / p for p in (
             "src/asahi/compiler/libasahi_compiler.a", "src/asahi/isa/libagx2_disasm.a",
             "src/asahi/layout/libasahi_layout.a", "src/compiler/nir/libnir.a",
@@ -58,7 +62,7 @@ class D3dBufferAccessLowering(unittest.TestCase):
         built = subprocess.run([os.environ.get("CC", "clang"), "-std=c11",
                                 "-Werror=implicit-function-declaration",
                                 *host_flags(build), "-I", str(build / "src/asahi"),
-                                "-I", str(mesa / "src/asahi"), "-I", str(WINSYS), str(FIXTURE),
+                                "-I", str(mesa / "src/asahi"), "-I", str(WINSYS), "-I", str(DXBC), "-I", cls.tmp.name, str(FIXTURE),
                                 "-o", str(binary), *map(str, libs),
                                 "-L/opt/homebrew/opt/zstd/lib", "-lzstd", "-lz", "-lpthread"],
                                capture_output=True, text=True)
@@ -165,6 +169,14 @@ class D3dBufferAccessLowering(unittest.TestCase):
         # across the root store.
         self.expect({"root_views": "2 1 10 10 ordered"})
 
+    def test_the_marking_reports_the_slots_left_unchecked(self):
+        # WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? An unbound shader
+        # buffer is Asahi's 16-byte sink inside the batch's own pool: an
+        # unchecked store past it corrupts the driver's memory. The call is
+        # dropped by this report, so a missed slot is a corruption and a slot
+        # the shader does not access drops a valid call.
+        self.expect({"marked_slots": "1 2 20005 0 2 20005 0 0"})
+
     def test_atomics_are_left_to_the_gl_lowering(self):
         # nir_lower_robust_access predicates them (nothing written, result 0)
         self.expect({"ssbo_atomic": "kept"})
@@ -213,7 +225,13 @@ class D3dBufferRobustnessProjection(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         for call in calls:
             self.assertRegex(call, r"ctx->robust,\s*ctx->windows_d3d_robust$")
-        body = function_body(self.state, "agx_shader_initialize")
+        # The passes are in a function of their own since the pass store; both
+        # levels reach it, at creation and when it runs them late.
+        self.assertRegex(function_body(self.state, "agx_shader_initialize"),
+                         r"agx_win32_shader_passes\(dev, so, nir, support_lod_bias, robust, d3d_robust\);")
+        self.assertRegex(function_body(self.state, "agx_win32_shader_passes_again"),
+                         r"AGX_WIN32_PASS_ROBUST,\s*so->windows_passes & AGX_WIN32_PASS_D3D\);")
+        body = function_body(self.state, "agx_win32_shader_passes")
         d3d = re.search(r"if \(d3d_robust\)\s+NIR_PASS\(_, nir, agx_win32_lower_d3d_buffer_access\);", body)
         gl = re.search(r"NIR_PASS\(_, nir, nir_lower_robust_access,\s+d3d_robust \? "
                        r"agx_win32_should_lower_robustness_d3d : should_lower_robustness,\s+&robust\);",

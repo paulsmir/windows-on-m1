@@ -23,6 +23,7 @@ class GpuvaWorkerSubmitGateTests(unittest.TestCase):
 #define J313_AGX_G2_HEARTBEAT_TIMEOUT_MS 500
 #define APPLE_AGX_SUBMIT_QUALIFICATION_NOT_ENABLED 1
 typedef uint32_t ULONG;
+typedef int32_t LONG;
 typedef uint32_t APPLE_AGX_RTKIT_U32;
 #define APPLE_AGX_RTKIT_RUNTIME_DRAIN_LIMIT 64u
 typedef uintptr_t ULONG_PTR;
@@ -47,6 +48,11 @@ static void AdmissionRenderCorrelationWorkerWindows(void *a,unsigned b,int c,uns
 static void AdmissionPlatformWorkerFinished(void *r){(void)r;}
 static int AdmissionGpuvaG3BeginJob(void *a,void *c,unsigned f){(void)a;(void)c;(void)f;return begin_result;}
 static int AdmissionPrepareG4Manager(void *r){(void)r;return prepare_result;}
+static int unmanaged_result=1;
+static int AdmissionPrepareUnmanagedInitBm(void *r){(void)r;return unmanaged_result;}
+static unsigned AdmissionPrepareFailureLine(void *r){(void)r;return 1u;}
+#define AdmissionJobTimingMarkWindows(r,f,p) ((void)(r),(void)(f))
+#define AdmissionJobTimingCpuWindows(r,f,e) ((void)(r),(void)(f))
 static int AppleAgxBackendRuntimeSubmit(void *r,void *s){(void)r;(void)s;++submitted;pending_at_submit=pending_notifications;return 0;}
 static void worker(struct adapter *adapter,struct runtime *runtime){
  ADMISSION_RENDER_CONTEXT c={(void*)1};
@@ -70,6 +76,7 @@ int main(void){
  run(3,0,1,1,0); /* Observed missed pong must not discard ready G3 work. */
  run(0,-1,1,0,1); /* Actual ownership failure remains fail-closed. */
  run(0,0,0,0,1); /* Actual manager preparation failure remains fail-closed. */
+ unmanaged_result=0;run(0,0,1,0,1);unmanaged_result=1; /* So does the init buffer manager. */
  notification_result=8;run(0,0,1,0,1); /* Actual firmware crash remains fatal. */
  notification_result=0;
 #else

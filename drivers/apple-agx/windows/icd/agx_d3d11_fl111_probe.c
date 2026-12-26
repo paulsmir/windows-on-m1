@@ -495,6 +495,8 @@ static int step_tir(void) {
 }
 
 int main(void) {
+  /* a command the driver leaves out must fail the probe (agx_d3d12_ddi.cpp StrictReplay) */
+  SetEnvironmentVariableA("APPLE_AGX_D3D12_STRICT_REPLAY", "1");
   int failures = 0;
   failures += step_logic();
   failures += step_uav_compact();

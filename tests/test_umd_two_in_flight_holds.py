@@ -20,6 +20,8 @@ import subprocess
 import tempfile
 import unittest
 
+import umd_slot_mock  # umd_slot_array.h is on the include path
+
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / 'drivers/apple-agx/render-admission/umd/src/umd_gpuva_windows.c'
 
@@ -42,7 +44,8 @@ typedef int BOOL; typedef unsigned UINT;
 #define TRUE 1
 #define FALSE 0
 struct ADMISSION_UMD_SCREEN_BUFFER { BOOL Active, CopyHeld; uint64_t Token; UINT SubmissionHolds; };
-struct ADMISSION_UMD_DEVICE { int ScreenBufferLock; ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[3]; UINT ScreenBufferHighWater; };
+#include "umd_slot_array.h"
+struct ADMISSION_UMD_DEVICE { int ScreenBufferLock; ADMISSION_UMD_SLOT_ARRAY<ADMISSION_UMD_SCREEN_BUFFER,3> ScreenBuffers; UINT ScreenBufferHighWater; };
 #define ADMISSION_UMD_SCREEN_BUFFER_SCAN(Device) ((Device)->ScreenBufferHighWater)
 static void AcquireSRWLockExclusive(int *) {}
 static void ReleaseSRWLockExclusive(int *) {}

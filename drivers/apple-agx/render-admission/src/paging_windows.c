@@ -242,6 +242,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiBuildPagingBuffer(
     /* EXP1052 receipt-only: in-memory per-operation build time. */
     LONGLONG start = KeQueryPerformanceCounter(NULL).QuadPart;
     AdmissionPagingCensusRecord(context, Args);
+    if (Args != NULL && Args->Operation == DXGK_OPERATION_VIRTUAL_TRANSFER)
+      AdmissionScanoutForget(context, Args->TransferVirtual.hAllocation, FALSE);
     status = AdmissionBuildPagingBuffer(Adapter, Args);
     if (context != NULL && operation < ADMISSION_PAGING_PROFILE_OPS) {
       AdmissionPagingProfileAdd(context->PagingProfile.Build[operation],
@@ -436,7 +438,8 @@ static VOID AdmissionPagingWorker(_In_ PDEVICE_OBJECT DeviceObject,
   NTSTATUS status = STATUS_SUCCESS;
   ULONG index;
   ULONGLONG copiedBytes = 0ULL;
-  ULONGLONG executedSeq = 0ULL;
+  ULONGLONG executedSeq = 0ULL, pagedOut = 0ULL, pagedIn = 0ULL;
+  int direction;
   KIRQL oldIrql;
 
   LONGLONG workerStart;
@@ -455,6 +458,14 @@ static VOID AdmissionPagingWorker(_In_ PDEVICE_OBJECT DeviceObject,
     status = AdmissionMemoryRuntimeExecutePresent(context,
         context->PresentCopyCommand, context->PresentCopyBytes, &copiedBytes);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  /* It has no status: an error here would end the display driver's device. */
+  if (context->GdiCpuBytes != 0u) {
+    AdmissionGpuvaG3DrawGdi(context, &context->GdiCpuJob);
+    /* Before its fence ends: Windows may destroy the context after that. */
+    KeAcquireSpinLock(&context->SchedulerLock, &oldIrql);
+    context->GdiCpuBytes = 0u;
+    KeReleaseSpinLock(&context->SchedulerLock, oldIrql);
+  }
   if (NT_SUCCESS(status)) status = AdmissionPagingAcquireMutation(context, &mutationHeld);
 #endif
   for (index = 0u; NT_SUCCESS(status) && index < context->PagingRecordCount; ++index) {
@@ -470,6 +481,9 @@ static VOID AdmissionPagingWorker(_In_ PDEVICE_OBJECT DeviceObject,
       break;
     if (context->PagingRecords[index].Seq > executedSeq)
       executedSeq = context->PagingRecords[index].Seq;
+    direction = AdmissionPagingPoolDirection(&context->PagingRecords[index]);
+    if (direction < 0) pagedOut += context->PagingRecords[index].Bytes;
+    if (direction > 0) pagedIn += context->PagingRecords[index].Bytes;
   }
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   if (mutationHeld)
@@ -478,6 +492,11 @@ static VOID AdmissionPagingWorker(_In_ PDEVICE_OBJECT DeviceObject,
   if (context->PresentCopyBytes != 0u)
     AdmissionRecordPresentTransfer(context, context->PagingFence,
         context->PresentCopyCommand, context->PresentCopyBytes, copiedBytes, status);
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  if (context->PresentCopyBytes != 0u)
+    status = AdmissionPresentCopyOutcome(context, context->PresentCopyCommand,
+        context->PresentCopyBytes, copiedBytes, status);
+#endif
   if (!AdmissionPagingRecordTerminal(context, context->PagingFence, status)) {
     /* A mismatch proves neither ownership nor retirement. Keep the pending
      * packet for recovery; do not notify a fence belonging to other work. */
@@ -502,7 +521,11 @@ static VOID AdmissionPagingWorker(_In_ PDEVICE_OBJECT DeviceObject,
       &notification, 0u, &synchronized);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   /* M2-f3: after the fence is signalled; the batch ran in record order. */
-  if (executedSeq != 0ULL) AdmissionMemoryPoolExecuted(context, executedSeq);
+  if (executedSeq != 0ULL) 
+    AdmissionMemoryPoolExecuted(context, executedSeq, pagedOut, pagedIn);
+#else
+  UNREFERENCED_PARAMETER(pagedOut);
+  UNREFERENCED_PARAMETER(pagedIn);
 #endif
   KeAcquireSpinLock(&context->PagingLock, &oldIrql);
   if (!NT_SUCCESS(status) || !synchronized) {
@@ -556,6 +579,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionPagingStart(
       Context->Memory.UatReady != APPLE_AGX_TRUE)
     return STATUS_INVALID_DEVICE_STATE;
   KeInitializeSpinLock(&Context->PagingLock);
+  KeInitializeSpinLock(&Context->LocalChargeLock);
   KeInitializeEvent(&Context->PagingIdle, NotificationEvent, TRUE);
   Context->PagingWorkItem = IoAllocateWorkItem(Context->PhysicalDeviceObject);
   if (Context->PagingWorkItem == NULL)
@@ -572,6 +596,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionPagingStart(
   Context->CpuQueueHead = Context->CpuQueueCount = Context->DispatchedFence = 0u;
   Context->PagingNodeHead = Context->PagingNodeCount = Context->PagingNodeDispatchedFence = 0u;
   Context->PagingActiveNode = 0u;
+  Context->GdiLostFence = 0u;
+  InterlockedExchange(&Context->GdiLostReporting, 0);
   Context->PagingFence = 0u;
   Context->PagingLastSubmittedFence = 0u;
   Context->PagingLastCompletedFence = 0u;
@@ -632,6 +658,31 @@ _Use_decl_annotations_ NTSTATUS AdmissionPagingStop(
   (void)InterlockedAnd(&Context->FeatureReadyMask,
                        ~((LONG)APPLE_AGX_WDDM_READY_MEMORY_PAGING));
   return STATUS_SUCCESS;
+}
+
+/* RQ-1 (EXP3181): RemoveDevice's first step. Refuse new paging work, hand
+ * queued records to the worker and wait (2 s) for it to go idle; the work
+ * item and its state stay for AdmissionPagingStop. The paging receipt
+ * worker stops too (it frees itself only when idle). FALSE: still busy. */
+_Use_decl_annotations_ BOOLEAN AdmissionPagingQuiesce(ADMISSION_CONTEXT *Context) {
+  LARGE_INTEGER timeout;
+  BOOLEAN idle = TRUE;
+  if (Context == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return FALSE;
+  if (Context->PagingWorkItem != NULL) {
+    InterlockedExchange(&Context->PagingStopping, 1);
+    AdmissionDispatchQueuedWork(Context);
+    timeout.QuadPart = -20000000LL;
+    idle = KeWaitForSingleObject(&Context->PagingIdle, Executive, KernelMode,
+                                 FALSE, &timeout) == STATUS_SUCCESS &&
+        InterlockedCompareExchange(&Context->PagingWorkersActive, 0, 0) == 0 &&
+        InterlockedCompareExchange(&Context->PagingDpcsActive, 0, 0) == 0;
+  }
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  AdmissionPagingReceiptsStop(Context);
+  if (Context->PagingReceipts != NULL) idle = FALSE;
+#endif
+  return idle;
 }
 
 _Use_decl_annotations_ VOID AdmissionPagingDpc(

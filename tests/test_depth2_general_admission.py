@@ -121,13 +121,19 @@ typedef struct {
  unsigned char ManagerSlots,RcDepth2,RcReceiptEnabled,RcExportPending,Depth2General,Depth2Prelude;
  unsigned char JobAhead,JobDepth2,JobDepth2Kick,JobDiagnostics;
  unsigned char FwRxDrain,PresentTsEnabled; /* 125bddd1, EXP2205 */
+ unsigned char SubmitBracket; /* EXP2270 */
+ unsigned char IrqCompletion; /* IRQ-completion step 2, default on */
  unsigned Depth2FallbackDrill,Depth2FallbackDrillCount; /* be8c6f7f */
  unsigned Depth2FallbackDrillBuilt,Depth2FallbackDrillBuiltCount; /* S4a drill */
  unsigned Depth2Capabilities,Depth2KickClasses;
  struct { APPLE_AGX_RENDER_SHARED_MEMORY_OWNER RenderSharedMemory; } Initdata;
  struct { struct {APPLE_AGX_G13_QUEUE_RUNTIME_CONFIG Config;} QueueProvider;} Provider;
+ unsigned char CrossProcessPairs; /* C1: Wom1CrossProcessPairs, default off */
+ unsigned char XprocLeadEnabled, XprocLeadWaive; /* C2a: Wom1CrossProcessPrivateLead, default off */
+ unsigned char CrossProcessRenderPairs; /* K1: Wom1CrossProcessRenderPairs, default off */
+ ADMISSION_JOB_WINDOW_XPROC_RECEIPT XprocReceipt; unsigned long long XprocExportQpc;
 } Runtime;
-typedef struct { unsigned G3RetainedSlots; } Adapter; /* V1 Wom1G3RetainedSlots */
+typedef struct { unsigned G3RetainedSlots, G3CrossProcessPairs, G3CrossProcessRenderPairs, SubmitRequeue; } Adapter; /* V1 Wom1G3RetainedSlots */
 static unsigned char AdmissionPlatformDwordValue(void *c,const wchar_t *n,unsigned *v) {
  (void)c;(void)n;(void)v;return 0;
 }

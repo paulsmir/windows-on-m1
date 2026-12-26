@@ -44,6 +44,34 @@ typedef struct _APPLE_AGX_GPUVA_G3_LOGICAL_PTE {
   unsigned long long NativeIpa;
 } APPLE_AGX_GPUVA_G3_LOGICAL_PTE;
 
+/* The 8192-entry work table of a leaf update (Wom1PagingLeafBuffer, off by
+ * default). Off: a new table per update, zeroed and copied whole. On: Buffer
+ * is kept between updates, under the G3 lock. Only the 16-KiB groups of the
+ * update in progress are valid in it; everything else is stale. Counters:
+ * [0] updates with a new table, [1] with the kept one; the bytes zeroed and
+ * copied for the work table and the resident record, and the clock's ticks
+ * for that, including the pool calls. */
+typedef struct _APPLE_AGX_GPUVA_G3_LEAF_WORK {
+  APPLE_AGX_GPUVA_G3_LOGICAL_PTE *Buffer;
+  unsigned int On;
+  unsigned long long Allocated, Refused;
+  unsigned long long Updates[2], Bytes[2], Ticks[2];
+  /* Receipt only (Wom1PagingPhaseReceipt), of every UpdatePageTable that got
+   * past its waits: how many, and the clock's ticks in each part. */
+  unsigned long long PhaseUpdates, Phase[7];
+} APPLE_AGX_GPUVA_G3_LEAF_WORK;
+/* Phase[]: a new table checked, cleared and registered; pool placement (page
+ * commits); frame references; leaves published (broker calls); old mappings
+ * released and the records written; the table copied back to VidMm's page;
+ * everything from the lock to its release. */
+#define APPLE_AGX_GPUVA_G3_PHASE_TABLE 0
+#define APPLE_AGX_GPUVA_G3_PHASE_PLACE 1
+#define APPLE_AGX_GPUVA_G3_PHASE_FRAMES 2
+#define APPLE_AGX_GPUVA_G3_PHASE_PUBLISH 3
+#define APPLE_AGX_GPUVA_G3_PHASE_RECORD 4
+#define APPLE_AGX_GPUVA_G3_PHASE_MIRROR 5
+#define APPLE_AGX_GPUVA_G3_PHASE_ALL 6
+
 typedef struct _APPLE_AGX_GPUVA_G3_NATIVE_LEAF {
   unsigned long long GpuVa;
   unsigned long long GuestIpa;

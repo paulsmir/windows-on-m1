@@ -77,7 +77,20 @@ class CrawlProjection(unittest.TestCase):
 
     def test_d3d_shaders_speculate_their_crawls_after_texture_lowering(self):
         self.assertIn('#include "agx_win32_d3d_texture_crawl.h"', self.state)
-        body = function_body(self.state, "agx_shader_initialize")
+        # The passes are in a function of their own since the pass store. The
+        # crawls follow d3d_robust at creation and when the passes run late; a
+        # hit runs none of them and takes the two sizes back with info.
+        body = function_body(self.state, "agx_win32_shader_passes")
+        create = function_body(self.state, "agx_shader_initialize")
+        self.assertEqual(create.count("agx_win32_shader_passes(dev, so, nir, support_lod_bias, robust, d3d_robust);"), 1)
+        self.assertIn("(d3d_robust ? AGX_WIN32_PASS_D3D : 0);", create)
+        self.assertIn("agx_win32_pass_record_apply(so, &record);", create)
+        self.assertIn("so->windows_passes & AGX_WIN32_PASS_D3D);",
+                      function_body(self.state, "agx_win32_shader_passes_again"))
+        self.assertIn("memcpy(record->info, &so->info, sizeof(record->info));",
+                      function_body(self.state, "agx_win32_pass_record_fill"))
+        self.assertIn("memcpy(&so->info, record->info, sizeof(so->info));",
+                      function_body(self.state, "agx_win32_pass_record_apply"))
         sizes = body.index("so->info.nr_bindful_images = BITSET_LAST_BIT(nir->info.images_used);")
         lower = body.index("NIR_PASS(_, nir, agx_nir_lower_texture);")
         call = re.search(r"if \(d3d_robust\)\s+NIR_PASS\(_, nir, agx_win32_speculate_texture_crawls,\s+"
@@ -86,6 +99,7 @@ class CrawlProjection(unittest.TestCase):
         self.assertLess(sizes, lower)
         self.assertLess(lower, call.start())
         self.assertLess(call.end(), body.index("agx_preprocess_nir(nir);"))
+        self.assertEqual(self.state.count("NIR_PASS(_, nir, agx_win32_speculate_texture_crawls,"), 1)
         self.assertEqual(body.count("agx_win32_speculate_texture_crawls"), 1)
 
 

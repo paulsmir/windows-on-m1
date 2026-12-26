@@ -46,7 +46,7 @@ struct pipe_draw_info { unsigned instance_count; };
 struct pipe_draw_indirect_info { bool count_from_stream_output; };
 struct pipe_draw_start_count_bias { unsigned start, count; int index_bias; };
 struct agx_batch { int entered; };
-struct agx_context { struct pipe_context base; int (*windows_draw_bindings)(void *); void *windows_draw_bindings_data; bool any_faults; struct agx_batch *batch; bool prepare_fails, no_color, refusal_poisons; };
+struct agx_context { struct pipe_context base; bool windows_sample_used; int (*windows_draw_bindings)(void *); void *windows_draw_bindings_data; bool any_faults; struct agx_batch *batch; bool prepare_fails, no_color, refusal_poisons; };
 static struct agx_batch the_batch;
 static unsigned gets, bodies, leaves;
 static struct agx_context *agx_context(struct pipe_context *p) { return (struct agx_context *)p; }
@@ -55,6 +55,8 @@ static void AgxWin32AsahiBatchTraceDraw(struct agx_context *c, struct agx_batch 
 /* EXP1189: the entry legalizes before taking the batch (no-ops here). */
 static void agx_legalize_feedback_loops(struct agx_context *ctx) { (void)ctx; }
 static void agx_legalize_xfb(struct agx_context *ctx) { (void)ctx; }
+/* no SetSamplePositions here: tests/test_d3d12_sample_positions.py */
+static void agx_win32_sample_positions(struct agx_context *ctx) { (void)ctx; assert(0); }
 /* No predicate is bound (EXP1287: the wrapper evaluates it first). */
 static bool agx_render_condition_check(struct agx_context *ctx) { (void)ctx; return true; }
 static struct agx_context *current;

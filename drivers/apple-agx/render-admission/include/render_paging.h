@@ -63,6 +63,9 @@ int AdmissionPagingFenceCanSubmit(unsigned int LastSubmitted,
                                   unsigned int Resubmission);
 /* Nonzero for endpoints that can map a verified contiguous physical run. */
 int AdmissionPagingContiguousRun(const ADMISSION_PAGING_RECORD *Record);
+/* 1: the record brings bytes back into the pool from outside the memory
+ * segments, -1: it takes them out there, 0: neither (segment 2 is memory too). */
+int AdmissionPagingPoolDirection(const ADMISSION_PAGING_RECORD *Record);
 int AdmissionPagingRecordsValid(const ADMISSION_PAGING_RECORD *Records,
                                 unsigned int RecordCount,
                                 unsigned int MaximumRecords,

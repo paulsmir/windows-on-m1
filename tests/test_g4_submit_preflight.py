@@ -55,7 +55,8 @@ CHECK(__builtin_offsetof(APPLE_AGX_G4_PREFLIGHT,Private)==72);
         fixture=fixture.replace(function(fixture,'g4_preflight'),'')
         fixture=fixture.replace('finish_submission(ADMISSION_UMD_DEVICE *,uint64_t n,UINT,uint64_t *f) {*f=n;return 1;}',
             'finish_submission(ADMISSION_UMD_DEVICE *d,uint64_t n,UINT,uint64_t *f) {d->NextRenderFence=n;*f=n;return 1;}')
-        funcs = '\n'.join(function(source,n) for n in ('g4_preflight','native_held_ready','submit'))
+        funcs = '\n'.join(function(source,n) for n in (
+            'placement_query','unpublished_envelope','native_held_ready','g4_preflight','submit'))
         fixture=fixture.replace('@@FUNCS@@',funcs)
         fixture+=r'''
 int main() {

@@ -19,12 +19,12 @@ int main(){
  srvs[0].Buffer=&buffer;srvs[0].Texture=1;srvs[0].Format=resource.format;srvs[0].FirstLevel=1;srvs[0].Levels=1;srvs[0].Layers=1;srvs[0].ComponentMapping=AGX_D3D12_COMPONENT_MAPPING_IDENTITY;
  uint8_t dims[128]={};dims[0]=DXBC_SRV_1D;uint8_t uav_dims[8]={};pipe_sampler_view *views[128]={};unsigned count;
  assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&count,dims,uav_dims)==S_OK&&captured.target==PIPE_TEXTURE_1D&&captured.u.tex.first_level==1);
- dims[0]=DXBC_SRV_OTHER;assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&count,dims,uav_dims)==E_INVALIDARG);
- dims[0]=DXBC_SRV_1D;native.target=PIPE_TEXTURE_2D;assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&count,dims,uav_dims)==E_INVALIDARG);native.target=PIPE_TEXTURE_1D;
+ dims[0]=DXBC_SRV_OTHER;views[0]=nullptr;assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&count,dims,uav_dims)==S_OK&&!views[0]&&!count);
+ dims[0]=DXBC_SRV_1D;native.target=PIPE_TEXTURE_2D;views[0]=nullptr;assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&count,dims,uav_dims)==S_OK&&!views[0]&&!count);native.target=PIPE_TEXTURE_1D;
  AGX_D3D12_UAV u={};u.Buffer=&buffer;u.Texture=1;u.Format=resource.format;u.Level=u.Layers=1;pipe_image_view image={};assert(uav_image(&u,&image)&&image.u.tex.level==1&&image.u.tex.first_layer==0&&image.u.tex.last_layer==0);
  srvs[0]={};dims[0]=DXBC_SRV_UNUSED;uavs[0]=u;uavs[0].Texture=0;uavs[0].Format=0;uav_dims[0]=DXBC_UAV_UNUSED;
  bound_buffer=bound_image=&native;assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&count,dims,uav_dims)==S_OK&&!bound_buffer&&!bound_image);
- uav_dims[0]=DXBC_UAV_OTHER;assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&count,dims,uav_dims)==E_INVALIDARG);
+ uav_dims[0]=DXBC_UAV_OTHER;bound_buffer=bound_image=&native;assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&count,dims,uav_dims)==S_OK&&!bound_image&&!bound_buffer);
  uavs[0]=u;uav_dims[0]=DXBC_UAV_1D;assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&count,dims,uav_dims)==S_OK&&bound_image==&native&&!bound_buffer);
  puts("PASS C23 actualDDI1D SRV/UAV selectedmip/12refusals/SRVcrossdimension/ownerimageview/unused1Dnullbindings");
 }

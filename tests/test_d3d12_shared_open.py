@@ -43,7 +43,7 @@ using UINT=unsigned; using BOOLEAN=int;
 #define D3D10_DDI_RESOURCE_MISC_SHARED 2u
 #define D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT 8u
 #define D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE 0x20000u
-#define D3DKMDT_GDISURFACE_TEXTURE 2u
+#define D3DKMDT_GDISURFACE_TEXTURE 1u /* d3dkmdt.h */
 #define D3DDDIFMT_A8R8G8B8 21u
 #define D3DDDIFMT_A8B8G8R8 32u
 struct Mip {unsigned TexelWidth,TexelHeight,TexelDepth;};
@@ -55,6 +55,8 @@ struct D3D11DDIARG_CREATERESOURCE {
 };
 #include "agx_d3d12_shared_open.h"
 #include "direct_flip_contract.h"
+#include "umd_primary_backbuffer.h"
+static int RgbaPrimary=1;static int AdmissionUmdRgbaPrimaryEnabled(void){return RgbaPrimary;}
 '''
         main = r'''
 int main() {
@@ -66,6 +68,7 @@ int main() {
   ADMISSION_UMD_DIRECT_FLIP_RESOURCE description={};
   assert(AdmissionUmdDescribePrimary(CreateResource,&description));
   ADMISSION_PRESENT_RESOURCE_DATA resourceData={};
+  const UINT CreateFlags=0; ADMISSION_UMD_PRIMARY_MAPPING primary={};
   struct {const void *pPrivateDriverData; unsigned PrivateDriverDataSize;} allocate={},allocationInfo={};
 SERIALIZE
   unsigned char rw[sizeof(resourceData)+1], aw[sizeof(description.Allocation)+1];
@@ -75,7 +78,8 @@ SERIALIZE
   auto parse=[&]() {return AgxD3d12DecodeShared(rw+1,sizeof(resourceData),aw+1,sizeof(description.Allocation),&parsed);};
   if (MetadataFlags) {assert(resourceData.Flags==2); assert(!parse()); continue;}
   assert(parse()); assert(parsed.Format==format && parsed.Width==width && parsed.Height==43);
-  assert(parsed.Pitch==((width*4+15)&~15u));
+  /* PITCH-1: the creator's display pitch survives the open unchanged */
+  assert(parsed.Pitch==description.Allocation.Pitch && parsed.Pitch==((width*4+63)&~63u));
   assert(parsed.Bytes==((static_cast<unsigned long long>(parsed.Pitch)*43+127)&~127ull));
   assert(!AgxD3d12DecodeShared(rw+1,sizeof(resourceData)-1,aw+1,sizeof(description.Allocation),&parsed));
   assert(!AgxD3d12DecodeShared(rw+1,sizeof(resourceData),aw+1,sizeof(description.Allocation)-1,&parsed));
@@ -241,7 +245,7 @@ int main() {
         Asahi's 6 MiB copy-shadow bound or APPLE_AGX_D3D12_STAGED_DISCARD=0.
         Gallium storage callbacks stand in for hardware; this is not a GPU test.
         """
-        from test_d3d12_view_mapping import block
+        from test_d3d12_view_mapping import block, plane_copies
         from test_dxbc_to_nir import local_tree, host_flags
         build=local_tree('accelerated-desktop-ad03','mesa-build')
         mesa=local_tree('reference','mesa')
@@ -259,7 +263,7 @@ int main() {
         funcs='\n'.join(block(owner, signature) for signature in signatures)
         # rc103: a shared texture never takes the whole-level path (level_upload
         # refuses PIPE_BIND_SHARED before any work); test_d3d12_level_upload runs it
-        funcs=funcs.replace('static HRESULT staged_upload(', '#define S_FALSE 1\n'
+        funcs=funcs.replace('static HRESULT staged_upload(', plane_copies(owner)+'#define S_FALSE 1\n'
             'static HRESULT level_upload(AGX_D3D12_OWNER *,const AGX_D3D12_TEXTURE_COPY *,pipe_resource *texture,'
             'pipe_resource *,const pipe_box &,const pipe_box &) {assert(texture->bind & PIPE_BIND_SHARED);return S_FALSE;}\n'
             'static HRESULT staged_upload(', 1)

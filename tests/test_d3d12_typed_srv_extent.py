@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from test_d3d12_view_mapping import block
+from test_d3d12_view_mapping import block, plane_views
 from test_dxbc_to_nir import local_tree, host_flags
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -38,7 +38,7 @@ class TypedSrvExtent(unittest.TestCase):
         code+='\n'+block(asahi,'static inline uint32_t\nagx_texture_buffer_size_el(')
         code+='\n'+block(owner,'static bool srv_component_mapping(')
         code+='\n'+block(owner,'static bool uav_dimension_matches(')
-        code+='\n'+block(owner,'static int srv_texture_template(')+'\n'+block(owner,'static HRESULT bind_stage(')
+        code+='\n'+plane_views(owner)+block(owner,'static int srv_texture_template(')+'\n'+block(owner,'static void view_mismatch(')+'\n'+block(owner,'static HRESULT bind_stage(')
         cls.tmp=tempfile.TemporaryDirectory(prefix='d3d12-typed-srv-extent-')
         src=Path(cls.tmp.name)/'extent.cpp';cls.exe=Path(cls.tmp.name)/'extent'
         src.write_text((ROOT/'tests/d3d12_typed_srv_extent_fixture.cpp').read_text().replace('/* OWNER_SRV */',srv).replace('/* PRODUCTION */',code))

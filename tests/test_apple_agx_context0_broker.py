@@ -3,11 +3,11 @@ import os
 import subprocess
 import tempfile
 import unittest
+
+from m1n1_tree import m1n1_path
 ROOT=Path(__file__).resolve().parents[1]
 SHARED=ROOT/'drivers/apple-agx/shared'
-M1N1=ROOT/'m1n1_windows'
-if not (M1N1/'src/hv_agx_retained_root.c').exists():
-    M1N1=ROOT.parent.parent/'m1n1_windows'
+M1N1=m1n1_path()
 class Context0BrokerTests(unittest.TestCase):
     def test_full_inventory_and_every_failed_leaf(self):
         sources=['context0_broker','initdata_memory','initdata','firmware_status',
@@ -17,7 +17,7 @@ class Context0BrokerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             exe=Path(temp)/'test'
             cmd=[os.environ.get('CC','clang'),'-std=c11','-O1','-Wall','-Wextra','-Werror',
-                 '-fsanitize=address,undefined','-I',str(SHARED/'include'),
+                 '-fsanitize=address,undefined','-I',str(SHARED/'include'),'-I',str(M1N1/'src'),
                  str(SHARED/'tests/apple_agx_context0_broker_test.c')]
             cmd += [str(SHARED/f'src/apple_agx_{s}.c') for s in sources]
             cmd += [str(M1N1/'src/hv_agx_retained_root.c'),

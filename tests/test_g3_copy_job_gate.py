@@ -97,7 +97,7 @@ static void gate_table(void) {
   assert(AppleAgxG3CopyJobGate(3u, F, 1, 1, 0) == WAIT);     /* unknown operation */
   assert(AppleAgxG3CopyJobGate(U, APPLE_AGX_G3_COPY_RESULT_OVERLAPPED | APPLE_AGX_G3_COPY_RESULT_WAITED,
                                1, 1, 0) == WAIT);           /* an echoed outcome is no proof */
-  assert(!(APPLE_AGX_G3_COPY_RESERVED_MASK & ~0x301u) && (APPLE_AGX_G3_COPY_RESERVED_MASK & F));
+  assert(!(APPLE_AGX_G3_COPY_RESERVED_MASK & ~0x701u) && (APPLE_AGX_G3_COPY_RESERVED_MASK & F));
 }
 
 static void proof_table(void) {
@@ -244,11 +244,15 @@ class CopyJobGate(unittest.TestCase):
 
     def test_active_context_follows_active_process(self):
         text = KMD.read_text()
-        begin = kmd_function(text, "AdmissionGpuvaG3BeginJob")
-        self.assertIn("state->ActiveProcess = process;\n    state->ActiveContext = context;", begin)
+        # 43cf5fb4f: the second job of the window waits in the successor fields.
+        begin = kmd_function(text, "AdmissionGpuvaG3BeginJobAs")
+        self.assertIn("state->ActiveProcess = process;\n      state->ActiveContext = context;", begin)
+        self.assertIn("state->SuccessorContext = context;", begin)
         complete = kmd_function(text, "AdmissionGpuvaG3CompleteJobTimestamp")
-        self.assertIn("state->ActiveProcess = NULL;\n    state->ActiveContext = NULL;", complete)
-        self.assertEqual(text.count("state->ActiveProcess = NULL;"), 1)
+        self.assertIn("state->ActiveProcess = NULL;\n      state->ActiveContext = NULL;", complete)
+        # rc102 (43cf5fb4f): AdmissionGpuvaG3AbortJob ends a job as well.
+        self.assertEqual(text.count("state->ActiveProcess = NULL;"), 2)
+        self.assertEqual(text.count("state->ActiveProcess = NULL;\n      state->ActiveContext = NULL;"), 2)
 
     def test_umd_proof_follows_the_last_use_wait(self):
         text = UMD.read_text()

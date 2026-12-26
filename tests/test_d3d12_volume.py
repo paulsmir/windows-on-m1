@@ -4,7 +4,7 @@ import os
 import subprocess
 import tempfile
 import unittest
-from test_d3d12_view_mapping import block
+from test_d3d12_view_mapping import block, plane_copies, plane_formats, plane_views
 from d3d12_volume_fixture_dependencies import line_query_dependencies, volume_record
 from test_dxbc_to_nir import local_tree,host_flags
 ROOT=Path(__file__).resolve().parents[1]
@@ -42,6 +42,7 @@ class VolumeCopy(unittest.TestCase):
         funcs+=block(owner,'static unsigned texture_block(')+'\n'
         if 'static unsigned texture_layer_extent(' in owner:funcs+=block(owner,'static unsigned texture_layer_extent(const struct pipe_resource *resource,unsigned level) {')+'\n'
         funcs+=block(owner,'static enum pipe_format bc_staging_format(')+'\n'+block(owner,'static void gpu_copy_blocks(')+'\n'
+        funcs+=plane_copies(owner)
         if 'static HRESULT staged_download(' in owner:funcs+=block(owner,'static HRESULT staged_download(')+'\n'
         funcs+=block(owner,'extern "C" HRESULT AgxD3d12OwnerCopyTexture(')
         header=(ROOT/'drivers/apple-agx/mesa/winsys/agx_d3d12_windows.h').read_text()
@@ -81,16 +82,17 @@ struct D3D12DDIARG_CREATE_RENDER_TARGET_VIEW_0002 {
  struct {UINT MipSlice,FirstW,WSize;} Tex3D;
 };
 '''
-        code=block(ddi,'struct AgxD3d12Descriptor {')+';\n'+block(ddi,'static void SetUavCounter(')+'\n'
+        code=plane_formats(ddi)+block(ddi,'struct AgxD3d12Descriptor {')+';\n'+block(ddi,'static void SetUavCounter(')+'\n'
         if 'static bool VolumeViewRange(' in ddi:code+=block(ddi,'static bool VolumeViewRange(')+'\n'
         for name in ['CreateShaderResourceView','CreateUnorderedAccessView','CreateRenderTargetView']:
             code+=block(ddi,'static VOID APIENTRY '+name+'(')+'\n'
-        owner=OWNER.read_text()
+        owner=OWNER.read_text();code+=plane_views(owner)
         prefix=prefix.replace('static bool uav_image(const AGX_D3D12_UAV *,pipe_image_view *) {return false;}', '')
         prefix+='\nusing LONG=int;struct RECT {LONG left,top,right,bottom;};struct AGX_D3D12_OWNER {pipe_context *Context;unsigned PendingDraws;bool DrawFramebufferValid;};\nstruct OwnerLock {explicit OwnerLock(AGX_D3D12_OWNER *) {}}; /* the owner lock (EXP1824) is not a fixture boundary */\n#define AdmissionUmdDiagnostic(...) ((void)0)\n#ifndef E_NOTIMPL\n#define E_NOTIMPL ((HRESULT)0x80004001L)\n#endif\nstatic int clear_integer_kind(DXGI_FORMAT) { return 0; } /* volume views clear float formats only */\n'
+        prefix+='#ifndef E_FAIL\n#define E_FAIL ((HRESULT)0x80004005L)\n#endif\nstatic int AgxWin32AsahiClearRenderTargetRect(pipe_context *,pipe_surface *,const pipe_color_union *,unsigned,unsigned,unsigned,unsigned) { return 0; } /* rects: test_d3d12_clear_rects */\nstatic int AgxWin32AsahiClearDepthStencilRect(pipe_context *,pipe_surface *,unsigned,double,unsigned,unsigned,unsigned,unsigned,unsigned) { return 0; }\n'
         code+='\n'+block(owner,'static unsigned level_extent(unsigned extent, unsigned level) {')
         code+='\n'+block(owner,'static unsigned texture_layer_extent(const struct pipe_resource *resource,unsigned level) {')
-        for marker in ['static bool uav_dimension_matches(', 'static bool uav_image(', 'static bool srv_component_mapping(', 'static int srv_texture_template(', 'static HRESULT bind_stage(',
+        for marker in ['static bool uav_dimension_matches(', 'static bool uav_image(', 'static bool srv_component_mapping(', 'static int srv_texture_template(', 'static void view_mismatch(', 'static HRESULT bind_stage(',
                        'static bool clear_view_layers(', 'extern "C" HRESULT AgxD3d12OwnerClearRenderTarget(']:
             code+='\n'+block(owner,marker)
         source=prefix+code+(ROOT/'tests/d3d12_volume_views_fixture.cpp').read_text()
@@ -119,11 +121,10 @@ class VolumeRecording(unittest.TestCase):
     def test_real_ddi_copy_records_mip_z_and_pitches_without_modulo_alias(self):
         ddi=DDI.read_text()
         types=block(ddi,'struct AgxD3d12TextureCopy {')+';\n'+block(ddi,'struct AgxD3d12TextureRegionCopy {')+';\n'
-        code='\n'.join(block(ddi,marker) for marker in ['struct AgxD3d12CopySide {','static bool CopySide(',
+        code=plane_formats(ddi)+'\n'.join(block(ddi,marker) for marker in ['struct AgxD3d12CopySide {','static bool CopySide(',
             'static bool LineSubresource(', 'static void CopyLineTextureRegion(',
             'static void CopyVolumeTextureRegion(', 'static VOID APIENTRY CopyTextureRegion('])
-        code=code.replace('struct AgxD3d12CopySide {','struct AgxD3d12CopySide {',1)
-        end=code.index('}')+1
+        end=code.index('}',code.index('struct AgxD3d12CopySide {'))+1
         code=code[:end]+';'+code[end:]
         source=(ROOT/'tests/d3d12_volume_record_fixture.cpp').read_text().replace('/* ACTUAL_RECORD_TYPES */',types).replace('/* ACTUAL_RECORDING */',code)
         with tempfile.TemporaryDirectory(prefix='d3d12-volume-record-') as tmp:

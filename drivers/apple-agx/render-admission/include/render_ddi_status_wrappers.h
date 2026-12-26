@@ -19,7 +19,7 @@ ADMISSION_STATUS_WRAP(0, AdmissionDdiAddDevice,
     (PhysicalDeviceObject, MiniportDeviceContext), PhysicalDeviceObject, 0, MAXULONG,
     (void)0)
 /* 1: DxgkDdiStartDevice */
-ADMISSION_STATUS_WRAP(1, AdmissionDdiStartDevice,
+ADMISSION_STATUS_WRAP(1, AdmissionDdiStartDeviceGated,
     (PVOID MiniportDeviceContext, PDXGK_START_INFO DxgkStartInfo, PDXGKRNL_INTERFACE DxgkInterface, PULONG NumberOfVideoPresentSources, PULONG NumberOfChildren),
     (MiniportDeviceContext, DxgkStartInfo, DxgkInterface, NumberOfVideoPresentSources, NumberOfChildren), MiniportDeviceContext, 0, MAXULONG,
     (void)0; if (first) AdmissionQueueDdiStatus((ADMISSION_CONTEXT *)MiniportDeviceContext))
@@ -293,6 +293,11 @@ ADMISSION_STATUS_WRAP(55, AdmissionDdiRenderKm,
     (HANDLE Context, DXGKARG_RENDER *Args),
     (Context, Args), Context, 0, MAXULONG,
     (void)0)
+/* 69: DxgkDdiRenderGdi */
+ADMISSION_STATUS_WRAP(69, AdmissionDdiRenderGdi,
+    (HANDLE Context, DXGKARG_RENDERGDI *Args),
+    (Context, Args), Context, 0, MAXULONG,
+    (void)0)
 /* 56: DxgkDdiQueryDependentEngineGroup */
 ADMISSION_STATUS_WRAP(56, AdmissionDdiQueryDependentEngineGroup,
     (HANDLE Adapter, DXGKARG_QUERYDEPENDENTENGINEGROUP *DependentGroup),
@@ -348,12 +353,22 @@ ADMISSION_STATUS_WRAP(66, AdmissionDdiCalibrateGpuClock,
     (HANDLE Adapter, UINT32 NodeOrdinal, UINT32 EngineOrdinal, DXGKARG_CALIBRATEGPUCLOCK *ClockCalibration),
     (Adapter, NodeOrdinal, EngineOrdinal, ClockCalibration), Adapter, 0, MAXULONG,
     (void)0; if (first) AdmissionQueueDdiStatus((ADMISSION_CONTEXT *)Adapter))
+/* 67: DxgkDdiCheckMultiPlaneOverlaySupport3 (S2) */
+ADMISSION_STATUS_WRAP(67, AdmissionDdiCheckMultiPlaneOverlaySupport3,
+    (CONST HANDLE hAdapter, DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT3 *Args),
+    (hAdapter, Args), hAdapter, 0, MAXULONG,
+    (void)0; if (first) AdmissionQueueDdiStatus((ADMISSION_CONTEXT *)hAdapter))
+/* 68: DxgkDdiGetMultiPlaneOverlayCaps (S2) */
+ADMISSION_STATUS_WRAP(68, AdmissionDdiGetMultiPlaneOverlayCaps,
+    (CONST HANDLE hAdapter, DXGKARG_GETMULTIPLANEOVERLAYCAPS *Caps),
+    (hAdapter, Caps), hAdapter, 0, MAXULONG,
+    (void)0; if (first) AdmissionQueueDdiStatus((ADMISSION_CONTEXT *)hAdapter))
 
 #undef ADMISSION_STATUS_WRAP
 
 static void AdmissionInstallStatusReceipts(DRIVER_INITIALIZATION_DATA *Init) {
   Init->DxgkDdiAddDevice = AdmissionDdiAddDeviceStatus;
-  Init->DxgkDdiStartDevice = AdmissionDdiStartDeviceStatus;
+  Init->DxgkDdiStartDevice = AdmissionDdiStartDeviceGatedStatus;
   Init->DxgkDdiStopDevice = AdmissionDdiStopDeviceStatus;
   Init->DxgkDdiRemoveDevice = AdmissionDdiRemoveDeviceStatus;
   Init->DxgkDdiDispatchIoRequest = AdmissionDdiDispatchIoRequestStatus;
@@ -408,6 +423,7 @@ static void AdmissionInstallStatusReceipts(DRIVER_INITIALIZATION_DATA *Init) {
   Init->DxgkDdiCreateContext = AdmissionDdiCreateContextStatus;
   Init->DxgkDdiDestroyContext = AdmissionDdiDestroyContextStatus;
   Init->DxgkDdiRenderKm = AdmissionDdiRenderKmStatus;
+  Init->DxgkDdiRenderGdi = AdmissionDdiRenderGdiStatus;
   Init->DxgkDdiQueryDependentEngineGroup = AdmissionDdiQueryDependentEngineGroupStatus;
   Init->DxgkDdiQueryEngineStatus = AdmissionDdiQueryEngineStatusStatus;
   Init->DxgkDdiResetEngine = AdmissionDdiResetEngineStatus;
@@ -419,4 +435,6 @@ static void AdmissionInstallStatusReceipts(DRIVER_INITIALIZATION_DATA *Init) {
   Init->DxgkDdiCreateProcess = AdmissionDdiCreateProcessStatus;
   Init->DxgkDdiDestroyProcess = AdmissionDdiDestroyProcessStatus;
   Init->DxgkDdiCalibrateGpuClock = AdmissionDdiCalibrateGpuClockStatus;
+  Init->DxgkDdiCheckMultiPlaneOverlaySupport3 = AdmissionDdiCheckMultiPlaneOverlaySupport3Status;
+  Init->DxgkDdiGetMultiPlaneOverlayCaps = AdmissionDdiGetMultiPlaneOverlayCapsStatus;
 }

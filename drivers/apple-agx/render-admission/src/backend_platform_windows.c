@@ -5,10 +5,12 @@
 #include "render_rc_progress.h"
 #include "render_depth2_drill.h"
 #include "render_gpu_perf.h"
+#include "render_gpu_perf_hist.h"
 #include "render_gpu_recovery_snapshot.h"
 #include "render_preempt_trace.h"
 #include "render_ov2.h"
 #include "render_ov5.h"
+#include "render_mailbox_isr.h"
 
 /* Fault diagnostics: first nonzero transition stores file tag 4 and
  * source line. Consumers retain zero/nonzero semantics; reset clears it. */
@@ -20,9 +22,11 @@
 #include "apple_agx_gpuva_b1_completion.h"
 #endif
 #include "apple_agx_hwdata_profile.h"
+#include "apple_agx_power_model.h"
 #include "apple_agx_firmware_start_receipt.h"
 #include "apple_agx_core_topology.h"
 #include "apple_agx_fw_rx_receipt.h"
+#include "apple_agx_ta_core_mask.h"
 
 #define ADMISSION_PLATFORM_TAG 'pRGA'
 /* rc81: processor indexes with a known efficiency class (J313: 8). */
@@ -173,6 +177,13 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
    * each job completion (JobTimingLock). */
   ADMISSION_GPU_PERF_STATE GpuPerf;
   ADMISSION_GPU_PERF_STATE GpuPerfSnapshot;
+  /* GP1c (instrument only): temp x target and power x target histograms at
+   * every job completion (JobTimingLock), and the live fast-die words of
+   * HwDataA and Globals read at the 2-s export; render_gpu_perf_hist.h. */
+  ADMISSION_GPU_PERF_HIST GpuPerfHist;
+  ADMISSION_GPU_PERF_HIST GpuPerfHistSnapshot;
+  ADMISSION_FAST_DIE_LIVE FastDieLive;
+  ADMISSION_FAST_DIE_LIVE FastDieLiveSnapshot;
   /* GPU timestamps of completed jobs, by fence (JobTimingLock). */
   ADMISSION_GPU_TIMESTAMP_RING GpuTimestamps;
   ADMISSION_GPU_COMPLETION_RING GpuCompletions;
@@ -186,6 +197,32 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
    * sleeps fall back to KeDelayExecutionThread). Wom1JobPoll receipt. */
   ADMISSION_JOB_POLL_STATE JobPoll;
   ADMISSION_JOB_POLL_STATE JobPollSnapshot;
+  /* IRQ-completion step 1 (KMD-IRQ-COMPLETION.md): while MailboxIrqArmed,
+   * the ISR is the only consumer of the ASC outbox FIFO; it moves messages
+   * into IrqRing (single producer at DIRQL, single consumer = the worker
+   * through the AscIo shim). The worker pops the hardware FIFO only inside
+   * DxgkCbSynchronizeExecution (ring empty), so the two 64-bit FIFO reads of
+   * one message are never interleaved between the two consumers. */
+  volatile LONG MailboxIrqArmed;
+  struct { ULONGLONG Payload; ULONGLONG Selector; } IrqRing[64];
+  volatile LONG IrqRingHead;
+  volatile LONG IrqRingTail;
+  ADMISSION_IRQ_RX_RECEIPT IrqRx;
+  /* Step 2 (Wom1IrqCompletion, default on; = 0 turns it off): the mailbox
+   * ISR queues the DPC, the DPC sets JobPollTimerEvent, and the worker's poll
+   * waits on that event (timer = bounded fallback) instead of spinning or
+   * sleeping. Inert without the ACPI line (MailboxIrqArmed stays 0). */
+  BOOLEAN IrqCompletion;
+  volatile LONG IrqWakePending;
+  /* Default-on plan: the ISR and DPC reach this runtime (and through it the
+   * ASC mapping) only through Adapter->MailboxIsrRuntime, see there.
+   * IrqOverflowLatch: the ISR dropped a message at a full ring; the worker
+   * consumes it once as a transport fault. IrqRxExportQpc throttles the
+   * diagnostics-off export of Wom1IrqRx and Wom1JobPoll. */
+  volatile LONG IrqOverflowLatch;
+  ULONGLONG IrqRxExportQpc;
+  /* GP1: QPC of the last Wom1GpuPerf export without Wom1JobDiagnostics. */
+  ULONGLONG GpuPerfExportQpc;
   /* Wom1FwRx (receipt-only, with Wom1JobDiagnostics): the firmware->host
    * channels the KMD does not drain (stats, ktrace, fwlog), sampled
    * read-only at each export (apple_agx_fw_rx_receipt.h). */
@@ -194,6 +231,18 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
    * turns it off): consume the stats, ktrace and fwlog channels as Asahi does
    * (AppleAgxFwRxDrain). */
   BOOLEAN FwRxDrain;
+  /* EXP2270: device value Wom1SubmitBracket = 1 brackets every pipe doorbell like
+   * Asahi gpu.rs start_op/end_op and macOS AGXArmFirmware::updateSubmitInProgress:
+   * Globals.pending_submissions += 1, KICKFW doorbell (0x10), pipe doorbell,
+   * pending_submissions -= 1.
+   * EXP2270 bugchecked with InterlockedIncrement on the field: RegionC is borrowed
+   * firmware memory mapped write-combined (Normal non-cacheable), where ARM64
+   * exclusive/atomic instructions are not supported. The count therefore lives in
+   * SubmitPending (cacheable, under SubmitBracketLock) and every change is
+   * published to the firmware field with a plain store. */
+  BOOLEAN SubmitBracket;
+  KSPIN_LOCK SubmitBracketLock;
+  LONG SubmitPending;
   /* Wom1Depth2FallbackDrill = N (diagnostic, default 0): every Nth successor
    * BeginJob is refused to exercise the depth-2 kick fallback. */
   ULONG Depth2FallbackDrill;
@@ -204,6 +253,21 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
   ULONG Depth2FallbackDrillBuiltCount;
   PEX_TIMER JobPollTimer;
   KEVENT JobPollTimerEvent;
+  /* Arrival wake (Wom1JobArrivalWake, default on; REG_DWORD 0 turns it off;
+   * render_job_ahead.h): the fence the worker polls (0 = none) and whether
+   * its successor is bound, written by the worker; the head already woken
+   * for and the pending wake, written by the arrival path; the receipt. */
+  BOOLEAN ArrivalWake;
+  volatile LONG ArrivalPollFence;
+  volatile LONG ArrivalPollBound;
+  volatile LONG ArrivalWakePending;
+  ULONG ArrivalWokenFence;
+  struct { ULONG Version, Bytes, Wakes, Consumed, LastFence; } ArrivalReceipt;
+  ULONGLONG ArrivalExportQpc;
+  /* KIT-ARW (measurement plumbing): Wom1ArrivalWakeLive=1, read once at start,
+   * lets the worker re-read Wom1JobArrivalWake at an idle boundary (1 s). */
+  BOOLEAN ArrivalLive;
+  ULONGLONG ArrivalReadUs;
 #endif
 #if defined(APPLE_AGX_GPUVA_B1_QUALIFICATION)
   volatile LONG B1Active;
@@ -281,6 +345,10 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
   volatile LONG FirmwareRecoveries;
   ULONG LastFirmwareRecoveryKind, LastFirmwareRecoveryFence;
   BOOLEAN FirmwareRecoveryUnpublished;
+  /* halt_count of the latest halt the driver resumed (its owner writes it:
+   * the worker, or the Resetting holder with the worker idle). */
+  BOOLEAN HaltResumed;
+  ULONG ResumedHaltCount;
   /* G4-recovery receipt: submit-to-recovery latency, jobs past the KMD
    * deadline (no longer terminal) and the longest job. */
   ULONGLONG JobSubmitMs;
@@ -299,6 +367,32 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
   BOOLEAN RecoverChannelOnStall;
   BOOLEAN ReadFaultControl;
   ADMISSION_GPU_POST_RESUME_RECEIPT PostResume;
+  /* TDR-H0: Wom1TdrHaltObserve switch and the host halt requests the
+   * firmware acknowledged (part of the host recovery count N). */
+  BOOLEAN TdrHaltObserve;
+  volatile LONG TdrHaltAcked;
+  /* Wom1TdrHaltRecover: a halt was sent and no resume has followed it, so
+   * the firmware may halt at any time from now on. TdrHaltPendingCount is
+   * its halt_count (N + 1), TdrHaltPendingMs when it was sent. */
+  volatile LONG TdrHaltPending;
+  ULONG TdrHaltPendingCount;
+  ULONGLONG TdrHaltPendingMs;
+  /* RecoverChannel commands counted in FirmwareRecoveries: the firmware did
+   * not halt for them, so they are no part of N. */
+  volatile LONG ChannelRecoveries;
+  /* Wom1GpuHangStream (render_gpu_fault.h). Jobs: written where a job is
+   * built, read by the same thread or by a reset with the worker idle. */
+  BOOLEAN HangStream;
+  BOOLEAN HangUnpublished;
+  unsigned int HangJobNext;
+  ADMISSION_GPU_HANG_JOB HangJobs[ADMISSION_GPU_HANG_JOB_SLOTS];
+  ADMISSION_GPU_HANG_RECEIPT Hang;
+  /* TDR-3H-R1: Wom1TdrHaltRecover switch; TdrRecoverArmed from the resume
+   * written at ResetFromTimeout entry until the end of the reset's wait
+   * (owned by the Resetting holder), TdrRecoverResumeMs its time. */
+  BOOLEAN TdrHaltRecover;
+  BOOLEAN TdrRecoverArmed;
+  ULONGLONG TdrRecoverResumeMs;
   /* rc79: device value Wom1PreludeTimestampsOff = 1 builds v5 render
    * preludes without the timestamp microsequence (the pre-rc79 job). */
   BOOLEAN PreludeTimestampsOff;
@@ -320,6 +414,28 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
    * depth-1 job (a successor shares it), and the slot the template
    * (unmanaged) buffer manager's InitBM context_id last named (0 unknown). */
   APPLE_AGX_U32 RunningVmSlot, UnmanagedInitBmSlot;
+  /* C1 (REG_DWORD Wom1CrossProcessPairs = 1, default off): the window
+   * declares ADMISSION_JOB_WINDOW_CAP_CROSS_PROCESS (render_job_window.h);
+   * the worker-owned receipt is Wom1CrossProcessPairsReceipt. */
+  BOOLEAN CrossProcessPairs;
+  /* C2a (REG_DWORD Wom1CrossProcessPrivateLead = 1, default off, needs C1
+   * and Q2c): a private-only cross-process compute successor's lead Barrier
+   * waits on the 3D stamp already in memory (AdmissionJobWindowXprocLead
+   * Refusal). XprocLeadWaive is decided per kick. */
+  BOOLEAN XprocLeadEnabled, XprocLeadWaive;
+  /* K1 (REG_DWORD Wom1CrossProcessRenderPairs = 1, default off, needs C1):
+   * the window also declares ADMISSION_JOB_WINDOW_CAP_XPROC_RENDER and the
+   * manager owner keeps a second live slot (ManagerOtherSlot).
+   * XprocRenderKick marks the kick in progress as one of that class. */
+  BOOLEAN CrossProcessRenderPairs, XprocRenderKick;
+  /* K1: the Stats object of the manager slot AdmissionSaveG4Manager saved
+   * for SavedStatsFence (0 none); the completion capture reads it instead of
+   * the slot the last build bound. Never set without K1. */
+  ULONG SavedStatsFence;
+  unsigned char *SavedStatsData;
+  ADMISSION_JOB_WINDOW_XPROC_RECEIPT XprocReceipt;
+  /* QPC of its last export without Wom1JobDiagnostics. */
+  ULONGLONG XprocExportQpc;
   /* rc84: device value Wom1GpuPerfReceipt = 0 stops the Wom1GpuPerf
    * sampling (HwDataA loads at each job completion). */
   BOOLEAN GpuPerfOff;
@@ -354,7 +470,59 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
    * (render_job_window.h AdmissionJobWindowOv2Refusal). Ov2Waive is decided
    * per kick; the receipt is Wom1Ov2Receipt. */
   BOOLEAN Ov2Enabled;
+  /* N4c-v2 (REG_DWORD Wom1Ov2CrossLead = 1 on Q2c, default off): the same
+   * waiver and receipt, for a UMD that proves independence across
+   * executions only (AGX_WIN32_DEVICE_FEATURE_OV2_CROSS_LEAD). */
+  BOOLEAN Ov2CrossLead;
   BOOLEAN Ov2Waive;
+  /* R14 (REG_DWORD Wom1PreludeNotifyGate = 1 on Q2c, default off): a
+   * successor that publishes on Queue B alone is not kicked behind a running
+   * prelude render before that prelude's Queue-B event was drained
+   * (render_job_window.h refusal 7). PreludeGateHeld: the last kick decision
+   * was the gate (the poll plan is capped while it is); PreludeGateFence /
+   * PreludeGateStartQpc: the running fence the hold belongs to and its first
+   * refusal, for the fail-open bound. */
+  BOOLEAN PreludeNotifyGate;
+  BOOLEAN PreludeGateHeld;
+  BOOLEAN PreludeGateOpen; /* receipt: the hold of PreludeGateFence has not ended */
+  ULONG PreludeGateFence;
+  ULONGLONG PreludeGateStartQpc;
+  /* PT1 (default absent): REG_DWORD Wom1PerfTgtUtilization, 50..85, replaces
+   * the HwDataA pstate-controller set point (apple_agx_hwdata_profile.h
+   * AgxHwdataPerfTargetApply) after the profile copy and before the firmware
+   * starts. PerfTgtReceipt: ADMISSION_GPU_PERF_TGT_APPLIED / _IGNORED, or 0
+   * when the value is absent. */
+  ULONG PerfTgtUtilization;
+  ULONG PerfTgtReceipt;
+  /* TH1 (GPU-THERM-1, default absent): REG_DWORD Wom1FastDieReleaseCc, 7500..9380 (0.01 C), written to BOTH firmware
+   * copies of the fast-die0 release temperature (HwDataA 0x8b4 and Globals/RegionC 0x8a6c, AgxFastDieReleaseApply)
+   * after the profile copy and before the firmware starts. FastDieReleaseReceipt: ADMISSION_GPU_PERF_TH1_APPLIED /
+   * _IGNORED, or 0 when the value is absent; it rides in every Wom1GpuPerf sample. */
+  ULONG FastDieReleaseCc;
+  ULONG FastDieReleaseReceipt;
+  /* HWS3 (INITDATA-DIFF-13.5, default absent): REG_DWORD Wom1Hws3Off = 1 turns HwDataShared3 off in BOTH firmware
+   * copies (HwDataA 0x407c, Globals/RegionC 0x90f0; AgxHws3OffApply) after the profile copy and before the firmware
+   * starts - macOS 13.5's and Asahi's form on t8103. Hws3Receipt: ADMISSION_GPU_PERF_HWS3_APPLIED / _IGNORED, or 0
+   * when absent; it rides in every Wom1GpuPerf sample. */
+  ULONG Hws3Off;
+  ULONG Hws3Receipt;
+  /* CAL1 (CAL1-SOURCE, default absent): REG_DWORD Wom1PowerModel = 1 writes the GPU power model as macOS builds it
+   * (apple_agx_power_model.h: max_power, k, rel_max_powers, hws1 from the boot snapshot's perf-states; leak from the
+   * GPU eFuse when handed over, else today's 1000 / 45; power_zones[0] filter order; voltages_sram columns) to HwDataA,
+   * HwDataB and Globals/RegionC, all or nothing, after the profile copy and before the firmware starts.
+   * PowerModelReceipt: ADMISSION_GPU_PERF_CAL1_* or 0 when absent; it rides in every Wom1GpuPerf sample. */
+  ULONG PowerModel;
+  ULONG PowerModelReceipt;
+  /* C4 / B8, the default since EXP3016-3019 (NO_EFFECT, KEEP on parity): every TA work item's core_mask carries the
+   * present-core mask (the raw CORE_MASK registers, Asahi core_masks_packed; apple_agx_ta_core_mask.h) instead of the
+   * template's all-ones. TaCoreMaskPacked is derived at the first power-on from the ID registers; TaCoreMaskReceipt:
+   * ADMISSION_GPU_PERF_TACM_APPLIED (at least one TA job carried it) / _IGNORED (topology or layout refused;
+   * TaCoreMaskRefusal says which); it rides in every Wom1GpuPerf sample. A refusal (fail-safe) leaves the template
+   * words and the job: on a G14 / G14X part the G13 topology check refuses, so the template's all-ones stays. */
+  ULONG TaCoreMaskReceipt;
+  ULONG TaCoreMaskRefusal;
+  BOOLEAN TaCoreMaskReady;
+  APPLE_AGX_U32 TaCoreMaskPacked[APPLE_AGX_G13_V13_5_TA_CORE_MASK_WORDS];
   ADMISSION_JOB_WINDOW_OV2_RECEIPT Ov2Receipt;
   /* QPC of the last Wom1Ov2Receipt export without Wom1JobDiagnostics. */
   ULONGLONG Ov2ExportQpc;
@@ -381,6 +549,15 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
   ADMISSION_JOB_WINDOW_OV5W_RECEIPT Ov5WaiverReceipt;
   /* QPC of the last Wom1Ov5WaiverReceipt export without Wom1JobDiagnostics. */
   ULONGLONG Ov5WaiverExportQpc;
+  /* Wom1Ov5TaWaiver is read again every two seconds (AdmissionOv5SwitchReread),
+   * so that one boot can compare both settings: Ov5Available, the runtime can
+   * run the waiver; Ov5NoFeature, EXP2289's diagnostic; the last read. */
+  volatile LONG Ov5Available;
+  BOOLEAN Ov5NoFeature;
+  ULONGLONG Ov5SwitchQpc;
+  /* The last kick decision waits for the running compute job's start
+   * timestamp: the next poll comes within ADMISSION_OV5_START_POLL_US. */
+  BOOLEAN Ov5StartHeld;
   BOOLEAN Depth2Noted;
   ULONG Depth2Sampled;
   /* rc102: device value Wom1JobDepth2Kick = 1, on top of Wom1JobDepth2Caps
@@ -437,6 +614,18 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
    * has not yet returned from (0 = none). */
   volatile LONG PreemptTraceWakePending;
 #endif
+  /* TDR stage 2b (TDR-FIRMWARE-RESTART-RECOVERY.md sections 8-10): the warm
+   * firmware restart. RetainedActive: AGX_RR_ACTIVATE succeeded and no CLOSE
+   * followed, so the root is Active at the broker and must not be activated
+   * again. FwRestartActive: AdmissionPlatformRuntimeRestart owns the runtime
+   * (set and cleared under Resetting): StopAsc takes the read-back variant
+   * and a submitter waits instead of being refused. The rest is what the
+   * restart's own retained-root traffic looked like, for Wom1GpuReset v5. */
+  BOOLEAN RetainedActive;
+  BOOLEAN FwRestartWarmPublished;
+  volatile LONG FwRestartActive;
+  ULONG FwRestartRetainedMask, FwRestartRetainedFlags;
+  ULONGLONG FwRestartEpochSeen;
 } ADMISSION_PLATFORM_RUNTIME;
 
 /* rc90 build-ahead runs in the GPUVA G3 worker only (no SUBMIT receipts,
@@ -446,6 +635,16 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
 #define ADMISSION_JOB_AHEAD_BUILD 1
 #else
 #define ADMISSION_JOB_AHEAD_BUILD 0
+#endif
+/* KIT-ARW measurement plumbing (the in-boot re-read of Wom1JobArrivalWake
+ * under Wom1ArrivalWakeLive=1 and the Wom1ArrivalWake receipt export, ~1 ms
+ * registry write at most every 2 s on the job worker): experiment recipe
+ * only (APPLE_AGX_ARRIVAL_WAKE_MEASURE), never the standing class. The wake
+ * itself (default on, REG_DWORD Wom1JobArrivalWake=0 off) is standing. */
+#if ADMISSION_JOB_AHEAD_BUILD && defined(APPLE_AGX_ARRIVAL_WAKE_MEASURE)
+#define ADMISSION_ARRIVAL_MEASURE_BUILD 1
+#else
+#define ADMISSION_ARRIVAL_MEASURE_BUILD 0
 #endif
 
 C_ASSERT(sizeof(ADMISSION_GPU_RTKIT_SNAPSHOT) == 80);
@@ -1050,15 +1249,24 @@ static VOID AdmissionGpuPerfSampleWindows(ADMISSION_PLATFORM_RUNTIME *runtime) {
   const APPLE_AGX_MEMORY_OBJECT *hwdata;
   ADMISSION_GPU_PERF_SAMPLE sample;
   KIRQL oldIrql;
+  /* GP1 (EXP2816 DRIFT1, 2026-11-20): sampled with or without
+   * Wom1JobDiagnostics - EXP2103's 7 % came from un-throttled exports, not
+   * from this sample (a few loads of HwDataA per completed job). Off only
+   * with Wom1GpuPerfReceipt = 0. */
   if (runtime->GpuPerfOff) return;
-  if (!runtime->JobDiagnostics) return;
   hwdata =
       &runtime->Initdata.RegionBMemory.Objects[AppleAgxRegionBMemoryHwdataA];
   if (!AdmissionGpuPerfRead(hwdata->CpuAddress, hwdata->Length,
                             AdmissionJobQpc(), &sample))
     return;
+  sample.Reserved |= runtime->PerfTgtReceipt;
+  sample.Reserved |= runtime->FastDieReleaseReceipt;
+  sample.Reserved |= runtime->Hws3Receipt;
+  sample.Reserved |= runtime->PowerModelReceipt;
+  sample.Reserved |= runtime->TaCoreMaskReceipt;
   KeAcquireSpinLock(&runtime->JobTimingLock, &oldIrql);
   AdmissionGpuPerfRecord(&runtime->GpuPerf, &sample);
+  AdmissionGpuPerfHistRecord(&runtime->GpuPerfHist, &sample);
   KeReleaseSpinLock(&runtime->JobTimingLock, oldIrql);
 }
 
@@ -1288,9 +1496,14 @@ static VOID AdmissionGpuCompletionCaptureWindows(
       {
         const APPLE_AGX_EXP208_RELOCATION_OBJECT *stats =
             &runtime->QueueObjects[ADMISSION_QUEUE_OBJECT_BUFFER_MANAGER_MISC];
-        if (stats->Data && stats->Size == 64u) {
-          RtlCopyMemory(&record.TvbMaxPages, stats->Data, sizeof(record.TvbMaxPages));
-          RtlCopyMemory(&record.TvbOverflows, (const UCHAR *)stats->Data + 8u,
+        /* K1: the Stats of this fence's own manager slot, when the Save
+         * named one (two managers live); else the bound slot's, as before. */
+        const UCHAR *statsData =
+            runtime->SavedStatsFence == fence && runtime->SavedStatsData != NULL
+                ? runtime->SavedStatsData : stats->Data;
+        if (statsData && stats->Size == 64u) {
+          RtlCopyMemory(&record.TvbMaxPages, statsData, sizeof(record.TvbMaxPages));
+          RtlCopyMemory(&record.TvbOverflows, statsData + 8u,
                         sizeof(record.TvbOverflows));
         }
       }
@@ -1317,27 +1530,62 @@ static VOID AdmissionGpuCompletionCaptureWindows(
 
 static VOID AdmissionJobTimingFirmwareWindows(
     ADMISSION_PLATFORM_RUNTIME *runtime, ULONG fence) {
+  const APPLE_AGX_BACKEND_JOB_IMAGE *job = &runtime->Backend.PendingJob;
   ADMISSION_JOB_TIMING_SLOT *slot;
   KIRQL oldIrql;
-  ULONGLONG taStart, taEnd;
+  ULONGLONG taStart = 0u, taEnd = 0u, d3Start = 0u, d3End = 0u;
+  ULONGLONG blockStart = 0u, blockEnd = 0u;
+  ULONG stamps = 0u;
+  BOOLEAN ta;
   AdmissionGpuTimestampCaptureWindows(runtime, fence);
   if (!runtime->JobDiagnostics) return;
-  if (AdmissionRenderTimestampPair(&runtime->Backend.PendingJob, 2u,
-                                   &taStart, &taEnd)) {
+  ta = AdmissionRenderTimestampPair(job, 2u, &taStart, &taEnd);
+  /* K2 (ring v5): the same stamps the completion ring keeps per process,
+   * for every job with a slot, so a foreign process's job (DWM) splits
+   * into firmware stages too. Reads only; PendingJob still owns its
+   * pointers here, as for AdmissionGpuCompletionCaptureWindows above. */
+  if (AdmissionRenderTimestampPair(job, 0u, &d3Start, &d3End))
+    stamps |= ADMISSION_JOB_FW_STAMP_3D;
+  if (job->ComputeTimestampBlock != NULL) {
+    RtlCopyMemory(&blockStart, job->ComputeTimestampBlock, sizeof(blockStart));
+    RtlCopyMemory(&blockEnd, (const UCHAR *)job->ComputeTimestampBlock + 8u,
+                  sizeof(blockEnd));
+    stamps |= ADMISSION_JOB_FW_STAMP_BLOCK;
+    if (job->Kind == AppleAgxBackendJobCompute)
+      stamps |= ADMISSION_JOB_FW_STAMP_COMPUTE;
+  }
+  if (ta || stamps != 0u) {
     KeAcquireSpinLock(&runtime->JobTimingLock, &oldIrql);
     slot = (ADMISSION_JOB_TIMING_SLOT *)AdmissionJobTimingFind(
         &runtime->JobTiming, fence);
     if (slot != NULL) {
-      slot->FirmwareTaStart = taStart;
-      slot->FirmwareTaEnd = taEnd;
-      slot->FirmwareValid = (taStart != 0u ? 1u : 0u) |
-          (taEnd != 0u ? 2u : 0u);
+      if (ta) {
+        slot->FirmwareTaStart = taStart;
+        slot->FirmwareTaEnd = taEnd;
+        slot->FirmwareValid = (taStart != 0u ? 1u : 0u) |
+            (taEnd != 0u ? 2u : 0u);
+      }
+      slot->FirmwareStamp3dStart = d3Start;
+      slot->FirmwareStamp3dEnd = d3End;
+      slot->FirmwareStampBlockStart = blockStart;
+      slot->FirmwareStampBlockEnd = blockEnd;
+      slot->FirmwareStamps = stamps;
     }
     KeReleaseSpinLock(&runtime->JobTimingLock, oldIrql);
   }
   /* Pstate is an independent observation for compute completions too. */
   AdmissionJobTimingPstateWindows(runtime, fence, TRUE);
   AdmissionFwTimingCaptureWindows(runtime, fence);
+}
+
+/* C-a: RcExportPending bypasses the two-second export limit until an RC export
+ * clears it, and only Wom1RcProgress/Wom1RcDecisions (RcReceiptEnabled) or the
+ * drill receipt (Depth2Drill.Mode) clear it. Requested without either it would
+ * stay set and every job would write the registry for the rest of the boot
+ * (OV2 / OV5-waiver notes did that; their receipts have their own export). */
+static VOID AdmissionRcExportRequest(ADMISSION_PLATFORM_RUNTIME *runtime) {
+  if (runtime->RcReceiptEnabled || runtime->Depth2Drill.Mode)
+    runtime->RcExportPending = TRUE;
 }
 
 /* Pinned drill evidence is independent of timing-ring churn. Serialized by
@@ -1449,6 +1697,29 @@ static VOID AdmissionFwRxDrainWindows(ADMISSION_PLATFORM_RUNTIME *runtime) {
   (void)AppleAgxFwRxDrain(&runtime->FwRx, &view);
 }
 
+/* Wom1IrqRx: the worker-owned copy of the ISR counters plus the adapter's
+ * census (PASSIVE_LEVEL, worker). */
+static VOID AdmissionIrqRxSnapshotWindows(
+    ADMISSION_PLATFORM_RUNTIME *runtime, ADMISSION_IRQ_RX_RECEIPT *rx) {
+  ULONG i;
+  *rx = runtime->IrqRx;
+  rx->Version = ADMISSION_IRQ_RX_RECEIPT_VERSION;
+  rx->Bytes = sizeof(*rx);
+  rx->IrqCompletionOn = runtime->IrqCompletion ? 1u : 0u;
+  rx->ScanoutVector = runtime->Adapter->ScanoutInterruptVector;
+  rx->MailboxVector = runtime->Adapter->MailboxInterruptVector;
+  rx->Armed = (ULONG)InterlockedCompareExchange(&runtime->MailboxIrqArmed, 0, 0);
+  for (i = 0u; i < 4u; ++i)
+    rx->IsrByMessage[i] = (ULONG)InterlockedCompareExchange(
+        &runtime->Adapter->IrqIsrByMessage[i], 0, 0);
+  rx->MailboxHandled = (ULONG)InterlockedCompareExchange(
+      &runtime->Adapter->IrqMailboxHandled, 0, 0);
+  rx->MailboxMessageMask = (ULONG)InterlockedCompareExchange(
+      &runtime->Adapter->IrqMailboxMessageMask, 0, 0);
+  rx->ScanoutHandled = (ULONG)InterlockedCompareExchange(
+      &runtime->Adapter->IrqScanoutHandled, 0, 0);
+}
+
 static VOID AdmissionJobTimingExportWindows(
     ADMISSION_PLATFORM_RUNTIME *runtime) {
   HANDLE key = NULL;
@@ -1456,11 +1727,14 @@ static VOID AdmissionJobTimingExportWindows(
   NTSTATUS status;
   KIRQL oldIrql;
   ULONGLONG before;
-  if (runtime == NULL ||
+  if (runtime == NULL || runtime->Adapter == NULL ||
       (!runtime->JobDiagnostics && !runtime->RcReceiptEnabled && !runtime->Depth2Drill.Mode &&
+       runtime->Adapter->MailboxInterruptVector == 0u &&
+       !runtime->CrossProcessPairs &&
        !runtime->PresentTsEnabled && !runtime->Ov2Enabled &&
-       !runtime->Ov5Waiver && !runtime->Ov5DrillEnabled) ||
-      runtime->Adapter == NULL ||
+       !runtime->Ov2CrossLead &&
+       !runtime->Ov5Waiver && !runtime->Ov5DrillEnabled &&
+       (runtime->GpuPerfOff || runtime->GpuPerf.Samples == 0u)) ||
       runtime->Adapter->PhysicalDeviceObject == NULL ||
       KeGetCurrentIrql() != PASSIVE_LEVEL) return;
   /* EXP1117-EXP1119: every 16th job this export (registry set and flush,
@@ -1472,7 +1746,7 @@ static VOID AdmissionJobTimingExportWindows(
   /* EXP2197: without Wom1JobDiagnostics the OV2 receipt was never written.
    * Export it on its own at most every two seconds, never flushed (the
    * worker owns the receipt; EXP1117: an export costs ~1 ms). */
-  if (!runtime->JobDiagnostics && runtime->Ov2Enabled) {
+  if (!runtime->JobDiagnostics && (runtime->Ov2Enabled || runtime->Ov2CrossLead)) {
     LARGE_INTEGER frequency;
     const ULONGLONG now = (ULONGLONG)KeQueryPerformanceCounter(&frequency).QuadPart;
     if (runtime->Ov2ExportQpc == 0ULL ||
@@ -1511,8 +1785,10 @@ static VOID AdmissionJobTimingExportWindows(
       }
     }
   }
-  /* OV5 waiver: likewise; Placed is the provider's count. */
-  if (!runtime->JobDiagnostics && runtime->Ov5Waiver) {
+  /* OV5 waiver: likewise; Placed is the provider's count. Also after the
+   * switch went off again: the last counts must reach the registry. */
+  if (!runtime->JobDiagnostics &&
+      (runtime->Ov5Waiver || runtime->Ov5WaiverReceipt.Considered != 0u)) {
     LARGE_INTEGER frequency;
     const ULONGLONG now = (ULONGLONG)KeQueryPerformanceCounter(&frequency).QuadPart;
     if (runtime->Ov5WaiverExportQpc == 0ULL ||
@@ -1531,6 +1807,106 @@ static VOID AdmissionJobTimingExportWindows(
     }
   }
 #endif
+  /* C1: the cross-process pair receipt, as the OV2 receipt: at most every
+   * two seconds, never flushed (worker-owned). */
+  if (!runtime->JobDiagnostics && runtime->CrossProcessPairs) {
+    LARGE_INTEGER frequency;
+    const ULONGLONG now = (ULONGLONG)KeQueryPerformanceCounter(&frequency).QuadPart;
+    if (runtime->XprocExportQpc == 0ULL ||
+        now - runtime->XprocExportQpc >= 2ULL * (ULONGLONG)frequency.QuadPart) {
+      ADMISSION_JOB_WINDOW_XPROC_RECEIPT xproc = runtime->XprocReceipt;
+      runtime->XprocExportQpc = now;
+      status = IoOpenDeviceRegistryKey(runtime->Adapter->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key);
+      if (NT_SUCCESS(status)) {
+        RtlInitUnicodeString(&name, L"Wom1CrossProcessPairsReceipt");
+        (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, &xproc, sizeof(xproc));
+        ZwClose(key);
+        key = NULL;
+      }
+    }
+  }
+  /* Default-on plan (KMD-IRQ-COMPLETION.md): with the mailbox line listed,
+   * Wom1IrqRx and Wom1JobPoll are exported without Wom1JobDiagnostics (which
+   * changes timing), at most every two seconds and never flushed, as the
+   * OV2 receipt. Without the line nothing is written here. */
+  if (!runtime->JobDiagnostics && runtime->Adapter->MailboxInterruptVector != 0u) {
+    LARGE_INTEGER frequency;
+    const ULONGLONG now = (ULONGLONG)KeQueryPerformanceCounter(&frequency).QuadPart;
+    if (runtime->IrqRxExportQpc == 0ULL ||
+        now - runtime->IrqRxExportQpc >= 2ULL * (ULONGLONG)frequency.QuadPart) {
+      runtime->IrqRxExportQpc = now;
+      status = IoOpenDeviceRegistryKey(runtime->Adapter->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key);
+      if (NT_SUCCESS(status)) {
+        ADMISSION_IRQ_RX_RECEIPT rx;
+        AdmissionIrqRxSnapshotWindows(runtime, &rx);
+        RtlInitUnicodeString(&name, L"Wom1IrqRx");
+        (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, &rx, sizeof(rx));
+        /* the poll state is the worker's own (this is the worker) */
+        RtlCopyMemory(&runtime->JobPollSnapshot, &runtime->JobPoll,
+            sizeof(runtime->JobPollSnapshot));
+        if (runtime->JobPollSnapshot.Version != 0u) {
+          RtlInitUnicodeString(&name, L"Wom1JobPoll");
+          (void)ZwSetValueKey(key, &name, 0u, REG_BINARY,
+              &runtime->JobPollSnapshot, sizeof(runtime->JobPollSnapshot));
+        }
+        ZwClose(key);
+        key = NULL;
+      }
+    }
+  }
+  /* GP1 (EXP2816 DRIFT1): the firmware's GPU performance state, frequency,
+   * temperature and power (Wom1GpuPerf) at most every two seconds without
+   * Wom1JobDiagnostics, on its own throttle (the 2 s rule of EXP2106). */
+  if (!runtime->JobDiagnostics && !runtime->GpuPerfOff &&
+      runtime->GpuPerf.Samples != 0u) {
+    /* Samples is read without the lock only as a "has anything been
+     * sampled" hint; the snapshot itself is copied under JobTimingLock. No
+     * lock is taken unless an export is due (one per two seconds). */
+    LARGE_INTEGER frequency;
+    const ULONGLONG now = (ULONGLONG)KeQueryPerformanceCounter(&frequency).QuadPart;
+    if (runtime->GpuPerfExportQpc == 0ULL ||
+        now - runtime->GpuPerfExportQpc >= 2ULL * (ULONGLONG)frequency.QuadPart) {
+      KIRQL perfIrql;
+      const APPLE_AGX_MEMORY_OBJECT *liveA =
+          &runtime->Initdata.RegionBMemory.Objects[AppleAgxRegionBMemoryHwdataA];
+      const APPLE_AGX_MEMORY_OBJECT *liveG =
+          &runtime->Initdata.DataObjects[AppleAgxInitdataMemoryRegionC];
+      runtime->GpuPerfExportQpc = now;
+      /* GP1c: the live fast-die words, read-only, once per export (worker-owned ring). */
+      (void)AdmissionFastDieLiveRecord(&runtime->FastDieLive, liveA->CpuAddress, liveA->Length,
+          liveG->CpuAddress, liveG->Length, now);
+      KeAcquireSpinLock(&runtime->JobTimingLock, &perfIrql);
+      RtlCopyMemory(&runtime->GpuPerfSnapshot, &runtime->GpuPerf,
+          sizeof(runtime->GpuPerfSnapshot));
+      RtlCopyMemory(&runtime->GpuPerfHistSnapshot, &runtime->GpuPerfHist,
+          sizeof(runtime->GpuPerfHistSnapshot));
+      KeReleaseSpinLock(&runtime->JobTimingLock, perfIrql);
+      RtlCopyMemory(&runtime->FastDieLiveSnapshot, &runtime->FastDieLive,
+          sizeof(runtime->FastDieLiveSnapshot));
+      status = IoOpenDeviceRegistryKey(runtime->Adapter->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key);
+      if (NT_SUCCESS(status)) {
+        RtlInitUnicodeString(&name, L"Wom1GpuPerf");
+        (void)ZwSetValueKey(key, &name, 0u, REG_BINARY,
+            &runtime->GpuPerfSnapshot, sizeof(runtime->GpuPerfSnapshot));
+        RtlInitUnicodeString(&name, L"Wom1GpuPerfHist");
+        (void)ZwSetValueKey(key, &name, 0u, REG_BINARY,
+            &runtime->GpuPerfHistSnapshot, sizeof(runtime->GpuPerfHistSnapshot));
+        RtlInitUnicodeString(&name, L"Wom1FastDieLive");
+        (void)ZwSetValueKey(key, &name, 0u, REG_BINARY,
+            &runtime->FastDieLiveSnapshot, sizeof(runtime->FastDieLiveSnapshot));
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+        AdmissionGpuvaG3BrokerRunExport(runtime->Adapter, key);
+        AdmissionGpuvaG3PagingIndexExport(runtime->Adapter, key);
+        AdmissionMemoryPoolParallelExport(runtime->Adapter, key);
+#endif
+        ZwClose(key);
+        key = NULL;
+      }
+    }
+  }
   if (!runtime->JobDiagnostics && runtime->PresentTsEnabled) {
     /* T1: the present ring at most every two seconds */
     LARGE_INTEGER frequency;
@@ -1602,6 +1978,9 @@ static VOID AdmissionJobTimingExportWindows(
     /* L1: the G3 lock profile, with a hot copy beside the dense ring. */
     AdmissionGpuvaG3LockProfileExport(runtime->Adapter, key,
         AdmissionJobTimingDense(&runtime->JobTimingSnapshot) ? TRUE : FALSE);
+    AdmissionGpuvaG3BrokerRunExport(runtime->Adapter, key);
+    AdmissionGpuvaG3PagingIndexExport(runtime->Adapter, key);
+    AdmissionMemoryPoolParallelExport(runtime->Adapter, key);
 #endif
     if (NT_SUCCESS(status) && runtime->FwTimingSnapshot.Count != 0u) {
       RtlInitUnicodeString(&name, L"Wom1FwTiming1112");
@@ -1618,6 +1997,13 @@ static VOID AdmissionJobTimingExportWindows(
       status = ZwSetValueKey(key, &name, 0u, REG_BINARY,
           &runtime->JobPollSnapshot, sizeof(runtime->JobPollSnapshot));
     }
+    /* IRQ-completion step 1 census (worker-owned copy of ISR counters). */
+    if (NT_SUCCESS(status) && runtime->Adapter->MailboxInterruptVector != 0u) {
+      ADMISSION_IRQ_RX_RECEIPT rx;
+      AdmissionIrqRxSnapshotWindows(runtime, &rx);
+      RtlInitUnicodeString(&name, L"Wom1IrqRx");
+      status = ZwSetValueKey(key, &name, 0u, REG_BINARY, &rx, sizeof(rx));
+    }
     /* attempted on its own: a missing channel object never blocks the rest */
     if (runtime->FwRx.Samples != 0u) {
       APPLE_AGX_FW_RX_RECEIPT rx = runtime->FwRx;
@@ -1632,9 +2018,15 @@ static VOID AdmissionJobTimingExportWindows(
       status = ZwSetValueKey(key, &name, 0u, REG_BINARY,
           &runtime->Depth2ReceiptSnapshot, sizeof(runtime->Depth2ReceiptSnapshot));
     }
+    /* C1: cross-process pairs considered / kicked / refused (worker-owned). */
+    if (NT_SUCCESS(status) && runtime->CrossProcessPairs) {
+      ADMISSION_JOB_WINDOW_XPROC_RECEIPT xproc = runtime->XprocReceipt;
+      RtlInitUnicodeString(&name, L"Wom1CrossProcessPairsReceipt");
+      status = ZwSetValueKey(key, &name, 0u, REG_BINARY, &xproc, sizeof(xproc));
+    }
 #if defined(ADMISSION_OV2_ON)
     /* OV2: waived / refused lead Barrier waits (worker-owned). */
-    if (NT_SUCCESS(status) && runtime->Ov2Enabled) {
+    if (NT_SUCCESS(status) && (runtime->Ov2Enabled || runtime->Ov2CrossLead)) {
       ADMISSION_JOB_WINDOW_OV2_RECEIPT ov2 = runtime->Ov2Receipt;
       RtlInitUnicodeString(&name, L"Wom1Ov2Receipt");
       status = ZwSetValueKey(key, &name, 0u, REG_BINARY, &ov2, sizeof(ov2));
@@ -1649,7 +2041,8 @@ static VOID AdmissionJobTimingExportWindows(
       status = ZwSetValueKey(key, &name, 0u, REG_BINARY, &ov5, sizeof(ov5));
     }
     /* OV5 waiver: considered / waived / placed / refused (worker-owned). */
-    if (NT_SUCCESS(status) && runtime->Ov5Waiver) {
+    if (NT_SUCCESS(status) &&
+        (runtime->Ov5Waiver || runtime->Ov5WaiverReceipt.Considered != 0u)) {
       ADMISSION_JOB_WINDOW_OV5W_RECEIPT ov5w = runtime->Ov5WaiverReceipt;
       ov5w.Placed = runtime->Provider.QueueProvider.TaLeadWaivedPlaced;
       RtlInitUnicodeString(&name, L"Wom1Ov5WaiverReceipt");
@@ -1719,6 +2112,9 @@ static ULONGLONG AdmissionJobPollBeginWindows(
 /* rc100: sleep about Us microseconds at PASSIVE_LEVEL on the
  * high-resolution timer (KeDelayExecutionThread, tick-rounded, without
  * one); the wait is bounded so a lost expiry cannot hold the worker. */
+#if ADMISSION_ARRIVAL_MEASURE_BUILD
+static VOID AdmissionArrivalWakeExportWindows(ADMISSION_PLATFORM_RUNTIME *runtime);
+#endif
 static NTSTATUS AdmissionJobPollSleepWindows(
     ADMISSION_PLATFORM_RUNTIME *runtime, ULONG us,
     LARGE_INTEGER frequency) {
@@ -1729,6 +2125,11 @@ static NTSTATUS AdmissionJobPollSleepWindows(
   if (runtime->JobPollTimer != NULL) {
     LARGE_INTEGER timeout;
     KeClearEvent(&runtime->JobPollTimerEvent);
+    /* Arrival wake: a head queued before the clear is not lost; poll now. */
+    if (InterlockedExchange(&runtime->ArrivalWakePending, 0) != 0) {
+      ++runtime->ArrivalReceipt.Consumed;
+      return STATUS_SUCCESS;
+    }
     (void)ExSetTimer(runtime->JobPollTimer, interval.QuadPart, 0LL, NULL);
     timeout.QuadPart = interval.QuadPart - 20000LL;
     status = KeWaitForSingleObject(&runtime->JobPollTimerEvent, Executive,
@@ -1740,6 +2141,49 @@ static NTSTATUS AdmissionJobPollSleepWindows(
   } else {
     status = KeDelayExecutionThread(KernelMode, FALSE, &interval);
   }
+  after = KeQueryPerformanceCounter(NULL);
+  if (frequency.QuadPart > 0)
+    AdmissionJobPollNoteSleep(&runtime->JobPoll, us,
+        (ULONGLONG)(after.QuadPart - before.QuadPart) * 1000000ULL /
+            (ULONGLONG)frequency.QuadPart);
+  return status;
+}
+
+/* Step 2: wait up to Us microseconds for the mailbox DPC's wake (or the
+ * high-resolution timer as the bounded fallback). The timer is always
+ * cancelled afterwards so a late expiry cannot pre-set the next wait. */
+static NTSTATUS AdmissionJobPollWaitWindows(
+    ADMISSION_PLATFORM_RUNTIME *runtime, ULONG us,
+    LARGE_INTEGER frequency) {
+  LARGE_INTEGER before, after, interval, timeout;
+  NTSTATUS status;
+  BOOLEAN early;
+  before = KeQueryPerformanceCounter(NULL);
+  interval.QuadPart = -(LONGLONG)us * 10LL;
+  if (runtime->JobPollTimer != NULL) {
+    (void)ExSetTimer(runtime->JobPollTimer, interval.QuadPart, 0LL, NULL);
+    timeout.QuadPart = interval.QuadPart - 20000LL;
+    status = KeWaitForSingleObject(&runtime->JobPollTimerEvent, Executive,
+                                   KernelMode, FALSE, &timeout);
+    /* TRUE: the timer had not fired, so the wake (or the bounded wait
+     * itself) ended the wait. */
+    early = ExCancelTimer(runtime->JobPollTimer, NULL) ? TRUE : FALSE;
+    if (status == STATUS_TIMEOUT)
+      status = STATUS_SUCCESS;
+  } else {
+    status = KeWaitForSingleObject(&runtime->JobPollTimerEvent, Executive,
+                                   KernelMode, FALSE, &interval);
+    early = status == STATUS_SUCCESS ? TRUE : FALSE;
+    if (status == STATUS_TIMEOUT)
+      status = STATUS_SUCCESS;
+  }
+  if (early)
+    runtime->IrqRx.WaitEarly++;
+  else
+    runtime->IrqRx.WaitTimeout++;
+  /* Arrival wake: the event ended (or will end) this wait; consume it. */
+  if (InterlockedExchange(&runtime->ArrivalWakePending, 0) != 0)
+    ++runtime->ArrivalReceipt.Consumed;
   after = KeQueryPerformanceCounter(NULL);
   if (frequency.QuadPart > 0)
     AdmissionJobPollNoteSleep(&runtime->JobPoll, us,
@@ -2604,7 +3048,8 @@ static NTSTATUS AdmissionPlatformValidateResources(
     ADMISSION_CONTEXT *Context) {
   PCM_RESOURCE_LIST resources;
   ULONG memory_count = 0u;
-  ULONG interrupt_count = 0u;
+  ULONG edge_count = 0u;
+  ULONG level_count = 0u;
   ULONG seen = 0u;
   ULONG full_index;
   if (Context == NULL)
@@ -2649,17 +3094,25 @@ static NTSTATUS AdmissionPlatformValidateResources(
         /* PnP owns the reserved payload; only memory and IRQ are ours. */
         continue;
       } else if (descriptor->Type == CmResourceTypeInterrupt) {
+        /* The synthetic scanout edge, plus (IRQ-completion step 1, Mu
+         * AGX_MAILBOX_IRQ) at most one level line: the ASC mailbox
+         * recv-not-empty interrupt. Vectors are runtime vectors, not GSIVs. */
         if (descriptor->ShareDisposition != CmResourceShareDeviceExclusive ||
-            descriptor->Flags != CM_RESOURCE_INTERRUPT_LATCHED ||
             descriptor->u.Interrupt.Vector == 0u)
           return STATUS_DEVICE_CONFIGURATION_ERROR;
-        ++interrupt_count;
+        if (descriptor->Flags == CM_RESOURCE_INTERRUPT_LATCHED)
+          ++edge_count;
+        else if (descriptor->Flags == CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE)
+          ++level_count;
+        else
+          return STATUS_DEVICE_CONFIGURATION_ERROR;
       } else {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
       }
     }
   }
-  return memory_count == 5u && seen == 0x1fu && interrupt_count == 1u
+  return memory_count == 5u && seen == 0x1fu && edge_count == 1u &&
+                 level_count <= 1u
              ? STATUS_SUCCESS
              : STATUS_DEVICE_CONFIGURATION_ERROR;
 }
@@ -2699,12 +3152,221 @@ static APPLE_AGX_ASC_U64 AdmissionAscNow(void *Context) {
   return AdmissionPlatformNowMs();
 }
 
+#define ADMISSION_IRQ_RING_SLOTS 64u
+/* Step 2: a planner spin step (20 us) waits this long for the wake instead. */
+#define ADMISSION_IRQ_SPIN_WAIT_US 500u
+/* A deferred waiver kick (Ov5StartHeld) is retried this soon: without a cap the
+ * worker sleeps through the compute job it wants to run the geometry beside. */
+#define ADMISSION_OV5_START_POLL_US 50u
+/* R14: a head held by the prelude notify gate is released after this long
+ * (fail-open: the pair is then kicked as it is without the gate). */
+#define ADMISSION_PRELUDE_GATE_BOUND_US 1000u
+
+/* DIRQL (ISR, or the worker inside DxgkCbSynchronizeExecution): dismiss the
+ * level line by popping the ASC outbox FIFO until EMPTY (the ASC mailbox has
+ * no enable or acknowledge register). AdmissionMailboxIsrAction decides per
+ * message: into the ring (armed, room), dropped with the sticky overflow
+ * (armed, ring full) or dropped (not armed). The caller holds the interrupt
+ * lock and took `runtime` from Adapter->MailboxIsrRuntime (ISR) or owns it
+ * and found it armed (worker). Returns the count popped; *Moved = the part
+ * in the ring. */
+static ULONG AdmissionMailboxServiceFifoAtDirql(
+    ADMISSION_PLATFORM_RUNTIME *runtime, int LineListed, ULONG *Moved) {
+  volatile UCHAR *base = runtime->AscTransport.Base;
+  const int armed =
+      InterlockedCompareExchange(&runtime->MailboxIrqArmed, 0, 0) != 0;
+  ULONG popped = 0u;
+  *Moved = 0u;
+  while (popped < ADMISSION_MAILBOX_ISR_POP_CAP) {
+    const LONG head = runtime->IrqRingHead;
+    const LONG depth = head - runtime->IrqRingTail;
+    ADMISSION_MAILBOX_ISR_ACTION action;
+    ULONGLONG payload, selector;
+    int fifoEmpty = 1;
+    if (LineListed && base != NULL)
+      fifoEmpty = (READ_REGISTER_ULONG((volatile ULONG *)(
+                       base + J313_AGX_G2_ASC_OUTBOX_CTRL_OFFSET)) &
+                   APPLE_AGX_ASC_MAILBOX_EMPTY) != 0u;
+    action = AdmissionMailboxIsrAction(
+        LineListed, base != NULL, armed, fifoEmpty, (unsigned int)depth,
+        ADMISSION_IRQ_RING_SLOTS);
+    if (action == AdmissionMailboxIsrNotOurs)
+      break;
+    payload = READ_REGISTER_ULONG64(
+        (volatile ULONG64 *)(base + J313_AGX_G2_ASC_OUTBOX0_OFFSET));
+    selector = READ_REGISTER_ULONG64(
+        (volatile ULONG64 *)(base + J313_AGX_G2_ASC_OUTBOX1_OFFSET));
+    ++popped;
+    if (action == AdmissionMailboxIsrMove) {
+      runtime->IrqRing[head % ADMISSION_IRQ_RING_SLOTS].Payload = payload;
+      runtime->IrqRing[head % ADMISSION_IRQ_RING_SLOTS].Selector = selector;
+      KeMemoryBarrier();
+      runtime->IrqRingHead = head + 1;
+      if ((ULONG)(depth + 1) > runtime->IrqRx.RingHighWater)
+        runtime->IrqRx.RingHighWater = (ULONG)(depth + 1);
+      ++*Moved;
+    } else if (action == AdmissionMailboxIsrDiscardFault) {
+      /* Ring full (a stalled worker): the message is lost, which the worker
+       * must treat as a transport fault, never as silence. */
+      runtime->IrqRx.RingDrops++;
+      runtime->IrqRx.Overflow = 1u;
+      InterlockedExchange(&runtime->IrqOverflowLatch, 1);
+    } else {
+      runtime->IrqRx.Discarded++;
+    }
+  }
+  return popped;
+}
+
+/* DIRQL (ISR): the mailbox line. Runs in every driver state while the line
+ * is listed; FALSE only when nothing was popped (FIFO empty, or no runtime
+ * the ISR may touch: MailboxIsrRuntime, never PlatformRuntime). */
+_Use_decl_annotations_ BOOLEAN AdmissionPlatformMailboxInterrupt(
+    ADMISSION_CONTEXT *Context, ULONG MessageNumber) {
+  ADMISSION_PLATFORM_RUNTIME *runtime;
+  ULONG popped, moved;
+  UNREFERENCED_PARAMETER(MessageNumber);
+  if (Context == NULL)
+    return FALSE;
+  runtime = (ADMISSION_PLATFORM_RUNTIME *)Context->MailboxIsrRuntime;
+  if (runtime == NULL)
+    return FALSE;
+  popped = AdmissionMailboxServiceFifoAtDirql(
+      runtime, Context->MailboxInterruptVector != 0u, &moved);
+  if (popped == 0u) {
+    runtime->IrqRx.IsrEmptyCalls++;
+    return FALSE;
+  }
+  runtime->IrqRx.IsrMessages += moved;
+  if (moved != 0u && runtime->IrqCompletion && Context->InterfaceValid &&
+      Context->Interface.DxgkCbQueueDpc != NULL) {
+    runtime->IrqRx.DpcQueued++;
+    (void)Context->Interface.DxgkCbQueueDpc(Context->Interface.DeviceHandle);
+  }
+  return TRUE;
+}
+
+/* DISPATCH_LEVEL: the DPC half of the mailbox interrupt (step 2). The
+ * runtime comes from MailboxIsrRuntime: the close clears it and Destroy
+ * flushes queued DPCs before the runtime can be freed. */
+_Use_decl_annotations_ VOID AdmissionPlatformMailboxDpc(ADMISSION_CONTEXT *Context) {
+  ADMISSION_PLATFORM_RUNTIME *runtime;
+  if (Context == NULL)
+    return;
+  runtime = (ADMISSION_PLATFORM_RUNTIME *)Context->MailboxIsrRuntime;
+  if (runtime == NULL || !runtime->IrqCompletion ||
+      InterlockedCompareExchange(&runtime->MailboxIrqArmed, 0, 0) == 0)
+    return;
+  runtime->IrqRx.DpcWakes++;
+  InterlockedExchange(&runtime->IrqWakePending, 1);
+  KeSetEvent(&runtime->JobPollTimerEvent, IO_NO_INCREMENT, FALSE);
+}
+
+/* The poll waits on the mailbox wake only with the switch on and the line
+ * armed (an ACPI device without the line keeps the predictive poll). */
+static BOOLEAN AdmissionIrqWaitActive(ADMISSION_PLATFORM_RUNTIME *runtime) {
+  return runtime->IrqCompletion &&
+                 InterlockedCompareExchange(&runtime->MailboxIrqArmed, 0, 0) != 0
+             ? TRUE
+             : FALSE;
+}
+
+/* DxgkCbSynchronizeExecution routine: under the interrupt lock, disarm and
+ * take the runtime (and with it the ASC mapping) away from the ISR and DPC. */
+static BOOLEAN AdmissionMailboxIsrClosed(PVOID Context) {
+  ADMISSION_PLATFORM_RUNTIME *runtime = Context;
+  if (runtime == NULL || runtime->Adapter == NULL)
+    return FALSE;
+  InterlockedExchange(&runtime->MailboxIrqArmed, 0);
+  (void)InterlockedCompareExchangePointer(
+      (PVOID volatile *)&runtime->Adapter->MailboxIsrRuntime, NULL, runtime);
+  return TRUE;
+}
+
+/* PASSIVE_LEVEL: called once the sender is stopped and before the ASC loses
+ * its power or its mapping. Disarm (the ISR drops what it still pops), then
+ * close the ISR's access under both possible interrupt locks: when this
+ * returns no ISR is inside the runtime or the mapping and none will enter.
+ * A mailbox DPC that already holds the runtime is waited out by the
+ * KeFlushQueuedDpcs in AdmissionPlatformDestroy. Idempotent. */
+static VOID AdmissionMailboxIsrClose(ADMISSION_PLATFORM_RUNTIME *Runtime) {
+  ADMISSION_CONTEXT *adapter = Runtime->Adapter;
+  ULONG message;
+  if (adapter == NULL || adapter->MailboxIsrRuntime != (PVOID)Runtime)
+    return;
+  InterlockedExchange(&Runtime->MailboxIrqArmed, 0);
+  for (message = 0u; message < 2u; ++message) {
+    BOOLEAN closed = FALSE;
+    if (adapter->InterfaceValid &&
+        adapter->Interface.DxgkCbSynchronizeExecution != NULL)
+      (void)adapter->Interface.DxgkCbSynchronizeExecution(
+          adapter->Interface.DeviceHandle,
+          AdmissionMailboxIsrClosed, Runtime, message, &closed);
+  }
+  /* no interrupt object to synchronize with: no ISR can be running */
+  (void)InterlockedCompareExchangePointer(
+      (PVOID volatile *)&adapter->MailboxIsrRuntime, NULL, Runtime);
+}
+
+/* PASSIVE_LEVEL: the power release after a close failed, so the ASC is
+ * still powered (m1n1 leaves gfx-asc on whenever the OFF command does not
+ * complete) and may still send. Undo the close: armed again, so a retried
+ * stop conversation gets its replies through the ring and an unconsumed
+ * ring ends in DISCARD_FAULT, never in a line nobody can dismiss. */
+static VOID AdmissionMailboxIsrReopen(ADMISSION_PLATFORM_RUNTIME *Runtime) {
+  ADMISSION_CONTEXT *adapter = Runtime->Adapter;
+  if (adapter == NULL || adapter->MailboxInterruptVector == 0u ||
+      Runtime->AscTransport.Base == NULL)
+    return;
+  InterlockedExchange(&Runtime->MailboxIrqArmed, 1);
+  (void)InterlockedExchangePointer(
+      (PVOID volatile *)&adapter->MailboxIsrRuntime, Runtime);
+}
+
+/* DxgkCbSynchronizeExecution routine: the worker found the ring empty. */
+static BOOLEAN AdmissionMailboxSyncPop(PVOID Context) {
+  ADMISSION_PLATFORM_RUNTIME *runtime = Context;
+  ULONG moved = 0u;
+  if (runtime == NULL || runtime->AscTransport.Base == NULL ||
+      InterlockedCompareExchange(&runtime->MailboxIrqArmed, 0, 0) == 0)
+    return FALSE;
+  (void)AdmissionMailboxServiceFifoAtDirql(runtime, 1, &moved);
+  runtime->IrqRx.WorkerSyncPops++;
+  if (moved != 0u)
+    runtime->IrqRx.WorkerSyncPopHits++;
+  return moved != 0u ? TRUE : FALSE;
+}
+
+static BOOLEAN AdmissionIrqRingEmpty(const ADMISSION_PLATFORM_RUNTIME *runtime) {
+  return runtime->IrqRingHead == runtime->IrqRingTail ? TRUE : FALSE;
+}
+
+/* PASSIVE/DISPATCH (worker): with the mailbox line armed, the FIFO control
+ * read reports the ring, and an empty ring first pops the hardware FIFO
+ * under the interrupt lock (a missed or racing interrupt never strands a
+ * message; WorkerSyncPopHits counts how often that happened). */
 static APPLE_AGX_ASC_BOOL AdmissionAscRead32(
     void *Context, APPLE_AGX_ASC_U32 Offset, APPLE_AGX_ASC_U32 *Value) {
   ADMISSION_ASC_TRANSPORT *transport = Context;
+  ADMISSION_PLATFORM_RUNTIME *runtime;
   if (Value == NULL || (Offset & 3u) != 0u ||
       !AdmissionAscRange(transport, Offset, sizeof(ULONG)))
     return APPLE_AGX_ASC_FALSE;
+  runtime = CONTAINING_RECORD(transport, ADMISSION_PLATFORM_RUNTIME, AscTransport);
+  if (Offset == J313_AGX_G2_ASC_OUTBOX_CTRL_OFFSET &&
+      InterlockedCompareExchange(&runtime->MailboxIrqArmed, 0, 0) != 0 &&
+      KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+    if (AdmissionIrqRingEmpty(runtime) && runtime->Adapter != NULL &&
+        runtime->Adapter->InterfaceValid &&
+        runtime->Adapter->Interface.DxgkCbSynchronizeExecution != NULL) {
+      BOOLEAN hit = FALSE;
+      (void)runtime->Adapter->Interface.DxgkCbSynchronizeExecution(
+          runtime->Adapter->Interface.DeviceHandle, AdmissionMailboxSyncPop,
+          runtime, 0u, &hit);
+    }
+    *Value = AdmissionIrqRingEmpty(runtime) ? APPLE_AGX_ASC_MAILBOX_EMPTY : 0u;
+    return APPLE_AGX_ASC_TRUE;
+  }
   *Value = READ_REGISTER_ULONG(
       (volatile ULONG *)(transport->Base + Offset));
   return APPLE_AGX_ASC_TRUE;
@@ -2713,11 +3375,29 @@ static APPLE_AGX_ASC_BOOL AdmissionAscRead32(
 static APPLE_AGX_ASC_BOOL AdmissionAscRead64(
     void *Context, APPLE_AGX_ASC_U32 Offset, APPLE_AGX_ASC_U64 *Value) {
   ADMISSION_ASC_TRANSPORT *transport = Context;
+  ADMISSION_PLATFORM_RUNTIME *runtime;
   if (Value == NULL || (Offset & 7u) != 0u ||
       !AdmissionAscRange(transport, Offset, sizeof(ULONG64)))
     return APPLE_AGX_ASC_FALSE;
-  *Value = READ_REGISTER_ULONG64(
-      (volatile ULONG64 *)(transport->Base + Offset));
+  runtime = CONTAINING_RECORD(transport, ADMISSION_PLATFORM_RUNTIME, AscTransport);
+  if ((Offset == J313_AGX_G2_ASC_OUTBOX0_OFFSET ||
+       Offset == J313_AGX_G2_ASC_OUTBOX1_OFFSET) &&
+      InterlockedCompareExchange(&runtime->MailboxIrqArmed, 0, 0) != 0 &&
+      !AdmissionIrqRingEmpty(runtime)) {
+    LONG tail = runtime->IrqRingTail;
+    KeMemoryBarrier();
+    if (Offset == J313_AGX_G2_ASC_OUTBOX0_OFFSET) {
+      *Value = runtime->IrqRing[tail % ADMISSION_IRQ_RING_SLOTS].Payload;
+    } else {
+      *Value = runtime->IrqRing[tail % ADMISSION_IRQ_RING_SLOTS].Selector;
+      KeMemoryBarrier();
+      runtime->IrqRingTail = tail + 1;
+      runtime->IrqRx.RingConsumed++;
+    }
+  } else {
+    *Value = READ_REGISTER_ULONG64(
+        (volatile ULONG64 *)(transport->Base + Offset));
+  }
   if (transport->TraceCount < RTL_NUMBER_OF(transport->Trace)) {
     transport->Trace[transport->TraceCount].Offset = Offset;
     transport->Trace[transport->TraceCount].Write = 0;
@@ -2941,6 +3621,18 @@ static unsigned char AdmissionFirmwarePowerOn(
       runtime->Adapter->GpuCoreMask = mask;
     }
   }
+  /* C4 / B8 (default): the packed masks from the same ID registers (read above,
+   * or at an earlier power-on). */
+  if (runtime->Adapter != NULL &&
+      !runtime->TaCoreMaskReady && runtime->TaCoreMaskRefusal == 0u) {
+    const ULONG *id = runtime->Adapter->GpuIdRegisters;
+    runtime->TaCoreMaskRefusal = AppleAgxTaCoreMaskPacked(id[0], id[1], id[2],
+        id[3], id[4], runtime->TaCoreMaskPacked);
+    if (runtime->TaCoreMaskRefusal == APPLE_AGX_TA_CORE_MASK_OK)
+      runtime->TaCoreMaskReady = TRUE;
+    else
+      runtime->TaCoreMaskReceipt = ADMISSION_GPU_PERF_TACM_IGNORED;
+  }
   runtime->Powered = TRUE;
   return 1u;
 }
@@ -2952,9 +3644,14 @@ static unsigned char AdmissionFirmwarePowerOff(
   if (runtime == NULL || !runtime->Powered ||
       AdmissionPlatformNowMs() >= DeadlineMs)
     return 0u;
+  /* The ASC is stopped (StopAsc precedes PowerOff in the firmware cleanup):
+   * no ISR may read its registers once the power is released. */
+  AdmissionMailboxIsrClose(runtime);
   AdmissionPowerIo(runtime, &io);
-  if (!AppleAgxPowerRelease(&io))
+  if (!AppleAgxPowerRelease(&io)) {
+    AdmissionMailboxIsrReopen(runtime);
     return 0u;
+  }
   runtime->Powered = FALSE;
   return 1u;
 }
@@ -2980,6 +3677,8 @@ static BOOLEAN AdmissionRetainedExchange(ADMISSION_PLATFORM_RUNTIME *runtime,
   BOOLEAN exchanged;
   if (!runtime || !request || !response) return FALSE;
   exchanged = AgxRrExchange(&io,request,response) ? TRUE : FALSE;
+  if (InterlockedCompareExchange(&runtime->FwRestartActive, 0, 0) != 0)
+    runtime->FwRestartRetainedMask |= 1u << (request->Command & 31u);
   AdmissionRecordRetainedRoot(runtime->Adapter,request->Command,response);
   return exchanged &&
       response->Epoch != 0 && response->Root != 0 && !(response->Root & 0x3fff) &&
@@ -3073,16 +3772,16 @@ static unsigned char AdmissionContext0Ipa(void *ctx,const APPLE_AGX_MEMORY_OBJEC
   return (*ipa&0x3fff)==0;
 }
 
-static unsigned char AdmissionRetainedActivate(ADMISSION_PLATFORM_RUNTIME *runtime) {
-  AGX_RR_RESPONSE response={0};
+/* Everything the UAT-root publish does besides AGX_RR_ACTIVATE: command
+ * arena, relocation binding, crash-log buffer, hwdata, context-0 mappings
+ * of the current initdata graph. Shared by the first publish (after
+ * ACTIVATE) and the warm one (root already Active). */
+static unsigned char AdmissionRetainedPublishGraph(
+    ADMISSION_PLATFORM_RUNTIME *runtime, unsigned long long SystemVa,
+    unsigned long long SystemBytes) {
   AGX_RR_ARENA_DESCRIPTOR command={0};
   AGX_RR_IO io={runtime,AdmissionRetainedRead,AdmissionRetainedWrite64,AdmissionRetainedWrite32};
   int result;
-  if(!runtime->RetainedPrepared || !runtime->Handoff.Locked || !runtime->Initdata.BrokerOnly)
-    return 0;
-  if(!AdmissionRetainedCommand(runtime,AGX_RR_ACTIVATE,&response) ||
-      !(response.Flags&AGX_RR_FLAG_ACTIVE) || !(response.Flags&AGX_RR_FLAG_PREFIX_UNCHANGED) ||
-      response.SystemVa!=0xffffffa080000000ULL || response.SystemBytes!=0x4000) return 0;
   if (!AdmissionRetainedQueryArena(runtime,AGX_RR_ARENA_COMMAND,&command) ||
       command.Va > MAXULONGLONG-command.Bytes ||
       AppleAgxInitdataMemoryApplyCommandArena(
@@ -3099,8 +3798,8 @@ static unsigned char AdmissionRetainedActivate(ADMISSION_PLATFORM_RUNTIME *runti
           APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT,
           AppleAgxRenderTemplateRelocations(),
           AppleAgxRenderTemplateRelocationCount())) return 0;
-  runtime->Rtkit.CrashlogGpuAddress=response.SystemVa&((1ULL<<44)-1);
-  runtime->Rtkit.CrashlogCapacityBytes=(ULONG)response.SystemBytes;
+  runtime->Rtkit.CrashlogGpuAddress=SystemVa&((1ULL<<44)-1);
+  runtime->Rtkit.CrashlogCapacityBytes=(ULONG)SystemBytes;
   {
     APPLE_AGX_MEMORY_OBJECT *hwdata_a=
         &runtime->Initdata.RegionBMemory.Objects[AppleAgxRegionBMemoryHwdataA];
@@ -3121,11 +3820,79 @@ static unsigned char AdmissionRetainedActivate(ADMISSION_PLATFORM_RUNTIME *runti
         hwdata_b->CpuAddress,hwdata_b->Length);
     AdmissionRecordHwdataProfile(runtime->Adapter,valid?0u:2u,&runtime->HwdataProfileReceipt);
     if(!valid) return 0;
+    if(runtime->PerfTgtUtilization)
+      runtime->PerfTgtReceipt=AgxHwdataPerfTargetApply(hwdata_a->CpuAddress,hwdata_a->Length,
+          runtime->PerfTgtUtilization)?ADMISSION_GPU_PERF_TGT_APPLIED:ADMISSION_GPU_PERF_TGT_IGNORED;
+    /* TH1: one value, both copies (HwDataA + Globals/RegionC) or neither; the RegionC CPU content is complete here. */
+    if(runtime->FastDieReleaseCc) {
+      APPLE_AGX_MEMORY_OBJECT *region_c=&runtime->Initdata.DataObjects[AppleAgxInitdataMemoryRegionC];
+      runtime->FastDieReleaseReceipt=AgxFastDieReleaseApply(hwdata_a->CpuAddress,hwdata_a->Length,
+          region_c->CpuAddress,region_c->Length,runtime->FastDieReleaseCc)?
+          ADMISSION_GPU_PERF_TH1_APPLIED:ADMISSION_GPU_PERF_TH1_IGNORED;
+    }
+    /* HWS3: macOS's off form, both copies (HwDataA + Globals/RegionC) or neither. */
+    if(runtime->Hws3Off) {
+      APPLE_AGX_MEMORY_OBJECT *region_c=&runtime->Initdata.DataObjects[AppleAgxInitdataMemoryRegionC];
+      runtime->Hws3Receipt=AgxHws3OffApply(hwdata_a->CpuAddress,hwdata_a->Length,region_c->CpuAddress,
+          region_c->Length)?ADMISSION_GPU_PERF_HWS3_APPLIED:ADMISSION_GPU_PERF_HWS3_IGNORED;
+    }
+    /* CAL1: the whole power model in HwDataA + HwDataB + Globals/RegionC, or nothing. The GPU eFuse word is not yet
+     * handed over by m1n1 (CAL1-SOURCE: launch-contract field pending), so the leak coefficients keep 1000 / 45 and
+     * the receipt carries no LEAK_FUSE bit. */
+    if(runtime->PowerModel) {
+      APPLE_AGX_MEMORY_OBJECT *region_c=&runtime->Initdata.DataObjects[AppleAgxInitdataMemoryRegionC];
+      AGX_POWER_MODEL model;
+      runtime->PowerModelReceipt=ADMISSION_GPU_PERF_CAL1_IGNORED;
+      if(AgxPowerModelBuild(&runtime->Snapshot,0,0ULL,0ULL,8u,&model) &&
+         AgxPowerModelApply(hwdata_a->CpuAddress,hwdata_a->Length,hwdata_b->CpuAddress,hwdata_b->Length,
+             region_c->CpuAddress,region_c->Length,&model))
+        runtime->PowerModelReceipt=ADMISSION_GPU_PERF_CAL1_APPLIED|
+            (model.LeakSource==AGX_POWER_LEAK_FUSE?ADMISSION_GPU_PERF_CAL1_LEAK_FUSE:0u);
+    }
   }
   result=AppleAgxContext0BrokerMap(&runtime->Context0Lease,&runtime->Initdata,&io,
       runtime->RetainedEpoch,runtime->RetainedRoot,AdmissionContext0Ipa,runtime);
   AdmissionRecordContext0Inventory(runtime->Adapter,1,result,&runtime->Context0Lease);
   return result==AppleAgxContext0Ok;
+}
+
+static unsigned char AdmissionRetainedActivate(ADMISSION_PLATFORM_RUNTIME *runtime) {
+  AGX_RR_RESPONSE response={0};
+  if(!runtime->RetainedPrepared || !runtime->Handoff.Locked || !runtime->Initdata.BrokerOnly)
+    return 0;
+  if(!AdmissionRetainedCommand(runtime,AGX_RR_ACTIVATE,&response) ||
+      !(response.Flags&AGX_RR_FLAG_ACTIVE) || !(response.Flags&AGX_RR_FLAG_PREFIX_UNCHANGED) ||
+      response.SystemVa!=0xffffffa080000000ULL || response.SystemBytes!=0x4000) return 0;
+  /* From here the broker holds the root Active until AGX_RR_CLOSE. */
+  runtime->RetainedActive = TRUE;
+  return AdmissionRetainedPublishGraph(runtime,response.SystemVa,response.SystemBytes);
+}
+
+/* Warm publish (design 9.1 U9, 9.2 T7): the root is already Active, and on an
+ * Active root the broker answers a second AGX_RR_ACTIVATE with STATE and
+ * does nothing; ACTIVATE is also the only command that re-initialises GPUVA
+ * v5 under a new epoch. So no ACTIVATE and no PREPARE here: one read-only
+ * AGX_RR_QUERY_ARENA, whose response carries what every retained-root
+ * response carries (flags, epoch, root, system page), proves the root is
+ * still Active with an unchanged firmware prefix under the epoch this
+ * driver holds; then the rest of the publish for the rebuilt graph. */
+static unsigned char AdmissionRetainedRepublishWarm(ADMISSION_PLATFORM_RUNTIME *runtime) {
+  AGX_RR_REQUEST request={0};
+  AGX_RR_RESPONSE response={0};
+  if(!runtime->RetainedPrepared || !runtime->RetainedActive ||
+      !runtime->Handoff.Locked || !runtime->Initdata.BrokerOnly)
+    return 0;
+  request.Command=AGX_RR_QUERY_ARENA;
+  request.Epoch=runtime->RetainedEpoch;
+  request.Va=AGX_RR_ARENA_COMMAND;
+  if(!AdmissionRetainedExchange(runtime,&request,&response)) return 0;
+  runtime->FwRestartRetainedFlags=response.Flags;
+  runtime->FwRestartEpochSeen=response.Epoch;
+  if(!(response.Flags&AGX_RR_FLAG_ACTIVE) || !(response.Flags&AGX_RR_FLAG_PREFIX_UNCHANGED) ||
+      response.SystemVa!=0xffffffa080000000ULL || response.SystemBytes!=0x4000) return 0;
+  if(!AdmissionRetainedPublishGraph(runtime,response.SystemVa,response.SystemBytes)) return 0;
+  runtime->FwRestartWarmPublished = TRUE;
+  return 1;
 }
 
 static unsigned char AdmissionFirmwareCreateUat(
@@ -3166,6 +3933,7 @@ static unsigned char AdmissionFirmwareDestroyUat(
   }
   if (!AdmissionRetainedCommand(runtime,AGX_RR_CLOSE,&response)) return 0;
   runtime->RetainedPrepared = FALSE;
+  runtime->RetainedActive = FALSE;
   return 1;
 }
 
@@ -3213,16 +3981,77 @@ static unsigned char AdmissionFirmwareCompleteManagement(
   return 0u;
 }
 
+/* Warm restart (design 8.2 item 3): the orderly stop with the RUN read-back.
+ * AppleAgxRtkitSessionStopForRestart never clears RUN on a firmware that did
+ * not acknowledge (a timeout leaves the CPU running and the stop resumable)
+ * and refuses a half-booted session; a forced stop is a separate, named
+ * primitive. Only after the stop is proven does the ISR lose the runtime
+ * (the stop conversation's replies still came through the ring). */
+static unsigned char AdmissionFirmwareStopAscForRestart(
+    ADMISSION_PLATFORM_RUNTIME *runtime, unsigned long long DeadlineMs) {
+  if (runtime->Rtkit.Running != APPLE_AGX_RTKIT_FALSE &&
+      AppleAgxRtkitSessionStopForRestart(
+          &runtime->Rtkit, &runtime->AscIo, DeadlineMs) !=
+          AppleAgxRtkitSessionResultOk)
+    return 0u;
+  AdmissionMailboxIsrClose(runtime);
+  AppleAgxRenderFlightStopped(&runtime->Initdata.RenderSharedMemory);
+  return 1u;
+}
+
 static unsigned char AdmissionFirmwareStopAsc(
     void *Context, unsigned long long DeadlineMs) {
   ADMISSION_PLATFORM_RUNTIME *runtime = Context;
   if (runtime == NULL)
     return 0u;
+  if (InterlockedCompareExchange(&runtime->FwRestartActive, 0, 0) != 0)
+    return AdmissionFirmwareStopAscForRestart(runtime, DeadlineMs);
   if (runtime->Rtkit.Running != APPLE_AGX_RTKIT_FALSE &&
       AppleAgxRtkitSessionStop(&runtime->Rtkit, &runtime->AscIo, DeadlineMs) !=
           AppleAgxRtkitSessionResultOk)
     return 0u;
   AppleAgxRenderFlightStopped(&runtime->Initdata.RenderSharedMemory);
+  return 1u;
+}
+
+/* Warm restart (design 8.2 item 1): stop an ASC CPU whose firmware does not
+ * answer. RUN off and read back, no RTKit message, no wait. The shared
+ * provider then drops its endpoint state and unpublishes the roots without
+ * the handoff lock. The ISR is closed only once the stop is proven. */
+static unsigned char AdmissionFirmwareForceStopAsc(
+    void *Context, unsigned long long DeadlineMs) {
+  ADMISSION_PLATFORM_RUNTIME *runtime = Context;
+  UNREFERENCED_PARAMETER(DeadlineMs);
+  if (runtime == NULL ||
+      AppleAgxRtkitSessionForceStop(&runtime->Rtkit, &runtime->AscIo) !=
+          AppleAgxRtkitSessionResultOk)
+    return 0u;
+  AdmissionMailboxIsrClose(runtime);
+  AppleAgxRenderFlightStopped(&runtime->Initdata.RenderSharedMemory);
+  return 1u;
+}
+
+/* Warm restart (design 8.2 item 2): what AdmissionFirmwareCreateUat returned,
+ * for the graph rebuilt since the stop, without AGX_RR_PREPARE (a second
+ * PREPARE returns STATE) and without any other broker command. Refused
+ * unless the root is the one this driver prepared and activated. */
+static unsigned char AdmissionFirmwareRevalidateUat(
+    void *Context, unsigned long long DeadlineMs,
+    APPLE_AGX_UAT_TTBR_PAIR *Pair,
+    unsigned long long *InitdataAddress) {
+  ADMISSION_PLATFORM_RUNTIME *runtime = Context;
+  if (runtime == NULL || Pair == NULL || InitdataAddress == NULL ||
+      AdmissionPlatformNowMs() >= DeadlineMs ||
+      !runtime->RetainedPrepared || !runtime->RetainedActive ||
+      runtime->RetainedRoot0 == 0ULL || runtime->RetainedRoot == 0ULL ||
+      runtime->Rtkit.Running != APPLE_AGX_RTKIT_FALSE ||
+      !runtime->Initdata.Built || !runtime->Initdata.BrokerOnly ||
+      runtime->Initdata.InitdataVirtualAddress == 0ULL)
+    return 0u;
+  Pair->Ttbr0 = runtime->RetainedRoot0 | 1ULL;
+  Pair->Ttbr1 = runtime->RetainedRoot | 1ULL;
+  *InitdataAddress = runtime->Initdata.InitdataVirtualAddress &
+      ADMISSION_PLATFORM_INITDATA_ADDRESS_MASK;
   return 1u;
 }
 
@@ -3282,10 +4111,12 @@ static unsigned char AdmissionFirmwareStopEndpoint(
 static unsigned char AdmissionFirmwarePublishUat(
     void *Context, const APPLE_AGX_UAT_TTBR_PAIR *Pair) {
   ADMISSION_PLATFORM_RUNTIME *runtime = Context;
+  /* A root that is already Active (warm restart) is never activated again. */
   return runtime && Pair && runtime->RetainedRoot0 &&
       Pair->Ttbr0 == (runtime->RetainedRoot0 | 1ULL) &&
       Pair->Ttbr1 == (runtime->RetainedRoot | 1ULL) &&
-      AdmissionRetainedActivate(runtime);
+      (runtime->RetainedActive ? AdmissionRetainedRepublishWarm(runtime)
+                               : AdmissionRetainedActivate(runtime));
 }
 
 static unsigned char AdmissionFirmwareUnpublishUat(void *Context) {
@@ -3385,7 +4216,7 @@ static VOID AdmissionRcSampleWindows(ADMISSION_PLATFORM_RUNTIME *runtime,
         (unsigned int)terminalFence, (unsigned int)status);
     if (count != runtime->Depth2Drill.ReportedCount ||
         overflow != runtime->Depth2Drill.ReportOverflow)
-      runtime->RcExportPending = TRUE;
+      AdmissionRcExportRequest(runtime);
   }
   if (!runtime->RcReceiptEnabled || !runtime->RcCurrent.RFence) return;
   s = runtime->RcCurrent; /* zero-initialized at pair begin */
@@ -3421,7 +4252,7 @@ static VOID AdmissionRcSampleWindows(ADMISSION_PLATFORM_RUNTIME *runtime,
     unsigned int count=runtime->RcReceipt.Count, overflow=runtime->RcReceipt.Overflow;
     AdmissionRcAppend(&runtime->RcReceipt,&s);
     if(count!=runtime->RcReceipt.Count || overflow!=runtime->RcReceipt.Overflow)
-      runtime->RcExportPending=TRUE;
+      AdmissionRcExportRequest(runtime);
   }
 }
 
@@ -3433,22 +4264,41 @@ static VOID AdmissionRcSampleWindows(ADMISSION_PLATFORM_RUNTIME *runtime,
  * work and continues with the queues. FW status layout (m1n1
  * InitData_FWStatus): halt_count +0x10, halted +0x20, resume +0x30. The
  * firmware-shared mapping is coherent (AdmissionTransportFlush is a barrier). */
-/* G4-r3 (EXP1296): the event's job, captured before the firmware is resumed
- * (Asahi handle_timeout/handle_fault read FAULT_INFO, then recover()). The
- * FAULT_INFO read is opt-in: it aborted under earlier mappings (EXP592,
+static VOID AdmissionFirmwareHaltState(
+    const ADMISSION_PLATFORM_RUNTIME *Runtime, const volatile ULONG *Status,
+    ADMISSION_GPU_HALT_STATE *State) {
+  State->HaltCount = Status[0x10u / 4u];
+  State->Halted = Status[0x20u / 4u];
+  State->Resume = Status[0x30u / 4u];
+  State->Resumed = Runtime->HaltResumed ? 1u : 0u;
+  State->ResumedHaltCount = Runtime->ResumedHaltCount;
+}
+
+/* G4-r3 (EXP1296): the event's job, captured before the firmware is resumed.
+ * The FAULT_INFO read is opt-in: it aborted under earlier mappings (EXP592,
  * EXP671). Layout (Asahi regs.rs get_fault_info, G13): bit 0 valid, 1-3
- * reason, 4 read, 7-8 level, 9-16 unit, 17-22 VM slot, 30+ address >> 6. */
+ * reason, 4 read, 7-8 level, 9-16 unit, 17-22 VM slot, 30+ address >> 6.
+ *
+ * The register sits in the GPU's own power domain; with the GPU power-gated
+ * the load never returns and the guest freezes (EXP2027: read after the
+ * resume; EXP2030: gone without that read). It is therefore read only while
+ * the firmware is halted by the event being handled and before the driver
+ * resumes it. That a halted firmware keeps the GPU powered is OBSERVED, not
+ * documented: no such read froze in EXP1922, EXP1941-1965, EXP2005 and
+ * EXP2025-2124. No source states it, so the switch stays off by default. */
 static VOID AdmissionGpuFaultCapture(ADMISSION_PLATFORM_RUNTIME *Runtime,
     ULONG Fence, ULONG EventKind, const volatile ULONG *Status,
     ADMISSION_GPU_FAULT_EVENT *Event) {
   ADMISSION_CONTEXT *adapter = Runtime->Adapter;
+  ADMISSION_GPU_HALT_STATE halt;
   KIRQL oldIrql;
   RtlZeroMemory(Event, sizeof(*Event));
   Event->EventKind = EventKind;
   Event->Fence = Fence;
   Event->SubmitToEventMs = Runtime->JobSubmitMs != 0ULL
       ? (ULONG)(AdmissionPlatformNowMs() - Runtime->JobSubmitMs) : 0u;
-  Event->HaltCount = Status[0x10u / 4u];
+  AdmissionFirmwareHaltState(Runtime, Status, &halt);
+  Event->HaltCount = halt.HaltCount;
   Event->FaultInfo = ADMISSION_GPU_FAULT_INFO_NOT_READ;
   KeAcquireSpinLock(&adapter->SchedulerLock, &oldIrql);
   if (AdmissionRenderPacketState(&adapter->RenderPacket) ==
@@ -3468,7 +4318,15 @@ static VOID AdmissionGpuFaultCapture(ADMISSION_PLATFORM_RUNTIME *Runtime,
     KeReleaseSpinLock(&Runtime->JobTimingLock, oldIrql);
   }
 #endif
-  if (Runtime->ReadFaultInfo && Runtime->SgxBase != NULL) {
+  /* A host halt has no firmware event behind it: the job may have been
+   * resumed long ago and the GPU be power-gated, where this load wedged the
+   * guest (rc92, EXP2027). Only the firmware's own Timeout/Fault is read, and
+   * not while a reset is under way: the event may then be long past. */
+  Event->InfoSkip = AdmissionGpuFaultInfoSkip(&halt,
+      EventKind == ADMISSION_TDR_HOST_HALT_EVENT_KIND ? 1u : 0u,
+      InterlockedCompareExchange(&Runtime->Resetting, 0, 0) != 0 ? 1u : 0u,
+      Runtime->ReadFaultInfo ? 1u : 0u, Runtime->SgxBase != NULL ? 1u : 0u);
+  if (Event->InfoSkip == ADMISSION_GPU_FAULT_SKIP_NONE) {
     Event->FaultInfo = READ_REGISTER_ULONG64((volatile ULONG64 *)(
         Runtime->SgxBase + ADMISSION_PLATFORM_SGX_FAULT_INFO_OFFSET));
     Event->Flags |= ADMISSION_GPU_FAULT_INFO_READ;
@@ -3476,6 +4334,21 @@ static VOID AdmissionGpuFaultCapture(ADMISSION_PLATFORM_RUNTIME *Runtime,
       Event->Flags |= ADMISSION_GPU_FAULT_INFO_VALID;
   }
 }
+
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+/* Wom1GpuHangStream: once per fence; the caller owns the runtime. */
+static VOID AdmissionHangStreamCapture(ADMISSION_PLATFORM_RUNTIME *Runtime,
+    ULONG Fence, ULONG Source, ULONG EventKind) {
+  if (!Runtime->HangStream || !AdmissionGpuHangNeeded(&Runtime->Hang, Fence))
+    return;
+  AdmissionGpuHangCapturePrepare(&Runtime->Hang.Last,
+      AdmissionGpuHangJobFind(Runtime->HangJobs, Fence), Source, EventKind,
+      Fence);
+  AdmissionGpuvaG3CaptureHangStreams(Runtime->Adapter, &Runtime->Hang.Last);
+  AdmissionGpuHangRecord(&Runtime->Hang);
+  Runtime->HangUnpublished = TRUE;
+}
+#endif
 
 static APPLE_AGX_BACKEND_BOOL AdmissionTransportRecover(
     void *Context, APPLE_AGX_BACKEND_U32 Fence, APPLE_AGX_BACKEND_U32 EventKind) {
@@ -3486,7 +4359,9 @@ static APPLE_AGX_BACKEND_BOOL AdmissionTransportRecover(
   const APPLE_AGX_MEMORY_OBJECT *regionC;
   ULONG index;
   ULONGLONG deadline;
-  if (runtime == NULL || Fence == 0u ||
+  /* Without a job (Fence 0) only a late host halt is resumed. */
+  if (runtime == NULL ||
+      (Fence == 0u && EventKind != ADMISSION_TDR_HOST_HALT_EVENT_KIND) ||
       runtime->Provider.QueueProvider.PendingFence != Fence ||
       KeGetCurrentIrql() != PASSIVE_LEVEL)
     return APPLE_AGX_BACKEND_FALSE;
@@ -3500,6 +4375,20 @@ static APPLE_AGX_BACKEND_BOOL AdmissionTransportRecover(
     return APPLE_AGX_BACKEND_FALSE;
   pending = (volatile ULONG *)((UCHAR *)regionC->CpuAddress +
                                ADMISSION_REGIONC_PENDING_STAMPS_OFFSET);
+  /* Asahi recover(): up to 100 ms for halted. The driver's own resume writes
+   * halted = 0, so halted != 0 is a halt it has not resumed; halt_count may
+   * be stored after halted, so the same bound also waits for a new count (0
+   * before the first halt: EXP2340 acknowledged N = 0). Without one the halt
+   * is resumed as before, but FAULT_INFO is not read. */
+  deadline = AdmissionPlatformNowMs() + 100u;
+  KeMemoryBarrier();
+  while (status[0x20u / 4u] == 0u ||
+         status[0x10u / 4u] == runtime->ResumedHaltCount) {
+    if (AdmissionPlatformNowMs() >= deadline)
+      break;
+    KeStallExecutionProcessor(50u);
+    KeMemoryBarrier();
+  }
   AdmissionGpuFaultCapture(runtime, Fence, EventKind, status, &event);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   {
@@ -3515,17 +4404,14 @@ static APPLE_AGX_BACKEND_BOOL AdmissionTransportRecover(
       runtime->GpuFaultMappingLast = mapping;
     }
   }
+  AdmissionHangStreamCapture(runtime, Fence, ADMISSION_GPU_HANG_SOURCE_EVENT,
+                             EventKind);
 #endif
-  deadline = AdmissionPlatformNowMs() + 100u;
   KeMemoryBarrier();
-  while (status[0x20u / 4u] == 0u) {
-    if (AdmissionPlatformNowMs() >= deadline) {
-      AdmissionGpuFaultReceiptRecord(&runtime->GpuFault, &event);
-      runtime->GpuFaultUnpublished = TRUE;
-      return APPLE_AGX_BACKEND_FALSE;
-    }
-    KeStallExecutionProcessor(50u);
-    KeMemoryBarrier();
+  if (status[0x20u / 4u] == 0u) {
+    AdmissionGpuFaultReceiptRecord(&runtime->GpuFault, &event);
+    runtime->GpuFaultUnpublished = TRUE;
+    return APPLE_AGX_BACKEND_FALSE;
   }
   /* Asahi gpu.rs mark_pending_events / fw/initdata.rs PendingStamp:
    * 256 {info, wait_value} records, bit 0 means pending. The serialized
@@ -3543,6 +4429,8 @@ static APPLE_AGX_BACKEND_BOOL AdmissionTransportRecover(
       pending[index + 1u] = 0u;
     }
   }
+  runtime->ResumedHaltCount = status[0x10u / 4u];
+  runtime->HaltResumed = TRUE;
   KeMemoryBarrier();
   status[0x20u / 4u] = 0u;
   KeMemoryBarrier();
@@ -3562,13 +4450,81 @@ static APPLE_AGX_BACKEND_BOOL AdmissionTransportRecover(
   return APPLE_AGX_BACKEND_TRUE;
 }
 
+/* The queue runtime asks after a Timeout/Fault it could not recover: is this
+ * a late or repeated event of a halt that was already resumed? */
+static APPLE_AGX_BACKEND_BOOL AdmissionTransportHaltResumed(void *Context) {
+  ADMISSION_PLATFORM_RUNTIME *runtime = Context;
+  const volatile ULONG *status;
+  ADMISSION_GPU_HALT_STATE halt;
+  if (runtime == NULL)
+    return APPLE_AGX_BACKEND_FALSE;
+  status = (const volatile ULONG *)runtime->Initdata
+      .DataObjects[AppleAgxInitdataMemoryFirmwareStatus].CpuAddress;
+  if (status == NULL)
+    return APPLE_AGX_BACKEND_FALSE;
+  KeMemoryBarrier();
+  AdmissionFirmwareHaltState(runtime, status, &halt);
+  return AdmissionGpuHaltAlreadyResumed(&halt) != 0u
+             ? APPLE_AGX_BACKEND_TRUE : APPLE_AGX_BACKEND_FALSE;
+}
+
+#define ADMISSION_TDR_HALT_PENDING_NONE 0u    /* nothing is owed */
+#define ADMISSION_TDR_HALT_PENDING_WAIT 1u    /* still not acknowledged */
+#define ADMISSION_TDR_HALT_PENDING_RESUMED 2u /* acknowledged and resumed now */
+#define ADMISSION_TDR_HALT_PENDING_FAILED 3u  /* acknowledged, resume refused */
+
+/* A halt message cannot be taken back: the firmware may act on it after the
+ * reset stopped waiting for it, even when the hung job has ended by itself.
+ * Called by the owner of the provider (the reset's wait with the worker idle,
+ * or the worker before and during a job): when halt_count has reached the
+ * halt's number, run the same resume step as an acknowledgement in time; with
+ * no job in the queue runtime, the recovery routine alone. The state is kept
+ * until a resume was written, so a refused one is tried again. */
+static ULONG AdmissionTdrHaltPendingResolve(ADMISSION_PLATFORM_RUNTIME *runtime,
+    APPLE_AGX_G13_QUEUE_RUNTIME_RESULT *Queued) {
+  APPLE_AGX_G13_QUEUE_RUNTIME *queue;
+  const volatile ULONG *status;
+  ADMISSION_GPU_HALT_STATE halt;
+  BOOLEAN resumed;
+  if (InterlockedCompareExchange(&runtime->TdrHaltPending, 0, 0) == 0)
+    return ADMISSION_TDR_HALT_PENDING_NONE;
+  status = (const volatile ULONG *)runtime->Initdata
+      .DataObjects[AppleAgxInitdataMemoryFirmwareStatus].CpuAddress;
+  if (status == NULL)
+    return ADMISSION_TDR_HALT_PENDING_WAIT;
+  KeMemoryBarrier();
+  AdmissionFirmwareHaltState(runtime, status, &halt);
+  if ((LONG)(halt.HaltCount - runtime->TdrHaltPendingCount) < 0)
+    return ADMISSION_TDR_HALT_PENDING_WAIT;
+  if (AdmissionGpuHaltAlreadyResumed(&halt) != 0u) {
+    /* A Timeout or Fault of the firmware took this number and its event was
+     * recovered: the halt message named a count that has passed. */
+    InterlockedExchange(&runtime->TdrHaltPending, 0);
+    return ADMISSION_TDR_HALT_PENDING_NONE;
+  }
+  queue = &runtime->Provider.QueueProvider.Runtime;
+  *Queued = AppleAgxG13QueueRuntimeRecoverHostHalt(
+      queue, ADMISSION_TDR_HOST_HALT_EVENT_KIND);
+  resumed = *Queued == AppleAgxG13QueueRuntimeResultOk ? TRUE : FALSE;
+  if (*Queued == AppleAgxG13QueueRuntimeResultInvalidState &&
+      !queue->ChannelRecoveryFailed &&
+      AdmissionTransportRecover(runtime,
+          runtime->Provider.QueueProvider.PendingFence,
+          ADMISSION_TDR_HOST_HALT_EVENT_KIND))
+    resumed = TRUE;
+  if (!resumed)
+    return ADMISSION_TDR_HALT_PENDING_FAILED;
+  InterlockedExchange(&runtime->TdrHaltPending, 0);
+  return ADMISSION_TDR_HALT_PENDING_RESUMED;
+}
+
 static APPLE_AGX_BACKEND_BOOL AdmissionTransportDoorbell(
     void *Context, APPLE_AGX_BACKEND_U32 Doorbell) {
   ADMISSION_PLATFORM_RUNTIME *runtime = Context;
   ULONGLONG message;
   ULONGLONG deadline;
   /* The pipe doorbells of the bound group-1 channels (Asahi gpu.rs run_job:
-   * pipe type | priority << 2 -> vertex 4, fragment 5, compute 6) and the
+   * pipe type | priority << 2 -> priority 2: vertex 8, fragment 9, compute 10) and the
    * device-control doorbell. */
   if (runtime == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
       runtime->Rtkit.Running == APPLE_AGX_RTKIT_FALSE ||
@@ -3579,6 +4535,33 @@ static APPLE_AGX_BACKEND_BOOL AdmissionTransportDoorbell(
     return APPLE_AGX_BACKEND_FALSE;
   message = AppleAgxRtkitDoorbell(Doorbell);
   deadline = AdmissionPlatformNowMs() + J313_AGX_G2_INITDATA_TIMEOUT_MS;
+  if (runtime->SubmitBracket && Doorbell != APPLE_AGX_DEVICE_CONTROL_DOORBELL_CHANNEL &&
+      runtime->Initdata.DataObjects[AppleAgxInitdataMemoryRegionC].CpuAddress != NULL) {
+    /* Globals (RegionC) pending_submissions, G13 V13_5 offset 0x8974: unk_8900 = 1 at
+     * 0x8970, max_power 0x8978, max_pstate_scaled 0x897c (Asahi fw/initdata.rs order,
+     * values in apple_agx_regionc.c). */
+    volatile LONG *pending = (volatile LONG *)((PUCHAR)
+        runtime->Initdata.DataObjects[AppleAgxInitdataMemoryRegionC].CpuAddress + 0x8974u);
+    BOOLEAN sent;
+    KIRQL irql;
+    /* No atomics on the non-cacheable firmware mapping (EXP2270): plain stores of
+     * the lock-protected count, ordered before the doorbells. */
+    KeAcquireSpinLock(&runtime->SubmitBracketLock, &irql);
+    *pending = ++runtime->SubmitPending;
+    KeMemoryBarrier();
+    KeReleaseSpinLock(&runtime->SubmitBracketLock, irql);
+    (void)AppleAgxAscSend(&runtime->AscIo, AppleAgxRtkitDoorbell(0x10u),
+                          J313_AGX_G2_DOORBELL_ENDPOINT, deadline);
+    sent = message != APPLE_AGX_RTKIT_INVALID_MESSAGE &&
+           AppleAgxAscSend(&runtime->AscIo, message, J313_AGX_G2_DOORBELL_ENDPOINT,
+                           deadline) == AppleAgxAscResultOk;
+    KeAcquireSpinLock(&runtime->SubmitBracketLock, &irql);
+    KeMemoryBarrier();
+    *pending = --runtime->SubmitPending;
+    KeMemoryBarrier();
+    KeReleaseSpinLock(&runtime->SubmitBracketLock, irql);
+    return sent ? APPLE_AGX_BACKEND_TRUE : APPLE_AGX_BACKEND_FALSE;
+  }
   return message != APPLE_AGX_RTKIT_INVALID_MESSAGE &&
                  AppleAgxAscSend(
                      &runtime->AscIo, message,
@@ -3643,6 +4626,7 @@ static APPLE_AGX_BACKEND_BOOL AdmissionTransportRecoverChannel(
   if (result != AppleAgxDeviceControlResultOk)
     return APPLE_AGX_BACKEND_FALSE;
   InterlockedIncrement(&runtime->FirmwareRecoveries);
+  InterlockedIncrement(&runtime->ChannelRecoveries);
   /* A dependent channel error must not replace the captured Timeout/Fault
    * cause or its FAULT_INFO. Standalone channel failures have no guessed VA. */
   if (runtime->LastFirmwareRecoveryFence != Fence) {
@@ -3880,12 +4864,22 @@ static APPLE_AGX_BACKEND_BOOL AdmissionSaveG4Manager(
     return AppleAgxRenderManagerAbort(&runtime->Initdata.RenderSharedMemory,manager,Fence);
   for (i=0u;i<RTL_NUMBER_OF(objects);++i) {
     APPLE_AGX_EXP208_RELOCATION_OBJECT *object=&runtime->QueueObjects[objects[i]];
+    unsigned char *data=object->Data;
     if (runtime->Initdata.RenderSharedMemory.ManagerDepth2 &&
         runtime->Initdata.RenderSharedMemory.ManagerSecondFence) continue;
     /* Stats remains current for TVB growth and completion receipts. */
     if (runtime->Initdata.RenderSharedMemory.ManagerSaveOnEvict && objects[i]!=22u)
       continue;
-    if (!runtime->TransportIo.FlushForCpu(runtime,object->Data,object->Size))
+    /* K1: QueueObjects names the slot of the last build, the other job's
+     * once a second manager is live; flush this fence's own slot and keep
+     * its Stats address for the completion capture (the Save below ends the
+     * fence). Without the switch the query changes nothing. */
+    if (AppleAgxRenderManagerFenceObject(&runtime->Initdata.RenderSharedMemory,
+            Fence,objects[i],&data) && objects[i]==22u) {
+      runtime->SavedStatsFence=Fence;
+      runtime->SavedStatsData=data;
+    }
+    if (!runtime->TransportIo.FlushForCpu(runtime,data,object->Size))
       return APPLE_AGX_BACKEND_FALSE;
   }
   runtime->TransportIo.MemoryBarrier(runtime);
@@ -3940,11 +4934,26 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBuildLeadBarrier(
             running->D3ExpectedStamp, now);
         refusal = ADMISSION_JOB_WINDOW_OV2_WAIVE;
       }
-      if (AdmissionJobWindowOv2Note(&runtime->Ov2Receipt, refusal,
-              runtime->Depth2KickedFence, running->D3ExpectedStamp,
-              barrier.WaitValue))
-        runtime->RcExportPending = TRUE;
+      (void)AdmissionJobWindowOv2Note(&runtime->Ov2Receipt, refusal,
+          runtime->Depth2KickedFence, running->D3ExpectedStamp,
+          barrier.WaitValue);
       runtime->Ov2Waive = FALSE;
+    }
+    /* C2a: likewise for a private-only compute successor of another
+     * process; counted in Wom1CrossProcessPairsReceipt. */
+    if (runtime->XprocLeadWaive && cls == ADMISSION_JOB_WINDOW_BARRIER_COMPUTE_ON_3D) {
+      APPLE_AGX_U32 now = 0u;
+      unsigned int refusal = ADMISSION_JOB_WINDOW_XPL_STAMP;
+      if (AppleAgxRenderSharedMemoryReadFirmwareStamp(owner,
+              APPLE_AGX_RENDER_STAMP_QUEUE_3D, &now) && now != 0u) {
+        barrier.WaitValue = AdmissionJobWindowOv2WaitValue(cls,
+            running->D3ExpectedStamp, now);
+        refusal = ADMISSION_JOB_WINDOW_XPL_WAIVE;
+      }
+      (void)AdmissionJobWindowXprocLeadNote(&runtime->XprocReceipt, refusal,
+          runtime->Depth2KickedFence, running->D3ExpectedStamp,
+          barrier.WaitValue);
+      runtime->XprocLeadWaive = FALSE;
     }
 #endif
   } else {
@@ -4049,6 +5058,36 @@ static VOID AdmissionBuildOv5FragBarrier(
  * refusal, counted in Wom1Ov5WaiverReceipt) leaves the job untouched and
  * the caller builds today's TA lead Barrier. Called before that Barrier,
  * in the same job-word set Set; the decision is consumed here. */
+/* EXP2290 (diagnostic): the identity of each waived pair in the broker page at
+ * 0xF00, printed by m1n1 at a guest reset (a bugcheck leaves no dump on the
+ * native SSD). Waived builds only, so ordinary jobs take no extra trap. */
+#if defined(ADMISSION_OV5_BEACON)
+static VOID AdmissionOv5WaiverBeacon(ADMISSION_PLATFORM_RUNTIME *runtime,
+    const APPLE_AGX_G13_QUEUE_JOB_PLAN *Plan, ULONG Fence,
+    const APPLE_AGX_RENDER_BARRIER_INPUT *Barrier) {
+  static LONG sequence;
+  APPLE_AGX_RENDER_SHARED_MEMORY_OWNER *owner = &runtime->Initdata.RenderSharedMemory;
+  const PUCHAR cpu = (PUCHAR)owner->Objects[APPLE_AGX_RENDER_SHARED_MEMORY_COMPUTE_SIDECAR].CpuAddress;
+  const PHYSICAL_ADDRESS stamp = MmGetPhysicalAddress(cpu + APPLE_AGX_COMPUTE_FIRMWARE_STAMP_OFFSET);
+  ULONG words[12];
+  ULONG i;
+  words[0] = 0x4235564fu; /* 'OV5B' */
+  words[1] = (ULONG)InterlockedIncrement(&sequence);
+  words[2] = Fence;
+  words[3] = runtime->Depth2Running.Fence;
+  words[4] = Barrier->WaitValue;
+  words[5] = Barrier->WaitSlot;
+  words[6] = Barrier->StampSelf;
+  words[7] = (ULONG)Plan->TaWaivedExpectedDonePointer;
+  words[8] = (ULONG)Plan->D3BarrierExpectedDonePointer;
+  words[9] = stamp.LowPart;
+  words[10] = (ULONG)stamp.HighPart;
+  words[11] = 0xffffffffu;
+  for (i = 0; i < RTL_NUMBER_OF(words); ++i)
+    WRITE_REGISTER_ULONG((volatile ULONG *)(runtime->Adapter->BrokerBase + 0xF00u + i * sizeof(ULONG)), words[i]);
+}
+#endif
+
 static BOOLEAN AdmissionBuildOv5TaWaiver(
     ADMISSION_PLATFORM_RUNTIME *runtime, const APPLE_AGX_G13_QUEUE_JOB_PLAN *Plan,
     APPLE_AGX_U32 Set, ULONG Fence, APPLE_AGX_BACKEND_JOB_IMAGE *Job) {
@@ -4077,14 +5116,16 @@ static BOOLEAN AdmissionBuildOv5TaWaiver(
     Job->D3ExpectedDonePointer = Plan->D3BarrierExpectedDonePointer;
     Job->TaExpectedDonePointer = Plan->TaWaivedExpectedDonePointer;
     Job->TaLeadWaived = 1u;
+#if defined(ADMISSION_OV5_BEACON)
+    AdmissionOv5WaiverBeacon(runtime, Plan, Fence, &barrier);
+#endif
   }
-  if (AdmissionJobWindowOv5WaiverNote(&runtime->Ov5WaiverReceipt, refusal, Fence,
-          barrier.WaitValue, barrier.StampSelf,
-          refusal == ADMISSION_JOB_WINDOW_OV5W_WAIVE
-              ? (unsigned int)(address - owner->VirtualAddresses[
-                    APPLE_AGX_RENDER_SHARED_MEMORY_COMPUTE_SIDECAR])
-              : 0u))
-    runtime->RcExportPending = TRUE;
+  (void)AdmissionJobWindowOv5WaiverNote(&runtime->Ov5WaiverReceipt, refusal, Fence,
+      barrier.WaitValue, barrier.StampSelf,
+      refusal == ADMISSION_JOB_WINDOW_OV5W_WAIVE
+          ? (unsigned int)(address - owner->VirtualAddresses[
+                APPLE_AGX_RENDER_SHARED_MEMORY_COMPUTE_SIDECAR])
+          : 0u);
   return refusal == ADMISSION_JOB_WINDOW_OV5W_WAIVE ? TRUE : FALSE;
 }
 #endif
@@ -4117,7 +5158,15 @@ static APPLE_AGX_BACKEND_BOOL AdmissionExternalBuildComputeJob(
      * and submission proved every input (AppleAgxPresentValidate). */
     const ADMISSION_PRESENT_COMPUTE *present = &image->Present;
     APPLE_AGX_PRESENT_JOB job;
-    if (!AppleAgxPresentBuild(&present->Arena, (int)present->Fill,
+    if (present->Gdi != NULL) {
+      APPLE_AGX_GDI_ARENA arena = AdmissionPresentGdiArena(present);
+      APPLE_AGX_GDI_BUILT_JOB gdi;
+      if (!AppleAgxGdiJobBuild(&arena, present->Gdi, &gdi))
+        return APPLE_AGX_BACKEND_FALSE;
+      job.CdmStreamBase = gdi.CdmStreamBase;
+      job.CdmStreamEnd = gdi.CdmStreamEnd;
+      job.PreemptionVa = gdi.PreemptionVa;
+    } else if (!AppleAgxPresentBuild(&present->Arena, (int)present->Fill,
             present->Colour, &present->Source, &present->SourceRect,
             &present->Destination, &present->DestinationRect, present->Rects,
             present->RectCount, &job))
@@ -4180,6 +5229,12 @@ static APPLE_AGX_BACKEND_BOOL AdmissionExternalBuildComputeJob(
     (void)AdmissionGpuvaG3FaultDrillApply(runtime->Adapter, fence,
         &input.CdmStreamBase, &input.CdmStreamBytes);
 #endif
+  if (runtime->HangStream) {
+    ADMISSION_GPU_HANG_JOB *slot = AdmissionGpuHangJobSlot(
+        runtime->HangJobs, &runtime->HangJobNext, fence, 1u);
+    slot->CdmVa = input.CdmStreamBase;
+    slot->CdmBytes = input.CdmStreamBytes;
+  }
   if (!AppleAgxRenderSharedMemoryBuildCompute(
           &runtime->Initdata.RenderSharedMemory, &input, &output))
     return APPLE_AGX_BACKEND_FALSE;
@@ -4250,6 +5305,29 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBuildTaComputeBarrier(
   Job->TaBarrierAddress = address;
   Job->TaExpectedDonePointer = Plan->TaBarrierExpectedDonePointer;
   return APPLE_AGX_BACKEND_TRUE;
+}
+
+/* C4 / B8: the present-core mask in this job's TA work item (template object 19),
+ * after the arena's per-job retarget and before StageJob. The template words
+ * are restored by every Prepare / snapshot restore, so this runs per job. A
+ * refusal (layout guard, short object) keeps the template words and the job.
+ * Default since EXP3016-3019 (no switch). */
+static VOID AdmissionTaCoreMaskApplyWindows(ADMISSION_PLATFORM_RUNTIME *runtime) {
+  APPLE_AGX_EXP208_RELOCATION_OBJECT *ta;
+  APPLE_AGX_U32 result;
+  if (runtime == NULL || !runtime->TaCoreMaskReady || runtime->Adapter == NULL)
+    return;
+  ta = &runtime->Adapter->BackendImage.Objects[APPLE_AGX_EXP208_TA_WORK_OBJECT];
+  result = AppleAgxTaCoreMaskApply(ta->Data, ta->Size, runtime->TaCoreMaskPacked);
+  if (result == APPLE_AGX_TA_CORE_MASK_OK) {
+    if (runtime->TaCoreMaskReceipt == 0u)
+      runtime->TaCoreMaskReceipt = ADMISSION_GPU_PERF_TACM_APPLIED;
+  } else {
+    /* sticky: one refused layout disables the lever for this start */
+    runtime->TaCoreMaskReady = FALSE;
+    runtime->TaCoreMaskRefusal = result;
+    runtime->TaCoreMaskReceipt = ADMISSION_GPU_PERF_TACM_IGNORED;
+  }
 }
 
 static APPLE_AGX_BACKEND_BOOL AdmissionExternalBuildJob(
@@ -4328,6 +5406,7 @@ static APPLE_AGX_BACKEND_BOOL AdmissionExternalBuildJob(
           Submission->Submission.Fence,
           runtime->Adapter->G3RetainedSlots ? ADMISSION_GPUVA_G3_JOB_VM_SLOT : 0u))
     goto BuildFailure;
+  AdmissionTaCoreMaskApplyWindows(runtime);
   if (!AdmissionBackendImageStageJob(
           &runtime->Adapter->BackendImage,
           Submission->Submission.Fence, TaEvent, D3Event,
@@ -4385,6 +5464,11 @@ static APPLE_AGX_BACKEND_BOOL AdmissionExternalBuildJob(
            AdmissionDynamicOverlaySuccess))
     goto BuildFailure;
   runtime->Depth2BuildStep = ADMISSION_KICK_BUILD_RENDER_BUILT;
+  /* Template object 37 is the VDM stream (apple_agx_g4_builder.c). */
+  if (runtime->HangStream && runtime->Adapter->BackendImage.G4Native)
+    AdmissionGpuHangJobSlot(runtime->HangJobs, &runtime->HangJobNext,
+        Submission->Submission.Fence, 1u)->VdmVa =
+            runtime->Adapter->BackendImage.Objects[37].GpuVa;
   if(dynamic && dynamicView.Bindings->CommandVersion==
        APPLE_AGX_WIN32_COMMAND_VERSION_MIXED_BATCH) {
     const ADMISSION_DYNAMIC_OVERLAY_ENTRY *compute=NULL;
@@ -4467,6 +5551,12 @@ static APPLE_AGX_BACKEND_BOOL AdmissionExternalBuildJob(
     (void)AdmissionGpuvaG3FaultDrillApply(runtime->Adapter,
         Submission->Submission.Fence, &input.CdmStreamBase, &input.CdmStreamBytes);
 #endif
+    if (runtime->HangStream) {
+      ADMISSION_GPU_HANG_JOB *slot = AdmissionGpuHangJobSlot(runtime->HangJobs,
+          &runtime->HangJobNext, Submission->Submission.Fence, 0u);
+      slot->CdmVa = input.CdmStreamBase;
+      slot->CdmBytes = input.CdmStreamBytes;
+    }
     if (!AppleAgxRenderSharedMemoryBuildCompute(
             &runtime->Initdata.RenderSharedMemory, &input, &output))
       goto BuildFailure;
@@ -4648,7 +5738,10 @@ static APPLE_AGX_BACKEND_BOOL AdmissionExternalBuildJob(
       flags |= ADMISSION_JOB_FLAG_SLOT1;
     flags |= AdmissionJobTimingManagerFlags(runtime->ManagerReceipt,
         image->G4Manager != NULL,
-        runtime->Initdata.RenderSharedMemory.ManagerSlotLive);
+        /* K1: a second live manager always reuses its bound slot */
+        runtime->Initdata.RenderSharedMemory.ManagerOtherFence ==
+                Submission->Submission.Fence ||
+            runtime->Initdata.RenderSharedMemory.ManagerSlotLive);
     if (image->G4Manager && runtime->Initdata.RenderSharedMemory.LastBuildRestored)
       flags |= ADMISSION_JOB_FLAG_MANAGER_RESTORED;
     if (flags) AdmissionJobTimingNoteWindows(runtime->Adapter,
@@ -4669,7 +5762,8 @@ BuildFailure:
    * occurred. Release only this exact unpublished manager transaction. */
   if (runtime->Initdata.RenderSharedMemory.ManagerSaveOnEvict &&
       (runtime->Initdata.RenderSharedMemory.ManagerFence==Submission->Submission.Fence ||
-       runtime->Initdata.RenderSharedMemory.ManagerSecondFence==Submission->Submission.Fence))
+       runtime->Initdata.RenderSharedMemory.ManagerSecondFence==Submission->Submission.Fence ||
+       runtime->Initdata.RenderSharedMemory.ManagerOtherFence==Submission->Submission.Fence))
     (void)AppleAgxRenderManagerCancelBuild(&runtime->Initdata.RenderSharedMemory,
         runtime->Adapter->BackendImage.G4Manager,Submission->Submission.Fence,
         runtime->QueueObjects);
@@ -5365,6 +6459,9 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBackendComplete(
         adapter, Fence, sync_status, reported);
     if (!NT_SUCCESS(sync_status) || !reported)
       return APPLE_AGX_BACKEND_FALSE;
+    /* SubmitPath v2 (receipt-only): dxgkrnl knows this fence completed and
+     * may submit the next packet; its context still counts it. */
+    InterlockedExchange(&adapter->SubmitReportedFence, (LONG)Fence);
     AdmissionGdiReceiptCompleteWindows(adapter, Fence,
         (ULONG)Status, TRUE);
   }
@@ -5403,7 +6500,12 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBackendComplete(
   if (runtime->CompletionContext != NULL)
     AdmissionContextRetireFence(runtime->CompletionContext, Fence);
   runtime->CompletionContext = NULL;
+  InterlockedExchange(&adapter->SubmitReportedFence, 0);
   KeReleaseSpinLock(&adapter->SchedulerLock,old_irql);
+  /* F-A2 (Wom1SubmitRequeue): the context has room again; a submission
+   * waiting for it re-tests admissibility (AdmissionG4SubmitAwait). */
+  if (adapter->SubmitRequeue != 0u)
+    AdmissionPlatformRuntimeSlotChanged(adapter);
 #if defined(APPLE_AGX_SUBMIT_QUALIFICATION)
   if (!AdmissionCompletedOutputMarkNotified(
           &runtime->CompletedOutput, Fence) ||
@@ -5667,9 +6769,16 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBackendRetire(
   return retired ? APPLE_AGX_BACKEND_TRUE : APPLE_AGX_BACKEND_FALSE;
 }
 
+#if ADMISSION_ARRIVAL_MEASURE_BUILD
+static VOID AdmissionArrivalWakeRereadWindows(ADMISSION_PLATFORM_RUNTIME *Runtime);
+#endif
 static VOID AdmissionPlatformWorkerFinished(
     ADMISSION_PLATFORM_RUNTIME *Runtime) {
   KIRQL oldIrql;
+#if ADMISSION_ARRIVAL_MEASURE_BUILD
+  /* KIT-ARW: a worker-idle boundary (the job's poll ended). */
+  AdmissionArrivalWakeRereadWindows(Runtime);
+#endif
   KeAcquireSpinLock(&Runtime->Adapter->SchedulerLock, &oldIrql);
   InterlockedExchange(&Runtime->WorkScheduled, 0);
   KeReleaseSpinLock(&Runtime->Adapter->SchedulerLock, oldIrql);
@@ -5706,13 +6815,15 @@ static VOID AdmissionPublishFirmwareRecovery(
       runtime->Provider.QueueProvider.Runtime.DeadlineExpiries !=
           runtime->PublishedDeadlineExpiries;
   BOOLEAN fault = runtime->GpuFaultUnpublished;
+  BOOLEAN hang = runtime->HangUnpublished;
   HANDLE key = NULL;
   UNICODE_STRING name;
   ULONG value[8];
   ADMISSION_GPU_FAULT_RECEIPT receipt;
-  if (!recovery && !fault)
+  if (!recovery && !fault && !hang)
     return;
   runtime->FirmwareRecoveryUnpublished = FALSE;
+  runtime->HangUnpublished = FALSE;
   runtime->GpuFaultUnpublished = FALSE;
   runtime->PublishedDeadlineExpiries =
       runtime->Provider.QueueProvider.Runtime.DeadlineExpiries;
@@ -5745,6 +6856,12 @@ static VOID AdmissionPublishFirmwareRecovery(
     (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, &runtime->GpuFaultMappingLast,
         sizeof(runtime->GpuFaultMappingLast));
   }
+  if (hang) {
+    /* Not the switch's name: a receipt there would end the switch. */
+    RtlInitUnicodeString(&name, L"Wom1GpuHangStreamData");
+    (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, &runtime->Hang,
+                        sizeof(runtime->Hang));
+  }
   (void)ZwFlushKey(key);
   ZwClose(key);
 }
@@ -5764,7 +6881,7 @@ static BOOLEAN AdmissionDepth2DrillTakeWindows(ADMISSION_PLATFORM_RUNTIME *runti
       !runtime->Backend.SuccessorPending || !runtime->Depth2KickedFence)
     return FALSE;
   ++d->Attempts;
-  runtime->RcExportPending = TRUE;
+  AdmissionRcExportRequest(runtime);
   if (q->PendingFence != runtime->Backend.PendingSubmission.Submission.Fence ||
       q->Successor.Fence != runtime->Depth2KickedFence ||
       q->Successor.Fence != runtime->Backend.SuccessorSubmission.Submission.Fence)
@@ -5970,6 +7087,29 @@ static VOID AdmissionJobWindowDescribeLocked(const ADMISSION_BACKEND_IMAGE *imag
    * submitted just before it. */
   job->TaIndependent = image->BoundFence == fence && image->G4Native &&
       !image->G4WithCompute && image->G4TaIndependent ? 1u : 0u;
+  /* C1: the slot BeginJob leased for this job (0: not begun yet, or the
+   * baseline slot). A Prebound successor's slot is filled by the kick. */
+  job->VmSlot = image->BoundFence == fence ? image->JobVmSlot : 0u;
+  /* C2a: the parser admitted the header value only under the device feature. */
+  job->PrivateOnly = image->BoundFence == fence && image->G4Compute &&
+      image->G4ComputeEnvelope.Header.Base.Reserved ==
+          APPLE_AGX_G4_COMPUTE_PRIVATE_ONLY ? 1u : 0u;
+}
+
+/* C1 receipt: a decided cross-process kick that did not reach the firmware;
+ * FallbacksBefore tells a depth-one fallback from a closed failure. */
+static VOID AdmissionXprocUndoneWindows(ADMISSION_PLATFORM_RUNTIME *runtime,
+    BOOLEAN Cross, ULONG FallbacksBefore, ULONG Fence, ULONG Detail) {
+  if (!Cross) return;
+  AdmissionJobWindowXprocUndone(&runtime->XprocReceipt,
+      runtime->Depth2Receipt.KickFallbacks != FallbacksBefore ? 1u : 0u,
+      Fence, Detail);
+  /* K1: the same exit, for a pair of the render class. */
+  if (runtime->XprocRenderKick) {
+    runtime->XprocRenderKick = FALSE;
+    AdmissionJobWindowXprocRenderUndone(&runtime->XprocReceipt,
+        runtime->Depth2Receipt.KickFallbacks != FallbacksBefore ? 1u : 0u);
+  }
 }
 
 /* rc95 receipt mode: job Fence runs alone and its successor was just bound
@@ -6143,6 +7283,8 @@ static VOID AdmissionJobAheadPrebindWindows(ADMISSION_CONTEXT *adapter,
   AdmissionJobAheadStateWindows(runtime, fence, &ahead);
   bound = AdmissionG4PendingPrebindHead(adapter, &ahead, &refusal);
   *Done = bound;
+  /* Arrival wake: the polled job's successor is bound; no wake needed. */
+  if (bound) InterlockedExchange(&runtime->ArrivalPollBound, 1);
   if (refusal == 28u || refusal == 29u) *Done = TRUE;
   /* rc95 receipt mode: the depth-2 decision at the earliest point. */
   if (bound && runtime->JobDiagnostics && runtime->JobDepth2 && !runtime->Depth2Noted)
@@ -6172,6 +7314,8 @@ static BOOLEAN AdmissionJobAheadChainWindows(ADMISSION_CONTEXT *adapter,
   s.CpuHeadFence = adapter->CpuQueueCount != 0u ?
       adapter->CpuQueue[adapter->CpuQueueHead].Fence : 0u;
   refusal = AdmissionJobAheadChainRefusal(&s);
+  if (refusal == 0u && adapter->GdiLostReporting != 0)
+    refusal = 43u; /* the DPC of that report dispatches */
   if (refusal == 0u) {
     next = s.QueuedFence;
     prebound = s.PendingHeadState == ADMISSION_JOB_AHEAD_PENDING_PREBOUND ? TRUE : FALSE;
@@ -6314,6 +7458,7 @@ static BOOLEAN AdmissionJobWindowKickFallbackWindows(ADMISSION_CONTEXT *adapter,
   runtime->Depth2KickBarrier = 0u;
 #if defined(ADMISSION_OV2_ON)
   runtime->Ov2Waive = FALSE;
+  runtime->XprocLeadWaive = FALSE;
 #endif
 #if defined(ADMISSION_OV5_ON)
   runtime->Ov5Waive = FALSE;
@@ -6344,6 +7489,7 @@ static BOOLEAN AdmissionJobWindowKickBuildUndoneWindows(
   if (!owner->NotifierFlight ||
       owner->BuildingFlight > APPLE_AGX_NOTIFIER_FLIGHT_COUNT ||
       owner->ManagerFence == fence || owner->ManagerSecondFence == fence ||
+      owner->ManagerOtherFence == fence ||
       (image->JobReady && image->JobFence == fence))
     return FALSE;
   for (index = 0u; index < APPLE_AGX_NOTIFIER_FLIGHT_COUNT; ++index)
@@ -6388,7 +7534,7 @@ static VOID AdmissionRcDecisionWindows(ADMISSION_PLATFORM_RUNTIME *runtime,
       (unsigned int)detail, (unsigned int)fence, (unsigned int)next,
       runtime->RcDecisionPid,
       AdmissionJobQpc());
-  runtime->RcExportPending = TRUE;
+  AdmissionRcExportRequest(runtime);
 }
 
 /* Record why the caller cannot even reach KickRefusal. Snapshot the pending
@@ -6407,6 +7553,8 @@ static VOID AdmissionRcSkippedKickWindows(ADMISSION_CONTEXT *adapter,
   AdmissionRcDecisionWindows(runtime, reason, prebindRefusal, fence, next);
 }
 
+static VOID AdmissionOv5SwitchReread(ADMISSION_CONTEXT *Context,
+    ADMISSION_PLATFORM_RUNTIME *runtime);
 /* rc102 (Wom1JobDepth2Kick, render_job_window.h): job Fence runs alone and
  * its successor is Prebound. If the window allows it (the rc95 decision,
  * plus idle-queue needs 61 and the job-word sets 62), kick the successor
@@ -6429,6 +7577,11 @@ static BOOLEAN AdmissionJobWindowKickWindows(ADMISSION_CONTEXT *adapter,
   APPLE_AGX_BACKEND_SUBMISSION submission;
   APPLE_AGX_BACKEND_RUNTIME_RESULT result;
   ULONG refusal, next = 0u, barrier = 0u;
+#if defined(ADMISSION_OV5_ON)
+  unsigned int ov5HasBlock = 0u;
+  ULONGLONG ov5Start = 0ull;
+#endif
+  BOOLEAN ov5Defer = FALSE;
   ULONGLONG preemption = 0ULL;
   APPLE_AGX_U32 stageSequence;
   APPLE_AGX_EXP208_DYNAMIC_RESULT stageDynamic;
@@ -6437,7 +7590,18 @@ static BOOLEAN AdmissionJobWindowKickWindows(ADMISSION_CONTEXT *adapter,
   APPLE_AGX_RENDER_MANAGER_STATE *pendingManager = NULL;
   APPLE_AGX_RENDER_MANAGER_KEY pendingKey;
   BOOLEAN pendingManagerValid = FALSE;
+  /* C1: the retained slot the Prebound head's process holds, whether the
+   * decided pair is a cross-process one, and the fallback count before it. */
+  ULONG pendingSlot = 0u;
+  BOOLEAN cross = FALSE;
+  /* K1: the owner's answer for a second live manager slot on the Prebound
+   * head's binding (APPLE_AGX_RENDER_MANAGER_OTHER_*; receipt reason). */
+  ULONG otherReason = APPLE_AGX_RENDER_MANAGER_OTHER_UNPROVEN;
+  const ULONG fallbacksBefore = runtime->Depth2Receipt.KickFallbacks;
   KIRQL old_irql;
+  /* R14: the poll cap follows the last decision only. */
+  runtime->PreludeGateHeld = FALSE;
+  runtime->Ov5StartHeld = FALSE;
   if (!runtime->JobDepth2Kick || runtime->Depth2KickedFence != 0u ||
       runtime->Backend.Phase != AppleAgxBackendRuntimeSubmitted ||
       runtime->Backend.PendingSubmission.Submission.Fence != fence ||
@@ -6465,7 +7629,17 @@ static BOOLEAN AdmissionJobWindowKickWindows(ADMISSION_CONTEXT *adapter,
   if (pendingFence != 0u)
     pendingManagerValid = AdmissionGpuvaG3PendingManager(adapter,
         pendingContext, pendingFence, &pendingManager, &pendingKey);
+  /* C1: read with the graph lock, like the manager above; BeginSuccessorJob
+   * re-proves it (a lease released in between refuses there: refusal 11). */
+  if (pendingFence != 0u && runtime->CrossProcessPairs)
+    pendingSlot = AdmissionGpuvaG3RetainedSlot(adapter, pendingContext);
   AdmissionJobAheadStateWindows(runtime, fence, &ahead);
+#if defined(ADMISSION_OV5_ON)
+  if (runtime->Ov5Waiver && runtime->Backend.PendingJob.ComputeTimestampBlock != NULL) {
+    ov5HasBlock = 1u;
+    RtlCopyMemory(&ov5Start, runtime->Backend.PendingJob.ComputeTimestampBlock, sizeof(ov5Start));
+  }
+#endif
   KeAcquireSpinLock(&adapter->PagingLock, &old_irql);
   KeAcquireSpinLockAtDpcLevel(&adapter->SchedulerLock);
   AdmissionJobAheadFillLocked(adapter, &ahead);
@@ -6477,6 +7651,10 @@ static BOOLEAN AdmissionJobWindowKickWindows(ADMISSION_CONTEXT *adapter,
     s.NextPrebound = head->State == AdmissionG4PendingPrebound &&
         image->BoundFence == head->Fence ? 1u : 0u;
     AdmissionJobWindowDescribeLocked(image, head->Context, head->Fence, &s.Next);
+    /* C1: not begun yet, so the image names no slot for it. */
+    if (runtime->CrossProcessPairs && head->Fence == pendingFence &&
+        head->Context == pendingContext)
+      s.Next.VmSlot = pendingSlot;
   }
   s.Enabled = 1u;
   s.Stopping = ahead.Stopping;
@@ -6498,6 +7676,15 @@ static BOOLEAN AdmissionJobWindowKickWindows(ADMISSION_CONTEXT *adapter,
       owner->ManagerFence == fence &&
       AppleAgxRenderManagerCanShare(owner,pendingManager,&pendingKey) ? 1u : 0u;
   s.Running = runtime->Depth2Running;
+  /* K1: the second-slot proof on the binding BeginJob will give the head
+   * (the lookup above), behind the running job's live manager. Reads only:
+   * never an eviction, a bind or a restore. */
+  if (runtime->CrossProcessRenderPairs && pendingManagerValid && head != NULL &&
+      head->Fence == pendingFence && head->Context == pendingContext &&
+      owner->ManagerFence == fence)
+    otherReason = (ULONG)AppleAgxRenderManagerOtherSlotRefusal(owner,
+        pendingManager, &pendingKey);
+  s.OtherManagerSlot = otherReason == APPLE_AGX_RENDER_MANAGER_OTHER_OK ? 1u : 0u;
   /* 61: a new queue lifetime, InitBM or a manager rebind need idle queues
    * (AdmissionPrepareG4Manager, AppleAgxG13QueueProviderPlanSuccessor).
    * EXP2045: the plan refuses a successor of any kind in a new queue
@@ -6509,6 +7696,10 @@ static BOOLEAN AdmissionJobWindowKickWindows(ADMISSION_CONTEXT *adapter,
       AdmissionUnmanagedInitBmStale(runtime, s.Next.Kind, pendingManagerValid) ||
       ((s.Next.Kind == ADMISSION_JOB_WINDOW_KIND_RENDER ||
         s.Next.Kind == ADMISSION_JOB_WINDOW_KIND_RENDER_PRELUDE) &&
+       /* K1: a proven second slot needs neither InitBM nor a rebind */
+       !(s.OtherManagerSlot != 0u &&
+         AdmissionJobWindowXprocRenderClass(s.Capabilities, &s.Running,
+                                            &s.Next) != 0u) &&
        AdmissionJobWindowManagerNeedsIdle(owner,
            head != NULL && head->Fence == pendingFence &&
                head->Context == pendingContext,
@@ -6534,11 +7725,62 @@ static BOOLEAN AdmissionJobWindowKickWindows(ADMISSION_CONTEXT *adapter,
         ? AppleAgxRenderSharedMemoryNextJobWordSet(owner, s.Next.Fence, APPLE_AGX_TRUE)
         : APPLE_AGX_COMPUTE_JOB_WORD_SET_A;
   }
+  /* R14: the running job's own record, updated by this worker's progress
+   * query (no new lock). The bound is measured from the first gate refusal
+   * for this running fence. */
+  s.PreludeNotifyGate = runtime->PreludeNotifyGate ? 1u : 0u;
+  s.RunningPreludeComplete =
+      runtime->Provider.QueueProvider.Runtime.ComputeInRender &&
+      runtime->Provider.QueueProvider.Runtime.ComputePending.Complete ? 1u : 0u;
+  s.PreludeGateExpired = 0u;
+  if (runtime->PreludeNotifyGate && runtime->PreludeGateFence == fence) {
+    LARGE_INTEGER gateFrequency;
+    const ULONGLONG gateNow =
+        (ULONGLONG)KeQueryPerformanceCounter(&gateFrequency).QuadPart;
+    const ULONGLONG gateHoldUs = gateFrequency.QuadPart <= 0 ? 0ULL
+        : (gateNow - runtime->PreludeGateStartQpc) * 1000000ULL /
+              (ULONGLONG)gateFrequency.QuadPart;
+    /* an unusable clock releases the head (fail-open) */
+    s.PreludeGateExpired = gateFrequency.QuadPart <= 0 ||
+        gateHoldUs >= ADMISSION_PRELUDE_GATE_BOUND_US ? 1u : 0u;
+    /* receipt: the hold of this running fence ends once, at the first
+     * decision that finds the completion drained or the bound passed */
+    if (runtime->PreludeGateOpen &&
+        (s.RunningPreludeComplete || s.PreludeGateExpired)) {
+      runtime->PreludeGateOpen = FALSE;
+      AdmissionJobWindowReceiptGateEnded(&runtime->Depth2Receipt, gateHoldUs,
+                                         s.RunningPreludeComplete ? 0u : 1u);
+    }
+  }
   refusal = AdmissionJobWindowKickRefusal(&s);
+  if (refusal == ADMISSION_JOB_WINDOW_REFUSAL_PRELUDE_NOTIFY_GATE) {
+    const BOOLEAN gateFirst = runtime->PreludeGateFence != fence;
+    if (gateFirst) {
+      runtime->PreludeGateFence = fence;
+      runtime->PreludeGateStartQpc = AdmissionJobQpc();
+      runtime->PreludeGateOpen = TRUE;
+    }
+    AdmissionJobWindowReceiptGateRefused(&runtime->Depth2Receipt, gateFirst ? 1u : 0u);
+    runtime->PreludeGateHeld = TRUE;
+  }
   if (!refusal && !runtime->Depth2General &&
       !AdmissionRcPairAllowed(runtime->RcDepth2, s.Running.Kind, s.Next.Kind))
     refusal = 65u; /* restricted Q3 checkpoint, no new pair classes */
-  if (refusal == 0u) {
+#if defined(ADMISSION_OV5_ON)
+  /* EXP2292/2293 (H3): a waived render's doorbell must not reach the firmware
+   * before the running compute has started. Decided here, before the pending
+   * head is claimed (EXP2292: deciding after the claim lost the head), so the
+   * successor stays Prebound and the next poll retries. */
+  if (refusal == 0u && runtime->Ov5Waiver &&
+      AdmissionJobWindowOv5WaiverDefer(
+          AdmissionJobWindowOv5WaiverRefusal(1u,
+              (unsigned int)AdmissionJobWindowBarrierEx(s.Running.Kind, s.Next.Kind,
+                                                        runtime->Depth2Capabilities),
+              &s.Running, &s.Next),
+          ov5HasBlock, ov5Start))
+    ov5Defer = TRUE;
+#endif
+  if (refusal == 0u && !ov5Defer) {
     next = s.Next.Fence;
     if (AdmissionG4PendingKickLocked(adapter, next)) {
       packet = head->Packet;
@@ -6553,20 +7795,48 @@ static BOOLEAN AdmissionJobWindowKickWindows(ADMISSION_CONTEXT *adapter,
   }
   KeReleaseSpinLockFromDpcLevel(&adapter->SchedulerLock);
   KeReleaseSpinLock(&adapter->PagingLock, old_irql);
+  if (ov5Defer) {
+    ++runtime->Ov5WaiverReceipt.Deferred;
+    runtime->Ov5StartHeld = TRUE;
+    return FALSE;
+  }
+  /* C1 receipt: every final decision on a cross-process pair (4, 52, 53
+   * and 54 are retried by the next poll and counted when they settle). */
+  cross = runtime->CrossProcessPairs &&
+      AdmissionJobWindowCrossProcess(&s.Running, &s.Next) ? TRUE : FALSE;
+  runtime->XprocRenderKick = FALSE;
+  if (cross && refusal != 4u && refusal != 52u && refusal != 53u &&
+      refusal != 54u && refusal != ADMISSION_JOB_WINDOW_REFUSAL_PRELUDE_NOTIFY_GATE) {
+    (void)AdmissionJobWindowXprocNote(&runtime->XprocReceipt,
+        (unsigned int)refusal, &s.Running, &s.Next);
+    /* K1 (receipt v4): the same final decision, for the render class. */
+    if (AdmissionJobWindowXprocRenderClass(s.Capabilities, &s.Running,
+                                           &s.Next) != 0u) {
+      AdmissionJobWindowXprocRenderNote(&runtime->XprocReceipt,
+          (unsigned int)refusal, (unsigned int)otherReason, &s.Running, &s.Next);
+      runtime->XprocRenderKick = refusal == 0u ? TRUE : FALSE;
+    }
+  }
+  /* v3 (receipt-only): which pairs 55 refuses, a job without a process
+   * included (that one is not a cross-process pair above). */
+  if (runtime->CrossProcessPairs && refusal == 55u)
+    AdmissionJobWindowXprocNote55(&runtime->XprocReceipt, s.Capabilities,
+                                  &s.Running, &s.Next);
   if (runtime->RcReceiptEnabled) {
     AdmissionRcDecisionTyped(&runtime->RcDecisions,(unsigned int)refusal,
         (unsigned int)prebindRefusal,(unsigned int)fence,s.Next.Fence,
         runtime->RcDecisionPid,AdmissionJobQpc(),s.Running.Kind,s.Next.Kind,
         AdmissionJobWindowBarrierEx(s.Running.Kind,s.Next.Kind,
                                     runtime->Depth2Capabilities));
-    runtime->RcExportPending = TRUE;
+    AdmissionRcExportRequest(runtime);
   }
   AdmissionJobAheadNoteRefusalWindows(runtime, fence,
       ADMISSION_JOB_AHEAD_SHIFT_DEPTH2, refusal);
   if (refusal != 0u)
     /* Preemption, paging and a not yet Prebound successor may clear. */
     return refusal == 4u || refusal == 52u || refusal == 53u ||
-           refusal == 54u ? FALSE : TRUE;
+           refusal == 54u ||
+           refusal == ADMISSION_JOB_WINDOW_REFUSAL_PRELUDE_NOTIFY_GATE ? FALSE : TRUE;
   if (runtime->RcReceiptEnabled || runtime->Depth2Drill.Mode) {
     RtlZeroMemory(&runtime->RcCurrent, sizeof(runtime->RcCurrent));
     runtime->RcCurrent.RFence = fence; runtime->RcCurrent.CFence = next;
@@ -6587,14 +7857,26 @@ static BOOLEAN AdmissionJobWindowKickWindows(ADMISSION_CONTEXT *adapter,
    * (counted here when refused; a waiver is counted where the Barrier is
    * built). */
   runtime->Ov2Waive = FALSE;
-  if (runtime->Ov2Enabled) {
+  if (runtime->Ov2Enabled || runtime->Ov2CrossLead) {
     unsigned int ov2 = AdmissionJobWindowOv2Refusal(1u, (unsigned int)barrier,
         &s.Running, &s.Next);
     if (ov2 == ADMISSION_JOB_WINDOW_OV2_WAIVE)
       runtime->Ov2Waive = TRUE;
-    else if (ov2 != ADMISSION_JOB_WINDOW_OV2_CLASS &&
-             AdmissionJobWindowOv2Note(&runtime->Ov2Receipt, ov2, next, 0u, 0u))
-      runtime->RcExportPending = TRUE;
+    else if (ov2 != ADMISSION_JOB_WINDOW_OV2_CLASS)
+      (void)AdmissionJobWindowOv2Note(&runtime->Ov2Receipt, ov2, next, 0u, 0u);
+  }
+  /* C2a: waive the lead Barrier's wait for a private-only compute successor
+   * of another process (a refusal is counted here, a waiver where the
+   * Barrier is built). */
+  runtime->XprocLeadWaive = FALSE;
+  if (runtime->XprocLeadEnabled && cross) {
+    unsigned int lead = AdmissionJobWindowXprocLeadRefusal(1u, (unsigned int)barrier,
+        &s.Running, &s.Next);
+    if (lead == ADMISSION_JOB_WINDOW_XPL_WAIVE)
+      runtime->XprocLeadWaive = TRUE;
+    else
+      (void)AdmissionJobWindowXprocLeadNote(&runtime->XprocReceipt, lead, next,
+                                            0u, 0u);
   }
 #endif
 #if defined(ADMISSION_OV5_ON)
@@ -6607,9 +7889,9 @@ static BOOLEAN AdmissionJobWindowKickWindows(ADMISSION_CONTEXT *adapter,
         (unsigned int)barrier, &s.Running, &s.Next);
     if (ov5w == ADMISSION_JOB_WINDOW_OV5W_WAIVE)
       runtime->Ov5Waive = TRUE;
-    else if (AdmissionJobWindowOv5WaiverNote(&runtime->Ov5WaiverReceipt, ov5w,
-                 next, 0u, 0u, 0u))
-      runtime->RcExportPending = TRUE;
+    else
+      (void)AdmissionJobWindowOv5WaiverNote(&runtime->Ov5WaiverReceipt, ov5w,
+          next, 0u, 0u, 0u);
   }
 #endif
   /* The kick: the fence is the scheduler's kicked fence from here on. */
@@ -6623,6 +7905,7 @@ static BOOLEAN AdmissionJobWindowKickWindows(ADMISSION_CONTEXT *adapter,
                                                next, 0u, 0u, 0u))
       AdmissionJobWindowKickFailedWindows(adapter, runtime, __LINE__, next,
                                           0u, 0u, 0u);
+    AdmissionXprocUndoneWindows(runtime, cross, fallbacksBefore, next, __LINE__);
     return TRUE;
   }
   {
@@ -6646,20 +7929,40 @@ static BOOLEAN AdmissionJobWindowKickWindows(ADMISSION_CONTEXT *adapter,
               __LINE__ | (beginRefusal << 16), next, (ULONG)begin, 0u, 0u))
         AdmissionJobWindowKickFailedWindows(adapter, runtime,
             __LINE__ | (beginRefusal << 16), next, (ULONG)begin, 0u, 0u);
+      AdmissionXprocUndoneWindows(runtime, cross, fallbacksBefore, next,
+          __LINE__ | (beginRefusal << 16));
       return TRUE;
     }
   }
-  /* EXP2051: the binding BeginJob just gave must be the one 61 proved
-   * (nothing is built yet: end the G3 job, fail closed). */
-  if ((runtime->Depth2KickNextKind == ADMISSION_JOB_WINDOW_KIND_RENDER ||
-       runtime->Depth2KickNextKind == ADMISSION_JOB_WINDOW_KIND_RENDER_PRELUDE) &&
-      AdmissionJobWindowManagerNeedsIdle(owner, TRUE, FALSE, NULL, NULL,
-                                         image->G4Manager, &image->G4ManagerKey)) {
+  /* C1: the slot BeginSuccessorJob gave the cross-process successor must be
+   * the one the decision saw, and not the running job's (nothing is built
+   * yet: end its G3 job, run it at depth one). */
+  if (cross && (image->JobVmSlot == 0u || image->JobVmSlot != s.Next.VmSlot ||
+                image->JobVmSlot == s.Running.VmSlot)) {
     AdmissionGpuvaG3AbortJob(adapter, next);
     if (!AdmissionJobWindowKickFallbackWindows(adapter, runtime, __LINE__,
             next, 0u, 0u, ADMISSION_KICK_FAIL_G3_ABORTED))
       AdmissionJobWindowKickFailedWindows(adapter, runtime, __LINE__, next, 0u,
                                           0u, ADMISSION_KICK_FAIL_G3_ABORTED);
+    AdmissionXprocUndoneWindows(runtime, cross, fallbacksBefore, next, __LINE__);
+    return TRUE;
+  }
+  /* EXP2051: the binding BeginJob just gave must be the one 61 proved
+   * (nothing is built yet: end the G3 job, fail closed). */
+  if ((runtime->Depth2KickNextKind == ADMISSION_JOB_WINDOW_KIND_RENDER ||
+       runtime->Depth2KickNextKind == ADMISSION_JOB_WINDOW_KIND_RENDER_PRELUDE) &&
+      /* K1: for a pair of that class, the second-slot proof instead */
+      (runtime->XprocRenderKick
+           ? AppleAgxRenderManagerOtherSlotRefusal(owner, image->G4Manager,
+                 &image->G4ManagerKey) != APPLE_AGX_RENDER_MANAGER_OTHER_OK
+           : AdmissionJobWindowManagerNeedsIdle(owner, TRUE, FALSE, NULL, NULL,
+                                         image->G4Manager, &image->G4ManagerKey))) {
+    AdmissionGpuvaG3AbortJob(adapter, next);
+    if (!AdmissionJobWindowKickFallbackWindows(adapter, runtime, __LINE__,
+            next, 0u, 0u, ADMISSION_KICK_FAIL_G3_ABORTED))
+      AdmissionJobWindowKickFailedWindows(adapter, runtime, __LINE__, next, 0u,
+                                          0u, ADMISSION_KICK_FAIL_G3_ABORTED);
+    AdmissionXprocUndoneWindows(runtime, cross, fallbacksBefore, next, __LINE__);
     return TRUE;
   }
   AdmissionJobTimingMarkWindows(runtime, next, AdmissionJobPhaseBeginAfter);
@@ -6694,7 +7997,8 @@ static BOOLEAN AdmissionJobWindowKickWindows(ADMISSION_CONTEXT *adapter,
         runtime->Provider.QueueProvider.Phase != AppleAgxG13QueueProviderFaulted &&
         runtime->Provider.QueueProvider.Runtime.Phase != AppleAgxG13QueueRuntimeFaulted &&
         (!runtime->Depth2General || !image->G4Manager ||
-         (owner->ManagerFence != next && owner->ManagerSecondFence != next) ||
+         (owner->ManagerFence != next && owner->ManagerSecondFence != next &&
+          owner->ManagerOtherFence != next) ||
          AppleAgxRenderManagerCancelBuild(owner,image->G4Manager,next,
                                           runtime->QueueObjects))) {
       AdmissionGpuvaG3AbortJob(adapter, next);
@@ -6713,11 +8017,24 @@ static BOOLEAN AdmissionJobWindowKickWindows(ADMISSION_CONTEXT *adapter,
         (flags & ADMISSION_KICK_FAIL_G3_ABORTED) != 0u &&
         AdmissionJobWindowKickBuildUndoneWindows(runtime, image, owner, next) &&
         AdmissionJobWindowKickFallbackWindows(adapter, runtime, __LINE__, next,
-            0u, (ULONG)result, flags | ADMISSION_KICK_FAIL_BUILD_UNDONE))
+            0u, (ULONG)result, flags | ADMISSION_KICK_FAIL_BUILD_UNDONE)) {
+      AdmissionXprocUndoneWindows(runtime, cross, fallbacksBefore, next, __LINE__);
       return TRUE;
+    }
+    /* no fallback was taken here: counted as failed */
+    AdmissionXprocUndoneWindows(runtime, cross, fallbacksBefore, next, __LINE__);
     AdmissionJobWindowKickFailedWindows(adapter, runtime, __LINE__, next, 0u,
                                         (ULONG)result, flags);
     return TRUE;
+  }
+  if (cross)
+    AdmissionJobWindowXprocKicked(&runtime->XprocReceipt, &s.Running, &s.Next);
+  if (runtime->XprocRenderKick) {
+    /* K1: the pair is in the firmware; its two buffer-manager slots. */
+    runtime->XprocRenderKick = FALSE;
+    AdmissionJobWindowXprocRenderKicked(&runtime->XprocReceipt, &s.Running,
+        &s.Next, (unsigned int)owner->ManagerSlot,
+        owner->ManagerOtherFence == next ? (unsigned int)owner->ManagerOtherIndex : 0u);
   }
   AdmissionJobTimingNoteWindows(adapter, next, ADMISSION_JOB_FLAG_DEPTH2_KICKED |
       ((barrier << ADMISSION_JOB_FLAG_DEPTH2_BARRIER_SHIFT) &
@@ -6880,7 +8197,8 @@ ChainNext:
       InterlockedCompareExchange(&runtime->Stopping, 0, 0) != 0 ||
       InterlockedCompareExchange(&runtime->Resetting, 0, 0) != 0;
   deferred = AdmissionRenderPacketState(&adapter->RenderPacket) == AdmissionRenderPacketQueued &&
-      (AppleAgxSchedulerActiveFence(&adapter->Scheduler, 0u, 0u) != 0u ||
+      (adapter->GdiLostReporting != 0 ||
+       AppleAgxSchedulerActiveFence(&adapter->Scheduler, 0u, 0u) != 0u ||
        AppleAgxSchedulerQueuedFence(&adapter->Scheduler, 0u, 0u) != adapter->RenderPacket.Description.Fence ||
        (adapter->DispatchedFence != 0u && adapter->DispatchedFence != adapter->RenderPacket.Description.Fence));
   if (!cancelled && !deferred && InterlockedCompareExchange(&runtime->Stopping, 0, 0) == 0 &&
@@ -6907,6 +8225,19 @@ ChainNext:
   }
   AdmissionRenderCorrelationWorkerWindows(
       adapter, description.Fence, TRUE, (ULONG)STATUS_PENDING);
+  /* The last reset may have returned before the firmware acted on its halt:
+   * no job is given to a halted firmware. A halt still not acknowledged does
+   * not hold the job back (it may never come); the poll below resumes it. */
+  {
+    APPLE_AGX_G13_QUEUE_RUNTIME_RESULT queued;
+    if (AdmissionTdrHaltPendingResolve(runtime, &queued) ==
+        ADMISSION_TDR_HALT_PENDING_FAILED) {
+      InterlockedCompareExchange(&adapter->SchedulerFaulted,
+          0x40000L | __LINE__, 0);
+      AdmissionPlatformWorkerFinished(runtime);
+      return;
+    }
+  }
 #if ADMISSION_JOB_AHEAD_BUILD
   adopted = FALSE;
   /* rc102: a kicked fence a reset aborted (the scheduler holds none). */
@@ -6931,9 +8262,18 @@ AdoptedJob:
   prebindRefusal = 0u;
   kickDone = FALSE;
   kickedBehind = FALSE;
+  runtime->PreludeGateHeld = FALSE;
+  runtime->Ov5StartHeld = FALSE;
   RtlZeroMemory(&runtime->Depth2Running, sizeof(runtime->Depth2Running));
   runtime->Depth2Noted = FALSE;
   runtime->Depth2Sampled = 0u;
+  /* C1: an adopted successor of another process runs in its own slot; the
+   * unmanaged-InitBM staleness term (61) compares against the running one.
+   * The same value for a same-process successor. */
+  if (adopted && runtime->CrossProcessPairs && adapter->G3RetainedSlots &&
+      adapter->BackendImage.BoundFence == description.Fence)
+    runtime->RunningVmSlot = adapter->BackendImage.JobVmSlot ?
+        adapter->BackendImage.JobVmSlot : ADMISSION_GPUVA_G3_JOB_VM_SLOT;
   if (adopted)
     goto AdoptedKicked;
 #endif
@@ -7164,6 +8504,11 @@ AdoptedKicked:
 #endif
 
   pollStart = KeQueryPerformanceCounter(&pollFrequency);
+#if ADMISSION_JOB_AHEAD_BUILD
+  /* Arrival wake: this worker now polls description.Fence. */
+  InterlockedExchange(&runtime->ArrivalPollBound, prebindDone ? 1 : 0);
+  InterlockedExchange(&runtime->ArrivalPollFence, (LONG)description.Fence);
+#endif
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   pollKey = AdmissionJobPollBeginWindows(runtime, &description,
                                          &pollPredictedUs);
@@ -7200,6 +8545,12 @@ AdoptedKicked:
      * completion's own processing is not job time). */
     pollIteration = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
 #endif
+    /* A late host halt that hit this job. A refused resume is tried again
+     * here and in the reset's wait. */
+    {
+      APPLE_AGX_G13_QUEUE_RUNTIME_RESULT queued;
+      (void)AdmissionTdrHaltPendingResolve(runtime, &queued);
+    }
 #if ADMISSION_JOB_AHEAD_BUILD
     /* rc90 step 2: bind the successor while this job runs; a refusal is
      * retried at the next poll until it binds, fails or is dropped. */
@@ -7227,6 +8578,15 @@ AdoptedKicked:
       break; /* reset owns both published jobs; no worker poll */
     }
 #endif
+    /* Default-on plan: the mailbox ISR dropped a firmware message at a full
+     * ring. A lost message is a transport fault (as a failed RTKit drain
+     * below): fault the scheduler so the engine reset recovers, never
+     * continue as if nothing was lost. */
+    if (InterlockedExchange(&runtime->IrqOverflowLatch, 0) != 0) {
+      InterlockedCompareExchange(&adapter->SchedulerFaulted,
+          0x40000L | __LINE__, 0);
+      break;
+    }
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
     {
       APPLE_AGX_RTKIT_U32 notifications = 0u;
@@ -7468,9 +8828,37 @@ AdoptedKicked:
       if (runtime->JobAhead && !prebindDone)
         sleepCapUs = 250u;
 #endif
+      /* R14: a head held by the prelude notify gate is retried within
+       * 100 us (preludes last 40-90 us). */
+      if (runtime->PreludeGateHeld)
+        sleepCapUs = 100u;
+      if (runtime->Ov5StartHeld)
+        sleepCapUs = ADMISSION_OV5_START_POLL_US;
       pollLastUs = elapsedUs;
       action = AdmissionJobPollPlan(&runtime->JobPoll, elapsedUs,
                                     pollPredictedUs, sleepCapUs, &planUs);
+      /* Step 2 (Wom1IrqCompletion): the firmware's RX doorbell wakes the
+       * worker through the mailbox ISR/DPC, so a spin step becomes a bounded
+       * wait and a predicted sleep is cut short by the wake. */
+      if (action != ADMISSION_JOB_POLL_TICK && AdmissionIrqWaitActive(runtime)) {
+        ULONG waitUs = action == ADMISSION_JOB_POLL_SPIN
+                           ? ADMISSION_IRQ_SPIN_WAIT_US : planUs;
+        if (runtime->Ov5StartHeld && waitUs > ADMISSION_OV5_START_POLL_US)
+          waitUs = ADMISSION_OV5_START_POLL_US;
+        pollAfterSleep = TRUE;
+        if (InterlockedExchange(&runtime->IrqWakePending, 0) != 0) {
+          runtime->IrqRx.WaitSkipped++;
+          continue;
+        }
+        if (!NT_SUCCESS(AdmissionJobPollWaitWindows(runtime, waitUs,
+                                                    pollFrequency))) {
+          InterlockedCompareExchange(&adapter->SchedulerFaulted,
+              0x40000L | __LINE__, 0);
+          break;
+        }
+        (void)InterlockedExchange(&runtime->IrqWakePending, 0);
+        continue;
+      }
       if (action == ADMISSION_JOB_POLL_SPIN) {
         pollAfterSleep = FALSE;
         KeStallExecutionProcessor(planUs);
@@ -7505,6 +8893,11 @@ AdoptedKicked:
       break;
     }
   }
+#if ADMISSION_JOB_AHEAD_BUILD
+  /* Arrival wake: the poll of description.Fence ended. */
+  InterlockedExchange(&runtime->ArrivalPollFence, 0);
+  InterlockedExchange(&runtime->ArrivalPollBound, 0);
+#endif
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   /* rc100: learn the job's duration, count the poll (Wom1JobPoll).
    * rc102: a job that ended; its duration is learned only at depth 1
@@ -7590,9 +8983,21 @@ AdoptedKicked:
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   if (runtime->FwRxDrain) AdmissionFwRxDrainWindows(runtime);
   if (runtime->JobDiagnostics || runtime->RcReceiptEnabled || runtime->Depth2Drill.Mode ||
-      runtime->PresentTsEnabled || runtime->Ov2Enabled || runtime->Ov5DrillEnabled ||
-      runtime->Ov5Waiver)
+      runtime->PresentTsEnabled || runtime->Ov2Enabled || runtime->Ov2CrossLead ||
+      runtime->Ov5DrillEnabled ||
+      runtime->Ov5Waiver ||
+      /* default-on plan: Wom1IrqRx / Wom1JobPoll whenever the line is listed */
+      adapter->MailboxInterruptVector != 0u ||
+      /* GP1 (EXP2827): Wom1GpuPerf without diagnostics - its own 2 s
+       * throttle is inside; no call before the first sample or when off */
+      (!runtime->GpuPerfOff && runtime->GpuPerf.Samples != 0u))
     AdmissionJobTimingExportWindows(runtime);
+#endif
+#if defined(ADMISSION_OV5_ON)
+  AdmissionOv5SwitchReread(adapter, runtime);
+#endif
+#if ADMISSION_ARRIVAL_MEASURE_BUILD
+  AdmissionArrivalWakeExportWindows(runtime);
 #endif
 #if ADMISSION_JOB_AHEAD_BUILD
   /* rc90 step 3: N's completion is reported; take N+1 without the
@@ -7682,6 +9087,40 @@ static BOOLEAN AdmissionPlatformSwitchEnabled(ADMISSION_CONTEXT *Context,
                                              PCWSTR ValueName);
 static BOOLEAN AdmissionPlatformSwitchDisabled(ADMISSION_CONTEXT *Context,
                                               PCWSTR ValueName);
+#if defined(ADMISSION_OV5_ON)
+/* The waiver and the device feature that turns the user-mode half on, together
+ * (worker only, which owns Ov5Waiver once start is over). */
+static VOID AdmissionOv5Publish(ADMISSION_CONTEXT *Context,
+    ADMISSION_PLATFORM_RUNTIME *runtime, BOOLEAN On) {
+  if (On) {
+    runtime->Ov5Waiver = TRUE;
+    InterlockedExchange(&Context->GpuRenderTaAccepted, 1);
+    InterlockedExchange(&Context->GpuRenderTaIndependent, runtime->Ov5NoFeature ? 0 : 1);
+  } else {
+    InterlockedExchange(&Context->GpuRenderTaIndependent, 0);
+    runtime->Ov5Waiver = FALSE;
+    runtime->Ov5StartHeld = FALSE;
+  }
+}
+/* PASSIVE, on the worker between jobs, at most every two seconds: a process
+ * reads the feature when it creates its device, so a switch change holds for
+ * the processes started after it. */
+static VOID AdmissionOv5SwitchReread(ADMISSION_CONTEXT *Context,
+    ADMISSION_PLATFORM_RUNTIME *runtime) {
+  LARGE_INTEGER frequency;
+  ULONGLONG now;
+  BOOLEAN on;
+  if (InterlockedCompareExchange(&runtime->Ov5Available, 0, 0) == 0 ||
+      InterlockedCompareExchange(&runtime->Stopping, 0, 0) != 0 ||
+      KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+  now = (ULONGLONG)KeQueryPerformanceCounter(&frequency).QuadPart;
+  if (runtime->Ov5SwitchQpc != 0ULL &&
+      now - runtime->Ov5SwitchQpc < 2ULL * (ULONGLONG)frequency.QuadPart) return;
+  runtime->Ov5SwitchQpc = now;
+  on = AdmissionPlatformSwitchEnabled(Context, L"Wom1Ov5TaWaiver");
+  if (on != runtime->Ov5Waiver) AdmissionOv5Publish(Context, runtime, on);
+}
+#endif
 static VOID AdmissionJobThreadStart(ADMISSION_CONTEXT *Context,
     ADMISSION_PLATFORM_RUNTIME *runtime) {
   OBJECT_ATTRIBUTES attributes;
@@ -7784,8 +9223,140 @@ _Use_decl_annotations_ BOOLEAN AdmissionPlatformRuntimeSubmit(
   return TRUE;
 }
 
+#if ADMISSION_ARRIVAL_MEASURE_BUILD
+static ULONG AdmissionPlatformSwitchRead(ADMISSION_CONTEXT *Context,
+                                         PCWSTR ValueName, ULONG *Value);
+/* KIT-ARW: re-read Wom1JobArrivalWake at a worker-idle boundary, at most once
+ * a second, only with Wom1ArrivalWakeLive=1 (render_job_ahead.h). A failed
+ * read keeps the last value; a flip drops a pending wake and the once-latch. */
+static VOID AdmissionArrivalWakeRereadWindows(ADMISSION_PLATFORM_RUNTIME *Runtime) {
+  ADMISSION_JOB_AHEAD_REREAD due;
+  ADMISSION_JOB_AHEAD_ARRIVAL_SWITCH sw;
+  ADMISSION_CONTEXT *adapter;
+  LARGE_INTEGER frequency;
+  ULONGLONG qpc;
+  ULONG value = 0u, readStatus;
+  KIRQL oldIrql;
+  if (Runtime == NULL || !Runtime->ArrivalLive || Runtime->Adapter == NULL ||
+      KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+  adapter = Runtime->Adapter;
+  qpc = (ULONGLONG)KeQueryPerformanceCounter(&frequency).QuadPart;
+  if (frequency.QuadPart <= 0) return;
+  RtlZeroMemory(&due, sizeof(due));
+  due.Live = 1u;
+  due.WorkerBusy = InterlockedCompareExchange(&Runtime->ArrivalPollFence, 0, 0) != 0 ? 1u : 0u;
+  /* No job is polled: a flag left from a finished poll is stale. */
+  if (!due.WorkerBusy) InterlockedExchange(&Runtime->ArrivalWakePending, 0);
+  due.WakePending = InterlockedCompareExchange(&Runtime->ArrivalWakePending, 0, 0) != 0 ? 1u : 0u;
+  KeAcquireSpinLock(&adapter->SchedulerLock, &oldIrql);
+  due.SuccessorBound = adapter->G4PendingCount != 0u &&
+      adapter->G4Pending[adapter->G4PendingHead].State == AdmissionG4PendingPrebound
+      ? 1u : 0u;
+  KeReleaseSpinLock(&adapter->SchedulerLock, oldIrql);
+  due.NowUs = qpc * 1000000ULL / (ULONGLONG)frequency.QuadPart;
+  if (due.NowUs == 0ULL) due.NowUs = 1ULL;
+  due.LastReadUs = Runtime->ArrivalReadUs;
+  if (!AdmissionJobAheadArrivalRereadDue(&due)) return;
+  Runtime->ArrivalReadUs = due.NowUs;
+  readStatus = AdmissionPlatformSwitchRead(adapter, L"Wom1JobArrivalWake", &value);
+  KeAcquireSpinLock(&adapter->SchedulerLock, &oldIrql);
+  sw.Enabled = Runtime->ArrivalWake ? 1u : 0u;
+  sw.WakePending = InterlockedCompareExchange(&Runtime->ArrivalWakePending, 0, 0) != 0 ? 1u : 0u;
+  sw.WokenFence = Runtime->ArrivalWokenFence;
+  AdmissionJobAheadArrivalSwitchSet(&sw,
+      AdmissionJobAheadArrivalApply(sw.Enabled, readStatus, value));
+  Runtime->ArrivalWake = sw.Enabled ? TRUE : FALSE;
+  Runtime->ArrivalWokenFence = sw.WokenFence;
+  InterlockedExchange(&Runtime->ArrivalWakePending, sw.WakePending ? 1 : 0);
+  KeReleaseSpinLock(&adapter->SchedulerLock, oldIrql);
+}
+#endif
+
+/* Arrival wake (render_job_ahead.h). The dispatch wakes only an idle worker
+ * (WorkScheduled 0 -> 1); a worker polling a running job learns of a new
+ * head at its next poll wake. Set its poll event once for an unbound head
+ * that the prebind could take now; the worker's next iteration binds it.
+ * The kick of that head stays at the running job's completion. */
+#if ADMISSION_ARRIVAL_MEASURE_BUILD
+/* Arrival wake receipt Wom1ArrivalWake {version 1, bytes, wakes, consumed,
+ * last fence}: its own export, at most every 2 s, never flushed (an export
+ * costs ~1 ms, EXP1117), PASSIVE level only. */
+static VOID AdmissionArrivalWakeExportWindows(ADMISSION_PLATFORM_RUNTIME *runtime) {
+  HANDLE key = NULL;
+  UNICODE_STRING name;
+  LARGE_INTEGER frequency;
+  ULONGLONG now;
+  if (runtime == NULL || !runtime->ArrivalWake || runtime->Adapter == NULL ||
+      runtime->Adapter->PhysicalDeviceObject == NULL ||
+      KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+  now = (ULONGLONG)KeQueryPerformanceCounter(&frequency).QuadPart;
+  if (runtime->ArrivalExportQpc != 0ULL &&
+      now - runtime->ArrivalExportQpc < 2ULL * (ULONGLONG)frequency.QuadPart) return;
+  runtime->ArrivalExportQpc = now;
+  if (!NT_SUCCESS(IoOpenDeviceRegistryKey(runtime->Adapter->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key))) return;
+  RtlInitUnicodeString(&name, L"Wom1ArrivalWake");
+  (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, &runtime->ArrivalReceipt,
+                      sizeof(runtime->ArrivalReceipt));
+  ZwClose(key);
+}
+#endif
+
+_Use_decl_annotations_ VOID AdmissionPlatformRuntimeArrival(
+    ADMISSION_CONTEXT *Context, ULONG Fence) {
+#if ADMISSION_JOB_AHEAD_BUILD
+  ADMISSION_PLATFORM_RUNTIME *runtime =
+      Context != NULL
+          ? (ADMISSION_PLATFORM_RUNTIME *)Context->PlatformRuntime
+          : NULL;
+  ADMISSION_JOB_AHEAD_ARRIVAL arrival;
+  const ADMISSION_G4_PENDING *head;
+  KIRQL oldIrql;
+  unsigned int wake;
+  if (runtime == NULL || !runtime->ArrivalWake || runtime->JobPollTimer == NULL)
+    return;
+  RtlZeroMemory(&arrival, sizeof(arrival));
+  KeAcquireSpinLock(&Context->SchedulerLock, &oldIrql);
+  head = Context->G4PendingCount != 0u ?
+      &Context->G4Pending[Context->G4PendingHead] : NULL;
+  arrival.Enabled = 1u;
+  arrival.RunningFence =
+      (unsigned int)InterlockedCompareExchange(&runtime->ArrivalPollFence, 0, 0);
+  arrival.WorkerPolling = arrival.RunningFence != 0u ? 1u : 0u;
+  arrival.SuccessorBound =
+      InterlockedCompareExchange(&runtime->ArrivalPollBound, 0, 0) != 0 ? 1u : 0u;
+  arrival.HeadFence = head != NULL ? head->Fence : 0u;
+  arrival.HeadState = head != NULL ? (unsigned int)head->State : 0u;
+  arrival.QueuedFence = AppleAgxSchedulerQueuedFence(&Context->Scheduler, 0u, 0u);
+  arrival.WokenFence = runtime->ArrivalWokenFence;
+  wake = AdmissionJobAheadArrivalWake(&arrival);
+  if (wake) {
+    runtime->ArrivalWokenFence = arrival.HeadFence;
+    ++runtime->ArrivalReceipt.Wakes;
+    runtime->ArrivalReceipt.LastFence = Fence;
+  }
+  KeReleaseSpinLock(&Context->SchedulerLock, oldIrql);
+  if (wake) {
+    InterlockedExchange(&runtime->ArrivalWakePending, 1);
+    KeSetEvent(&runtime->JobPollTimerEvent, IO_NO_INCREMENT, FALSE);
+  }
+#else
+  UNREFERENCED_PARAMETER(Context);
+  UNREFERENCED_PARAMETER(Fence);
+#endif
+}
+
 static NTSTATUS AdmissionPlatformDestroy(
     ADMISSION_PLATFORM_RUNTIME *Runtime) {
+  /* Default-on plan, order: (1) stop the sender with the mailbox line still
+   * armed, so the stop conversation's replies reach the worker through the
+   * ring (AppleAgxBackendRuntimeStop -> firmware cleanup -> StopAsc ->
+   * AppleAgxRtkitSessionStop clears the ASC CPU RUN bit); (2) disarm and
+   * close the ISR's access (AdmissionMailboxIsrClose: in PowerOff before
+   * the power is released, and below for a runtime that never powered on;
+   * a failed release reopens); (3) flush queued DPCs; (4) only then unmap.
+   * Every STATUS_DEVICE_BUSY return leaves the line armed and the mapping
+   * in place, and the callers keep the runtime. */
   NTSTATUS status = STATUS_SUCCESS;
   KIRQL oldIrql;
   PIO_WORKITEM workItem;
@@ -7857,11 +9428,26 @@ static NTSTATUS AdmissionPlatformDestroy(
           &Runtime->CompletedOutput, Runtime->CompletedOutput.Fence))
     return STATUS_DEVICE_BUSY;
 #endif
+  /* A warm restart that failed leaves the backend Stopped with the firmware
+   * warm-stopped: the UAT and the power domain are still held (design 8.3,
+   * failure exits). The cold stop finishes that teardown; without the
+   * platform provider the backend's composed firmware IO is dead and the
+   * firmware provider's own IO is used. Both masks are 0 in every other
+   * Stopped state, so nothing changes for a runtime that never restarted. */
   if (Runtime->BackendStarted ||
-      Runtime->Backend.Phase != AppleAgxBackendRuntimeStopped) {
-    if (AppleAgxBackendRuntimeStop(&Runtime->Backend) !=
-        AppleAgxBackendRuntimeResultOk)
+      Runtime->Backend.Phase != AppleAgxBackendRuntimeStopped ||
+      Runtime->Backend.Firmware.CompletedMask != 0u ||
+      Runtime->Backend.Firmware.CleanupMask != 0u) {
+    if (!Runtime->ProviderReady &&
+        Runtime->Backend.Phase == AppleAgxBackendRuntimeStopped) {
+      if (AppleAgxFirmwareRollback(&Runtime->Backend.Firmware,
+                                   &Runtime->FirmwareIo) !=
+          AppleAgxFirmwareResultOk)
+        return STATUS_DEVICE_BUSY;
+    } else if (AppleAgxBackendRuntimeStop(&Runtime->Backend) !=
+               AppleAgxBackendRuntimeResultOk) {
       return STATUS_DEVICE_BUSY;
+    }
     Runtime->BackendStarted = FALSE;
   }
   if (Runtime->ProviderReady) {
@@ -7875,13 +9461,21 @@ static NTSTATUS AdmissionPlatformDestroy(
     return STATUS_DEVICE_BUSY;
   if (Runtime->RetainedPrepared || Runtime->Context0Lease.Count || Runtime->Context0Lease.Uncertain)
     return STATUS_DEVICE_BUSY;
+  AdmissionMailboxIsrClose(Runtime);
   if (Runtime->Powered) {
     APPLE_AGX_POWER_IO io;
     AdmissionPowerIo(Runtime, &io);
-    if (!AppleAgxPowerRelease(&io))
+    if (!AppleAgxPowerRelease(&io)) {
+      AdmissionMailboxIsrReopen(Runtime);
       return STATUS_DEVICE_BUSY;
+    }
     Runtime->Powered = FALSE;
   }
+  /* The close took the runtime from the mailbox DPC; wait out one that
+   * already held it before anything it uses is unmapped or freed. Only with
+   * the line listed: a device without it queues no mailbox DPC. */
+  if (Runtime->Adapter != NULL && Runtime->Adapter->MailboxInterruptVector != 0u)
+    KeFlushQueuedDpcs();
   if (Runtime->Initdata.Initialized &&
       AppleAgxInitdataMemoryDestroy(&Runtime->Initdata) !=
           AppleAgxInitdataMemoryResultOk)
@@ -7965,6 +9559,40 @@ static ULONG AdmissionDepth2DrillConsumeWindows(ADMISSION_CONTEXT *Context) {
 
 /* EXP2014: a default-on feature reads its device value the other way round:
  * only an explicit REG_DWORD 0 turns it off. */
+#if ADMISSION_ARRIVAL_MEASURE_BUILD
+/* KIT-ARW: REG_DWORD read with three outcomes (failed / absent / present). */
+static ULONG AdmissionPlatformSwitchRead(ADMISSION_CONTEXT *Context,
+                                         PCWSTR ValueName, ULONG *Value) {
+  HANDLE key = NULL;
+  UNICODE_STRING name;
+  ULONG bytes = 0u, result = ADMISSION_JOB_AHEAD_READ_FAILED;
+  NTSTATUS status;
+  union {
+    ULONGLONG Alignment;
+    UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+  } data;
+  PKEY_VALUE_PARTIAL_INFORMATION info =
+      (PKEY_VALUE_PARTIAL_INFORMATION)data.Buffer;
+  if (Value != NULL) *Value = 0u;
+  if (Context == NULL || Value == NULL || Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return ADMISSION_JOB_AHEAD_READ_FAILED;
+  RtlInitUnicodeString(&name, ValueName);
+  status = ZwQueryValueKey(key, &name, KeyValuePartialInformation,
+                           info, sizeof(data.Buffer), &bytes);
+  if (status == STATUS_OBJECT_NAME_NOT_FOUND) {
+    result = ADMISSION_JOB_AHEAD_READ_ABSENT;
+  } else if (NT_SUCCESS(status) && info->Type == REG_DWORD &&
+             info->DataLength == sizeof(ULONG)) {
+    *Value = *(const ULONG *)info->Data;
+    result = ADMISSION_JOB_AHEAD_READ_PRESENT;
+  }
+  ZwClose(key);
+  return result;
+}
+#endif
+
 static BOOLEAN AdmissionPlatformSwitchDisabled(ADMISSION_CONTEXT *Context,
                                               PCWSTR ValueName) {
   HANDLE key = NULL;
@@ -8112,6 +9740,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
         (ULONGLONG)frequency.QuadPart);
     AdmissionGpuPerfInitialize(&runtime->GpuPerf,
         (ULONGLONG)frequency.QuadPart);
+    AdmissionGpuPerfHistInitialize(&runtime->GpuPerfHist,
+        (ULONGLONG)frequency.QuadPart);
+    AdmissionFastDieLiveInitialize(&runtime->FastDieLive);
     AdmissionJobTopologyWindows(runtime, NULL, 0u, NULL);
   }
 #endif
@@ -8125,6 +9756,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
   KeInitializeSpinLock(&runtime->OutputLock);
   AdmissionOutputQueueInitialize(&runtime->OutputQueue);
 #endif
+  KeInitializeSpinLock(&runtime->SubmitBracketLock);
+  runtime->SubmitPending = 0;
   Context->PlatformRuntime = runtime;
   status = AdmissionMemoryRuntimeBorrowIo(Context, &runtime->MemoryIo);
   AdmissionRecordPlatformStage(Context, AdmissionPlatformMemoryIo, status);
@@ -8157,6 +9790,21 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
   runtime->AscIo.Write32 = AdmissionAscWrite32;
   runtime->AscIo.Write64 = AdmissionAscWrite64;
   runtime->AscIo.Pause = AdmissionAscPause;
+  runtime->IrqRingHead = 0;
+  runtime->IrqRingTail = 0;
+  RtlZeroMemory(&runtime->IrqRx, sizeof(runtime->IrqRx));
+  /* IRQ-completion step 1: arm the mailbox line only when the ACPI device
+   * listed it; from here the ISR owns the outbox FIFO and the worker reads
+   * it through the ring (AdmissionAscRead32/64). Arm before the publish (as
+   * AdmissionMailboxIsrReopen does): an ISR that sees the runtime while it
+   * is still unarmed drops the message instead of moving it into the ring. */
+  InterlockedExchange(&runtime->IrqWakePending, 0);
+  InterlockedExchange(&runtime->IrqOverflowLatch, 0);
+  InterlockedExchange(&runtime->MailboxIrqArmed,
+                      Context->MailboxInterruptVector != 0u ? 1 : 0);
+  (void)InterlockedExchangePointer(
+      (PVOID volatile *)&Context->MailboxIsrRuntime,
+      Context->MailboxInterruptVector != 0u ? runtime : NULL);
   AppleAgxRtkitSessionInitialize(&runtime->Rtkit);
 
   address.QuadPart = J313_AGX_G2_HANDOFF_BASE;
@@ -8208,14 +9856,84 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
    * F1); REG_DWORD Wom1ComputeOwnQueue = 0 restores the shared Queue. */
   runtime->Initdata.RenderSharedMemory.ComputeOwnQueue =
       !AdmissionPlatformSwitchDisabled(Context, L"Wom1ComputeOwnQueue") ? TRUE : FALSE;
+  /* R14 (default off): REG_DWORD Wom1PreludeNotifyGate = 1, only on Q2c
+   * (on the shared Queue a prelude has no event of its own). */
+  runtime->PreludeNotifyGate =
+      AdmissionPlatformSwitchEnabled(Context, L"Wom1PreludeNotifyGate") &&
+      runtime->Initdata.RenderSharedMemory.ComputeOwnQueue ? TRUE : FALSE;
+  runtime->PreludeGateHeld = FALSE;
+  runtime->PreludeGateFence = 0u;
+  runtime->PreludeGateStartQpc = 0ULL;
+  runtime->PreludeGateOpen = FALSE;
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  /* PT1: read before the firmware provider is started below; a value outside
+   * the accepted range is reported, never applied. */
+  {
+    ULONG percent = 0u;
+    runtime->PerfTgtUtilization = 0u;
+    runtime->PerfTgtReceipt = 0u;
+    if (AdmissionPlatformDwordValue(Context, L"Wom1PerfTgtUtilization",
+                                    &percent)) {
+      if (AgxHwdataPerfTargetValid(percent))
+        runtime->PerfTgtUtilization = percent;
+      else
+        runtime->PerfTgtReceipt = ADMISSION_GPU_PERF_TGT_IGNORED;
+    }
+  }
+  /* TH1: as PT1 - read before the firmware provider is started; out of range is reported, never applied. */
+  {
+    ULONG cc = 0u;
+    runtime->FastDieReleaseCc = 0u;
+    runtime->FastDieReleaseReceipt = 0u;
+    if (AdmissionPlatformDwordValue(Context, L"Wom1FastDieReleaseCc", &cc)) {
+      if (AgxFastDieReleaseValid(cc))
+        runtime->FastDieReleaseCc = cc;
+      else
+        runtime->FastDieReleaseReceipt = ADMISSION_GPU_PERF_TH1_IGNORED;
+    }
+  }
+  /* HWS3: as TH1 - read before the firmware provider is started; any value but 1 is reported, never applied. */
+  {
+    ULONG off = 0u;
+    runtime->Hws3Off = 0u;
+    runtime->Hws3Receipt = 0u;
+    if (AdmissionPlatformDwordValue(Context, L"Wom1Hws3Off", &off)) {
+      if (off == 1u)
+        runtime->Hws3Off = 1u;
+      else
+        runtime->Hws3Receipt = ADMISSION_GPU_PERF_HWS3_IGNORED;
+    }
+  }
+  /* CAL1: as TH1 - read before the firmware provider is started; any value but 1 is reported, never applied. */
+  {
+    ULONG on = 0u;
+    runtime->PowerModel = 0u;
+    runtime->PowerModelReceipt = 0u;
+    if (AdmissionPlatformDwordValue(Context, L"Wom1PowerModel", &on)) {
+      if (on == 1u)
+        runtime->PowerModel = 1u;
+      else
+        runtime->PowerModelReceipt = ADMISSION_GPU_PERF_CAL1_IGNORED;
+    }
+  }
+  /* C4 / B8 (default, no switch): the mask itself comes from the first power-on. */
+  runtime->TaCoreMaskReceipt = 0u;
+  runtime->TaCoreMaskRefusal = 0u;
+#endif
 #if defined(ADMISSION_OV2_ON)
   /* OV2 (default off): REG_DWORD Wom1Ov2NoHazardLead = 1, only on Q2c. The
    * device feature lets the UMD flag independent compute envelopes. */
   runtime->Ov2Enabled = runtime->Initdata.RenderSharedMemory.ComputeOwnQueue &&
       AdmissionPlatformSwitchEnabled(Context, L"Wom1Ov2NoHazardLead") ? TRUE : FALSE;
+  /* N4c-v2 (default off): REG_DWORD Wom1Ov2CrossLead = 1, only on Q2c. Its
+   * own device feature: the UMD then flags a compute envelope independent
+   * only across executions. */
+  runtime->Ov2CrossLead = runtime->Initdata.RenderSharedMemory.ComputeOwnQueue &&
+      AdmissionPlatformSwitchEnabled(Context, L"Wom1Ov2CrossLead") ? TRUE : FALSE;
   runtime->Ov2Waive = FALSE;
   AdmissionJobWindowOv2ReceiptInitialize(&runtime->Ov2Receipt);
   InterlockedExchange(&Context->GpuIndependentSubqueue, runtime->Ov2Enabled ? 1 : 0);
+  InterlockedExchange(&Context->GpuOv2CrossLead, runtime->Ov2CrossLead ? 1 : 0);
 #endif
 #if defined(ADMISSION_OV5_ON)
   /* OV5 drill (default off): REG_DWORD Wom1Ov5FragWaitDrill = 1. A drill:
@@ -8233,7 +9951,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
   runtime->Ov5Waive = FALSE;
   AdmissionJobWindowOv5WaiverReceiptInitialize(&runtime->Ov5WaiverReceipt);
   runtime->Ov5WaiverExportQpc = 0ULL;
+  runtime->Ov5SwitchQpc = 0ULL;
 #endif
+  InterlockedExchange(&runtime->Ov5Available, 0);
+  runtime->Ov5NoFeature = FALSE;
+  runtime->Ov5StartHeld = FALSE;
+  InterlockedExchange(&Context->GpuRenderTaAccepted, 0);
   runtime->Ov5Waiver = FALSE;
   InterlockedExchange(&Context->GpuRenderTaIndependent, 0);
   if (!AppleAgxRenderSharedMemoryBindRelocationObjects(
@@ -8274,6 +9997,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
   runtime->QueueIo.ReadU32 = AdmissionTransportReadU32;
   runtime->QueueIo.Quiesce = AdmissionTransportQuiesce;
   runtime->QueueIo.Recover = AdmissionTransportRecover;
+  runtime->QueueIo.HaltResumed = AdmissionTransportHaltResumed;
   runtime->QueueIo.RecoverChannel = AdmissionTransportRecoverChannel;
 
   runtime->FirmwarePrimitives.Context = runtime;
@@ -8304,6 +10028,10 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
       AdmissionFirmwareDeviceControlInit;
   runtime->FirmwarePrimitives.UpdateIdleTimestamp =
       AdmissionFirmwareIdleTimestamp;
+  /* Warm restart only; no cold path reaches either one. */
+  runtime->FirmwarePrimitives.ForceStopAsc = AdmissionFirmwareForceStopAsc;
+  runtime->FirmwarePrimitives.RevalidateFirmwareUat =
+      AdmissionFirmwareRevalidateUat;
   if (AppleAgxFirmwareProviderInitialize(
           &runtime->FirmwareProvider, &runtime->FirmwarePrimitives,
           &runtime->Handoff, &runtime->FirmwareIo) !=
@@ -8415,6 +10143,13 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
   runtime->GpuFaultUnpublished = FALSE;
   runtime->ReadFaultInfo =
       AdmissionPlatformSwitchEnabled(Context, L"Wom1GpuFaultInfoRead");
+  /* Absent or anything but REG_DWORD 1: nothing is noted, read or written. */
+  runtime->HangStream =
+      AdmissionPlatformSwitchEnabled(Context, L"Wom1GpuHangStream");
+  runtime->HangUnpublished = FALSE;
+  runtime->HangJobNext = 0u;
+  RtlZeroMemory(runtime->HangJobs, sizeof(runtime->HangJobs));
+  RtlZeroMemory(&runtime->Hang, sizeof(runtime->Hang));
   runtime->PreludeTimestampsOff =
       AdmissionPlatformSwitchEnabled(Context, L"Wom1PreludeTimestampsOff");
   runtime->TaStartTimestamps =
@@ -8427,6 +10162,13 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
       !AdmissionPlatformSwitchDisabled(Context, L"Wom1ManagerSlots");
   runtime->JobDiagnostics =
       AdmissionPlatformSwitchEnabled(Context, L"Wom1JobDiagnostics");
+  runtime->SubmitBracket =
+      AdmissionPlatformSwitchEnabled(Context, L"Wom1SubmitBracket");
+  /* Class C, default on (KMD-IRQ-COMPLETION.md default-on plan);
+   * Wom1IrqCompletion = 0 restores the predictive poll. Inert without the
+   * ACPI mailbox line: AdmissionIrqWaitActive needs MailboxIrqArmed. */
+  runtime->IrqCompletion =
+      !AdmissionPlatformSwitchDisabled(Context, L"Wom1IrqCompletion");
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   runtime->FwRxDrain =
       !AdmissionPlatformSwitchDisabled(Context, L"Wom1FwRxDrain");
@@ -8458,9 +10200,15 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
    * keeps one VM slot leased per job and released at its end. */
   Context->G3RetainedSlots =
       !AdmissionPlatformSwitchDisabled(Context, L"Wom1G3RetainedSlots") ? 1u : 0u;
+  /* F-A2 (default off): REG_DWORD Wom1SubmitRequeue = 1. */
+  Context->SubmitRequeue =
+      AdmissionPlatformSwitchEnabled(Context, L"Wom1SubmitRequeue") ? 1u : 0u;
   runtime->RcDepth2 = runtime->RcReceiptEnabled = runtime->RcExportPending = FALSE;
   runtime->Depth2General = FALSE;
   runtime->Depth2Prelude = FALSE;
+  runtime->CrossProcessPairs = FALSE;
+  runtime->XprocLeadEnabled = runtime->XprocLeadWaive = FALSE;
+  runtime->CrossProcessRenderPairs = FALSE;
   /* rc90: on by default since EXP2034 (the G4-r3 drill passed with it);
    * only REG_DWORD 0 turns it off. */
 #if ADMISSION_JOB_AHEAD_BUILD
@@ -8515,12 +10263,44 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
     if (AdmissionPlatformSwitchEnabled(Context, L"Wom1Depth2Present"))
       runtime->Depth2Capabilities |= ADMISSION_JOB_WINDOW_CAP_PRESENT_PAIRS;
   }
+  /* C1 (default off): REG_DWORD Wom1CrossProcessPairs = 1 admits a compute
+   * job behind a running plain render of another process (render_job_
+   * window.h). Only on the general depth-two window with COMPUTE_ON_3D
+   * among its classes and with retained per-process VM slots (V1): without
+   * them every job runs in slot 1 and no pair is eligible. */
+  runtime->CrossProcessPairs = runtime->Depth2General && runtime->JobDepth2Kick &&
+      Context->G3RetainedSlots != 0u &&
+      (runtime->Depth2KickClasses &
+       (1u << ADMISSION_JOB_WINDOW_BARRIER_COMPUTE_ON_3D)) != 0u &&
+      AdmissionPlatformSwitchEnabled(Context, L"Wom1CrossProcessPairs") ? TRUE : FALSE;
+  if (runtime->CrossProcessPairs)
+    runtime->Depth2Capabilities |= ADMISSION_JOB_WINDOW_CAP_CROSS_PROCESS;
+  /* C2a (default off): REG_DWORD Wom1CrossProcessPrivateLead = 1, its own
+   * switch on top of C1; Q2c as OV2 (the compute may end before the render:
+   * it must signal its own Queue's notifier). The device feature is
+   * published at the end of start. */
+  runtime->XprocLeadEnabled = runtime->CrossProcessPairs &&
+      runtime->Initdata.RenderSharedMemory.ComputeOwnQueue &&
+      AdmissionPlatformSwitchEnabled(Context, L"Wom1CrossProcessPrivateLead") ? TRUE : FALSE;
+  /* K1 (default off): REG_DWORD Wom1CrossProcessRenderPairs = 1, its own
+   * switch on top of C1 and its own capability bit: a render of another
+   * process may also follow a running render when each has a managed buffer
+   * manager slot of its own (render_job_window.h). */
+  runtime->CrossProcessRenderPairs = runtime->CrossProcessPairs &&
+      runtime->ManagerSlots &&
+      AdmissionPlatformSwitchEnabled(Context, L"Wom1CrossProcessRenderPairs") ? TRUE : FALSE;
+  if (runtime->CrossProcessRenderPairs)
+    runtime->Depth2Capabilities |= ADMISSION_JOB_WINDOW_CAP_XPROC_RENDER;
 #else
   runtime->JobAhead = FALSE;
   runtime->JobDepth2 = FALSE;
   runtime->Depth2Capabilities = 0u;
   runtime->JobDepth2Kick = FALSE;
 #endif
+  Context->G3CrossProcessPairs = runtime->CrossProcessPairs ? 1u : 0u;
+  Context->G3CrossProcessRenderPairs = runtime->CrossProcessRenderPairs ? 1u : 0u;
+  AdmissionJobWindowXprocReceiptInitialize(&runtime->XprocReceipt);
+  runtime->XprocExportQpc = 0ULL;
   /* Q23: use one queue event sequence for every compute user from startup.
    * Admission and firmware units share the existing default-off opt-in. */
   runtime->Initdata.RenderSharedMemory.ComputeQueueStamps = runtime->Depth2Prelude;
@@ -8531,6 +10311,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
       runtime->Depth2General || (runtime->ManagerSlots && !runtime->JobDepth2Kick &&
       AdmissionPlatformSwitchEnabled(Context, L"Wom1ManagerSaveOnEvict"));
   runtime->Initdata.RenderSharedMemory.ManagerDepth2 = runtime->Depth2General;
+  runtime->Initdata.RenderSharedMemory.ManagerOtherSlot =
+      runtime->CrossProcessRenderPairs ? APPLE_AGX_TRUE : APPLE_AGX_FALSE;
   /* Provider preparation already copied QueueConfig. Runtime initialization
    * occurs at BackendStart/Create below; update its retained config now. */
   runtime->Provider.QueueProvider.Config.AbortFaultSuffix = runtime->Depth2General;
@@ -8559,6 +10341,40 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
   runtime->Initdata.RenderSharedMemory.ManagerEvictContext = runtime;
 #endif
   RtlZeroMemory(&runtime->RcCurrent, sizeof(runtime->RcCurrent));
+#if ADMISSION_JOB_AHEAD_BUILD
+  /* Arrival wake (render_job_ahead.h): on with build-ahead; only REG_DWORD 0
+   * turns it off (the kill switch). */
+  runtime->ArrivalWake = runtime->JobAhead &&
+      !AdmissionPlatformSwitchDisabled(Context, L"Wom1JobArrivalWake") ? TRUE : FALSE;
+  runtime->ArrivalReceipt.Version = 1u;
+  runtime->ArrivalReceipt.Bytes = (ULONG)sizeof(runtime->ArrivalReceipt);
+  /* KIT-ARW gate (absent = read once, as standing behaviour). */
+#if ADMISSION_ARRIVAL_MEASURE_BUILD
+  runtime->ArrivalLive = runtime->JobAhead &&
+      AdmissionPlatformSwitchEnabled(Context, L"Wom1ArrivalWakeLive") ? TRUE : FALSE;
+#else
+  runtime->ArrivalLive = FALSE;
+#endif
+  runtime->ArrivalReadUs = 0ULL;
+#endif
+  /* L1b: report whether interrupt-driven completion is armed, inert (no
+   * ACPI mailbox line) or disabled, once per start (after the switch block, outside the depth-2 host models), independent of
+   * Wom1JobDiagnostics (render_mailbox_isr.h AdmissionIrqCompletionState).
+   * Receipt only: nothing reads it back. */
+  if (Context->PhysicalDeviceObject != NULL) {
+    HANDLE stateKey = NULL;
+    if (NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+            PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &stateKey))) {
+      UNICODE_STRING stateName;
+      ULONG stateValue = (ULONG)AdmissionIrqCompletionState(
+          Context->MailboxInterruptVector != 0u ? 1 : 0,
+          runtime->IrqCompletion ? 1 : 0);
+      RtlInitUnicodeString(&stateName, L"Wom1IrqCompletionState");
+      (void)ZwSetValueKey(stateKey, &stateName, 0u, REG_DWORD, &stateValue,
+                          (ULONG)sizeof(stateValue));
+      ZwClose(stateKey);
+    }
+  }
   RtlZeroMemory(&runtime->RcReceipt, sizeof(runtime->RcReceipt));
   AdmissionRcInitialize(&runtime->RcReceipt);
   RtlZeroMemory(&runtime->RcDecisions, sizeof(runtime->RcDecisions));
@@ -8601,6 +10417,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
   InterlockedExchange(&Context->TdrDrillJobs, 0);
   Context->TdrDrillAllowed =
       AdmissionPlatformSwitchEnabled(Context, L"Wom1TdrDrillAllowed");
+  /* H1 drill gate: absent or anything but REG_DWORD 1 refuses the escape. */
+  Context->FwRestartDrillAllowed =
+      AdmissionPlatformSwitchEnabled(Context, L"Wom1FwRestartDrillAllowed");
   RtlZeroMemory(&runtime->Depth2Drill, sizeof(runtime->Depth2Drill));
   runtime->Depth2Drill.Version = 1u;
   runtime->Depth2Drill.Bytes = (unsigned int)sizeof(runtime->Depth2Drill);
@@ -8612,6 +10431,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
       AdmissionPlatformSwitchEnabled(Context, L"Wom1GpuFaultRecoverChannel");
   runtime->ReadFaultControl =
       AdmissionPlatformSwitchEnabled(Context, L"Wom1GpuFaultControlRead");
+  /* TDR-H0: absent or anything but REG_DWORD 1 = no halt observation. */
+  runtime->TdrHaltObserve =
+      AdmissionPlatformSwitchEnabled(Context, L"Wom1TdrHaltObserve");
+  /* TDR-3H-R1: absent or anything but REG_DWORD 1 = no host-halt recovery. */
+  runtime->TdrHaltRecover =
+      AdmissionPlatformSwitchEnabled(Context, L"Wom1TdrHaltRecover");
   /* EXP2013/2014 validated soft faults (RC82A, GravityMark), so they are on
    * unless Wom1SoftFaults = 0. */
   runtime->SoftFaultsRequested =
@@ -8621,8 +10446,13 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
   /* EXP2196: this reset ran after the OV2 enable above and hid the
    * device feature from the UMD; publish it here, at the end of start. */
   InterlockedExchange(&Context->GpuIndependentSubqueue, runtime->Ov2Enabled ? 1 : 0);
+  InterlockedExchange(&Context->GpuOv2CrossLead, runtime->Ov2CrossLead ? 1 : 0);
+  /* C2a: likewise, after every reset of the feature words above. */
+  InterlockedExchange(&Context->GpuPrivateOnlyCompute, runtime->XprocLeadEnabled ? 1 : 0);
 #else
   InterlockedExchange(&Context->GpuIndependentSubqueue, 0);
+  InterlockedExchange(&Context->GpuOv2CrossLead, 0);
+  InterlockedExchange(&Context->GpuPrivateOnlyCompute, 0);
 #endif
   RtlZeroMemory(&runtime->PostResume, sizeof(runtime->PostResume));
   KeInitializeEvent(&runtime->WorkIdle, NotificationEvent, TRUE);
@@ -8705,7 +10535,21 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
       runtime->Initdata.RenderSharedMemory.ComputeOwnQueue ? 1u : 0u,
       runtime->Provider.QueueProvider.Config.HasCompute ? 1u : 0u) ? TRUE : FALSE;
 #endif
-  InterlockedExchange(&Context->GpuRenderTaIndependent, runtime->Ov5Waiver ? 1 : 0);
+  /* EXP2289 (diagnostic, default off): Wom1Ov5TaWaiverNoFeature = 1 keeps the KMD waiver
+   * state but does not publish the feature, so the UMD never takes its OV5 path. */
+  runtime->Ov5NoFeature = AdmissionPlatformSwitchEnabled(Context, L"Wom1Ov5TaWaiverNoFeature");
+  if (runtime->Ov5Waiver) InterlockedExchange(&Context->GpuRenderTaAccepted, 1);
+  if (runtime->Ov5NoFeature)
+    InterlockedExchange(&Context->GpuRenderTaIndependent, 0);
+  else
+    InterlockedExchange(&Context->GpuRenderTaIndependent, runtime->Ov5Waiver ? 1 : 0);
+#if defined(ADMISSION_OV5_ON)
+  /* last: from here on the worker owns the switch (AdmissionOv5SwitchReread) */
+  InterlockedExchange(&runtime->Ov5Available, (LONG)AdmissionJobWindowOv5WaiverAvailable(
+      1u, runtime->JobDepth2Kick ? 1u : 0u, runtime->Depth2KickClasses,
+      runtime->Initdata.RenderSharedMemory.ComputeOwnQueue ? 1u : 0u,
+      runtime->Provider.QueueProvider.Config.HasCompute ? 1u : 0u));
+#endif
   AdmissionRecordPlatformStage(Context, AdmissionPlatformComplete,
                                STATUS_SUCCESS);
   return STATUS_SUCCESS;
@@ -8713,7 +10557,10 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
 Fail:
   InterlockedExchange(&Context->GpuSoftFaults, 0);
   InterlockedExchange(&Context->GpuIndependentSubqueue, 0);
+  InterlockedExchange(&Context->GpuOv2CrossLead, 0);
+  InterlockedExchange(&Context->GpuPrivateOnlyCompute, 0);
   InterlockedExchange(&Context->GpuRenderTaIndependent, 0);
+  InterlockedExchange(&Context->GpuRenderTaAccepted, 0);
   {
     NTSTATUS cleanup=AdmissionPlatformDestroy(runtime);
 #ifdef APPLE_AGX_BACKEND_QUALIFICATION
@@ -8740,10 +10587,16 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStop(
     return STATUS_SUCCESS;
   InterlockedExchange(&Context->GpuSoftFaults, 0);
   InterlockedExchange(&Context->GpuIndependentSubqueue, 0);
+  InterlockedExchange(&Context->GpuOv2CrossLead, 0);
+  InterlockedExchange(&Context->GpuPrivateOnlyCompute, 0);
   InterlockedExchange(&Context->GpuRenderTaIndependent, 0);
+  InterlockedExchange(&runtime->Ov5Available, 0);
   status = AdmissionPlatformDestroy(runtime);
+  /* again: the worker may have been inside AdmissionOv5SwitchReread */
+  InterlockedExchange(&Context->GpuRenderTaIndependent, 0);
   if (!NT_SUCCESS(status))
     return status;
+  InterlockedExchange(&Context->GpuRenderTaAccepted, 0);
   if (runtime->TimerResolutionRaised) {
     (void)ExSetTimerResolution(0u, FALSE);
     runtime->TimerResolutionRaised = FALSE;
@@ -8753,9 +10606,520 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStop(
   return STATUS_SUCCESS;
 }
 
-/* G4-r3 (EXP1296): the retained firmware cannot be stopped and restarted
- * (EXP1241, EXP1278): the former reset stopped RTKit and then refused, a
- * 0x116 on every TDR with a job active. Resetting keeps a new worker from
+/* RQ-1 (EXP3181): RemoveDevice's first step. The head of
+ * AdmissionPlatformDestroy without its refusals: Stopping refuses new jobs,
+ * the worker gets 2 s to go idle, then the job thread is told to stop and
+ * waited for (2 s) and the job poll timer is deleted (waiting for a running
+ * callback). Firmware, mailbox and mappings stay for Destroy, which skips
+ * what is gone. FALSE: a worker or the thread was still running. */
+_Use_decl_annotations_ BOOLEAN AdmissionPlatformRuntimeQuiesce(
+    ADMISSION_CONTEXT *Context) {
+  ADMISSION_PLATFORM_RUNTIME *runtime;
+  LARGE_INTEGER timeout;
+  KIRQL oldIrql;
+  BOOLEAN idle;
+  if (Context == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return FALSE;
+  runtime = (ADMISSION_PLATFORM_RUNTIME *)Context->PlatformRuntime;
+  if (runtime == NULL)
+    return TRUE;
+  InterlockedExchange(&runtime->Stopping, 1);
+  timeout.QuadPart = -20000000LL;
+  if (runtime->WorkItem != NULL)
+    (void)KeWaitForSingleObject(&runtime->WorkIdle, Executive, KernelMode,
+                                FALSE, &timeout);
+  KeAcquireSpinLock(&Context->SchedulerLock, &oldIrql);
+  idle = InterlockedCompareExchange(&runtime->WorkScheduled, 0, 0) == 0 &&
+         InterlockedCompareExchange(&runtime->WorkersActive, 0, 0) == 0;
+  KeReleaseSpinLock(&Context->SchedulerLock, oldIrql);
+  if (!idle)
+    return FALSE;
+  if (runtime->JobThreadObject != NULL) {
+    InterlockedExchange(&runtime->JobThreadStop, 1);
+    KeSetEvent(&runtime->JobThreadWake, IO_NO_INCREMENT, FALSE);
+    if (KeWaitForSingleObject(runtime->JobThreadObject, Executive, KernelMode,
+                              FALSE, &timeout) != STATUS_SUCCESS)
+      return FALSE;
+    ObDereferenceObject(runtime->JobThreadObject);
+    runtime->JobThreadObject = NULL;
+  }
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  if (runtime->JobPollTimer != NULL) {
+    (void)ExDeleteTimer(runtime->JobPollTimer, TRUE, TRUE, NULL);
+    runtime->JobPollTimer = NULL;
+  }
+#endif
+  return TRUE;
+}
+
+/* TDR stage 2b: the KMD half of the warm firmware restart
+ * (investigation/analysis/TDR-FIRMWARE-RESTART-RECOVERY.md 8.3, with the
+ * section 9 corrections and the section 10 notes). Untested on hardware
+ * until H1. */
+
+/* First 64 bytes of the firmware status block; FALSE when it is unmapped. */
+static BOOLEAN AdmissionFwRestartFirmwareStatus(
+    const ADMISSION_PLATFORM_RUNTIME *runtime, unsigned int *Words) {
+  const APPLE_AGX_MEMORY_OBJECT *status =
+      &runtime->Initdata.DataObjects[AppleAgxInitdataMemoryFirmwareStatus];
+  ULONG index;
+  if (status->CpuAddress == NULL || status->Length < 16u * sizeof(ULONG))
+    return FALSE;
+  KeMemoryBarrier();
+  for (index = 0u; index < 16u; ++index)
+    Words[index] = ((const volatile ULONG *)status->CpuAddress)[index];
+  return TRUE;
+}
+
+/* SchedulerLock held. Nothing is with the firmware and nothing is on its way
+ * there: no packet, no pending or dispatched fence, no worker, backend and
+ * queues at rest. AdmissionPlatformRuntimeSubmit tests Resetting under the
+ * same lock, so taking Resetting while this holds admits no later worker. */
+static BOOLEAN AdmissionFwRestartIdleLocked(
+    ADMISSION_CONTEXT *Context, ADMISSION_PLATFORM_RUNTIME *runtime) {
+  return AdmissionRenderPacketState(&Context->RenderPacket) ==
+                 AdmissionRenderPacketEmpty &&
+             Context->G4PendingCount == 0u &&
+             Context->DispatchedFence == 0u &&
+             AppleAgxSchedulerActiveFence(&Context->Scheduler, 0u, 0u) == 0u &&
+             AppleAgxSchedulerKickedFence(&Context->Scheduler) == 0u &&
+             InterlockedCompareExchange(&runtime->WorkScheduled, 0, 0) == 0 &&
+             InterlockedCompareExchange(&runtime->WorkersActive, 0, 0) == 0 &&
+             runtime->Backend.Phase == AppleAgxBackendRuntimeReady &&
+             runtime->Backend.PendingSubmission.Submission.Fence == 0u &&
+             !runtime->Backend.SuccessorPending &&
+             runtime->Provider.QueueProvider.Phase ==
+                 AppleAgxG13QueueProviderCreated &&
+             runtime->Provider.QueueProvider.PendingFence == 0u &&
+             runtime->Provider.QueueProvider.Runtime.PendingFence == 0u &&
+             runtime->Provider.QueueProvider.Runtime.Successor.Fence == 0u
+             ? TRUE
+             : FALSE;
+}
+
+/* Design 8.3 step 4 and 8.4: every firmware-visible word of the stopped
+ * lifetime (stamps, channel and FW RX rings, RegionC, firmware status) goes
+ * with the old graph; the new one gets the queue image bound exactly as
+ * AdmissionPlatformRuntimeStart binds it. Caller: ASC stopped, no context-0
+ * lease, queue provider destroyed. */
+static BOOLEAN AdmissionFwRestartRebuildGraph(
+    ADMISSION_CONTEXT *Context, ADMISSION_PLATFORM_RUNTIME *runtime) {
+  if (AppleAgxInitdataMemoryDestroy(&runtime->Initdata) !=
+          AppleAgxInitdataMemoryResultOk ||
+      AppleAgxInitdataMemoryPrepareBroker(
+          &runtime->Initdata, &runtime->MemoryIo, &runtime->Snapshot) !=
+          AppleAgxInitdataMemoryResultOk)
+    return FALSE;
+  RtlCopyMemory(runtime->QueueObjects, Context->BackendImage.Objects,
+                sizeof(runtime->QueueObjects));
+  return AppleAgxRenderSharedMemoryBindRelocationObjects(
+             &runtime->Initdata.RenderSharedMemory,
+             Context->BackendImage.ArenaCpuAddress,
+             Context->BackendImage.ArenaBytes, runtime->QueueObjects,
+             APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT) &&
+         AppleAgxApplyRelocations(
+             runtime->QueueObjects,
+             APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT,
+             AppleAgxRenderTemplateRelocations(),
+             AppleAgxRenderTemplateRelocationCount()) &&
+         AppleAgxRenderSharedMemoryInitializeComputeQueue(
+             &runtime->Initdata.RenderSharedMemory)
+             ? TRUE
+             : FALSE;
+}
+
+/* Design 8.4: per-firmware-lifetime state the shared layer does not own.
+ * Caller: worker idle, ISR closed (the mailbox ring has no producer). */
+static VOID AdmissionFwRestartResetKmdState(
+    ADMISSION_PLATFORM_RUNTIME *runtime) {
+  AppleAgxCompletionTransactionInitialize(&runtime->Completion);
+  AdmissionDynamicOverlayStateInitialize(&runtime->DynamicOverlayState);
+  RtlZeroMemory(&runtime->DynamicOverlayPlan,
+                sizeof(runtime->DynamicOverlayPlan));
+  runtime->DynamicJob = NULL;
+  runtime->DynamicStorage = NULL;
+  runtime->DynamicStorageBytes = 0u;
+#if defined(APPLE_AGX_SUBMIT_QUALIFICATION)
+  runtime->NativeCommandHash = 0;
+  RtlZeroMemory(&runtime->NativeBindings, sizeof(runtime->NativeBindings));
+  RtlZeroMemory(&runtime->NativeGraphReceipt,
+                sizeof(runtime->NativeGraphReceipt));
+#endif
+  runtime->CompletionContext = NULL;
+  RtlZeroMemory(&runtime->Progress, sizeof(runtime->Progress));
+  runtime->ProgressValid = FALSE;
+  InterlockedExchange64(&runtime->LastProgressMs, 0);
+  InterlockedExchange64(&runtime->LastPollMs, 0);
+  runtime->JobSubmitMs = 0ULL;
+  /* The new firmware counts its halts from the rebuilt status block. */
+  runtime->HaltResumed = FALSE;
+  runtime->ResumedHaltCount = 0u;
+  InterlockedExchange(&runtime->TdrHaltPending, 0);
+  /* The template buffer manager's InitBM named a slot to the old firmware. */
+  runtime->UnmanagedInitBmSlot = 0u;
+  runtime->AheadManager = NULL;
+  /* Replies of the stop conversation must not be read by the next boot. */
+  runtime->IrqRingHead = 0;
+  runtime->IrqRingTail = 0;
+  InterlockedExchange(&runtime->IrqWakePending, 0);
+  InterlockedExchange(&runtime->IrqOverflowLatch, 0);
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  /* AdmissionPlatformRuntimeStart sets these on the provider after its
+   * initialization; a re-initialized provider has the config defaults. */
+  runtime->Provider.QueueProvider.Config.AbortFaultSuffix =
+      runtime->Depth2General;
+  runtime->Provider.QueueProvider.Config.StampCompletion =
+      runtime->Initdata.RenderSharedMemory.StampCompletion;
+#endif
+}
+
+/* The restart proper. Caller owns the runtime: Resetting and FwRestartActive
+ * set, worker idle, nothing in flight (AdmissionFwRestartIdleLocked). */
+static NTSTATUS AdmissionPlatformRuntimeRestartOwned(
+    ADMISSION_CONTEXT *Context, ADMISSION_PLATFORM_RUNTIME *runtime,
+    ADMISSION_GPU_FW_RESTART_RECEIPT *Receipt) {
+  const ULONGLONG start = AdmissionPlatformNowMs();
+  const BOOLEAN listed = Context->MailboxInterruptVector != 0u ? TRUE : FALSE;
+  APPLE_AGX_BACKEND_RUNTIME_RESULT result;
+  APPLE_AGX_ASC_U32 control = 0u;
+  ULONGLONG mark;
+  NTSTATUS status;
+
+  {
+    const ULONG restarts = Receipt->Restarts, succeeded = Receipt->Succeeded;
+    const ULONG refused = Receipt->Refused, reason = Receipt->RefusedReason;
+    RtlZeroMemory(Receipt, sizeof(*Receipt));
+    Receipt->Restarts = restarts + 1u;
+    Receipt->Succeeded = succeeded;
+    Receipt->Refused = refused;
+    Receipt->RefusedReason = reason;
+  }
+  Receipt->Stage = (ULONG)AdmissionFwRestartStageOwned;
+  Receipt->Status = (ULONG)STATUS_PENDING;
+  Receipt->EpochBefore = runtime->RetainedEpoch;
+  Receipt->RtkitMailboxValid =
+      (runtime->Rtkit.InboxAtFailureValid ? 1u : 0u) |
+      (runtime->Rtkit.OutboxAtFailureValid ? 2u : 0u);
+  Receipt->RtkitCrashed = runtime->Rtkit.CrashlogCrashed ? 1u : 0u;
+  if (listed)
+    Receipt->Flags |= ADMISSION_FW_RESTART_FLAG_LINE_LISTED;
+  if (AdmissionFwRestartFirmwareStatus(runtime, Receipt->FirmwareStatusBefore))
+    Receipt->Flags |= ADMISSION_FW_RESTART_FLAG_STATUS_BEFORE;
+  runtime->FwRestartRetainedMask = 0u;
+  runtime->FwRestartRetainedFlags = 0u;
+  runtime->FwRestartEpochSeen = 0ULL;
+  runtime->FwRestartWarmPublished = FALSE;
+
+  /* 8.3 step 1: queues, render context and arena go as in an ordinary stop;
+   * the firmware stops orderly (AP 0x10, IOP 0x10, RUN off, read back) and
+   * keeps its UAT and its power. The StopAsc primitive closes the ISR once
+   * the stop is proven. Not Ok: the restart has failed; never forced here
+   * (a forced stop of an answering firmware is a different experiment). */
+  Receipt->Stage = (ULONG)AdmissionFwRestartStageStopWarm;
+  Receipt->StopKind = ADMISSION_FW_RESTART_STOP_ORDERLY;
+  result = AppleAgxBackendRuntimeStopWarm(&runtime->Backend);
+  Receipt->BackendStopResult = (ULONG)result;
+  Receipt->StopMs = (ULONG)(AdmissionPlatformNowMs() - start);
+  if (result != AppleAgxBackendRuntimeResultOk) {
+    status = STATUS_DEVICE_HARDWARE_ERROR;
+    goto Exit;
+  }
+
+  /* 8.3 step 4, checked before anything is destroyed: the stop proof. RUN
+   * reads 0, the session agrees, the ISR no longer has the runtime and the
+   * context-0 mappings of the old graph are retired. Raw mailbox control
+   * words are recorded as found (the ISR is closed: these reads bypass the
+   * ring and pop nothing). */
+  Receipt->Stage = (ULONG)AdmissionFwRestartStageStopProof;
+  if (AppleAgxAscReadCpuControl(&runtime->AscIo, &control) ==
+      AppleAgxAscResultOk) {
+    Receipt->CpuControlAfterStop = control;
+    Receipt->Flags |= ADMISSION_FW_RESTART_FLAG_CPU_CONTROL_READ;
+  }
+  if (Context->MailboxIsrRuntime != (PVOID)runtime)
+    Receipt->Flags |= ADMISSION_FW_RESTART_FLAG_ISR_CLOSED;
+  if (runtime->Rtkit.Running != APPLE_AGX_RTKIT_FALSE ||
+      (Receipt->Flags & ADMISSION_FW_RESTART_FLAG_CPU_CONTROL_READ) == 0u ||
+      (control & APPLE_AGX_ASC_CPU_RUN) != 0u ||
+      (Receipt->Flags & ADMISSION_FW_RESTART_FLAG_ISR_CLOSED) == 0u ||
+      runtime->Context0Lease.Count != 0u || runtime->Context0Lease.Uncertain) {
+    status = STATUS_DEVICE_HARDWARE_ERROR;
+    goto Exit;
+  }
+  {
+    APPLE_AGX_ASC_U32 word = 0u;
+    if (AppleAgxAscReadInboxControl(&runtime->AscIo, &word) ==
+        AppleAgxAscResultOk) {
+      Receipt->InboxControlAfterStop = word;
+      Receipt->Flags |= ADMISSION_FW_RESTART_FLAG_INBOX_READ;
+    }
+    word = 0u;
+    if (AppleAgxAscReadOutboxControl(&runtime->AscIo, &word) ==
+        AppleAgxAscResultOk) {
+      Receipt->OutboxControlAfterStop = word;
+      Receipt->Flags |= ADMISSION_FW_RESTART_FLAG_OUTBOX_READ;
+    }
+  }
+  /* A mailbox DPC queued before the close may still be on its way. */
+  if (listed)
+    KeFlushQueuedDpcs();
+
+  /* 8.3 step 2. */
+  Receipt->Stage = (ULONG)AdmissionFwRestartStageProviderDestroy;
+  mark = AdmissionPlatformNowMs();
+  runtime->BackendStarted = FALSE;
+  if (!AppleAgxPlatformProviderDestroy(&runtime->Provider)) {
+    status = STATUS_DEVICE_HARDWARE_ERROR;
+    goto Exit;
+  }
+  runtime->ProviderReady = FALSE;
+
+  /* 8.3 step 3: the first job of the new lifetime carries sequence 1. */
+  Receipt->Stage = (ULONG)AdmissionFwRestartStageQueueLifetime;
+  if (!AdmissionBackendImageRestartQueueLifetime(&Context->BackendImage)) {
+    status = STATUS_INVALID_DEVICE_STATE;
+    goto Exit;
+  }
+
+  /* 8.3 step 4. RetainedPrepared stays TRUE: the root is kept. */
+  Receipt->Stage = (ULONG)AdmissionFwRestartStageGraphRebuild;
+  if (!AdmissionFwRestartRebuildGraph(Context, runtime)) {
+    status = STATUS_INSUFFICIENT_RESOURCES;
+    goto Exit;
+  }
+
+  /* 8.3 step 5. AppleAgxBackendRuntimeInitialize is NOT called: it would
+   * forget the retained UAT and power the warm start needs. */
+  Receipt->Stage = (ULONG)AdmissionFwRestartStageProviderInitialize;
+  RtlZeroMemory(&runtime->PlatformIo, sizeof(runtime->PlatformIo));
+  if (!AppleAgxPlatformProviderInitialize(
+          &runtime->Provider, &runtime->ProviderConfig,
+          &runtime->PlatformIo)) {
+    status = STATUS_DEVICE_CONFIGURATION_ERROR;
+    goto Exit;
+  }
+  runtime->ProviderReady = TRUE;
+  runtime->RuntimeIo.Firmware = runtime->PlatformIo.Firmware;
+  AdmissionFwRestartResetKmdState(runtime);
+  Receipt->RebuildMs = (ULONG)(AdmissionPlatformNowMs() - mark);
+
+  /* Design 9.4: the ISR gets the runtime back (armed first, then published)
+   * before the CPU can send again. */
+  Receipt->Stage = (ULONG)AdmissionFwRestartStageIsrReopen;
+  AdmissionMailboxIsrReopen(runtime);
+  if (listed) {
+    if (Context->MailboxIsrRuntime != (PVOID)runtime) {
+      status = STATUS_INVALID_DEVICE_STATE;
+      goto Exit;
+    }
+    Receipt->Flags |= ADMISSION_FW_RESTART_FLAG_ISR_REOPENED;
+  }
+
+  /* 8.3 step 6: RevalidateFirmwareUat (no PREPARE), then the cold start's
+   * own phases from BootAsc on; the root publish inside is the warm one (no
+   * ACTIVATE). A failed step warm-stops again through the same StopAsc
+   * primitive, which closes the ISR again. */
+  Receipt->Stage = (ULONG)AdmissionFwRestartStageStartWarm;
+  mark = AdmissionPlatformNowMs();
+  result = AppleAgxBackendRuntimeStartWarm(&runtime->Backend,
+                                           &runtime->RuntimeIo);
+  Receipt->BackendStartResult = (ULONG)result;
+  Receipt->BootMs = (ULONG)(AdmissionPlatformNowMs() - mark);
+  AdmissionRecordBackendStartResult(Context, result);
+  if (result != AppleAgxBackendRuntimeResultOk) {
+    /* The orderly warm stop refuses a session whose management boot never
+     * became Ready, so a boot that died before HELLO leaves RUN on. The
+     * experiment is over by then; do not leave a half-booted CPU running
+     * (the cold path's StopAsc does the same on a failed first boot). */
+    if (runtime->Rtkit.Running != APPLE_AGX_RTKIT_FALSE &&
+        AppleAgxFirmwareForceStopWarm(&runtime->Backend.Firmware,
+                                      &runtime->Backend.Io.Firmware) ==
+            AppleAgxFirmwareResultOk) {
+      Receipt->StopKind = ADMISSION_FW_RESTART_STOP_FORCED;
+      Receipt->Flags |= ADMISSION_FW_RESTART_FLAG_FORCED_AFTER_BOOT;
+    }
+    if (runtime->Rtkit.Running == APPLE_AGX_RTKIT_FALSE)
+      AdmissionMailboxIsrClose(runtime);
+    status = STATUS_DEVICE_HARDWARE_ERROR;
+    goto Exit;
+  }
+
+  /* 8.3 step 7: no ring index, InitBM or NewQueue state of the old lifetime
+   * may reach the first submission. */
+  Receipt->Stage = (ULONG)AdmissionFwRestartStageLifetimeFresh;
+  if (!AppleAgxG13QueueRuntimeLifetimeIsFresh(
+          &runtime->Provider.QueueProvider.Runtime)) {
+    status = STATUS_INVALID_DEVICE_STATE;
+    goto Exit;
+  }
+  Receipt->Flags |= ADMISSION_FW_RESTART_FLAG_LIFETIME_FRESH;
+
+  /* 8.3 step 8. */
+  runtime->BackendStarted = TRUE;
+  if (AdmissionFwRestartFirmwareStatus(runtime, Receipt->FirmwareStatusAfter))
+    Receipt->Flags |= ADMISSION_FW_RESTART_FLAG_STATUS_AFTER;
+  Receipt->Stage = (ULONG)AdmissionFwRestartStageComplete;
+  ++Receipt->Succeeded;
+  status = STATUS_SUCCESS;
+
+Exit:
+  Receipt->Status = (ULONG)status;
+  Receipt->TotalMs = (ULONG)(AdmissionPlatformNowMs() - start);
+  Receipt->FirmwarePhase = (ULONG)runtime->Backend.Firmware.Phase;
+  Receipt->FirmwareCompletedMask = runtime->Backend.Firmware.CompletedMask;
+  Receipt->FirmwareCleanupMask = runtime->Backend.Firmware.CleanupMask;
+  Receipt->FirmwareLastResult = (ULONG)runtime->Backend.Firmware.LastResult;
+  Receipt->ProviderState = runtime->FirmwareProvider.State;
+  Receipt->RetainedCommandMask = runtime->FwRestartRetainedMask;
+  Receipt->RetainedFlags = runtime->FwRestartRetainedFlags;
+  Receipt->EpochAfter = runtime->FwRestartEpochSeen;
+  if (runtime->FwRestartWarmPublished)
+    Receipt->Flags |= ADMISSION_FW_RESTART_FLAG_WARM_PUBLISH;
+  return status;
+}
+
+/* Wom1GpuReset carries the restart record; a restart may be the first writer
+ * of the receipt in a boot. */
+static VOID AdmissionFwRestartPublish(ADMISSION_CONTEXT *Context) {
+  Context->GpuReset.Version = ADMISSION_GPU_RESET_RECEIPT_VERSION;
+  Context->GpuReset.Bytes = (ULONG)sizeof(Context->GpuReset);
+  AdmissionRecordGpuReset(Context);
+}
+
+_Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeRestart(
+    ADMISSION_CONTEXT *Context) {
+  ADMISSION_PLATFORM_RUNTIME *runtime;
+  ADMISSION_GPU_FW_RESTART_RECEIPT *receipt;
+  LARGE_INTEGER interval;
+  ULONG refused = 0u;
+  NTSTATUS status = STATUS_SUCCESS;
+  KIRQL oldIrql;
+
+  if (Context == NULL)
+    return STATUS_INVALID_PARAMETER;
+  receipt = &Context->GpuReset.Restart;
+  runtime = (ADMISSION_PLATFORM_RUNTIME *)Context->PlatformRuntime;
+  if (KeGetCurrentIrql() != PASSIVE_LEVEL || runtime == NULL ||
+      !runtime->BackendStarted || !runtime->ProviderReady ||
+      runtime->FirmwareIo.RevalidateFirmwareUat == NULL ||
+      InterlockedCompareExchange(&runtime->Stopping, 0, 0) != 0) {
+    refused = ADMISSION_FW_RESTART_REFUSED_STATE;
+    status = STATUS_INVALID_DEVICE_STATE;
+  } else if (InterlockedCompareExchange(&Context->SchedulerFaulted, 0, 0) !=
+             0) {
+    refused = ADMISSION_FW_RESTART_REFUSED_FAULTED;
+    status = STATUS_DEVICE_NOT_READY;
+  } else {
+    BOOLEAN owned = FALSE;
+    KeAcquireSpinLock(&Context->SchedulerLock, &oldIrql);
+    if (AdmissionFwRestartIdleLocked(Context, runtime) &&
+        InterlockedCompareExchange(&runtime->Resetting, 1, 0) == 0)
+      owned = TRUE;
+    KeReleaseSpinLock(&Context->SchedulerLock, oldIrql);
+    if (!owned) {
+      refused = ADMISSION_FW_RESTART_REFUSED_BUSY;
+      status = STATUS_DEVICE_BUSY;
+    } else {
+      /* The worker's finished path may still be returning. */
+      interval.QuadPart =
+          -10000LL * (LONGLONG)ADMISSION_RESET_QUIESCE_TIMEOUT_MS;
+      if (KeWaitForSingleObject(&runtime->WorkIdle, Executive, KernelMode,
+                                FALSE, &interval) != STATUS_SUCCESS) {
+        InterlockedExchange(&runtime->Resetting, 0);
+        refused = ADMISSION_FW_RESTART_REFUSED_WORKER;
+        status = STATUS_DEVICE_BUSY;
+      }
+    }
+  }
+  if (refused != 0u) {
+    ++receipt->Refused;
+    receipt->RefusedReason = refused;
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL)
+      AdmissionFwRestartPublish(Context);
+    return status;
+  }
+
+  InterlockedExchange(&runtime->FwRestartActive, 1);
+  status = AdmissionPlatformRuntimeRestartOwned(Context, runtime, receipt);
+  InterlockedExchange(&runtime->FwRestartActive, 0);
+  /* Fail closed: a runtime that did not come back takes no more work and
+   * DxgkDdiRestartFromTimeout / the engine status report it not ready. */
+  if (!NT_SUCCESS(status))
+    InterlockedCompareExchange(&Context->SchedulerFaulted,
+                               0x40000L | __LINE__, 0);
+  InterlockedExchange(&runtime->Resetting, 0);
+  KeSetEvent(&runtime->SlotEvent, IO_NO_INCREMENT, FALSE);
+  AdmissionFwRestartPublish(Context);
+  /* Work queued while the restart owned the runtime was refused a worker. */
+  if (NT_SUCCESS(status))
+    AdmissionDispatchQueuedWork(Context);
+  return status;
+}
+
+/* Hardware stage H1's only way in. The escape buffer is in and out. */
+_Use_decl_annotations_ NTSTATUS AdmissionPlatformFwRestartDrillEscape(
+    ADMISSION_CONTEXT *Context, const DXGKARG_ESCAPE *Args) {
+  ADMISSION_FW_RESTART_DRILL drill;
+  NTSTATUS status;
+  if (Context == NULL || Args == NULL || Args->pPrivateDriverData == NULL ||
+      Args->PrivateDriverDataSize != sizeof(drill))
+    return STATUS_INVALID_PARAMETER;
+  if (!Context->FwRestartDrillAllowed) {
+    ++Context->GpuReset.Restart.Refused;
+    Context->GpuReset.Restart.RefusedReason =
+        ADMISSION_FW_RESTART_REFUSED_NOT_ALLOWED;
+    return STATUS_NOT_SUPPORTED;
+  }
+  RtlCopyMemory(&drill, Args->pPrivateDriverData, sizeof(drill));
+  if (drill.Magic != ADMISSION_FW_RESTART_DRILL_MAGIC ||
+      drill.Version != ADMISSION_FW_RESTART_DRILL_VERSION ||
+      drill.Bytes != sizeof(drill) ||
+      drill.Operation != ADMISSION_FW_RESTART_DRILL_WARM_ORDERLY) {
+    ++Context->GpuReset.Restart.Refused;
+    Context->GpuReset.Restart.RefusedReason =
+        ADMISSION_FW_RESTART_REFUSED_PAYLOAD;
+    return STATUS_INVALID_PARAMETER;
+  }
+  status = AdmissionPlatformRuntimeRestart(Context);
+  drill.Status = (unsigned int)status;
+  drill.Stage = Context->GpuReset.Restart.Stage;
+  drill.Restarts = Context->GpuReset.Restart.Restarts;
+  drill.Succeeded = Context->GpuReset.Restart.Succeeded;
+  RtlCopyMemory(Args->pPrivateDriverData, &drill, sizeof(drill));
+  /* The verdict travels in the payload and in Wom1GpuReset. Whether dxgkrnl
+   * copies the escape buffer back on a failing NTSTATUS is not documented,
+   * so an attempted restart always returns success here. */
+  return STATUS_SUCCESS;
+}
+
+/* Wom1GpuReset v5: the failure class of a reset wait this thread ran, from
+ * CPU-owned state and firmware-shared words only (no ASC or SGX read). */
+static VOID AdmissionGpuResetCaptureClass(
+    ADMISSION_PLATFORM_RUNTIME *runtime, ULONG Outcome,
+    ADMISSION_GPU_RESET_RECEIPT *Receipt) {
+  const volatile ULONG *status = (const volatile ULONG *)runtime->Initdata
+      .DataObjects[AppleAgxInitdataMemoryFirmwareStatus].CpuAddress;
+  const ULONG halted = status != NULL ? status[0x20u / 4u] : MAXULONG;
+  Receipt->HaltCount = status != NULL ? status[0x10u / 4u] : 0u;
+  Receipt->RtkitCrashed = runtime->Rtkit.CrashlogCrashed ? 1u : 0u;
+  Receipt->MailboxValid = (runtime->Rtkit.InboxAtFailureValid ? 1u : 0u) |
+                          (runtime->Rtkit.OutboxAtFailureValid ? 2u : 0u);
+  Receipt->InboxControl = runtime->Rtkit.InboxAtFailureValid
+      ? runtime->Rtkit.InboxControlAtFailure : 0u;
+  Receipt->OutboxControl = runtime->Rtkit.OutboxAtFailureValid
+      ? runtime->Rtkit.OutboxControlAtFailure : 0u;
+  Receipt->FailureClass = AdmissionGpuResetFailureClass(
+      Outcome, Receipt->RtkitCrashed, halted,
+      runtime->Provider.QueueProvider.Runtime.RecoveryPending ? 1u : 0u);
+}
+
+/* G4-r3 (EXP1296): the former reset stopped RTKit and then refused, a 0x116
+ * on every TDR with a job active (EXP1241, EXP1278). Whether the retained
+ * firmware can be restarted in the same boot was not tested by those runs:
+ * the reset paths refused by design and the one restart candidate, EXP589,
+ * was built and never run (TDR-FIRMWARE-RESTART-RECOVERY.md 0.2). The warm
+ * restart below (AdmissionPlatformRuntimeRestart) is that test's mechanism
+ * and no reset DDI calls it yet. Resetting keeps a new worker from
  * starting and makes the running one leave its poll loop; this thread then
  * polls the provider itself, so a worker that left early (SchedulerFaulted)
  * cannot strand the job. The job leaves the active slot only through
@@ -8948,6 +11312,11 @@ _Use_decl_annotations_ ULONG AdmissionPlatformRuntimeUnheldKicked(
   return held ? 0u : kicked;
 }
 
+static VOID AdmissionTdrRecoverQuiesceSample(ADMISSION_PLATFORM_RUNTIME *runtime,
+    ADMISSION_GPU_RESET_RECEIPT *Receipt, ULONG Drained, BOOLEAN Final);
+static VOID AdmissionTdrRecoverQuiesceLate(ADMISSION_PLATFORM_RUNTIME *runtime,
+    ADMISSION_GPU_RESET_RECEIPT *Receipt);
+
 _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeQuiesceActive(
     ADMISSION_CONTEXT *Context, ULONG Fence, ULONG TimeoutMs,
     ADMISSION_GPU_RESET_RECEIPT *Receipt) {
@@ -8984,6 +11353,11 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeQuiesceActive(
   if (Receipt != NULL)
     AdmissionGpuRecoverySnapshot(&runtime->Provider.QueueProvider.Runtime,
                                  &Receipt->RetirementBefore);
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  AdmissionHangStreamCapture(runtime,
+      runtime->Provider.QueueProvider.Runtime.PendingFence,
+      ADMISSION_GPU_HANG_SOURCE_RESET, 0u);
+#endif
   if (runtime->PostResume.Fence != Fence) {
     /* A new job: the force state of Wom1GpuFaultPostResume belongs to the
      * previous one. Owned here: Resetting is set and the worker is idle. */
@@ -8998,6 +11372,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeQuiesceActive(
   for (;;) {
     APPLE_AGX_BACKEND_U32 drained = 0u;
     APPLE_AGX_BACKEND_U32 completed = 0u;
+    /* Before the end of the job is accepted: it may have ended by itself
+     * while the halt was on its way. */
+    AdmissionTdrRecoverQuiesceLate(runtime, Receipt);
     KeAcquireSpinLock(&Context->SchedulerLock, &oldIrql);
     active = AdmissionRenderPacketState(&Context->RenderPacket) ==
                  AdmissionRenderPacketActive &&
@@ -9093,6 +11470,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeQuiesceActive(
 #endif
     if (!AppleAgxPlatformProviderPoll(
             &runtime->Provider, 64u, &drained, &completed)) {
+      AdmissionTdrRecoverQuiesceSample(runtime, Receipt, (ULONG)drained, FALSE);
       runtime->PostResume.PollFailure = AdmissionPostResumePollFailure(
           ADMISSION_GPU_POST_RESUME_POLL_PROVIDER,
           (ULONG)runtime->Provider.LastPollGuard,
@@ -9102,6 +11480,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeQuiesceActive(
       status = STATUS_DEVICE_HARDWARE_ERROR;
       break;
     }
+    /* TDR-3H-R1: read-only sample while a host-halt resume is armed. */
+    AdmissionTdrRecoverQuiesceSample(runtime, Receipt, (ULONG)drained, FALSE);
     if (runtime->Backend.Phase == AppleAgxBackendRuntimeSubmitted) {
       interval.QuadPart = -10000LL;
       (void)KeDelayExecutionThread(KernelMode, FALSE, &interval);
@@ -9118,8 +11498,11 @@ Exit:
    * that did not leave still owns the provider and its receipts. */
   if (outcome != AdmissionGpuResetQuiesceWorker) {
     if (Receipt != NULL)
+      AdmissionGpuResetCaptureClass(runtime, (ULONG)outcome, Receipt);
+    if (Receipt != NULL)
       AdmissionGpuRecoverySnapshot(&runtime->Provider.QueueProvider.Runtime,
                                    &Receipt->RetirementAfter);
+    AdmissionTdrRecoverQuiesceSample(runtime, Receipt, 0u, TRUE);
     AdmissionPublishFirmwareRecovery(runtime);
     AdmissionCapturePostResume(runtime, Fence,
         (ULONG)(AdmissionPlatformNowMs() - start), &runtime->PostResume);
@@ -9160,6 +11543,390 @@ _Use_decl_annotations_ VOID AdmissionPlatformRuntimeResetState(
     Receipt->PollAgeMs = polled != 0ULL && now >= polled
         ? (ULONG)(now - polled) : MAXULONG;
   }
+}
+
+/* TDR-3H-R1: one firmware status sample after the host-halt resume, with
+ * the first times (ms after the resume write) halted read 0, resume read 0
+ * and halted read non-zero again. Caller holds Resetting, worker idle.
+ * Returns the sample's ms after the resume write. */
+static ULONG AdmissionTdrRecoverSample(ADMISSION_PLATFORM_RUNTIME *runtime,
+    const volatile ULONG *status, ADMISSION_GPU_TDR_HALT_RECOVER *Recover,
+    unsigned int Word[4]) {
+  ULONGLONG now;
+  ULONG ms;
+  KeMemoryBarrier();
+  Word[0] = status[0x10u / 4u];
+  Word[1] = status[0x14u / 4u];
+  Word[2] = status[0x20u / 4u];
+  Word[3] = status[0x30u / 4u];
+  now = AdmissionPlatformNowMs();
+  ms = now >= runtime->TdrRecoverResumeMs
+           ? (ULONG)(now - runtime->TdrRecoverResumeMs) : 0u;
+  ++Recover->Samples;
+  if (Recover->HaltedZeroMs == ADMISSION_TDR_RECOVER_NEVER && Word[2] == 0u)
+    Recover->HaltedZeroMs = ms;
+  if (Recover->ResumeClearMs == ADMISSION_TDR_RECOVER_NEVER && Word[3] == 0u)
+    Recover->ResumeClearMs = ms;
+  if (Recover->ReHaltMs == ADMISSION_TDR_RECOVER_NEVER &&
+      Recover->HaltedZeroMs != ADMISSION_TDR_RECOVER_NEVER && Word[2] != 0u)
+    Recover->ReHaltMs = ms;
+  return ms;
+}
+
+/* TDR-3H-R1: called by the reset's quiescence wait after each provider poll
+ * (Final = FALSE, Drained = event messages that poll drained) and once at
+ * its owned end (Final = TRUE, after RetirementAfter). Records only while a
+ * host-halt resume of this ResetFromTimeout is armed; reads shared memory
+ * only (no ASC, no SGX MMIO, no write). The caller owns the runtime. */
+static VOID AdmissionTdrRecoverQuiesceSample(ADMISSION_PLATFORM_RUNTIME *runtime,
+    ADMISSION_GPU_RESET_RECEIPT *Receipt, ULONG Drained, BOOLEAN Final) {
+  ADMISSION_GPU_TDR_HALT_RECOVER *recover;
+  const volatile ULONG *status;
+  const APPLE_AGX_G13_QUEUE_BINDING *binding;
+  APPLE_AGX_G13_EVENT event;
+  APPLE_AGX_BACKEND_U32 value;
+  unsigned int word[4];
+  ULONG ms;
+  ULONG queue;
+  if (runtime == NULL || Receipt == NULL || !runtime->TdrRecoverArmed)
+    return;
+  status = (const volatile ULONG *)runtime->Initdata
+      .DataObjects[AppleAgxInitdataMemoryFirmwareStatus].CpuAddress;
+  if (status == NULL)
+    return;
+  recover = &Receipt->HaltRecover;
+  if (Drained != 0u) {
+    recover->EventsAfter += Drained;
+    recover->LastEventKind =
+        runtime->Provider.LastEventMessageValid &&
+                AppleAgxG13DecodeEvent(
+                    runtime->Provider.LastEventMessage,
+                    (APPLE_AGX_BACKEND_U32)sizeof(runtime->Provider.LastEventMessage),
+                    &event)
+            ? (ULONG)event.Kind : ADMISSION_TDR_RECOVER_EVENT_UNDECODED;
+  }
+  ms = AdmissionTdrRecoverSample(runtime, status, recover, word);
+  if (!Final)
+    return;
+  RtlCopyMemory(recover->AtQuiesceEnd, word, sizeof(word));
+  recover->QuiesceEnd = 1u;
+  recover->QuiesceEndMs = ms;
+  queue = AdmissionTdrHaltRecoverHungQueue(&Receipt->RetirementBefore);
+  recover->HungQueue = queue;
+  if (queue < 3u) {
+    const APPLE_AGX_G13_QUEUE_RUNTIME_CONFIG *config =
+        &runtime->Provider.QueueProvider.Runtime.Config;
+    binding = queue == 0u ? &config->Ta : queue == 1u ? &config->D3 : &config->Compute;
+    recover->HungExpectedStamp = Receipt->RetirementBefore.Queues[queue].ExpectedStamp;
+    if (binding->Stamp != NULL &&
+        runtime->TransportIo.ReadU32(runtime, binding->Stamp, &value)) {
+      recover->HungStamp = value;
+      recover->HungReadMask |= 1u;
+    }
+    if (binding->GpuDonePointer != NULL &&
+        runtime->TransportIo.ReadU32(runtime, binding->GpuDonePointer, &value)) {
+      recover->HungDone = value;
+      recover->HungReadMask |= 2u;
+    }
+    if (binding->CpuWritePointer != NULL &&
+        runtime->TransportIo.ReadU32(runtime, binding->CpuWritePointer, &value)) {
+      recover->HungWrite = value;
+      recover->HungReadMask |= 4u;
+    }
+  }
+  runtime->TdrRecoverArmed = FALSE;
+}
+
+/* TDR-3H-R1: in the reset's wait, before each look at the job. Resumes a halt
+ * whose acknowledgement came after AdmissionPlatformRuntimeTdrHaltObserve
+ * stopped polling (or whose resume was refused) and records it in the receipt
+ * of the reset that sent it. */
+static VOID AdmissionTdrRecoverQuiesceLate(ADMISSION_PLATFORM_RUNTIME *runtime,
+    ADMISSION_GPU_RESET_RECEIPT *Receipt) {
+  APPLE_AGX_G13_QUEUE_RUNTIME_RESULT queued;
+  ADMISSION_GPU_TDR_HALT_RECOVER *recover;
+  const volatile ULONG *status;
+  if (AdmissionTdrHaltPendingResolve(runtime, &queued) !=
+          ADMISSION_TDR_HALT_PENDING_RESUMED || Receipt == NULL)
+    return;
+  recover = &Receipt->HaltRecover;
+  status = (const volatile ULONG *)runtime->Initdata
+      .DataObjects[AppleAgxInitdataMemoryFirmwareStatus].CpuAddress;
+  recover->Recover = ADMISSION_TDR_HALT_RECOVER_RAN;
+  recover->QueueResult = queued == AppleAgxG13QueueRuntimeResultOk
+      ? ADMISSION_TDR_RECOVER_QUEUE_OK : ADMISSION_TDR_RECOVER_QUEUE_INVALID_STATE;
+  recover->ResumeWritten = 1u;
+  recover->Outcome = ADMISSION_TDR_RECOVER_OUTCOME_PENDING;
+  runtime->TdrRecoverResumeMs = AdmissionPlatformNowMs();
+  recover->RecoverMs =
+      (ULONG)(runtime->TdrRecoverResumeMs - runtime->TdrHaltPendingMs);
+  (void)AdmissionTdrRecoverSample(runtime, status, recover, recover->AfterResume);
+  runtime->TdrRecoverArmed = TRUE;
+}
+
+/* TDR-H0 (Wom1TdrHaltObserve = 1): does the 13.5 firmware acknowledge the
+ * host halt request while a job hangs? macOS stopFirmwareForRecoveryInspection
+ * sends RTKit 0x85 << 48 | (host recovery count & 44 bits) through the note
+ * path that also carries the 0x83/0x84 doorbells (endpoint 0x21) and polls
+ * every 1 ms until the firmware's recovery count (FW status halt_count,
+ * +0x10) equals count + 1. The host count covers every recovery, including
+ * firmware-initiated ones (macOS increments it on both paths), so N is the
+ * Timeout/Fault resumes plus the acknowledged host halts. Observation only:
+ * nothing is resumed, no ring is reset; the reset below runs as without the
+ * switch. Sends are owned like the reset's quiescence (Resetting held,
+ * worker idle), so no doorbell of the worker interleaves on the mailbox. */
+/* TDR-3H-R1 (Wom1TdrHaltRecover = 1, EXP2340: 13.5 acknowledged the halt
+ * in 2 ms with halted = 1): the same single halt, then, only when it was
+ * sent and acknowledged (AdmissionTdrHaltRecoverStep), the unchanged
+ * recovery routine of the firmware Timeout/Fault event path,
+ * AdmissionTransportRecover (Asahi gpu.rs recover(): clear the pending
+ * stamps, halted = 0, resume = 1), entered since TDR-3H-R1B through the
+ * queue runtime (AppleAgxG13QueueRuntimeRecoverHostHalt), which also sets
+ * RecoveryPending so a dropped job can retire. It increments FirmwareRecoveries, which
+ * is the host count's increment for this halt; TdrHaltAcked counts only the
+ * acknowledged halts of an observation without a resume (H0). A halt sent and
+ * not resumed here stays in TdrHaltPending (AdmissionTdrHaltPendingResolve):
+ * the reset's wait, then the next worker, resume it when it arrives, and no
+ * second halt is sent before that. The halt is not sent when
+ * the routine could not run afterwards (no pending fence, RegionC pending
+ * stamps unmapped): a firmware halted by the host and never resumed is
+ * worse than today's reset. The ack poll is shortened by the routine's own
+ * 100 ms halted wait so the bound stays the H0 one. The reset below runs
+ * unchanged; AdmissionTdrRecoverQuiesceSample records what its wait sees. */
+_Use_decl_annotations_ VOID AdmissionPlatformRuntimeTdrHaltObserve(
+    ADMISSION_CONTEXT *Context, ADMISSION_GPU_TDR_HALT_OBSERVE *Observe) {
+  ADMISSION_PLATFORM_RUNTIME *runtime;
+  const APPLE_AGX_MEMORY_OBJECT *object;
+  const APPLE_AGX_MEMORY_OBJECT *regionC;
+  const volatile ULONG *status;
+  ADMISSION_GPU_TDR_HALT_RECOVER *recover = NULL;
+  APPLE_AGX_G13_QUEUE_RUNTIME *queue;
+  APPLE_AGX_G13_QUEUE_RUNTIME_RESULT queued;
+  ADMISSION_GPU_RECOVERY_SNAPSHOT before;
+  LARGE_INTEGER interval;
+  ULONGLONG start;
+  ULONGLONG now;
+  ULONGLONG count;
+  ULONG expected;
+  ULONG pollMs = ADMISSION_TDR_HALT_OBSERVE_POLL_MS;
+  ULONG fence = 0u;
+  ULONG skip;
+  ULONG word[4];
+  ULONG index;
+  APPLE_AGX_ASC_RESULT sent;
+
+  if (Context == NULL || Observe == NULL)
+    return;
+  runtime = (ADMISSION_PLATFORM_RUNTIME *)Context->PlatformRuntime;
+  if (runtime == NULL || (!runtime->TdrHaltObserve && !runtime->TdrHaltRecover))
+    return;
+  if (runtime->TdrHaltRecover) {
+    /* dxgkrnl serializes the reset DDIs: no quiescence wait runs here. */
+    runtime->TdrRecoverArmed = FALSE;
+    recover = &Context->GpuReset.HaltRecover;
+    RtlZeroMemory(recover, sizeof(*recover));
+    recover->Recover = ADMISSION_TDR_HALT_RECOVER_SKIPPED;
+    recover->SkipReason = ADMISSION_TDR_RECOVER_SKIP_HALT;
+    recover->Outcome = ADMISSION_TDR_RECOVER_OUTCOME_SKIPPED;
+    recover->HaltedZeroMs = ADMISSION_TDR_RECOVER_NEVER;
+    recover->ResumeClearMs = ADMISSION_TDR_RECOVER_NEVER;
+    recover->ReHaltMs = ADMISSION_TDR_RECOVER_NEVER;
+    recover->QuiesceEndMs = ADMISSION_TDR_RECOVER_NEVER;
+    recover->LastEventKind = ADMISSION_TDR_RECOVER_NO_EVENT;
+    recover->HungQueue = ADMISSION_TDR_RECOVER_NO_QUEUE;
+    pollMs = ADMISSION_TDR_HALT_OBSERVE_POLL_MS -
+             ADMISSION_TDR_HALT_RECOVER_ROUTINE_MS;
+  }
+  RtlZeroMemory(Observe, sizeof(*Observe));
+  Observe->Observe = ADMISSION_TDR_HALT_OBSERVE_SKIPPED;
+  Observe->Endpoint = J313_AGX_G2_DOORBELL_ENDPOINT;
+  Observe->SendStatus = ADMISSION_TDR_HALT_NOT_SENT;
+  Observe->FirstChangeMs = ADMISSION_TDR_HALT_NO_CHANGE;
+  if (KeGetCurrentIrql() != PASSIVE_LEVEL || !runtime->BackendStarted ||
+      InterlockedCompareExchange(&runtime->Stopping, 0, 0) != 0 ||
+      runtime->Rtkit.Running == APPLE_AGX_RTKIT_FALSE) {
+    Observe->SkipReason = ADMISSION_TDR_HALT_SKIP_STATE;
+    return;
+  }
+  object = &runtime->Initdata.DataObjects[AppleAgxInitdataMemoryFirmwareStatus];
+  status = (const volatile ULONG *)object->CpuAddress;
+  if (status == NULL || object->Length < 0x40u) {
+    Observe->SkipReason = ADMISSION_TDR_HALT_SKIP_STATUS;
+    return;
+  }
+  if (InterlockedCompareExchange(&runtime->Resetting, 1, 0) != 0) {
+    Observe->SkipReason = ADMISSION_TDR_HALT_SKIP_BUSY;
+    return;
+  }
+  start = AdmissionPlatformNowMs();
+  interval.QuadPart = -10000LL * (LONGLONG)ADMISSION_TDR_HALT_OBSERVE_WAIT_MS;
+  if (KeWaitForSingleObject(&runtime->WorkIdle, Executive, KernelMode,
+                            FALSE, &interval) != STATUS_SUCCESS) {
+    Observe->WorkerWaitMs = (ULONG)(AdmissionPlatformNowMs() - start);
+    Observe->SkipReason = ADMISSION_TDR_HALT_SKIP_WORKER;
+    InterlockedExchange(&runtime->Resetting, 0);
+    return;
+  }
+  Observe->WorkerWaitMs = (ULONG)(AdmissionPlatformNowMs() - start);
+  KeMemoryBarrier();
+  Observe->Before[0] = status[0x10u / 4u];
+  Observe->Before[1] = status[0x14u / 4u];
+  Observe->Before[2] = status[0x20u / 4u];
+  Observe->Before[3] = status[0x30u / 4u];
+  if (InterlockedCompareExchange(&runtime->TdrHaltPending, 0, 0) != 0) {
+    Observe->SkipReason = ADMISSION_TDR_HALT_SKIP_PENDING;
+    InterlockedExchange(&runtime->Resetting, 0);
+    return;
+  }
+  if (recover != NULL) {
+    /* The preconditions of AppleAgxG13QueueRuntimeRecoverHostHalt, of the
+     * provider forwarder (BindingReady) and of AdmissionTransportRecover
+     * (provider fence == the queue runtime's fence it passes on, RegionC
+     * pending stamps), read while the worker is idle: without them no halt
+     * is sent. */
+    queue = &runtime->Provider.QueueProvider.Runtime;
+    fence = runtime->Provider.QueueProvider.PendingFence;
+    regionC = &runtime->Initdata.DataObjects[AppleAgxInitdataMemoryRegionC];
+    recover->Fence = fence;
+    if (fence == 0u || queue->PendingFence != fence ||
+        (queue->Phase != AppleAgxG13QueueRuntimeSubmitted &&
+         queue->Phase != AppleAgxG13QueueRuntimeComputeSubmitted) ||
+        queue->Io.Recover == NULL || queue->ChannelRecoveryFailed ||
+        !runtime->Provider.BindingReady || regionC->CpuAddress == NULL ||
+        ADMISSION_REGIONC_PENDING_STAMPS_OFFSET > regionC->Length ||
+        ADMISSION_REGIONC_PENDING_STAMPS_BYTES >
+            regionC->Length - ADMISSION_REGIONC_PENDING_STAMPS_OFFSET) {
+      Observe->SkipReason = ADMISSION_TDR_HALT_SKIP_RECOVER;
+      InterlockedExchange(&runtime->Resetting, 0);
+      return;
+    }
+    /* A job that has ended needs no halt: the reset's wait completes it. */
+    AdmissionGpuRecoverySnapshot(queue, &before);
+    if (AdmissionTdrHaltRecoverJobEnded(&before) != 0u) {
+      Observe->SkipReason = ADMISSION_TDR_HALT_SKIP_ENDED;
+      InterlockedExchange(&runtime->Resetting, 0);
+      return;
+    }
+  }
+  count = (ULONGLONG)((ULONG)InterlockedCompareExchange(
+                          &runtime->FirmwareRecoveries, 0, 0) -
+                      (ULONG)InterlockedCompareExchange(
+                          &runtime->ChannelRecoveries, 0, 0)) +
+          (ULONGLONG)(ULONG)InterlockedCompareExchange(
+              &runtime->TdrHaltAcked, 0, 0);
+  count &= (1ULL << 44) - 1ULL;
+  Observe->Sent = (ULONG)count;
+  if (recover != NULL) {
+    recover->HostCount = (ULONG)count;
+    /* Already halted, or a resume not yet consumed: that is the firmware's
+     * own Timeout/Fault, whose event the reset's wait handles. A count that
+     * differs from the firmware's could never be matched as acknowledged,
+     * and the firmware would stay halted. Neither gets a halt message. */
+    if (Observe->Before[2] != 0u || Observe->Before[3] != 0u ||
+        Observe->Before[0] != (ULONG)count) {
+      Observe->SkipReason = Observe->Before[2] != 0u || Observe->Before[3] != 0u
+          ? ADMISSION_TDR_HALT_SKIP_HALTED : ADMISSION_TDR_HALT_SKIP_COUNT;
+      InterlockedExchange(&runtime->Resetting, 0);
+      return;
+    }
+  }
+  expected = (ULONG)(count + 1ULL);
+  Observe->Observe = ADMISSION_TDR_HALT_OBSERVE_RAN;
+  start = AdmissionPlatformNowMs();
+  sent = AppleAgxAscSend(&runtime->AscIo, (0x85ULL << 48) | count,
+                         J313_AGX_G2_DOORBELL_ENDPOINT,
+                         start + ADMISSION_TDR_HALT_OBSERVE_SEND_MS);
+  Observe->SendStatus = (ULONG)sent;
+  if (sent == AppleAgxAscResultOk) {
+    if (recover != NULL) {
+      runtime->TdrHaltPendingCount = expected;
+      runtime->TdrHaltPendingMs = start;
+      InterlockedExchange(&runtime->TdrHaltPending, 1);
+    }
+    start = AdmissionPlatformNowMs();
+    interval.QuadPart = -10000LL;
+    for (;;) {
+      KeMemoryBarrier();
+      word[0] = status[0x10u / 4u];
+      word[1] = status[0x14u / 4u];
+      word[2] = status[0x20u / 4u];
+      word[3] = status[0x30u / 4u];
+      now = AdmissionPlatformNowMs();
+      ++Observe->Polls;
+      if (Observe->FirstChangeMs == ADMISSION_TDR_HALT_NO_CHANGE)
+        for (index = 0u; index < 4u; ++index)
+          if (word[index] != Observe->Before[index]) {
+            Observe->FirstChangeMs = (ULONG)(now - start);
+            break;
+          }
+      if (word[0] == expected) {
+        Observe->Acked = 1u;
+        break;
+      }
+      if (now - start >= pollMs)
+        break;
+      (void)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+    }
+    Observe->AckMs = (ULONG)(AdmissionPlatformNowMs() - start);
+    /* R1: the routine's FirmwareRecoveries increment counts this halt. */
+    if (Observe->Acked != 0u && recover == NULL)
+      InterlockedIncrement(&runtime->TdrHaltAcked);
+  }
+  KeMemoryBarrier();
+  Observe->After[0] = status[0x10u / 4u];
+  Observe->After[1] = status[0x14u / 4u];
+  Observe->After[2] = status[0x20u / 4u];
+  Observe->After[3] = status[0x30u / 4u];
+  if (recover != NULL) {
+    skip = AdmissionTdrHaltRecoverStep(1u,
+        sent == AppleAgxAscResultOk ? 1u : 0u, Observe->Acked);
+    recover->SkipReason = skip;
+    if (skip != ADMISSION_TDR_RECOVER_SKIP_NONE) {
+      /* Not acknowledged or not sent: nothing beyond the halt message. */
+      recover->Outcome = skip == ADMISSION_TDR_RECOVER_SKIP_NOT_ACKED
+          ? ADMISSION_TDR_RECOVER_OUTCOME_NOT_ACKED
+          : ADMISSION_TDR_RECOVER_OUTCOME_SKIPPED;
+    } else {
+      recover->Recover = ADMISSION_TDR_HALT_RECOVER_RAN;
+      start = AdmissionPlatformNowMs();
+      /* TDR-3H-R1B: resume and RecoveryPending are one step (the queue
+       * runtime owns it; Io.Recover -> AppleAgxPlatformQueueRecover ->
+       * AdmissionTransportRecover is the event path's routine, unchanged). */
+      queued = AppleAgxG13QueueRuntimeRecoverHostHalt(
+          &runtime->Provider.QueueProvider.Runtime,
+          ADMISSION_TDR_HOST_HALT_EVENT_KIND);
+      recover->QueueResult =
+          queued == AppleAgxG13QueueRuntimeResultOk
+              ? ADMISSION_TDR_RECOVER_QUEUE_OK
+              : queued == AppleAgxG13QueueRuntimeResultInvalidState
+                    ? ADMISSION_TDR_RECOVER_QUEUE_INVALID_STATE
+                    : queued == AppleAgxG13QueueRuntimeResultResetFailed
+                          ? ADMISSION_TDR_RECOVER_QUEUE_RESET_FAILED
+                          : ADMISSION_TDR_RECOVER_QUEUE_INVALID_ARGUMENT;
+      if (queued == AppleAgxG13QueueRuntimeResultOk) {
+        InterlockedExchange(&runtime->TdrHaltPending, 0);
+        now = AdmissionPlatformNowMs();
+        recover->RecoverMs = (ULONG)(now - start);
+        recover->ResumeWritten = 1u;
+        recover->Outcome = ADMISSION_TDR_RECOVER_OUTCOME_PENDING;
+        runtime->TdrRecoverResumeMs = now;
+        (void)AdmissionTdrRecoverSample(runtime, status, recover,
+                                        recover->AfterResume);
+        runtime->TdrRecoverArmed = TRUE;
+      } else {
+        /* Acknowledged but not resumed: stays pending, the resume that
+         * follows counts this halt. */
+        recover->RecoverMs = (ULONG)(AdmissionPlatformNowMs() - start);
+        recover->Outcome = ADMISSION_TDR_RECOVER_OUTCOME_STILL_HALTED;
+        KeMemoryBarrier();
+        recover->AfterResume[0] = status[0x10u / 4u];
+        recover->AfterResume[1] = status[0x14u / 4u];
+        recover->AfterResume[2] = status[0x20u / 4u];
+        recover->AfterResume[3] = status[0x30u / 4u];
+      }
+    }
+  }
+  InterlockedExchange(&runtime->Resetting, 0);
 }
 
 _Use_decl_annotations_ ULONG AdmissionPlatformRuntimeDebugState(
@@ -9290,14 +12057,24 @@ _Use_decl_annotations_ BOOLEAN AdmissionPlatformRuntimeQueueable(
  * bounded backpressure instead: wait (PASSIVE_LEVEL, no lock held) until the
  * runtime is ready and the render slot is empty.  Non-transient refusals
  * (stopping, resetting, failed, missing provider) return immediately. */
-_Use_decl_annotations_ BOOLEAN AdmissionPlatformRuntimeAwaitWork(
-    ADMISSION_CONTEXT *Context, ULONG TimeoutMs, ULONG *FailedPredicate) {
+/* EXP2315: exactly one load of the backend phase for a submitter that does not
+ * hold the worker's ownership. The volatile access forbids the compiler from
+ * loading the field again for a second comparison. */
+static ULONG AdmissionBackendPhaseOnce(const ADMISSION_PLATFORM_RUNTIME *runtime) {
+  return (ULONG)*(const volatile APPLE_AGX_BACKEND_RUNTIME_PHASE *)&runtime
+                     ->Backend.Phase;
+}
+
+_Use_decl_annotations_ BOOLEAN AdmissionPlatformRuntimeAwaitWorkEx(
+    ADMISSION_CONTEXT *Context, ULONG TimeoutMs, ULONG *FailedPredicate,
+    ADMISSION_AWAIT_ADMISSIBLE Admissible, PVOID Argument, BOOLEAN *Admitted) {
   ADMISSION_PLATFORM_RUNTIME *runtime = Context != NULL
       ? (ADMISSION_PLATFORM_RUNTIME *)Context->PlatformRuntime : NULL;
   ULONGLONG deadline = KeQueryInterruptTime() + (ULONGLONG)TimeoutMs * 10000ULL;
   LARGE_INTEGER slice;
   ULONG reason = 0u, firstReason = 0u;
   LONGLONG waitStart = 0;
+  BOOLEAN admitted = FALSE;
   slice.QuadPart = -100000LL; /* 10 ms backstop */
 #if defined(ADMISSION_PREEMPT_TRACE_ON)
   AdmissionPreemptTraceAwaitEnter(Context);
@@ -9306,6 +12083,14 @@ _Use_decl_annotations_ BOOLEAN AdmissionPlatformRuntimeAwaitWork(
     /* Clear before testing: a release after the test sets it again. */
     if (runtime != NULL)
       KeClearEvent(&runtime->SlotEvent);
+    /* F-A2: the waiting submission became admissible to the pending queue
+     * (its context's oldest fence was retired): it need not wait for the
+     * running job and an empty slot. */
+    if (Admissible != NULL && Context != NULL && Admissible(Context, Argument)) {
+      admitted = TRUE;
+      reason = 0u;
+      break;
+    }
     if (AdmissionPlatformRuntimeReadyEx(Context, &reason)) {
       KIRQL oldIrql;
       BOOLEAN empty;
@@ -9319,10 +12104,24 @@ _Use_decl_annotations_ BOOLEAN AdmissionPlatformRuntimeAwaitWork(
         break;
       }
       reason = 16u; /* render slot still owned by the previous job */
-    } else if (!(reason == 8u ||
-                 (reason == 4u &&
-                  runtime->Backend.Phase == AppleAgxBackendRuntimeSubmitted))) {
-      break;
+    } else {
+      /* EXP2315: one read. The readiness test saw "not Ready"; the worker
+       * may have completed the job since (Submitted -> Ready). Reading the
+       * phase again per comparison refused a healthy runtime, and
+       * STATUS_INVALID_PARAMETER removed the device. */
+      ULONG phase = reason == 4u ? AdmissionBackendPhaseOnce(runtime) : 0u;
+      if (reason == 4u && phase == (ULONG)AppleAgxBackendRuntimeReady &&
+          KeQueryInterruptTime() < deadline)
+        continue; /* completed meanwhile: retest, nothing to wait for */
+      if (!(reason == 8u ||
+            (reason == 4u &&
+             phase == (ULONG)AppleAgxBackendRuntimeSubmitted) ||
+            /* A firmware restart ends by itself: its refusals are
+             * transient for a submitter, like a busy worker. */
+            (runtime != NULL &&
+             InterlockedCompareExchange(&runtime->FwRestartActive, 0, 0) !=
+                 0)))
+        break;
     }
     if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
         KeQueryInterruptTime() >= deadline)
@@ -9352,7 +12151,14 @@ _Use_decl_annotations_ BOOLEAN AdmissionPlatformRuntimeAwaitWork(
   AdmissionPreemptTraceAwaitExit(Context, waitStart, firstReason, reason);
 #endif
   if (FailedPredicate != NULL) *FailedPredicate = reason;
+  if (Admitted != NULL) *Admitted = admitted;
   return reason == 0u;
+}
+
+_Use_decl_annotations_ BOOLEAN AdmissionPlatformRuntimeAwaitWork(
+    ADMISSION_CONTEXT *Context, ULONG TimeoutMs, ULONG *FailedPredicate) {
+  return AdmissionPlatformRuntimeAwaitWorkEx(Context, TimeoutMs,
+                                             FailedPredicate, NULL, NULL, NULL);
 }
 
 #undef ADMISSION_DELEGATE_FENCE

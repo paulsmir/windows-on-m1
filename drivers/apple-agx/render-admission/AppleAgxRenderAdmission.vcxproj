@@ -164,6 +164,10 @@
     <ClCompile Include="src\render_backend_image.c" />
     <ClCompile Include="src\render_completed_output.c" />
     <ClCompile Include="src\render_qualification.c" />
+    <ClCompile Include="src\mpo_contract.c" />
+    <ClCompile Include="src\mpo_layers.c" />
+    <ClCompile Include="src\mpo_hold.c" />
+    <ClCompile Include="src\mpo_windows.c" />
     <ClCompile Include="src\standard_present_windows.c" />
     <ClCompile Include="src\dwm_ddi_probe_windows.c" />
     <ClCompile Include="src\blt_probe_windows.c" />
@@ -171,9 +175,14 @@
     <ClCompile Include="src\backend_image_windows.c" />
     <ClCompile Include="src\backend_platform_windows.c" />
     <ClCompile Include="src\scanout_windows.c" />
+    <ClCompile Include="src\post_display_windows.c" />
+    <ClCompile Include="src\bugcheck_display_windows.c" />
+    <ClCompile Include="src\device_values_windows.c" />
+    <ClCompile Include="src\brightness_windows.c" />
     <ClCompile Include="src\scheduler_windows.c" />
     <ClCompile Include="src\receipts.c" />
     <ClCompile Include="..\shared\src\apple_agx_wddm_feature_contract.c" />
+    <ClCompile Include="..\shared\src\apple_agx_start_policy.c" />
     <ClCompile Include="..\shared\src\apple_agx_gpuva_broker_v5_client.c" />
     <ClCompile Include="..\shared\src\apple_agx_render_template_vm_slot.c" />
     <ClCompile Include="..\shared\src\apple_agx_gpuva_b1_graph.c" />
@@ -231,6 +240,7 @@
     <ClCompile Include="..\shared\src\apple_agx_g13_compute_work.c" />
     <ClCompile Include="..\shared\src\apple_agx_cdm.c" />
     <ClCompile Include="..\shared\src\apple_agx_present_job.c" />
+    <ClCompile Include="..\shared\src\apple_agx_gdi_job.c" />
     <ClCompile Include="..\shared\src\apple_agx_g13_queue_runtime.c" />
     <ClCompile Include="..\shared\src\apple_agx_g13_queue_provider.c" />
     <ClCompile Include="..\shared\src\apple_agx_platform_composer.c" />
@@ -238,6 +248,8 @@
     <ClCompile Include="..\shared\src\apple_agx_power.c" />
     <ClCompile Include="..\shared\src\apple_agx_config_snapshot.c" />
     <ClCompile Include="..\shared\src\apple_agx_scanout.c" />
+    <ClCompile Include="..\shared\src\apple_agx_bugcheck_display.c" />
+    <ClCompile Include="..\shared\src\apple_agx_brightness.c" />
     <ClCompile Include="..\shared\src\apple_agx_fixed_panel.c" />
   </ItemGroup>
   <ItemGroup>
@@ -251,6 +263,7 @@
     <ClInclude Include="include\render_objects.h" />
     <ClInclude Include="include\render_memory.h" />
     <ClInclude Include="include\render_allocation.h" />
+    <ClInclude Include="include\render_local_charge.h" />
     <ClInclude Include="include\render_hvc.h" />
     <ClInclude Include="include\render_paging.h" />
     <ClInclude Include="include\render_gdi.h" />
@@ -261,6 +274,7 @@
     <ClInclude Include="include\render_backend_image.h" />
     <ClInclude Include="include\hv_guest_ipa_pa_abi.h" />
     <ClInclude Include="..\shared\include\apple_agx_wddm_feature_contract.h" />
+    <ClInclude Include="..\shared\include\apple_agx_start_policy.h" />
     <ClInclude Include="..\shared\include\apple_agx_gpuva_b1_status.h" />
     <ClInclude Include="..\shared\include\apple_agx_gpuva_b1_completion.h" />
     <ClInclude Include="..\shared\include\apple_agx_gpuva_g3_translation.h" />
@@ -290,6 +304,7 @@
     <ClInclude Include="..\shared\include\apple_agx_render_template_rebase.h" />
     <ClInclude Include="..\shared\include\apple_agx_relocation.h" />
     <ClInclude Include="..\shared\include\apple_agx_scanout.h" />
+    <ClInclude Include="..\shared\include\apple_agx_brightness.h" />
     <ClInclude Include="..\shared\include\apple_agx_fixed_panel.h" />
   </ItemGroup>
   <ItemGroup>

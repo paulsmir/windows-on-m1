@@ -2,8 +2,10 @@
 
 EXP1979's ACQUIRE receipt said Poisoned=1 but discarded the already-recorded
 first poison site, leaving a downstream E_INVALIDARG mistaken for a bad scene
-request. Execute the actual capture function: version 2 must retain that cause
-without changing the wire size or overwriting the first failure.
+request. Execute the actual capture function: it must retain that cause
+without overwriting the first failure. P2a (v3, 248 bytes): the receipt also
+carries the process limit L, this request's scene units S, the reserve R and
+the pool's decision, with EXP3194's 2560x1600 4x scene (16 units, L 322).
 """
 from pathlib import Path
 import subprocess
@@ -36,6 +38,11 @@ typedef int NTSTATUS, BOOLEAN;
 #define RtlCopyMemory memcpy
 #define APPLE_AGX_G3_PRIVATE_UNITS 1024u
 #define APPLE_AGX_G3_PROCESS_UNITS 246u
+#define APPLE_AGX_G3_PRIVATE_UNIT 0x10000u
+#define APPLE_AGX_G3_PRIVATE_HEAP_BLOCKS 32u
+#define APPLE_AGX_G3_PRIVATE_HEAP_BLOCK 0x20000u
+#define APPLE_AGX_G3_SCENE_WINDOW 16u
+#define APPLE_AGX_G3_PROCESS_RESERVE_UNITS 82u
 #define HandleToULong(p) ((UINT)(uintptr_t)(p))
 #define KeMemoryBarrier() ((void)0)
 static HANDLE PsGetCurrentProcessId(void){return (HANDLE)9780;}
@@ -47,10 +54,15 @@ typedef struct S {struct S *Next;HANDLE Context;UINT Queued,ReleaseRequested,Qua
 typedef struct {struct {ULONGLONG ProcessId,RootIpa,LeaseToken;UINT Uncertain,JobInFlight;} Graph;
  ULONGLONG PrivateVa;struct {ULONGLONG Generation;} PrivateManager;
  UINT Poisoned,PoisonSite;ADMISSION_G3_PRIVATE_SCENE *PrivateScenes;} ADMISSION_G3_PROCESS;
-typedef struct {int PrivatePool;} ADMISSION_G3_STATE;
+typedef struct {UINT Unused;} APPLE_AGX_G3_PRIVATE_POOL;
+static UINT AppleAgxG3PrivateDecide(const APPLE_AGX_G3_PRIVATE_POOL *pool,ULONGLONG owner,UINT count){
+ (void)pool;return owner==19 && count==16 ? 4u : 0u;}
+typedef struct {APPLE_AGX_G3_PRIVATE_POOL PrivatePool;} ADMISSION_G3_STATE;
+static UINT AppleAgxG3PrivateOwnerLimit(const APPLE_AGX_G3_PRIVATE_POOL *pool,ULONGLONG owner){
+ (void)pool;return owner==19 ? 322u : 246u;}
 typedef struct {int G3PrivateFailureClaim;APPLE_AGX_G3_PRIVATE_FAILURE G3PrivateFailure;} ADMISSION_CONTEXT;
 typedef struct {HANDLE hKmdProcessHandle,hContext,hDevice;} DXGKARG_ESCAPE;
-static void AppleAgxG3PrivatePoolStats(int *pool,ULONGLONG owner,APPLE_AGX_G3_PRIVATE_POOL_STATS *s){
+static void AppleAgxG3PrivatePoolStats(APPLE_AGX_G3_PRIVATE_POOL *pool,ULONGLONG owner,APPLE_AGX_G3_PRIVATE_POOL_STATS *s){
  (void)pool;(void)owner;memset(s,0,sizeof(*s));}
 @@CAPTURE@@
 int main(void) {
@@ -59,10 +71,15 @@ int main(void) {
  q.Operation=APPLE_AGX_G3_PRIVATE_ACQUIRE;q.Width=512;q.Height=256;
  q.UtileWidth=q.UtileHeight=32;q.Layers=q.Samples=1;
  p.Poisoned=1;p.PoisonSite=0x0026059fu;p.Graph.ProcessId=19;
- assert(sizeof(a.G3PrivateFailure)==232);
+ assert(sizeof(a.G3PrivateFailure)==248);
+ /* EXP3194: page list, block list, heap, then 2+1+1+10+1+1 scene units. */
+ {const UINT units[9]={1,1,64,2,1,1,10,1,1};for(int i=0;i<9;++i)required[i]=units[i]*0x10000u;}
  assert(AdmissionG3CapturePrivateFailure(&a,&s,&p,&e,&q,required,1,-1,0,0,~0u,0,0));
  assert(a.G3PrivateFailure.Reserved==0x0026059fu);
- assert(a.G3PrivateFailure.Version==2);
+ assert(a.G3PrivateFailure.Version==3);
+ assert(a.G3PrivateFailure.SceneUnits==16 && a.G3PrivateFailure.WantedLimitUnits==66+16*16);
+ assert(a.G3PrivateFailure.OwnerLimitUnits==322 && a.G3PrivateFailure.ReserveUnits==82);
+ assert(a.G3PrivateFailure.ReserveDecision==4u);
  assert(a.G3PrivateFailure.Poisoned==1 && !a.G3PrivateFailure.GraphUncertain);
  assert(a.G3PrivateFailure.Width==512 && a.G3PrivateFailure.UtileWidth==32);
  p.PoisonSite=99;

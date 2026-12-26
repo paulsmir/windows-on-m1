@@ -26,7 +26,9 @@ class DirectBufferPlacement(unittest.TestCase):
         self.assertNotIn('if (classId != 0u && description->CpuVisible != 0u) {', text)
         self.assertIn('info->PreferredSegment.SegmentId0 = ADMISSION_MEMORY_LOCAL_SEGMENT;', text)
         self.assertIn('? ADMISSION_CPU_VISIBLE_SEGMENT_SET', text)
-        gdi = text[text.index('if (classId == 0u && description->CpuVisible != 0u) {'):]
+        # Every CPU-visible class0 surface but a redirected present's staging one,
+        # which VidMm backs without a section (test_present_staging_surface.py).
+        gdi = text[text.index('if (classId == 0u && description->CpuVisible != 0u && !presentStaging) {'):]
         gdi = gdi[:gdi.index('}')]
         self.assertIn('SupportedReadSegmentSet = ADMISSION_APERTURE_SEGMENT_SET', gdi)
         self.assertNotIn('FlagsWddm2.Cached =', text)

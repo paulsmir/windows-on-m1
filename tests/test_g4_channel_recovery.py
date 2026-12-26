@@ -295,7 +295,7 @@ typedef struct {
   struct { struct { unsigned PendingFence; } QueueProvider; } Provider;
   struct { APPLE_AGX_CHANNEL_MEMORY_OWNER ChannelMemory; } Initdata;
   APPLE_AGX_PLATFORM_TRANSPORT_IO TransportIo;
-  unsigned FirmwareRecoveries, LastFirmwareRecoveryKind, LastFirmwareRecoveryFence;
+  unsigned FirmwareRecoveries, ChannelRecoveries, LastFirmwareRecoveryKind, LastFirmwareRecoveryFence;
   unsigned LastFirmwareRecoveryMs, MaxFirmwareRecoveryMs, FirmwareRecoveryUnpublished;
   ULONGLONG JobSubmitMs;
 } ADMISSION_PLATFORM_RUNTIME;
@@ -322,13 +322,14 @@ int main(void) {
    * invents a recovery. No successful firmware execution is modeled. */
   assert(!AdmissionTransportRecoverChannel(&r,101,2,0x1500030000ULL,0xab123400));
   assert(f.PublishCalls==1 && f.DoorbellCalls==1 && platform_now<=503);
-  assert(!r.FirmwareRecoveries);
+  assert(!r.FirmwareRecoveries && !r.ChannelRecoveries);
   /* Next independent invocation models a new runtime/command receipt. */
   memset(state,0,sizeof(state)); f.FlushCpuCalls=0;
   f.ReceiptAfterFlushes=2; f.ReceiptValue=1; platform_now=0;
   r.LastFirmwareRecoveryFence=101; r.LastFirmwareRecoveryKind=4;
   assert(AdmissionTransportRecoverChannel(&r,101,2,0x1500030000ULL,0xab123400));
-  assert(r.FirmwareRecoveries==1 && r.FirmwareRecoveryUnpublished);
+  /* counted apart: the firmware did not halt for it (host halt count N) */
+  assert(r.FirmwareRecoveries==1 && r.ChannelRecoveries==1 && r.FirmwareRecoveryUnpublished);
   assert(r.LastFirmwareRecoveryKind==4); /* preserve triggering Timeout */
   memset(state,0,sizeof(state)); f.FlushCpuCalls=0;
   r.LastFirmwareRecoveryFence=99;

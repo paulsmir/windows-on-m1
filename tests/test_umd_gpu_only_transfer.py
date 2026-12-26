@@ -37,6 +37,7 @@ static void agx_blit_from_staging(struct pipe_context *p,struct agx_transfer *t)
 #define agx_transfer(t) ((struct agx_transfer *)(t))
 static void agx_flush_readers(struct agx_context *p,struct agx_resource *r,const char *s) {(void)p;(void)r;(void)s;}
 static void ail_tile(void *m,void *s,const struct ail_layout *l,unsigned level,unsigned stride,int x,int y,int w,int h) {(void)m;(void)s;(void)l;(void)level;(void)stride;(void)x;(void)y;(void)w;(void)h;assert(0);}
+#define agx_win32_tile_cached(...) false /* tests/test_d3d12_tile_cached.py runs the real one */
 static void agx_transfer_unmap(struct pipe_context *pctx,struct pipe_transfer *transfer)
 '''+function_body(pipe,'agx_transfer_unmap')+r'''
 int main(void) {

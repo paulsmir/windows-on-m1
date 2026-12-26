@@ -25,7 +25,8 @@ class LoweredTextureCpuAccess(unittest.TestCase):
     def test_update_translates_lowered_formats(self):
         update = body('ResourceUpdateSubResourceUP')
         self.assertIn('AgxD3d10ClientFormat(resource)', update)
-        self.assertIn('util_format_translate(dst->format,', update)
+        self.assertIn('stored = dst->format;', update)
+        self.assertIn('util_format_translate(stored,', update)
 
     def test_map_returns_a_client_format_view(self):
         mapped = body('ResourceMap')

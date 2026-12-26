@@ -12,7 +12,7 @@ Walks the D3D12 creation receipts in order (agx_d3d12_ddi.cpp):
   measure-d3d12-committed-texture {format, width, height, bytes/64K, bind}
       (bind 0x100 presentable, 0x200 placed)
   measure-d3d12-placed {reason, base?, offset, width}
-  measure-d3d12-descriptor-heap {type, descriptors, flags, gpu?}
+  measure-d3d12-descriptor-heap {type, descriptors, flags, gpu?, KiB, shadow KiB, us}
   measure-bo-create {MiB, class, alloc us, bind us, assoc us} (>= 10 ms only)
 and prints the bytes each origin asked for against the bytes the UMD backed
 with its own native BO (every one of them lives in segment 3, the pool,

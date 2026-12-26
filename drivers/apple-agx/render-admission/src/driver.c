@@ -22,7 +22,7 @@ _Use_decl_annotations_ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
   RtlZeroMemory(&initialization, sizeof(initialization));
   initialization.Version = ADMISSION_G1B_INTERFACE_VERSION;
   initialization.DxgkDdiAddDevice = AdmissionDdiAddDevice;
-  initialization.DxgkDdiStartDevice = AdmissionDdiStartDevice;
+  initialization.DxgkDdiStartDevice = AdmissionDdiStartDeviceGated;
   initialization.DxgkDdiStopDevice = AdmissionDdiStopDevice;
   initialization.DxgkDdiRemoveDevice = AdmissionDdiRemoveDevice;
   initialization.DxgkDdiDispatchIoRequest = AdmissionDdiDispatchIoRequest;
@@ -61,6 +61,15 @@ _Use_decl_annotations_ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
       AdmissionDdiSetVidPnSourceAddress;
   initialization.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3 =
       AdmissionDdiSetVidPnSourceAddressWithMultiPlaneOverlay3;
+  /* S2: registered unconditionally (the Wom1MpoTwoPlanes decision is made
+   * at StartDevice).  dxgkrnl calls neither while DRIVERCAPS.SupportMulti
+   * PlaneOverlay is FALSE (R22: GetMultiPlaneOverlayCaps+0x88,
+   * CheckMultiPlaneOverlaySupport3+0x5c); its adapter-start MPO checks
+   * run only when the cap is set (DXGADAPTER::Initialize+0x1838..0x1a98). */
+  initialization.DxgkDdiCheckMultiPlaneOverlaySupport3 =
+      AdmissionDdiCheckMultiPlaneOverlaySupport3;
+  initialization.DxgkDdiGetMultiPlaneOverlayCaps =
+      AdmissionDdiGetMultiPlaneOverlayCaps;
   initialization.DxgkDdiStopDeviceAndReleasePostDisplayOwnership =
       AdmissionDdiStopDeviceAndReleasePostDisplayOwnership;
   initialization.DxgkDdiNotifyAcpiEvent = AdmissionDdiNotifyAcpiEvent;
@@ -93,6 +102,9 @@ _Use_decl_annotations_ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
   initialization.DxgkDdiCreateContext = AdmissionDdiCreateContext;
   initialization.DxgkDdiDestroyContext = AdmissionDdiDestroyContext;
   initialization.DxgkDdiRenderKm = AdmissionDdiRenderKm;
+  /* Windows calls it for the GDI commands of a virtual-addressed context,
+   * and those only exist while SupportKernelModeCommandBuffer is reported. */
+  initialization.DxgkDdiRenderGdi = AdmissionDdiRenderGdi;
   initialization.DxgkDdiQueryDependentEngineGroup = AdmissionDdiQueryDependentEngineGroup;
   initialization.DxgkDdiQueryEngineStatus = AdmissionDdiQueryEngineStatus;
   initialization.DxgkDdiResetEngine = AdmissionDdiResetEngine;
@@ -116,6 +128,9 @@ _Use_decl_annotations_ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
   /* Mapping is optional when Windows refuses process notification setup. */
   (void)AdmissionNativeStagingInitialize();
 #endif
+  AdmissionBugcheckDisplayRegister(RegistryPath, &initialization);
+  AdmissionRememberDriverObject(DriverObject);
+  AdmissionRememberServicePath(RegistryPath);
   status = DxgkInitialize(DriverObject, RegistryPath, &initialization);
 #ifdef APPLE_AGX_NATIVE_STAGING
   if (!NT_SUCCESS(status)) AdmissionNativeStagingUninitialize();

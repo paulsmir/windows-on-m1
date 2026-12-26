@@ -55,21 +55,27 @@ enum { STATUS_SUCCESS=0, STATUS_INVALID_PARAMETER=-1,
        STATUS_NOT_SUPPORTED=-2, STATUS_INSUFFICIENT_RESOURCES=-3,
        STATUS_NO_MEMORY=-4 };
 #define D3DDDIFMT_A8R8G8B8 21u
-#define D3DKMDT_GDISURFACE_TEXTURE 2u
+#define D3DKMDT_GDISURFACE_TEXTURE 1u
 typedef struct { unsigned Type, Format; uint64_t Size; unsigned CpuVisible, Reserved,
                  BytesPerPixel; }
     ADMISSION_ALLOCATION_DESCRIPTION;
 typedef struct { ADMISSION_ALLOCATION_DESCRIPTION Description; } ALLOCATION_OBJECT;
 typedef struct { ALLOCATION_OBJECT Object; unsigned Win32ClassId, Win32Flags;
-                 int WrittenPrimary, Presentation, ScanoutCapable;
+                 int WrittenPrimary, Presentation, SrgbEncoded, ScanoutCapable, NativeLayout;
                  unsigned PrimaryRefreshNumerator, PrimaryRefreshDenominator;
-                 ULONGLONG PoolReserved; }
+                 ULONGLONG PoolReserved;
+                 ULONGLONG LocalChargeBytes; unsigned LocalChargeSlot;
+                 unsigned GdiType, GdiSegment; }
     ADMISSION_ALLOCATION_HANDLE;
 #define ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY 1u
+#define ADMISSION_PRESENT_RESOURCE_POOL 4u
+#define ADMISSION_PRESENT_RESOURCE_GDI 8u
+#define ADMISSION_PRESENT_RESOURCE_SRGB_ENCODED 16u
 typedef struct { unsigned Magic, Version, Bytes, Flags, Reserved,
                  RefreshNumerator, RefreshDenominator; } ADMISSION_PRESENT_RESOURCE_DATA;
+static int replay_resource_valid;
 static int AdmissionPresentResourceDataValid(const ADMISSION_PRESENT_RESOURCE_DATA *data) {
-  (void)data; return 0;
+  (void)data; return replay_resource_valid;
 }
 static void AdmissionPresentResourceRefreshRate(const ADMISSION_PRESENT_RESOURCE_DATA *data,
                                                 unsigned *numerator, unsigned *denominator) {
@@ -89,6 +95,8 @@ typedef struct { unsigned Value, SegmentId0, SegmentId1; } SEGMENT_HINT;
 typedef struct { void *CpuAddress; uint64_t GuestIpaAddress, GpuVirtualAddress,
                  Bytes; } ADMISSION_SCANOUT_MEMORY_VIEW;
 static int replay_pool_present;
+/* MP-2 measurement switch: absent */
+static ULONGLONG AdmissionLocalPlacementMinBytes(ADMISSION_CONTEXT *context) { (void)context; return 0; }
 static int AdmissionMemoryPoolView(const ADMISSION_CONTEXT *context,
                                    ADMISSION_SCANOUT_MEMORY_VIEW *view) {
   (void)context; memset(view, 0, sizeof(*view));
@@ -102,6 +110,51 @@ static int AdmissionMemoryPoolReserve(ADMISSION_CONTEXT *context, ULONGLONG byte
   if (replay_reserve_fail) return 0;
   replay_reserved += bytes;
   return 1;
+}
+/* D1: what a process may hold in segment 2 (test_local_segment_charge.py). */
+static int replay_charge_refuse, replay_charge_calls;
+static ULONGLONG replay_charged;
+static int AdmissionLocalChargeBegin(ADMISSION_CONTEXT *context,
+    ADMISSION_ALLOCATION_HANDLE *allocation, ULONGLONG bytes) {
+  (void)context; ++replay_charge_calls;
+  if (replay_charge_refuse) return 0;
+  replay_charged += bytes;
+  allocation->LocalChargeSlot = 7u; allocation->LocalChargeBytes = bytes;
+  return 1;
+}
+static int replay_target_pool, replay_target_fallback;
+static void AdmissionLocalChargeTarget(ADMISSION_CONTEXT *context,
+    ULONGLONG bytes, int placed) {
+  (void)context; assert(bytes);
+  if (placed) ++replay_target_pool; else ++replay_target_fallback;
+}
+/* The staging surface of a redirected present: production tells it by its
+ * description (render_allocation.c); here the case says so. */
+static int replay_staging;
+static unsigned replay_events;
+static int AdmissionAllocationPresentStaging(const ADMISSION_ALLOCATION_DESCRIPTION *d) {
+  (void)d; return replay_staging;
+}
+typedef enum { AdmissionPresentStagingCreatedPool, AdmissionPresentStagingCreatedLocal,
+               AdmissionPresentStagingCreateRefused } ADMISSION_PRESENT_STAGING_EVENT;
+static void AdmissionNotePresentStaging(ADMISSION_CONTEXT *context,
+    ADMISSION_PRESENT_STAGING_EVENT event, unsigned reason, NTSTATUS status,
+    const unsigned *detail, unsigned count) {
+  (void)context; (void)reason; (void)detail; (void)count;
+  assert((status >= 0) == (event != AdmissionPresentStagingCreateRefused));
+  replay_events += event == AdmissionPresentStagingCreateRefused ? 0x100u : 1u;
+}
+/* Wom1GdiAccel: the receipt of a created GDI surface. */
+typedef enum { AdmissionGdiCreated = 2 } ADMISSION_GDI_EVENT;
+static unsigned replay_gdi_created, replay_gdi_type, replay_gdi_segment;
+static ULONGLONG replay_gdi_bytes;
+static void AdmissionNoteGdiSurface(ADMISSION_CONTEXT *context,
+    ADMISSION_GDI_EVENT event, unsigned type, unsigned segment, ULONGLONG bytes,
+    NTSTATUS status, const unsigned *detail, unsigned count) {
+  (void)context; (void)detail; (void)count;
+  assert(event == AdmissionGdiCreated && status == 0);
+  ++replay_gdi_created; replay_gdi_type = type; replay_gdi_segment = segment;
+  replay_gdi_bytes = bytes;
 }
 typedef struct { unsigned Value, CpuVisible, AccessedPhysically; } WDDM_FLAGS;
 typedef struct {
@@ -151,14 +204,20 @@ static void AdmissionR105RecordEcho(void *device,
                                     const DXGK_ALLOCATIONINFO *info) {
   (void)device; (void)override; (void)class_id; (void)bits; (void)info;
 }
+static int replay_r105;
 static int AdmissionR105ParsePrivate(const void *data, unsigned bytes,
                                      ADMISSION_R105_OVERRIDE *override,
                                      ADMISSION_ALLOCATION_DESCRIPTION *desc,
                                      unsigned *class_id, unsigned *flags,
                                      ADMISSION_WIN32_TRANSPORT_RESULT *result,
                                      ULONGLONG maximum) {
-  (void)data; (void)bytes; (void)override; (void)desc; (void)class_id;
-  (void)flags; (void)result; (void)maximum; return 0;
+  const INPUT *input = data;
+  (void)bytes; (void)override; (void)maximum;
+  if (!replay_r105) return 0;
+  desc->Size = input->Size; desc->CpuVisible = input->CpuVisible;
+  desc->Reserved = 0; *class_id = input->ClassId; *flags = 0;
+  *result = AdmissionWin32TransportSuccess;
+  return 1;
 }
 static int AdmissionMemoryReady(int *memory) { return *memory != 0; }
 static ADMISSION_WIN32_TRANSPORT_RESULT AdmissionWin32AllocationCreateValidate(
@@ -166,6 +225,9 @@ static ADMISSION_WIN32_TRANSPORT_RESULT AdmissionWin32AllocationCreateValidate(
     unsigned *class_id, unsigned *flags) {
   const INPUT *input = data;
   assert(bytes == sizeof(*input));
+  desc->Type = D3DKMDT_GDISURFACE_TEXTURE;
+  desc->Format = D3DDDIFMT_A8R8G8B8;
+  desc->BytesPerPixel = 4u;
   desc->Size = input->Size;
   desc->CpuVisible = input->CpuVisible;
   desc->Reserved = 0;
@@ -217,6 +279,11 @@ static int AdmissionAllocationCreate(const ADMISSION_ALLOCATION_DESCRIPTION *des
 static int AdmissionAllocationDestroy(ALLOCATION_OBJECT *object) {
   (void)object;
   return 1;
+}
+/* PITCH-1: render_allocation.c's display class (ScanoutCapable). */
+static int AdmissionAllocationDisplayClass(unsigned type, unsigned bpp,
+                                           unsigned cpu_visible) {
+  return type == D3DKMDT_GDISURFACE_TEXTURE && bpp == 4u && cpu_visible == 0u;
 }
 """
 
@@ -341,6 +408,77 @@ int main(void) {
   assert(AdmissionCreateAllocationImpl(&context, &args) == STATUS_SUCCESS);
   assert(info.SupportedWriteSegmentSet == ADMISSION_APERTURE_SEGMENT_SET);
   ExFreePoolWithTag(info.hAllocation, ADMISSION_POOL_TAG);
+  /* D1 (EXP3282): segment 2 is a fixed reserve shared by every process and
+   * the scan-out pool. A D3D12 render target the runtime did not mark as a
+   * primary asks for the pool; it is reserved there, never lists segment 2,
+   * is addressed by GPU VA only and is never offered for scan-out. */
+  {
+    INPUT target = {0, 0, 0xfa0000};
+    ADMISSION_PRESENT_RESOURCE_DATA resource = {0};
+    const ULONGLONG before = replay_reserved;
+    replay_resource_valid = 1;
+    args.pPrivateDriverData = &resource;
+    args.PrivateDriverDataSize = sizeof(resource);
+    resource.Flags = ADMISSION_PRESENT_RESOURCE_POOL;
+    memset(&info, 0, sizeof(info));
+    info.pPrivateDriverData = &target;
+    info.PrivateDriverDataSize = sizeof(target);
+    assert(AdmissionCreateAllocationImpl(&context, &args) == STATUS_SUCCESS);
+    assert(info.SupportedReadSegmentSet == ADMISSION_POOL_SEGMENT_SET);
+    assert(info.SupportedWriteSegmentSet == ADMISSION_POOL_SEGMENT_SET);
+    assert(info.PreferredSegment.SegmentId0 == ADMISSION_MEMORY_POOL_SEGMENT);
+    assert(info.PreferredSegment.SegmentId1 == 0u);
+    assert(info.FlagsWddm2.AccessedPhysically == 0u);
+    assert(replay_reserved == before + 0xfa0000u);
+    {
+      const ADMISSION_ALLOCATION_HANDLE *made = info.hAllocation;
+      assert(made->PoolReserved == 0xfa0000u && made->Presentation == 1 &&
+             made->WrittenPrimary == 0 && made->ScanoutCapable == 0);
+    }
+    ExFreePoolWithTag(info.hAllocation, ADMISSION_POOL_TAG);
+    assert(replay_target_pool == 1 && replay_target_fallback == 0);
+    /* No memory for the pool: the surface keeps the place and the shape it
+     * had before, so nothing fails that ran; still no scan-out. */
+    replay_reserve_fail = 1;
+    memset(&info, 0, sizeof(info));
+    info.pPrivateDriverData = &target;
+    info.PrivateDriverDataSize = sizeof(target);
+    assert(AdmissionCreateAllocationImpl(&context, &args) == STATUS_SUCCESS);
+    assert(info.SupportedReadSegmentSet == ADMISSION_LOCAL_SEGMENT_SET);
+    assert(info.SupportedWriteSegmentSet == ADMISSION_LOCAL_SEGMENT_SET);
+    assert(info.PreferredSegment.SegmentId0 == ADMISSION_MEMORY_LOCAL_SEGMENT);
+    assert(info.FlagsWddm2.AccessedPhysically == 1u);
+    assert(((ADMISSION_ALLOCATION_HANDLE *)info.hAllocation)->PoolReserved == 0u &&
+           ((ADMISSION_ALLOCATION_HANDLE *)info.hAllocation)->ScanoutCapable == 0);
+    assert(replay_target_pool == 1 && replay_target_fallback == 1);
+    ExFreePoolWithTag(info.hAllocation, ADMISSION_POOL_TAG);
+    replay_reserve_fail = 0;
+    /* Back buffers (written primary or not) keep segment 2. */
+    for (unsigned flags = 0; flags <= 1u; ++flags) {
+      resource.Flags = flags;
+      memset(&info, 0, sizeof(info));
+      info.pPrivateDriverData = &target;
+      info.PrivateDriverDataSize = sizeof(target);
+      assert(AdmissionCreateAllocationImpl(&context, &args) == STATUS_SUCCESS);
+      assert(info.SupportedWriteSegmentSet == ADMISSION_LOCAL_SEGMENT_SET);
+      assert(info.FlagsWddm2.AccessedPhysically == 1u);
+      assert(((ADMISSION_ALLOCATION_HANDLE *)info.hAllocation)->ScanoutCapable == 1);
+      ExFreePoolWithTag(info.hAllocation, ADMISSION_POOL_TAG);
+    }
+    /* Without a pool the request falls back to segment 2, still no scan-out
+     * (user mode answers "no direct flip" for the resource). */
+    replay_pool_present = 0;
+    resource.Flags = ADMISSION_PRESENT_RESOURCE_POOL;
+    memset(&info, 0, sizeof(info));
+    info.pPrivateDriverData = &target;
+    info.PrivateDriverDataSize = sizeof(target);
+    assert(AdmissionCreateAllocationImpl(&context, &args) == STATUS_SUCCESS);
+    assert(info.SupportedWriteSegmentSet == ADMISSION_LOCAL_SEGMENT_SET);
+    assert(((ADMISSION_ALLOCATION_HANDLE *)info.hAllocation)->ScanoutCapable == 0);
+    ExFreePoolWithTag(info.hAllocation, ADMISSION_POOL_TAG);
+    args.pPrivateDriverData = NULL;
+    args.PrivateDriverDataSize = 0;
+  }
   replay_pool_present = 0;
   return 0;
 }

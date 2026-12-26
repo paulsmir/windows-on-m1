@@ -44,6 +44,7 @@ class R105OpenNormalization(unittest.TestCase):
 typedef int BOOLEAN;
 typedef void VOID;
 typedef unsigned int UINT;
+typedef APPLE_AGX_U64 ULONGLONG;
 #define TRUE 1
 #define FALSE 0
 ''' + helper + r'''
@@ -80,13 +81,15 @@ int main(void) {
     assert(AdmissionWin32AllocationCreateValidate(&probe, sizeof(probe),
         &actual, &actual_class, &actual_flags) != AdmissionWin32TransportSuccess);
     assert(AdmissionR105ParsePrivate(&probe, sizeof(probe), &override,
-        &actual, &actual_class, &actual_flags, &result));
+        &actual, &actual_class, &actual_flags, &result,
+        ADMISSION_WIN32_ALLOCATION_LEGACY_MAX_BYTES));
     assert(result == AdmissionWin32TransportSuccess);
     assert(memcmp(&expected, &actual, sizeof(expected)) == 0);
     assert(actual_class == expected_class && actual_flags == expected_flags);
     assert(override.Token == 7u && override.ReadMode == 2u);
     assert(!AdmissionR105ParsePrivate(&plain, sizeof(plain), &override,
-        &actual, &actual_class, &actual_flags, &result));
+        &actual, &actual_class, &actual_flags, &result,
+        ADMISSION_WIN32_ALLOCATION_LEGACY_MAX_BYTES));
   }
   return 0;
 }

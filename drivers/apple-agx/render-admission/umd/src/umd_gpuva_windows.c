@@ -213,23 +213,13 @@ void AdmissionUmdVaRecordDeallocate(const void *device, ULONGLONG token,
 
 static ADMISSION_UMD_SCREEN_BUFFER *find_slot(ADMISSION_UMD_DEVICE *device,
                                              uint64_t token) {
-#ifdef ADMISSION_UMD_SLOT_CACHE_SIZE
-  volatile LONG *hint = &device->TokenSlotHint[ADMISSION_UMD_SLOT_HASH(token)];
-  UINT cached = (UINT)*hint;
-  if (cached && cached <= ADMISSION_UMD_SCREEN_BUFFER_SCAN(device) &&
-      device->ScreenBuffers[cached - 1u].Active &&
-      device->ScreenBuffers[cached - 1u].Token == token)
-    return &device->ScreenBuffers[cached - 1u];
-#endif
-  for (UINT i=0; i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(device); ++i)
-    if (device->ScreenBuffers[i].Active && device->ScreenBuffers[i].Token==token) {
-#ifdef ADMISSION_UMD_SLOT_CACHE_SIZE
-      *hint = (LONG)(i + 1u);
-#endif
-      return &device->ScreenBuffers[i];
-    }
-  return NULL;
+  return AdmissionUmdSlotFind(&device->ScreenBuffers, token);
 }
+
+/* The slots of the submission being built: all that have CopyHeld. */
+#define HELD_COUNT(device) ((device)->ScreenBuffers.Held.Count)
+#define HELD_SLOT(device, i) \
+  (&(device)->ScreenBuffers[(device)->ScreenBuffers.Held.Items[i]])
 
 static void release_copies(ADMISSION_UMD_DEVICE *device,
                            const uint64_t *tokens,unsigned count) {
@@ -297,6 +287,8 @@ static int wait_paging(void *context, uint64_t fence);
  * to the slot it serves (site in the phase-2 count, slot shape in bytes). */
 static int wait_paging_at(ADMISSION_UMD_DEVICE *device, uint64_t fence,
                           UINT site, uint64_t token);
+static bool defer_residency(ADMISSION_UMD_DEVICE *device, uint64_t token,
+                            uint64_t fence);
 
 /* M2-f11 (EXP1271): drop the persistent residency reference (EXP978) of idle
  * GPU-local (including private CPU staging) or unmapped SystemDirect slots,
@@ -326,6 +318,8 @@ static ULONGLONG trim_residency_with(ADMISSION_UMD_DEVICE *device, ULONGLONG wan
     }
   }
   if(!n || !device->KernelCallbacks->pfnEvictCb) return 0ull;
+  /* DEFER-MAP: a slot whose map is still pending may be chosen below. */
+  if(!AdmissionUmdGpuvaSettlePaging(device,ADMISSION_UMD_SETTLE_TRIM)) return 0ull;
   auto *view=(ADMISSION_UMD_TRIM_SLOT *)HeapAlloc(GetProcessHeap(),
       HEAP_ZERO_MEMORY,(SIZE_T)n*sizeof(ADMISSION_UMD_TRIM_SLOT));
   auto *chosen=(UINT *)HeapAlloc(GetProcessHeap(),0,(SIZE_T)n*sizeof(UINT));
@@ -501,9 +495,14 @@ static bool qpc_at_least_10ms(LONGLONG ticks) {
  * MakeResident (EXP1001 leaf ring; EXP1003 touch did not repair them). Take
  * the slot's persistent residency reference first, so the Map paging
  * operation writes valid entries. Best effort: on failure the mapping
- * proceeds as before and make_resident takes the reference later. */
+ * proceeds as before and make_resident takes the reference later.
+ * The entries EXP1001 found invalid belonged to a device already in error
+ * after a refused submission (EXP1011 re-analysis, EXP1012), so they do not
+ * show that the CPU must wait here. may_defer (map_va, never an alias): with
+ * DEFER-MAP level 2 the map is queued behind this MakeResident instead. The
+ * range's entries may be invalid until both fences are reached. */
 static void resident_before_map(ADMISSION_UMD_DEVICE *device, uint64_t token,
-                                D3DKMT_HANDLE handle) {
+                                D3DKMT_HANDLE handle, bool may_defer) {
   AcquireSRWLockShared(&device->ScreenBufferLock);
   auto *slot=find_slot(device,token);
   bool needed=slot && !slot->Resident && slot->KernelAllocation==handle;
@@ -526,6 +525,7 @@ static void resident_before_map(ADMISSION_UMD_DEVICE *device, uint64_t token,
    * also requires waiting a nonzero fence returned with S_OK. */
   if((hr==E_PENDING && !request.PagingFenceValue) ||
      (request.PagingFenceValue &&
+      !(may_defer && defer_residency(device,token,request.PagingFenceValue)) &&
       !wait_paging_at(device,request.PagingFenceValue,2u,token))) {
     AcquireSRWLockExclusive(&device->ScreenBufferLock);
     device->DrawTerminal=TRUE;
@@ -544,7 +544,7 @@ static int map_va(void *context, uint64_t token, uint64_t va,
   if (!request.hAllocation) return 0;
   LARGE_INTEGER bind_start = {}, map_start = {}, map_end = {};
   (void)QueryPerformanceCounter(&bind_start);
-  resident_before_map(device, token, request.hAllocation);
+  resident_before_map(device, token, request.hAllocation, true);
   if (device->DrawTerminal) return 3; /* Accepted residency is uncertain. */
   request.hPagingQueue = device->PagingQueue;
   request.BaseAddress = va;
@@ -573,6 +573,7 @@ static int map_va(void *context, uint64_t token, uint64_t va,
   }
   va_record(device,2u,token,request.hAllocation,va,pages<<12,hr);
   device->PagingWaitToken = token;
+  device->PagingDeferToken = 0;
   if (FAILED(hr) && hr != E_PENDING) return 0;
   if (request.VirtualAddress != va) return 3;
   AcquireSRWLockExclusive(&device->ScreenBufferLock);
@@ -583,6 +584,10 @@ static int map_va(void *context, uint64_t token, uint64_t va,
   if(slot) slot->CanonicalGpuVa=va;
   ReleaseSRWLockExclusive(&device->ScreenBufferLock);
   *fence = request.PagingFenceValue;
+  /* An accepted map with a fence: the bind now calls wait_paging for it. A
+   * refused one leaves no token, or the next submission's MakeResident fence
+   * would be taken for a deferred map. */
+  if (*fence) device->PagingDeferToken = token;
   return hr == E_PENDING ? 2 : 1;
 }
 
@@ -628,7 +633,7 @@ static int map_va_at(void *context, uint64_t token, uint64_t va,
       device->VaAliases, device->VaAliasCount, va, pages * ADMISSION_UMD_VA_ALIAS_PAGE));
   ReleaseSRWLockExclusive(&device->ScreenBufferLock);
   if (!room) return 0;
-  resident_before_map(device, token, request.hAllocation);
+  resident_before_map(device, token, request.hAllocation, false);
   if (device->DrawTerminal) return 3; /* Accepted residency is uncertain. */
   request.hPagingQueue = device->PagingQueue;
   request.BaseAddress = va;
@@ -667,6 +672,8 @@ static int free_va(void *context, uint64_t va, uint64_t bytes) {
   D3DDDICB_FREEGPUVIRTUALADDRESS request = {};
   if (!device || !device->KernelCallbacks ||
       !device->KernelCallbacks->pfnFreeGpuVirtualAddressCb) return 0;
+  /* DEFER-MAP: the range may still be the target of a pending map. */
+  if (!AdmissionUmdGpuvaSettlePaging(device, ADMISSION_UMD_SETTLE_FREE_VA)) return 0;
   request.BaseAddress = va;
   request.Size = bytes;
   unsigned wait_pfnFreeGpuVirtualAddressCb=AdmissionUmdWaitBegin(AgxWaitFreeGpuVa);
@@ -714,6 +721,7 @@ static int evict(void *context, const uint64_t *tokens, unsigned count) {
 }
 
 /* Called after the winsys waited the MakeResident fence, before Submit.
+ * DEFER-MAP: Resident may still have a deferred fence; submit() settles it.
  * SubmissionHolds excludes trim until retirement; inspect under its lock. */
 int AdmissionUmdGpuvaValidateRefResident(void *context, uint64_t token) {
   ADMISSION_UMD_DEVICE *device=(ADMISSION_UMD_DEVICE *)context;
@@ -739,7 +747,8 @@ static int make_resident(void *context, const uint64_t *tokens,
   D3DKMT_HANDLE *handles = translate_handles(device, tokens, count);
   if (!handles) return 0;
   UINT *priorities = (UINT *)HeapAlloc(GetProcessHeap(), 0,
-                                      (SIZE_T)count * sizeof(*priorities));
+                                      (SIZE_T)count * 2u * sizeof(*priorities));
+  UINT *order = priorities ? priorities + count : NULL; /* slot of handles[i] */
   if (!priorities) {
     device->GpuvaFailure = E_OUTOFMEMORY;
     HeapFree(GetProcessHeap(), 0, handles);
@@ -749,8 +758,8 @@ static int make_resident(void *context, const uint64_t *tokens,
     priorities[i] = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
   AcquireSRWLockExclusive(&device->ScreenBufferLock);
   bool valid=!device->DrawTerminal && !device->ScreenClosing;
-  for(UINT i=0;valid && i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(device);++i)
-    if(device->ScreenBuffers[i].CopyHeld) valid=false;
+  for(UINT i=0;valid && i<HELD_COUNT(device);++i)
+    if(HELD_SLOT(device,i)->CopyHeld) valid=false;
   for(unsigned i=0;valid && i<count;++i) {
     auto *slot=find_slot(device,tokens[i]);
     /* EXP1093: only the other submissions still in flight may hold it
@@ -765,8 +774,15 @@ static int make_resident(void *context, const uint64_t *tokens,
         (!slot->Mapped || slot->SystemDirect ||
          (slot->NativeBo && slot->NativeMapRelease));
   }
+  auto *held=&device->ScreenBuffers.Held;
+  if(valid) {
+    held->Count=0u;
+    valid=AdmissionUmdSlotListReserve(held,count);
+    if(!valid) device->GpuvaFailure=E_OUTOFMEMORY;
+  }
   if(valid) for(unsigned i=0;i<count;++i) {
     auto *slot=find_slot(device,tokens[i]);slot->CopyHeld=TRUE;++slot->SubmissionHolds;
+    held->Items[held->Count++]=AdmissionUmdSlotIndexOf(&device->ScreenBuffers,slot);
   }
   ReleaseSRWLockExclusive(&device->ScreenBufferLock);
   if(!valid) {
@@ -778,7 +794,10 @@ static int make_resident(void *context, const uint64_t *tokens,
   AcquireSRWLockShared(&device->ScreenBufferLock);
   for(unsigned i=0;i<count;++i) {
     auto *slot=find_slot(device,tokens[i]);
-    if(slot && !slot->Resident) handles[pending++]=handles[i];
+    if(slot && !slot->Resident) {
+      order[pending]=AdmissionUmdSlotIndexOf(&device->ScreenBuffers,slot);
+      handles[pending++]=handles[i];
+    }
   }
   watch_slots(device,1u,tokens,count,handles,pending,0,S_OK);
   ReleaseSRWLockShared(&device->ScreenBufferLock);
@@ -804,13 +823,11 @@ static int make_resident(void *context, const uint64_t *tokens,
   unsigned accepted = (SUCCEEDED(hr) || hr == E_PENDING) ? pending :
       (request.NumAllocations < pending ? request.NumAllocations : 0u);
   AcquireSRWLockExclusive(&device->ScreenBufferLock);
-  for(unsigned i=0;i<accepted;++i)
-    for(UINT j=0;j<ADMISSION_UMD_SCREEN_BUFFER_SCAN(device);++j) {
-      auto *slot=&device->ScreenBuffers[j];
-      if(slot->Active && !slot->Resident &&
-         slot->KernelAllocation==handles[i])
-        {slot->Resident=TRUE;slot->TrimRecency=device->NextRenderFence+1u;break;}
-    }
+  for(unsigned i=0;i<accepted;++i) {
+    auto *slot=&device->ScreenBuffers[order[i]];
+    if(slot->Active && !slot->Resident && slot->KernelAllocation==handles[i])
+      {slot->Resident=TRUE;slot->TrimRecency=device->NextRenderFence+1u;}
+  }
   ReleaseSRWLockExclusive(&device->ScreenBufferLock);
   AcquireSRWLockShared(&device->ScreenBufferLock);
   watch_slots(device,2u,tokens,count,handles,pending,request.PagingFenceValue,hr);
@@ -896,13 +913,209 @@ static int wait_object(ADMISSION_UMD_DEVICE *device,
   return SUCCEEDED(status);
 }
 
+/* DEFER-MAP: *mark = max(*mark, fence). */
+static void paging_mark(volatile LONG64 *mark, uint64_t fence) {
+  LONG64 seen = InterlockedCompareExchange64(mark, 0, 0);
+  while ((uint64_t)seen < fence) {
+    const LONG64 prior = InterlockedCompareExchange64(mark, (LONG64)fence, seen);
+    if (prior == seen) break;
+    seen = prior;
+  }
+}
+
+/* A pfnLockCb or a paging-fence wait of 1 ms or more, with the buffer it was
+ * for. Site: 0 for a lock, else as wait_paging_at. Token 0, or a slot that is
+ * gone: class, KiB and label are 0. A buffer has no label before its creation
+ * is complete. */
+#ifdef __cplusplus
+extern "C"
+#endif
+long long AdmissionUmdSlowWaitBegin(void) {
+  LARGE_INTEGER now = {};
+  if (!AdmissionUmdMeasureEnabled()) return 0;
+  (void)QueryPerformanceCounter(&now);
+  return now.QuadPart;
+}
+#ifdef __cplusplus
+extern "C"
+#endif
+void AdmissionUmdSlowWaitEnd(void *opaque, unsigned kind, unsigned site,
+                                        unsigned long long token, long long start) {
+  auto *device = static_cast<ADMISSION_UMD_DEVICE *>(opaque);
+  if (!start || !device) return;
+  LARGE_INTEGER now = {};
+  (void)QueryPerformanceCounter(&now);
+  const UINT us = qpc_us(now.QuadPart - start);
+  if (us < 1000u) return;
+  UINT values[10] = {kind, site, 0u, 0u, us, (UINT)token};
+  if (token) {
+    AcquireSRWLockShared(&device->ScreenBufferLock);
+    const auto *slot = find_slot(device, token);
+    if (slot) {
+      values[2] = (UINT)slot->ClassId;
+      values[3] = (UINT)(slot->Bytes >> 10);
+      const char *label = slot->NativeBo && device->NativeBoLabel
+          ? device->NativeBoLabel(slot->NativeBo) : NULL;
+      for (UINT i = 0u; label && label[i] && i < 16u; ++i)
+        values[6u + i / 4u] |= (UINT)(BYTE)label[i] << (i % 4u * 8u);
+    }
+    ReleaseSRWLockShared(&device->ScreenBufferLock);
+  }
+  AdmissionUmdDiagnostic("measure-slow-buffer-wait", S_OK, values, ARRAYSIZE(values));
+}
+
+/* The record of a pfnLockCb (agx_win32_wait.h). The slot stays the caller's: its
+ * Transition is set, or it is in the submission being built. */
+#ifdef __cplusplus
+extern "C" {
+#endif
+struct AgxUmdLockRecord AgxUmdLockRecords[AGX_UMD_LOCK_RECORDS];
+#ifdef __cplusplus
+}
+#endif
+static unsigned long long lock_completed(const ADMISSION_UMD_DEVICE *device) {
+  return device->RenderFenceAddress ? *device->RenderFenceAddress
+                                    : (unsigned long long)device->RenderCompletedFence;
+}
+#ifdef __cplusplus
+extern "C"
+#endif
+void AdmissionUmdLockBegin(struct AgxUmdLockRecord *record, const void *opaque,
+                           const void *buffer, unsigned site, unsigned allocation, unsigned flags) {
+  static volatile LONG sequence;
+  auto *device = static_cast<const ADMISSION_UMD_DEVICE *>(opaque);
+  auto *slot = static_cast<const ADMISSION_UMD_SCREEN_BUFFER *>(buffer);
+  LARGE_INTEGER now = {};
+  record->Magic = AGX_UMD_LOCK_MAGIC;
+  record->State = AgxUmdLockInKernel;
+  record->Sequence = (unsigned)InterlockedIncrement(&sequence);
+  record->Thread = GetCurrentThreadId();
+  record->Site = site;
+  record->Allocation = allocation;
+  record->LockFlags = flags;
+  record->ClassId = (unsigned)slot->ClassId;
+  record->Buffer = (slot->Resident ? AgxUmdLockResident : 0u) | (slot->Mapped ? AgxUmdLockMapped : 0u) |
+      (slot->SystemDirect ? AgxUmdLockSystemDirect : 0u) | (slot->Direct ? AgxUmdLockDirect : 0u) |
+      (slot->GpuWritten ? AgxUmdLockGpuWritten : 0u) | (slot->SubmissionHolds ? AgxUmdLockSubmitted : 0u) |
+      (slot->Borrowed ? AgxUmdLockBorrowed : 0u) | (slot->NativeBo ? AgxUmdLockComplete : 0u);
+  record->Token = slot->Token;
+  record->Bytes = slot->Bytes;
+  record->LastUse = slot->LastUseFence;
+  record->Submitted = device->NextRenderFence;
+  record->Completed = lock_completed(device);
+  record->PagingPending = (unsigned long long)device->PagingDeferPending;
+  record->PagingDone = (unsigned long long)device->PagingDeferDone;
+  record->Ticks = 0;
+  record->Result = 0;
+  record->Entry = -1;
+  record->OtherCount = AdmissionUmdKernelOthers(record->Others, AGX_UMD_LOCK_OTHERS);
+  for (unsigned i = record->OtherCount; i < AGX_UMD_LOCK_OTHERS; ++i) record->Others[i] = {};
+  (void)QueryPerformanceCounter(&now);
+  record->Start = now.QuadPart;
+  for (unsigned i = 0u; i < AGX_UMD_LOCK_RECORDS && record->Entry < 0; ++i) {
+    const unsigned at = (record->Sequence + i) % AGX_UMD_LOCK_RECORDS;
+    volatile LONG *state = &AgxUmdLockRecords[at].State;
+    const LONG was = *state;
+    if (was != AgxUmdLockInKernel &&
+        InterlockedCompareExchange(state, AgxUmdLockInKernel, was) == was) record->Entry = (int)at;
+  }
+  if (record->Entry >= 0) AgxUmdLockRecords[record->Entry] = *record;
+}
+#ifdef __cplusplus
+extern "C"
+#endif
+void AdmissionUmdLockEnd(struct AgxUmdLockRecord *record, const void *opaque, long result) {
+  auto *device = static_cast<const ADMISSION_UMD_DEVICE *>(opaque);
+  LARGE_INTEGER now = {};
+  (void)QueryPerformanceCounter(&now);
+  record->Ticks = now.QuadPart - record->Start;
+  record->Result = (int)result;
+  record->State = AgxUmdLockReturned;
+  if (record->Entry >= 0) {
+    struct AgxUmdLockRecord *entry = &AgxUmdLockRecords[record->Entry];
+    entry->Ticks = record->Ticks;
+    entry->Result = record->Result;
+    (void)InterlockedExchange(&entry->State, AgxUmdLockReturned);
+  }
+  const UINT us = qpc_us(record->Ticks);
+  if (us <= 1000000u) return;
+  /* what stood at the start: the five longest of the other threads */
+  UINT values[16u + 5u * 3u] = {record->Site, us, record->Sequence, record->Allocation, record->LockFlags,
+      record->ClassId, record->Buffer, (UINT)record->Token, (UINT)(record->Bytes >> 10),
+      (UINT)record->LastUse, (UINT)record->Submitted, (UINT)record->Completed,
+      (UINT)record->PagingPending, (UINT)record->PagingDone, (UINT)result, record->OtherCount};
+  for (UINT i = 0u; i < 5u && i < record->OtherCount; ++i) {
+    values[16u + 3u * i] = record->Others[i].Thread;
+    values[17u + 3u * i] = record->Others[i].Site;
+    values[18u + 3u * i] = record->Others[i].Ms;
+  }
+  AdmissionUmdDiagnostic("measure-lock-stall-wait", (HRESULT)result, values, ARRAYSIZE(values));
+  /* and at the end: {sequence, render fences submitted, completed, paging
+   * fences pending, done, count, then thread, site, ms of each} */
+  struct AgxUmdKernelOther others[AGX_UMD_LOCK_OTHERS];
+  const unsigned count = AdmissionUmdKernelOthers(others, AGX_UMD_LOCK_OTHERS);
+  UINT end[6u + AGX_UMD_LOCK_OTHERS * 3u] = {record->Sequence, (UINT)device->NextRenderFence,
+      (UINT)lock_completed(device), (UINT)device->PagingDeferPending, (UINT)device->PagingDeferDone, count};
+  for (UINT i = 0u; i < AGX_UMD_LOCK_OTHERS && i < count; ++i) {
+    end[6u + 3u * i] = others[i].Thread;
+    end[7u + 3u * i] = others[i].Site;
+    end[8u + 3u * i] = others[i].Ms;
+  }
+  AdmissionUmdDiagnostic("measure-lock-stall-end-wait", (HRESULT)result, end, ARRAYSIZE(end));
+}
+
+#ifdef __cplusplus
+extern "C"
+#endif
+int AdmissionUmdWaitOutside(void *opaque, int leave) {
+  auto *device = static_cast<ADMISSION_UMD_DEVICE *>(opaque);
+  return device && device->WaitOutside ? device->WaitOutside(leave) : 0;
+}
+
+/* DEFER-MAP: the paging queue reached fence. Closes every deferred map at or
+ * below it. Receipt measure-paging-defer: site (1-7 as wait_paging_at: a
+ * later paging wait covered the maps; 16 + ADMISSION_UMD_SETTLE_*: a use
+ * asked for them), maps closed, us waited (0 when the fence was already
+ * reached), fence; then totals: maps deferred, CPU waits, us waited; then
+ * the level (1 or 2), MakeResident fences closed and their total. */
+static void paging_defer_reached(ADMISSION_UMD_DEVICE *device, uint64_t fence,
+                                 UINT site, bool waited, LONGLONG ticks) {
+  paging_mark(&device->PagingDeferDone, fence);
+  if (fence < (uint64_t)InterlockedCompareExchange64(&device->PagingDeferPending, 0, 0)) return;
+  const LONG closed = InterlockedExchange(&device->PagingDeferOpen, 0);
+  const LONG residency = InterlockedExchange(&device->ResidencyDeferOpen, 0);
+  if (!closed && !residency) return;
+  const UINT us = waited ? qpc_us(ticks) : 0u;
+  const LONG waits = waited ? InterlockedIncrement(&device->PagingDeferWaits)
+                            : device->PagingDeferWaits;
+  const LONG64 total = InterlockedAdd64(&device->PagingDeferWaitMicros, (LONG64)us);
+  UINT values[10] = {site, (UINT)closed, us, (UINT)fence,
+      (UINT)device->PagingDeferTotal, (UINT)waits, (UINT)total,
+      device->PagingDefer, (UINT)residency, (UINT)device->ResidencyDeferTotal};
+  AdmissionUmdDiagnostic("measure-paging-defer", S_OK, values, ARRAYSIZE(values));
+}
+
 static int wait_paging_at(ADMISSION_UMD_DEVICE *device, uint64_t fence,
                           UINT site, uint64_t token) {
+  LARGE_INTEGER defer_start = {}, defer_end = {};
+  const bool deferred = device && device->PagingDefer;
+  if (deferred) (void)QueryPerformanceCounter(&defer_start);
 #if defined(APPLE_AGX_EXP907_FRAME_RECEIPT)
   LARGE_INTEGER phase_start;
   (void)QueryPerformanceCounter(&phase_start);
 #endif
+  const long long slow_start = AdmissionUmdSlowWaitBegin();
+  /* Only for a named buffer: its creation or CPU map. A trim, a release or a
+   * destruction (token 0) keeps the lock, it is in the middle of a change. */
+  if (token) (void)AdmissionUmdWaitOutside(device, 1);
   int ok=wait_object(device, device ? device->PagingSyncObject : 0, fence);
+  AdmissionUmdSlowWaitEnd(device, AgxSlowWaitPaging, site, token, slow_start);
+  if (token) (void)AdmissionUmdWaitOutside(device, 0);
+  if (deferred && ok) {
+    (void)QueryPerformanceCounter(&defer_end);
+    paging_defer_reached(device, fence, site, true,
+                         defer_end.QuadPart - defer_start.QuadPart);
+  }
   va_record(device,7u,0,0,0,fence,ok ? S_OK : E_FAIL);
 #if defined(APPLE_AGX_EXP907_FRAME_RECEIPT)
   ULONGLONG shape=0;
@@ -923,11 +1136,97 @@ static int wait_paging_at(ADMISSION_UMD_DEVICE *device, uint64_t fence,
   return ok;
 }
 
+/* DEFER-MAP: every map (level 2: and MakeResident) deferred so far is
+ * complete, or the device is terminal and 0 is returned. Called before anything that uses a GPU VA, its
+ * page tables or the mapped allocation: submissions (also the CPU-only
+ * touch), copy escapes, CPU maps of canonical storage, trims, VA frees and
+ * buffer destruction. One mark for the whole device, not one per buffer: a
+ * submission needs no complete reference list for the ordering to hold. The
+ * paging queue completes in order, so its highest fence covers the rest.
+ * Token: the buffer that asks, for the receipt; 0: none in particular. */
+static int settle_paging(ADMISSION_UMD_DEVICE *device, UINT reason, uint64_t token) {
+  if (!device || !device->PagingDefer ||
+      (reason == ADMISSION_UMD_SETTLE_RESTORE && device->PagingDefer < 2u)) return 1;
+  const uint64_t pending =
+      (uint64_t)InterlockedCompareExchange64(&device->PagingDeferPending, 0, 0);
+  if (pending <= (uint64_t)InterlockedCompareExchange64(&device->PagingDeferDone, 0, 0))
+    return 1;
+  if (device->DrawTerminal) return 0;
+#if defined(_WIN64)
+  if (device->PagingFenceAddress &&
+      (((ULONG_PTR)device->PagingFenceAddress & 7u) == 0u)) {
+    const uint64_t completed = (uint64_t)ReadAcquire64(
+        (const volatile LONG64 *)device->PagingFenceAddress);
+    if (completed != UINT64_MAX && completed >= pending) {
+      paging_defer_reached(device, pending, 16u + reason, false, 0);
+      return 1;
+    }
+  }
+#endif
+  if (wait_paging_at(device, pending, 16u + reason, token)) return 1;
+  /* The maps were accepted; their completion is unknown. Same terminal state
+   * as a failed wait at the bind, reached at the first use instead. */
+  AcquireSRWLockExclusive(&device->ScreenBufferLock);
+  device->DrawTerminal = TRUE;
+  ReleaseSRWLockExclusive(&device->ScreenBufferLock);
+  device->GpuvaFailure = E_FAIL;
+  UINT values[3] = {16u + reason, (UINT)pending, (UINT)device->PagingDeferOpen};
+  AdmissionUmdDiagnostic("reject-paging-defer", E_FAIL, values, ARRAYSIZE(values));
+  return 0;
+}
+#ifdef __cplusplus
+extern "C"
+#endif
+int AdmissionUmdGpuvaSettlePaging(ADMISSION_UMD_DEVICE *device, UINT reason) {
+  return settle_paging(device, reason, 0u);
+}
+
+/* DEFER-MAP: whether a paging fence of this buffer may stay pending. Only a
+ * private buffer: a borrowed, direct or shareable one can be used by another
+ * device or by a present, neither of which passes the settle points. Nor a
+ * spare: its own thread waits outside the lock, while a pending fence would
+ * make the next submission wait for it. */
+static bool defer_allowed(ADMISSION_UMD_DEVICE *device, uint64_t token, uint64_t fence) {
+  if (!device->PagingDefer || !token || !fence || fence >= (uint64_t)INT64_MAX ||
+      device->DrawTerminal || AdmissionUmdWaitOutside(device, -1)) return false;
+  AcquireSRWLockShared(&device->ScreenBufferLock);
+  const auto *slot = find_slot(device, token);
+  const bool own = slot && slot->Resident && !slot->Borrowed && !slot->Direct &&
+      !(slot->Flags & AppleAgxWin32BufferShareable);
+  ReleaseSRWLockShared(&device->ScreenBufferLock);
+  return own;
+}
+
+static bool defer_map(ADMISSION_UMD_DEVICE *device, uint64_t token, uint64_t fence) {
+  if (!defer_allowed(device, token, fence)) return false;
+  (void)InterlockedIncrement(&device->PagingDeferTotal);
+  (void)InterlockedIncrement(&device->PagingDeferOpen);
+  paging_mark(&device->PagingDeferPending, fence);
+  return true;
+}
+
+/* Level 2: the slot is already marked Resident (it owns the reference), so
+ * the fence is recorded here, before the map is even tried: whatever the map
+ * returns, the next use, trim, free or destruction finds it pending. */
+static bool defer_residency(ADMISSION_UMD_DEVICE *device, uint64_t token,
+                            uint64_t fence) {
+  if (device->PagingDefer < 2u || !defer_allowed(device, token, fence)) return false;
+  (void)InterlockedIncrement(&device->ResidencyDeferTotal);
+  (void)InterlockedIncrement(&device->ResidencyDeferOpen);
+  paging_mark(&device->PagingDeferPending, fence);
+  return true;
+}
+
 static int wait_paging(void *context, uint64_t fence) {
   ADMISSION_UMD_DEVICE *device = (ADMISSION_UMD_DEVICE *)context;
   /* Called by the winsys after map_va (bind) or make_resident (submit). */
   uint64_t token = device ? device->PagingWaitToken : 0;
-  if (device) device->PagingWaitToken = 0;
+  if (device) {
+    const uint64_t mapped = device->PagingDeferToken;
+    device->PagingWaitToken = 0;
+    device->PagingDeferToken = 0;
+    if (mapped && mapped == token && defer_map(device, token, fence)) return 1;
+  }
   LARGE_INTEGER start = {}, end = {};
   (void)QueryPerformanceCounter(&start);
   const int ok = wait_paging_at(device, fence, token ? 1u : 5u, token);
@@ -1012,12 +1311,57 @@ static void copy_escape_gate_account(ADMISSION_UMD_DEVICE *device, UINT operatio
   }
 }
 
+/* An escape may wait 3 s in the kernel, whether it then copies or answers
+ * busy. One budget covers a whole transfer call, however many slots and
+ * escapes it has: once this much time went into waiting, the rest of the call
+ * asks without a kernel wait. Then the first busy answer ends a copy that may
+ * fail (CopyMayMiss: a presentation upload, a poll). Any other copy asks
+ * again for the grace: the kernel's paging is often busy for a moment, and
+ * that must not cost the device. A kernel that stays busy so costs a call the
+ * budget, one kernel wait and one grace. */
+#define ADMISSION_UMD_COPY_BUSY_BUDGET_MS 4000u
+#define ADMISSION_UMD_COPY_BUSY_GRACE_MS 250u
+/* An escape that took this long waited; a shorter one is work, not counted. */
+#define ADMISSION_UMD_COPY_BUSY_WAITED_MS 100u
+/* A kernel that answers busy without waiting must not be polled forever. */
+#define ADMISSION_UMD_COPY_BUSY_ATTEMPTS 4u
+
+/* APPLE_AGX_COPY_BUSY_RETRY=0: a busy kernel fails the copy at once, as
+ * before. */
+static UINT copy_busy_request(void) {
+  static volatile LONG mode; /* 0 unread, 1 on, 2 off */
+  LONG value = mode;
+  if (!value) {
+    char option[2] = {};
+    value = GetEnvironmentVariableA("APPLE_AGX_COPY_BUSY_RETRY", option,
+                sizeof(option)) == 1u && option[0] == '0' ? 2 : 1;
+    mode = value;
+  }
+  return value == 1 ? APPLE_AGX_G3_COPY_FLAG_BUSY_ANSWER : 0u;
+}
+
+/* step 1 answered after a retry, 2 budget used up, 3 a download failed on it
+ * (the map or the submission fails), 4 presentation upload kept for later,
+ * 5 that upload done. The first 64 per process; the totals go out with
+ * measure-copy-busy-total at device destruction. */
+static void copy_busy_receipt(ADMISSION_UMD_DEVICE *device, UINT step,
+                              HRESULT result, UINT operation, uint64_t va,
+                              UINT attempts) {
+  static volatile LONG reported;
+  if (InterlockedIncrement(&reported) > 64) return;
+  UINT values[7] = {step, operation, (UINT)va, (UINT)(va >> 32), attempts,
+      device->CopyBusyRetries, device->CopyBusyMissed};
+  AdmissionUmdDiagnostic("measure-copy-busy", result, values, ARRAYSIZE(values));
+}
+
 static int copy_escape(ADMISSION_UMD_DEVICE *device,
                         APPLE_AGX_G3_COPY_REQUEST *payload) {
   D3DDDICB_ESCAPE request={};
   if(!device->Adapter || device->Adapter->Magic!=ADMISSION_UMD_ADAPTER_MAGIC ||
      !device->Adapter->RuntimeAdapter.handle || !device->RuntimeDevice.handle ||
      !device->KernelContext || !device->KernelCallbacks->pfnEscapeCb) return 0;
+  /* DEFER-MAP: the KMD copies through this VA's page tables. */
+  if(!AdmissionUmdGpuvaSettlePaging(device,ADMISSION_UMD_SETTLE_COPY)) return 0;
   request.hDevice=device->RuntimeDevice.handle;
   request.hContext=device->KernelContext;
   /* This buffered ABI accesses host-mapped RAM and logical metadata. KMD
@@ -1029,14 +1373,66 @@ static int copy_escape(ADMISSION_UMD_DEVICE *device,
    * outcome out (success only); restore the proof for the next escape of
    * this transfer, which reuses the request. */
   const UINT proof = payload->Reserved & APPLE_AGX_G3_COPY_FLAG_UNREFERENCED;
-  payload->Reserved = proof;
+  UINT ask = proof | copy_busy_request();
+  if (ask != proof && (device->CopyNoWait ||
+      device->CopyBusySpent >= ADMISSION_UMD_COPY_BUSY_BUDGET_MS))
+    ask |= APPLE_AGX_G3_COPY_FLAG_NOWAIT;
+  device->CopyBusy = FALSE;
+  payload->Reserved = ask;
   EXP1016_START(escape_start);
   LARGE_INTEGER class_start = {}, class_end = {};
+  ULONGLONG asked = GetTickCount64();
   (void)QueryPerformanceCounter(&class_start);
   unsigned wait_pfnEscapeCb_2=AdmissionUmdWaitBegin(AgxWaitCopyEscape);
   HRESULT status = device->KernelCallbacks->pfnEscapeCb(
       device->Adapter->RuntimeAdapter.handle,&request);
+  if (FAILED(status) && (ask & APPLE_AGX_G3_COPY_FLAG_NOWAIT)) {
+    ask &= ~APPLE_AGX_G3_COPY_FLAG_NOWAIT; /* an older kernel */
+    payload->Reserved = ask;
+    status = device->KernelCallbacks->pfnEscapeCb(
+        device->Adapter->RuntimeAdapter.handle,&request);
+  }
+  UINT attempts = 1u;
+  ULONGLONG grace = 0ULL;
+  while (SUCCEEDED(status) && (payload->Reserved & APPLE_AGX_G3_COPY_RESULT_BUSY)) {
+    const ULONGLONG answered = GetTickCount64();
+    device->CopyBusySpent += answered - asked;
+    asked = answered;
+    if (attempts >= ADMISSION_UMD_COPY_BUSY_ATTEMPTS || device->CopyNoWait ||
+        (ask & APPLE_AGX_G3_COPY_FLAG_NOWAIT) ||
+        device->CopyBusySpent >= ADMISSION_UMD_COPY_BUSY_BUDGET_MS) {
+      if (device->CopyNoWait || device->CopyMayMiss ||
+          (grace && answered >= grace)) {
+        device->CopyBusy = TRUE;
+        status = DXGI_ERROR_DEVICE_HUNG;
+        break;
+      }
+      if (!grace) {
+        grace = answered + ADMISSION_UMD_COPY_BUSY_GRACE_MS;
+        ++device->CopyBusyRetries;
+      }
+      ask |= APPLE_AGX_G3_COPY_FLAG_NOWAIT;
+      Sleep(1u);
+    } else {
+      ++device->CopyBusyRetries;
+    }
+    ++attempts;
+    payload->Reserved = ask;
+    status = device->KernelCallbacks->pfnEscapeCb(
+        device->Adapter->RuntimeAdapter.handle,&request);
+    if (FAILED(status) && grace) {
+      /* An older kernel that refuses the bit was busy a moment ago. A plain
+       * failure would count against the allocation and drop its content. */
+      device->CopyBusy = TRUE;
+      status = DXGI_ERROR_DEVICE_HUNG;
+    }
+  }
+  const ULONGLONG last = GetTickCount64() - asked;
+  if (last >= ADMISSION_UMD_COPY_BUSY_WAITED_MS) device->CopyBusySpent += last;
   AdmissionUmdWaitEnd(wait_pfnEscapeCb_2);
+  if (!device->CopyNoWait && (attempts > 1u || device->CopyBusy))
+    copy_busy_receipt(device, device->CopyBusy ? 2u : 1u, status,
+                      payload->Operation, payload->GpuVa, attempts);
   (void)QueryPerformanceCounter(&class_end);
   copy_escape_account(device, payload->Operation,
                       (ULONGLONG)(class_end.QuadPart - class_start.QuadPart));
@@ -1099,7 +1495,10 @@ static int staging_unchanged(ADMISSION_UMD_DEVICE *device,
     D3DDDICB_LOCK lock={};lock.hAllocation=slot->StagingAllocation;
     lock.Flags.LockEntire=1;lock.Flags.ReadOnly=1;
     unsigned wait_pfnLockCb_1=AdmissionUmdWaitBegin(AgxWaitLockHash);
+    struct AgxUmdLockRecord record;
+    AdmissionUmdLockBegin(&record,device,slot,AgxWaitLockHash,lock.hAllocation,lock.Flags.Value);
     HRESULT hr=device->KernelCallbacks->pfnLockCb(device->RuntimeDevice.handle,&lock);
+    AdmissionUmdLockEnd(&record,device,hr);
     AdmissionUmdWaitEnd(wait_pfnLockCb_1);
     locked=SUCCEEDED(hr);
     if (locked) AdmissionUmdScreenCpuAccessEvent(device, slot->Token, AdmissionCpuLock);
@@ -1144,6 +1543,7 @@ static int touch_device(ADMISSION_UMD_DEVICE *device,uint64_t va) {
      !device->KernelCallbacks->pfnSubmitCommandCb ||
      !device->KernelCallbacks->pfnSignalSynchronizationObjectFromGpu2Cb ||
      device->NextRenderFence>UINT64_MAX-2) return 0;
+  if(!AdmissionUmdGpuvaSettlePaging(device,ADMISSION_UMD_SETTLE_TOUCH)) return 0;
   request.Commands=va;request.CommandLength=sizeof(uint32_t);
   request.BroadcastContextCount=1;request.BroadcastContext[0]=device->KernelContext;
   request.pPrivateDriverData=&touch;request.PrivateDriverDataSize=sizeof(touch);
@@ -1296,7 +1696,8 @@ static int query_canonical(ADMISSION_UMD_DEVICE *device,
   int ok=copy_escape(device,payload) && payload->ProcessGeneration &&
       payload->MappingGeneration;
   const HRESULT cause = device->GpuvaFailure;
-  if (!ok && (device->DrawTerminal || cause == D3DDDIERR_DEVICEREMOVED ||
+  /* A busy kernel says nothing against the allocation: keep its content. */
+  if (!ok && (device->CopyBusy || device->DrawTerminal || cause == D3DDDIERR_DEVICEREMOVED ||
       cause == DXGI_ERROR_DEVICE_REMOVED || cause == DXGI_ERROR_DEVICE_HUNG ||
       cause == DXGI_ERROR_DEVICE_RESET || cause == DXGI_ERROR_DRIVER_INTERNAL_ERROR))
     return 0;
@@ -1589,8 +1990,13 @@ static int upload_ring_stage_slot(ADMISSION_UMD_DEVICE *device, uint64_t token,
   }
   AcquireSRWLockExclusive(&device->ScreenBufferLock);
   auto *owned = find_slot(device, token);
-  const bool kept = owned && owned->PrivateStaging == cpu && upload_ring_eligible(owned);
-  if (kept) owned->UploadRingPending = TRUE;
+  auto *pending = &device->ScreenBuffers.RingPending;
+  const bool kept = owned && owned->PrivateStaging == cpu && upload_ring_eligible(owned) &&
+      AdmissionUmdSlotListReserve(pending, pending->Count + 1u);
+  if (kept) {
+    owned->UploadRingPending = TRUE;
+    pending->Items[pending->Count++] = AdmissionUmdSlotIndexOf(&device->ScreenBuffers, owned);
+  }
   ReleaseSRWLockExclusive(&device->ScreenBufferLock);
   if (!kept) {
     (void)AdmissionUmdRingCancel(&ring->Ring, slice.Ticket);
@@ -1613,13 +2019,15 @@ static unsigned int upload_ring_finish(ADMISSION_UMD_DEVICE *device,
   unsigned int cleared = 0u;
   if (!device || !ring) return 0u;
   AcquireSRWLockExclusive(&device->ScreenBufferLock);
-  for (UINT i = 0; i < ADMISSION_UMD_SCREEN_BUFFER_SCAN(device); ++i) {
-    auto *slot = &device->ScreenBuffers[i];
+  auto *pending = &device->ScreenBuffers.RingPending;
+  for (UINT i = 0; i < pending->Count; ++i) {
+    auto *slot = &device->ScreenBuffers[pending->Items[i]];
     if (!slot->UploadRingPending) continue;
     slot->UploadRingPending = FALSE;
     if (!accepted) AdmissionUmdStagingInvalidate(&slot->Sync);
     ++cleared;
   }
+  pending->Count = 0u;
   ReleaseSRWLockExclusive(&device->ScreenBufferLock);
   if (ring->Ring.Pending &&
       (!accepted || !AdmissionUmdRingCommitAll(&ring->Ring, fence))) {
@@ -1659,6 +2067,20 @@ int AdmissionUmdGpuvaNativeStagingSlot(ADMISSION_UMD_DEVICE *device, uint64_t to
       slot->NativeStagingAddress && slot->NativeStagingAddress == (const BYTE *)cpu;
   ReleaseSRWLockShared(&device->ScreenBufferLock);
   return native;
+}
+/* LVL-GPU: whether the slot is the RC25 canonical CPU map (umd_win32_screen.c MapBuffer: residency restored, every page proven
+ * in the pool, the lock held while the pointer lives). Only such a source may be read by a GPU copy recorded at replay; each
+ * submission then re-proves native residency of the BOs it references. Anything else (unmapped, private staging, borrowed,
+ * native staging, no canonical VA) keeps the CPU path. */
+int AdmissionUmdGpuvaCanonicalMapped(ADMISSION_UMD_DEVICE *device, uint64_t token) {
+  if (!device || !token) return 0;
+  AcquireSRWLockShared(&device->ScreenBufferLock);
+  const ADMISSION_UMD_SCREEN_BUFFER *slot = find_slot(device, token);
+  const int canonical = device->DirectCpuPool && slot && slot->Active && slot->Mapped && slot->SystemDirect &&
+      !slot->PrivateStaging && !slot->Borrowed && !slot->NativeStagingAddress && slot->CanonicalGpuVa &&
+      !device->DrawTerminal && !device->ScreenClosing;
+  ReleaseSRWLockShared(&device->ScreenBufferLock);
+  return canonical;
 }
 
 /* RC64: attributes every copy escape of one slot transfer to its size. */
@@ -1720,8 +2142,11 @@ static int transfer_slot(ADMISSION_UMD_DEVICE *device,
     D3DDDICB_LOCK lock={};lock.hAllocation=slot->StagingAllocation;
     lock.Flags.LockEntire=1;
     unsigned wait_pfnLockCb_2=AdmissionUmdWaitBegin(AgxWaitLockTransfer);
+    struct AgxUmdLockRecord record;
+    AdmissionUmdLockBegin(&record,device,slot,AgxWaitLockTransfer,lock.hAllocation,lock.Flags.Value);
     lock_hr=device->KernelCallbacks->pfnLockCb(
         device->RuntimeDevice.handle,&lock);
+    AdmissionUmdLockEnd(&record,device,lock_hr);
     AdmissionUmdWaitEnd(wait_pfnLockCb_2);
     locked=SUCCEEDED(lock_hr);
     if (locked) AdmissionUmdScreenCpuAccessEvent(device, slot->Token, AdmissionCpuLock);
@@ -1762,7 +2187,11 @@ static int transfer_slot(ADMISSION_UMD_DEVICE *device,
     offset+=count;
   }
   if(success && chunked) AdmissionUmdStagingChunksValidate(&slot->Chunks);
-  else AdmissionUmdStagingChunksInvalidate(&slot->Chunks);
+  /* A busy kernel copied nothing of the refused chunk: the hashes still name
+   * the canonical content, so the later upload of a presentation surface sends
+   * only the chunks that the CPU changed. */
+  else if(download || !slot->Direct || !device->CopyBusy)
+    AdmissionUmdStagingChunksInvalidate(&slot->Chunks);
   /* Staging now equals the canonical allocation in both directions. */
   if(success) {
     AdmissionUmdStagingRecord(&slot->Sync,
@@ -1816,16 +2245,124 @@ static int transfer_slot(ADMISSION_UMD_DEVICE *device,
       }
     }
   }
-  if(!success) {
-    UINT values[9]={step,(UINT)download,(UINT)(slot->CanonicalGpuVa>>32),
+  /* A poll that found the kernel busy is no failure: it left no trace here
+   * and must stay cheap. */
+  if(!success && !(device->CopyBusy && device->CopyNoWait)) {
+    /* The last value is what the kernel answered the last escape. */
+    UINT values[10]={step,(UINT)download,(UINT)(slot->CanonicalGpuVa>>32),
         (UINT)slot->CanonicalGpuVa,(UINT)slot->Bytes,(UINT)lock_hr,
         (UINT)temporary | ((UINT)locked<<1) | ((UINT)(address!=NULL)<<2) |
         ((UINT)slot->Mapped<<3) | ((UINT)slot->Borrowed<<4),
-        (UINT)payload->ProcessGeneration,(UINT)payload->MappingGeneration};
+        (UINT)payload->ProcessGeneration,(UINT)payload->MappingGeneration,
+        (UINT)device->GpuvaFailure};
     AdmissionUmdDiagnostic("reject-copy-slot",E_FAIL,values,ARRAYSIZE(values));
     va_dump(device,slot->Token,slot->CanonicalGpuVa,slot->KernelAllocation);
   }
   HeapFree(GetProcessHeap(),0,payload);return success;
+}
+
+/* Reads a slot's GPU result into its CPU copy. A failure is the caller's: no
+ * CPU may read or write that copy, which is older than the canonical one, so
+ * the map or the submission fails. The canonical allocation and GpuWritten
+ * keep the result; DownloadMissed keeps every upload off it until a later
+ * download succeeds. */
+static int download_slot(ADMISSION_UMD_DEVICE *device,
+                         ADMISSION_UMD_SCREEN_BUFFER *slot,
+                         UINT *transfer_count,ULONGLONG *transfer_bytes) {
+  device->CopyBusy=FALSE;
+  if(transfer_slot(device,slot,true,transfer_count,transfer_bytes)) {
+    slot->DownloadMissed=FALSE;
+    return 1;
+  }
+  slot->DownloadMissed=TRUE;
+  if(device->CopyBusy && !device->CopyNoWait) { /* a poll is no miss */
+    ++device->CopyBusyMissed;
+    copy_busy_receipt(device,3u,device->GpuvaFailure,APPLE_AGX_G3_COPY_DOWNLOAD,
+                      slot->CanonicalGpuVa,0u);
+  }
+  return 0;
+}
+
+/* Uploads a slot's CPU copy; never one that a missed download left stale. */
+static int upload_slot(ADMISSION_UMD_DEVICE *device,
+                       ADMISSION_UMD_SCREEN_BUFFER *slot,
+                       UINT *transfer_count,ULONGLONG *transfer_bytes) {
+  if(slot->DownloadMissed) return 0;
+  device->CopyBusy=FALSE;
+  if(!transfer_slot(device,slot,false,transfer_count,transfer_bytes)) return 0;
+  if(slot->UploadMissed) {
+    slot->UploadMissed=FALSE;
+    --device->UploadsPending;
+    copy_busy_receipt(device,5u,S_OK,APPLE_AGX_G3_COPY_UPLOAD,slot->CanonicalGpuVa,0u);
+  }
+  return 1;
+}
+
+/* The CPU writes of a presentation surface, at unmap or before its present: a
+ * busy kernel delays the picture and does not fail the device. The shadow then
+ * holds the newest content (UploadMissed): the next map, the next present or
+ * the next submission that uses the surface sends it first, and any flush or
+ * submission of the device sends it when nobody uses the surface.
+ * Limit: the surface may be shared and no write sequence of the other devices
+ * reaches user mode. What another device wrote between the missed upload and
+ * the late one is overwritten where the CPU changed the same 64-KiB chunk; the
+ * other chunks are not sent. A surface too large for chunk hashes is sent
+ * whole. */
+static int upload_presentation_slot(ADMISSION_UMD_DEVICE *device,
+                                    ADMISSION_UMD_SCREEN_BUFFER *slot) {
+  device->CopyMayMiss=TRUE;
+  const int sent=upload_slot(device,slot,NULL,NULL);
+  device->CopyMayMiss=FALSE;
+  if(sent) return 1;
+  if(!device->CopyBusy || device->DrawTerminal) return 0;
+  device->CopyBusy=FALSE;
+  device->GpuvaFailure=S_OK;
+  if(slot->UploadMissed) return 1;
+  slot->UploadMissed=TRUE;
+  ++device->UploadsPending;
+  ++device->CopyBusyDelayed;
+  copy_busy_receipt(device,4u,S_OK,APPLE_AGX_G3_COPY_UPLOAD,slot->CanonicalGpuVa,0u);
+  return 1;
+}
+
+/* One question per surface, no wait. A lasting refusal ends the attempts: the
+ * picture is lost, the device is not. Costs one read while none is pending. */
+void AdmissionUmdGpuvaRetryUploads(ADMISSION_UMD_DEVICE *device) {
+  if(!device || !device->UploadsPending || device->DrawTerminal) return;
+  const HRESULT failure=device->GpuvaFailure;
+  const BOOL nowait=device->CopyNoWait;
+  device->CopyNoWait=TRUE;
+  for(UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(device) &&
+                device->UploadsPending && !device->DrawTerminal;++i) {
+    auto *slot=&device->ScreenBuffers[i];
+    if(!slot->UploadMissed || slot->Mapped || slot->Transition ||
+       slot->SubmissionHolds || slot->SourceHolds || slot->CopyHeld) continue;
+    device->CopyBusySpent=0ULL;
+    if(!upload_presentation_slot(device,slot)) {
+      slot->UploadMissed=FALSE;
+      --device->UploadsPending;++device->CopyBusyLost;
+    }
+  }
+  device->CopyNoWait=nowait;
+  device->GpuvaFailure=failure;
+}
+
+/* The content is gone after this: one attempt that may wait once. */
+void AdmissionUmdGpuvaLastUpload(ADMISSION_UMD_DEVICE *device,
+                                 ADMISSION_UMD_SCREEN_BUFFER *slot) {
+  if(!slot->UploadMissed) return;
+  const HRESULT failure=device->GpuvaFailure;
+  device->CopyBusySpent=ADMISSION_UMD_COPY_BUSY_BUDGET_MS-1u;
+  (void)upload_presentation_slot(device,slot);
+  device->GpuvaFailure=failure;
+}
+
+void AdmissionUmdGpuvaCopyBusyTotals(ADMISSION_UMD_DEVICE *device) {
+  if(!device || !(device->CopyBusyRetries | device->CopyBusyMissed |
+                  device->CopyBusyDelayed | device->CopyBusyLost)) return;
+  UINT values[4]={device->CopyBusyRetries,device->CopyBusyMissed,
+      device->CopyBusyDelayed,device->CopyBusyLost};
+  AdmissionUmdDiagnostic("measure-copy-busy-total",S_OK,values,ARRAYSIZE(values));
 }
 
 /* EXP1059: a Direct slot (an imported presentation surface) has no
@@ -1873,18 +2410,19 @@ static int transfer_held(ADMISSION_UMD_DEVICE *device,bool download) {
 #endif
   if(!device->KernelCallbacks->pfnLockCb || !device->KernelCallbacks->pfnUnlockCb)
     return 0;
+  device->CopyBusySpent=0ULL;
   /* EXP1003: one touch before the first copy into any never-queried slot. */
   if(!download) {
     uint64_t fresh=0;
-    for(UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(device) && !fresh;++i) {
-      auto *slot=&device->ScreenBuffers[i];
+    for(UINT i=0;i<HELD_COUNT(device) && !fresh;++i) {
+      auto *slot=HELD_SLOT(device,i);
       if(slot->CopyHeld && !slot->Direct && !slot->SystemDirect && !slot->Queried &&
-         !(cpu_quiet(slot) && slot->Sync.Valid)) fresh=slot->CanonicalGpuVa;
+         !(cpu_quiet(slot) && (slot->Sync.Valid || slot->DownloadMissed))) fresh=slot->CanonicalGpuVa;
     }
     if(fresh && !touch_device(device,fresh)) return 0;
   }
-  for(UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(device);++i) {
-    auto *slot=&device->ScreenBuffers[i];
+  for(UINT i=0;i<HELD_COUNT(device);++i) {
+    auto *slot=HELD_SLOT(device,i);
 #ifdef APPLE_AGX_NATIVE_STAGING
     if (slot->CopyHeld && slot->NativeStagingAddress) {
       ++nativeCount;
@@ -1894,13 +2432,15 @@ static int transfer_held(ADMISSION_UMD_DEVICE *device,bool download) {
     /* EXP1059: upload a CPU-mapped Direct shadow before the GPU uses the
      * surface and drop the map; the next map downloads the GPU result. */
     bool shadow=!download && direct_shadow_slot(slot) && slot->PrivateStaging &&
-        slot->Mapped && slot->NativeBo && slot->NativeMapRelease;
+        ((slot->Mapped && slot->NativeBo && slot->NativeMapRelease) ||
+         (!slot->Mapped && slot->UploadMissed));
     /* RC65: an upload-ring slot's snapshot reaches canonical storage by the
      * GPU copy this submission carries. Its later stores stay watched and
      * upload with the next submission, after that copy in GPU order. */
     if(download ? !download_due(slot) :
        (!slot->CopyHeld || (slot->Direct && !shadow) || slot->SystemDirect ||
-        slot->UploadRingPending || (cpu_quiet(slot) && slot->Sync.Valid))) {
+        slot->UploadRingPending ||
+        (cpu_quiet(slot) && (slot->Sync.Valid || slot->DownloadMissed)))) {
       if(slot->CopyHeld && !download) {
         UINT values[4]={(UINT)slot->Token,(UINT)(slot->Token>>32),
             (UINT)slot->Direct|((UINT)slot->SystemDirect<<1)|
@@ -1910,7 +2450,10 @@ static int transfer_held(ADMISSION_UMD_DEVICE *device,bool download) {
       }
       continue;
     }
-    if(!transfer_slot(device,slot,download,&measured_count,&measured_bytes)) {
+    const int moved=download ?
+        download_slot(device,slot,&measured_count,&measured_bytes) :
+        upload_slot(device,slot,&measured_count,&measured_bytes);
+    if(!moved) {
 #if defined(APPLE_AGX_EXP907_FRAME_RECEIPT)
       measure_g4_phase(download ? 6u : 3u,phase_start,measured_count,
           measured_bytes,E_FAIL);
@@ -1935,6 +2478,7 @@ static int transfer_held(ADMISSION_UMD_DEVICE *device,bool download) {
   measure_g4_phase(download ? 6u : 3u,phase_start,measured_count,
       measured_bytes,S_OK);
 #endif
+  if(!download) AdmissionUmdGpuvaRetryUploads(device);
   return 1;
 }
 
@@ -1960,7 +2504,16 @@ int AdmissionUmdGpuvaPrepareDirectMap(ADMISSION_UMD_DEVICE *device,
     ReleaseSRWLockExclusive(&device->ScreenBufferLock);
     if(shadow) {(void)VirtualFree(shadow,0,MEM_RELEASE);return 0;}
   }
-  return transfer_slot(device,slot,true,NULL,NULL);
+  device->CopyBusySpent=0ULL;
+  /* No submission used the surface since (it would have uploaded first): the
+   * shadow is the newest content. Once it is out, the download below adds what
+   * other devices wrote to the chunks that the CPU did not change. */
+  if(slot->UploadMissed) {
+    if(!upload_presentation_slot(device,slot)) return 0;
+    if(slot->UploadMissed) return 1;
+    device->CopyBusySpent=0ULL; /* this one must not fail for the upload's waits */
+  }
+  return download_slot(device,slot,NULL,NULL);
 }
 
 int AdmissionUmdGpuvaFinishDirectMap(ADMISSION_UMD_DEVICE *device,
@@ -1970,7 +2523,9 @@ int AdmissionUmdGpuvaFinishDirectMap(ADMISSION_UMD_DEVICE *device,
   bool direct=direct_shadow_slot(slot) && slot->PrivateStaging &&
       !slot->Mapped && !slot->Transition;
   ReleaseSRWLockShared(&device->ScreenBufferLock);
-  return direct ? transfer_slot(device,slot,false,NULL,NULL) : 1;
+  if(!direct) return 1;
+  device->CopyBusySpent=0ULL;
+  return upload_presentation_slot(device,slot);
 }
 
 /* EXP1059: a presented Direct surface may carry CPU writes that no
@@ -1980,10 +2535,12 @@ int AdmissionUmdGpuvaPublishDirectMap(ADMISSION_UMD_DEVICE *device,
   AcquireSRWLockShared(&device->ScreenBufferLock);
   auto *slot=find_slot(device,token);
   bool publish=direct_shadow_slot(slot) && slot->PrivateStaging &&
-      slot->Mapped && !slot->Transition && !slot->SubmissionHolds &&
-      !slot->SourceHolds && slot->NativeBo && slot->NativeMapRelease;
+      !slot->Transition && !slot->SubmissionHolds && !slot->SourceHolds &&
+      (slot->Mapped ? slot->NativeBo && slot->NativeMapRelease : slot->UploadMissed);
   ReleaseSRWLockShared(&device->ScreenBufferLock);
-  return publish ? transfer_slot(device,slot,false,NULL,NULL) : 1;
+  if(!publish) return 1;
+  device->CopyBusySpent=0ULL;
+  return upload_presentation_slot(device,slot);
 }
 
 /* EXP995: before the first CPU map of a slot, bring a pending GPU result
@@ -1998,7 +2555,8 @@ static int restore_residency(ADMISSION_UMD_DEVICE *device, uint64_t token) {
   ReleaseSRWLockShared(&device->ScreenBufferLock);
   if(terminal) return 0;
   device->GpuvaFailure = S_OK;
-  if(!handle) return 1;
+  /* Resident is an accepted reference; at level 2 its fence may be pending. */
+  if(!handle) return AdmissionUmdGpuvaSettlePaging(device,ADMISSION_UMD_SETTLE_RESTORE);
   if(!device->KernelCallbacks->pfnMakeResidentCb) return 0;
   UINT priority=D3DDDI_ALLOCATIONPRIORITY_NORMAL;
   D3DDDI_MAKERESIDENT request={};
@@ -2231,6 +2789,9 @@ int AdmissionUmdGpuvaRestoreCpuMapResidency(ADMISSION_UMD_DEVICE *device,
       !device->DrawTerminal && !device->ScreenClosing;
   ReleaseSRWLockShared(&device->ScreenBufferLock);
   if(!valid) return 0;
+  /* DEFER-MAP: MapGpuVirtualAddress allows no access to the allocation
+   * before its fence. */
+  if(!settle_paging(device,ADMISSION_UMD_SETTLE_CPU_MAP,token)) return 0;
   /* restore_residency owns accepted-work uncertainty. A clean budget
    * refusal has no paging reference to retain and must not poison the device. */
   return restore_residency(device,token);
@@ -2320,7 +2881,8 @@ int AdmissionUmdGpuvaPrepareCpuMap(ADMISSION_UMD_DEVICE *device,uint64_t token) 
   ReleaseSRWLockShared(&device->ScreenBufferLock);
   if(!pending) return 1;
   if(!restore_residency(device,token)) return 0;
-  if(!transfer_slot(device,slot,true,NULL,NULL)) return 0;
+  device->CopyBusySpent=0ULL;
+  if(!download_slot(device,slot,NULL,NULL)) return 0;
   AcquireSRWLockExclusive(&device->ScreenBufferLock);
   slot->GpuWritten=FALSE;
   ReleaseSRWLockExclusive(&device->ScreenBufferLock);
@@ -2334,8 +2896,10 @@ static int signal_render(ADMISSION_UMD_DEVICE *device,uint64_t next) {
   signal.ObjectCount=1;signal.ObjectHandleArray=&object;
   signal.BroadcastContextCount=1;signal.BroadcastContextArray=&context_handle;
   signal.MonitoredFenceValueArray=&next;
+  AdmissionUmdKernelEnter(AgxUmdKernelSignal);
   HRESULT result=device->KernelCallbacks->pfnSignalSynchronizationObjectFromGpu2Cb(
       device->RuntimeDevice.handle,&signal);
+  AdmissionUmdKernelLeave();
   AdmissionUmdDiagnostic("g4-signal-render-fence",result,NULL,0u);
   return SUCCEEDED(result);
 }
@@ -2347,11 +2911,7 @@ static int mark_written(ADMISSION_UMD_DEVICE *device, const uint64_t *written,
   int ok=1;
   AcquireSRWLockExclusive(&device->ScreenBufferLock);
   for(unsigned i=0;i<written_count && ok;++i) {
-    ADMISSION_UMD_SCREEN_BUFFER *slot=NULL;
-    for(UINT j=0;j<ADMISSION_UMD_SCREEN_BUFFER_SCAN(device);++j)
-      if(device->ScreenBuffers[j].Active && device->ScreenBuffers[j].Token==written[i]) {
-        slot=&device->ScreenBuffers[j];break;
-      }
+    auto *slot=find_slot(device,written[i]);
     if(!slot || slot->Transition || !slot->CopyHeld) ok=0;
     /* RC65: the upload-ring copy stores bytes the staging already holds;
      * downloading them could only erase newer CPU stores. */
@@ -2366,8 +2926,8 @@ static int mark_written(ADMISSION_UMD_DEVICE *device, const uint64_t *written,
 static bool completion_needs_download(ADMISSION_UMD_DEVICE *device) {
   bool due=false;
   AcquireSRWLockShared(&device->ScreenBufferLock);
-  for(UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(device) && !due;++i)
-    due=download_due(&device->ScreenBuffers[i]);
+  for(UINT i=0;i<HELD_COUNT(device) && !due;++i)
+    due=download_due(HELD_SLOT(device,i));
   ReleaseSRWLockShared(&device->ScreenBufferLock);
   return due;
 }
@@ -2456,34 +3016,44 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va) 
       !device->KernelCallbacks->pfnEscapeCb) return 0;
   device->GpuvaFailure = E_FAIL;
   AcquireSRWLockShared(&device->ScreenBufferLock);
-  const UINT capacity = ADMISSION_UMD_SCREEN_BUFFER_SCAN(device);
+  const UINT capacity = HELD_COUNT(device);
   ReleaseSRWLockShared(&device->ScreenBufferLock);
-  if (capacity > APPLE_AGX_G3_NATIVE_QUERY_BATCH_MAX) return 0;
-  const UINT bytes = (UINT)(sizeof(APPLE_AGX_G3_NATIVE_QUERY_BATCH) +
-      capacity * sizeof(APPLE_AGX_G3_NATIVE_QUERY));
-  auto *batch = (APPLE_AGX_G3_NATIVE_QUERY_BATCH *)HeapAlloc(
-      GetProcessHeap(), HEAP_ZERO_MEMORY, bytes + capacity * sizeof(UINT));
-  if (!batch) { device->GpuvaFailure = E_OUTOFMEMORY; return 0; }
-  auto *entries = (APPLE_AGX_G3_NATIVE_QUERY *)(batch + 1);
-  auto *indices = (UINT *)((unsigned char *)batch + bytes);
+  /* One escape carries at most BATCH_MAX entries: a larger set goes in
+   * several, each a header with its entries. Every entry is proved by itself,
+   * and the set is ready only after the last part. */
+  static constexpr UINT part = APPLE_AGX_G3_NATIVE_QUERY_BATCH_MAX;
+  static constexpr size_t part_bytes = sizeof(APPLE_AGX_G3_NATIVE_QUERY_BATCH) +
+      part * sizeof(APPLE_AGX_G3_NATIVE_QUERY);
+  const size_t bytes = (capacity / part + 1u) * sizeof(APPLE_AGX_G3_NATIVE_QUERY_BATCH) +
+      (size_t)capacity * sizeof(APPLE_AGX_G3_NATIVE_QUERY);
+  auto *wire = (unsigned char *)HeapAlloc(
+      GetProcessHeap(), HEAP_ZERO_MEMORY, bytes + (size_t)capacity * sizeof(UINT));
+  if (!wire) { device->GpuvaFailure = E_OUTOFMEMORY; return 0; }
+  const auto header = [wire](UINT i) {
+    return (APPLE_AGX_G3_NATIVE_QUERY_BATCH *)(wire + i / part * part_bytes);
+  };
+  const auto entry = [header](UINT i) {
+    return (APPLE_AGX_G3_NATIVE_QUERY *)(header(i) + 1) + i % part;
+  };
+  auto *indices = (UINT *)(wire + bytes);
   int ready = 0;
   unsigned rehomes = 0u, read_only_marks = 0u;
   for (unsigned attempt = 0u; attempt < 2u + ADMISSION_UMD_REHOME_ROUNDS; ++attempt) {
-    *batch = {};
+    UINT total = 0u;
     bool valid = true;
     AcquireSRWLockShared(&device->ScreenBufferLock);
-    const UINT limit = ADMISSION_UMD_SCREEN_BUFFER_SCAN(device);
+    const UINT limit = HELD_COUNT(device);
     if (limit > capacity) valid = false;
     for (UINT i = 0u; valid && i < limit; ++i) {
-      const auto *slot = &device->ScreenBuffers[i];
+      const auto *slot = HELD_SLOT(device, i);
       if (!slot->CopyHeld || slot->CanonicalGpuVa == command_va) continue;
       if (!slot->Active || slot->Transition || !slot->SubmissionHolds ||
           !slot->KernelAllocation || !slot->CanonicalGpuVa || !slot->Bytes) {
         valid = false;
         break;
       }
-      indices[batch->Count] = i;
-      auto *q = &entries[batch->Count++];
+      indices[total] = device->ScreenBuffers.Held.Items[i];
+      auto *q = entry(total++);
       *q = {};
       q->Magic = APPLE_AGX_G3_NATIVE_QUERY_MAGIC;
       q->Version = APPLE_AGX_G3_NATIVE_QUERY_CACHED_VERSION;
@@ -2496,24 +3066,37 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va) 
     }
     ReleaseSRWLockShared(&device->ScreenBufferLock);
     if (!valid) break;
-    if (!batch->Count) { ready = 1; break; }
-    batch->Magic = APPLE_AGX_G3_NATIVE_QUERY_BATCH_MAGIC;
-    batch->Version = APPLE_AGX_G3_NATIVE_QUERY_BATCH_CACHED_VERSION;
-    batch->Bytes = (UINT)(sizeof(*batch) + batch->Count * sizeof(*entries));
-    D3DDDICB_ESCAPE request = {};
-    request.hDevice = device->RuntimeDevice.handle;
-    request.hContext = device->KernelContext;
-    request.pPrivateDriverData = batch;
-    request.PrivateDriverDataSize = batch->Bytes;
-    unsigned wait = AdmissionUmdWaitBegin(AgxWaitNativeReadyEscape);
-    HRESULT hr = device->KernelCallbacks->pfnEscapeCb(
-        device->Adapter->RuntimeAdapter.handle, &request);
-    AdmissionUmdWaitEnd(wait);
-    if (SUCCEEDED(hr) && batch->Ready == 1u) {
+    if (!total) { ready = 1; break; }
+    HRESULT hr = S_OK;
+    UINT proved = 0u, hits = 0u, proofs = 0u;
+    APPLE_AGX_G3_NATIVE_QUERY_BATCH *batch;
+    for (;;) {
+      batch = header(proved);
+      *batch = {};
+      batch->Magic = APPLE_AGX_G3_NATIVE_QUERY_BATCH_MAGIC;
+      batch->Version = APPLE_AGX_G3_NATIVE_QUERY_BATCH_CACHED_VERSION;
+      batch->Count = total - proved < part ? total - proved : part;
+      batch->Bytes = (UINT)(sizeof(*batch) +
+          batch->Count * sizeof(APPLE_AGX_G3_NATIVE_QUERY));
+      D3DDDICB_ESCAPE request = {};
+      request.hDevice = device->RuntimeDevice.handle;
+      request.hContext = device->KernelContext;
+      request.pPrivateDriverData = batch;
+      request.PrivateDriverDataSize = batch->Bytes;
+      unsigned wait = AdmissionUmdWaitBegin(AgxWaitNativeReadyEscape);
+      hr = device->KernelCallbacks->pfnEscapeCb(
+          device->Adapter->RuntimeAdapter.handle, &request);
+      AdmissionUmdWaitEnd(wait);
+      if (FAILED(hr) || batch->Ready != 1u) break;
+      hits += batch->Reserved[0]; proofs += batch->Reserved[1];
+      proved += batch->Count;
+      if (proved == total) break;
+    }
+    if (proved == total) {
       AcquireSRWLockExclusive(&device->ScreenBufferLock);
-      for (UINT i = 0u; i < batch->Count; ++i) {
+      for (UINT i = 0u; i < total; ++i) {
         auto *slot = &device->ScreenBuffers[indices[i]];
-        const auto *q = &entries[i];
+        const auto *q = entry(i);
         if (slot->Active && !slot->Transition && slot->CopyHeld &&
             slot->SubmissionHolds && slot->KernelAllocation == q->Allocation &&
             slot->CanonicalGpuVa == q->GpuVa)
@@ -2521,14 +3104,15 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va) 
       }
       ReleaseSRWLockExclusive(&device->ScreenBufferLock);
       if (AdmissionUmdMeasureEnabled()) {
-        UINT values[3] = {batch->Count, batch->Reserved[0], batch->Reserved[1]};
+        UINT values[3] = {total, hits, proofs};
         AdmissionUmdDiagnostic("measure-native-ready-cache", S_OK, values, ARRAYSIZE(values));
       }
       ready = 1; break;
     }
     const bool valid_failure = batch->Ready == 0u &&
-        batch->FailedIndex < batch->Count && batch->FailedIndex < capacity;
-    const auto *q = &entries[valid_failure ? batch->FailedIndex : 0u];
+        batch->FailedIndex < batch->Count;
+    const UINT failed_index = proved + (valid_failure ? batch->FailedIndex : 0u);
+    const auto *q = entry(failed_index);
     /* EXP2208: the device opened this allocation read-only
      * (DxgkDdiOpenAllocation Flags.ReadOnly, e.g. DWM's view of a GDI
      * redirection surface), so the D3D runtime never lets it be written; the
@@ -2537,9 +3121,9 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va) 
      * held set again, at most once per slot and without using an attempt. */
     if (SUCCEEDED(hr) && valid_failure && q->Ready == 0u && q->Write &&
         q->Reason == APPLE_AGX_G3_NATIVE_QUERY_READ_ONLY &&
-        read_only_marks < batch->Count) {
+        read_only_marks < total) {
       AcquireSRWLockExclusive(&device->ScreenBufferLock);
-      auto *slot = &device->ScreenBuffers[indices[batch->FailedIndex]];
+      auto *slot = &device->ScreenBuffers[indices[failed_index]];
       const bool same = slot->Active && !slot->Transition && slot->CopyHeld &&
           slot->KernelAllocation == q->Allocation && slot->CanonicalGpuVa == q->GpuVa;
       if (same) slot->Flags &= ~(UINT)AppleAgxWin32BufferGpuWrite;
@@ -2572,7 +3156,7 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va) 
        * is paged back in (bounded); then the whole set is proved again. */
       uint64_t token = 0u;
       AcquireSRWLockShared(&device->ScreenBufferLock);
-      const auto *failed = &device->ScreenBuffers[indices[batch->FailedIndex]];
+      const auto *failed = &device->ScreenBuffers[indices[failed_index]];
       if (failed->KernelAllocation == q->Allocation &&
           failed->CanonicalGpuVa == q->GpuVa) token = failed->Token;
       ReleaseSRWLockShared(&device->ScreenBufferLock);
@@ -2594,14 +3178,46 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va) 
         values, ARRAYSIZE(values));
     break;
   }
-  HeapFree(GetProcessHeap(), 0, batch);
+  HeapFree(GetProcessHeap(), 0, wire);
   if (ready) device->GpuvaFailure = S_OK;
   return ready;
 }
 
 /* A malformed AGX4 envelope is an application-device failure, not a
  * scheduled DMA. Prove it through a fallible escape after residency/upload;
- * keep the ordinary submit/BeginJob validation for changes after this check. */
+ * keep the ordinary submit/BeginJob validation for changes after this check.
+ *
+ * native_held_ready leaves the command buffer out of its proof, so a new one
+ * can still have the invalid entries of its Map: VidMm writes the entries of
+ * a new residency only when the device is scheduled next (touch_device). If
+ * nothing else needed a touch, the envelope is refused here, render or
+ * compute. A held command buffer then gets one touch, and the whole held set
+ * and the envelope are proven again. Once: the touch returns after its packet
+ * was scheduled and completed, so a second one has nothing to add. No other
+ * refusal is retried. Receipt measure-envelope-publish: command VA lo/hi,
+ * bytes, whether the second check passed; then the entries before the touch
+ * (placement_query): reason, valid pages in the pool, valid pages elsewhere. */
+static D3DKMT_HANDLE unpublished_envelope(ADMISSION_UMD_DEVICE *device,
+    const APPLE_AGX_G4_PREFLIGHT *q, uint64_t *slot_bytes) {
+  if (q->Ready || q->ParseResult != AppleAgxG4ParseUnmapped ||
+      q->Failure.Subsite != AppleAgxG4FailureAccess ||
+      q->Failure.Kind != AppleAgxG4AccessCpuEnvelope || q->Failure.Write ||
+      q->Failure.Va != q->CommandVa || q->Failure.Bytes != q->CommandBytes) return 0;
+  D3DKMT_HANDLE handle = 0;
+  AcquireSRWLockShared(&device->ScreenBufferLock);
+  for (UINT i = 0u; !handle && i < HELD_COUNT(device); ++i) {
+    const auto *slot = HELD_SLOT(device, i);
+    if (slot->CanonicalGpuVa == q->CommandVa && slot->Active &&
+        !slot->Transition && slot->CopyHeld && slot->SubmissionHolds &&
+        q->CommandBytes <= slot->Bytes) {
+      handle = slot->KernelAllocation;
+      *slot_bytes = slot->Bytes;
+    }
+  }
+  ReleaseSRWLockShared(&device->ScreenBufferLock);
+  return handle;
+}
+
 static int g4_preflight(ADMISSION_UMD_DEVICE *device, uint64_t va,
     uint32_t bytes, const void *private_data, uint32_t private_bytes) {
   if (!private_data || !private_bytes ||
@@ -2623,10 +3239,42 @@ static int g4_preflight(ADMISSION_UMD_DEVICE *device, uint64_t va,
   request.hContext = device->KernelContext;
   request.pPrivateDriverData = q;
   request.PrivateDriverDataSize = sizeof(*q);
-  HRESULT hr = device->KernelCallbacks->pfnEscapeCb(
-      device->Adapter->RuntimeAdapter.handle, &request);
-  const int ready = SUCCEEDED(hr) && q->Ready == 1u && q->Status == 0u &&
-      q->ParseResult == AppleAgxG4ParseOk;
+  HRESULT hr = S_OK;
+  int ready = 0;
+  bool touched = false;
+  UINT published[7] = {(UINT)va, (UINT)(va >> 32), bytes};
+  for (;;) {
+    hr = device->KernelCallbacks->pfnEscapeCb(
+        device->Adapter->RuntimeAdapter.handle, &request);
+    ready = SUCCEEDED(hr) && q->Ready == 1u && q->Status == 0u &&
+        q->ParseResult == AppleAgxG4ParseOk;
+    if (ready || touched || FAILED(hr)) break;
+    uint64_t slot_bytes = 0;
+    const D3DKMT_HANDLE handle = unpublished_envelope(device, q, &slot_bytes);
+    if (!handle) break;
+    APPLE_AGX_G3_NATIVE_QUERY placement;
+    published[4] = ~0u; /* no answer */
+    if (placement_query(device, handle, va, slot_bytes, &placement)) {
+      published[4] = placement.Reason;
+      published[5] = (UINT)placement.Reserved2;
+      published[6] = (UINT)(placement.Reserved2 >> 32);
+    }
+    touched = true;
+    if (!touch_device(device, va) || !native_held_ready(device, va)) {
+      AdmissionUmdDiagnostic("measure-envelope-publish", E_FAIL,
+          published, ARRAYSIZE(published));
+      HeapFree(GetProcessHeap(), 0, q); /* GpuvaFailure is theirs. */
+      return 0;
+    }
+    /* The KMD takes only a request with empty results. */
+    q->Ready = q->Status = q->ParseResult = 0u;
+    q->Failure = {};
+  }
+  if (touched) {
+    published[3] = (UINT)ready;
+    AdmissionUmdDiagnostic("measure-envelope-publish", ready ? S_OK : E_FAIL,
+        published, ARRAYSIZE(published));
+  }
   if (!ready) {
     device->GpuvaFailure = FAILED(hr) ? hr : E_FAIL;
     UINT values[] = {q->Status, q->ParseResult, q->Failure.Subsite,
@@ -2639,10 +3287,6 @@ static int g4_preflight(ADMISSION_UMD_DEVICE *device, uint64_t va,
   return ready;
 }
 
-/* Every GPU-written slot of a submission (mark_written); only the direct
- * displayable ones become WrittenPrimaries, which D3DDDI_MAX_WRITTEN_PRIMARIES
- * bounds below. Matches the winsys AGX_G4_WRITTEN_LIMIT (EXP1851, EXP1994). */
-#define ADMISSION_UMD_WRITTEN_LIMIT 1024u
 /* EXP2210 receipt-only: measure-umd-submit, one row per SubmitCommandCb.
  * Host replays that compile submit() alone leave it out. */
 #define ADMISSION_UMD_SUBMIT_RECEIPT_ON 1
@@ -2677,6 +3321,9 @@ static void submit_receipt(ADMISSION_UMD_DEVICE *device, uint64_t va,
 }
 #endif
 
+/* `written` names every GPU-written slot (mark_written), at most the
+ * submission's references (AgxWin32GpuvaSubmit); only the direct displayable
+ * ones become WrittenPrimaries, which D3DDDI_MAX_WRITTEN_PRIMARIES bounds. */
 static int submit(void *context, const uint64_t *written,
                   unsigned written_count, uint64_t va, uint32_t bytes,
                   const void *private_data, uint32_t private_bytes,
@@ -2692,17 +3339,13 @@ static int submit(void *context, const uint64_t *written,
       !device->KernelCallbacks->pfnSubmitCommandCb ||
       !device->KernelCallbacks->pfnSignalSynchronizationObjectFromGpu2Cb ||
       device->NextRenderFence > UINT64_MAX - 2 ||
-      written_count > ADMISSION_UMD_WRITTEN_LIMIT ||
       (written_count && !written)) return 0;
+  /* DEFER-MAP: before the uploads, the native proof, the preflight and the
+   * submission itself. 2: make_resident already holds this set. */
+  if (!AdmissionUmdGpuvaSettlePaging(device, ADMISSION_UMD_SETTLE_SUBMIT)) return 2;
   AcquireSRWLockShared(&device->ScreenBufferLock);
   for (unsigned i = 0; i < written_count; ++i) {
-    ADMISSION_UMD_SCREEN_BUFFER *slot = NULL;
-    for (UINT j = 0; j < ADMISSION_UMD_SCREEN_BUFFER_SCAN(device); ++j)
-      if (device->ScreenBuffers[j].Active &&
-          device->ScreenBuffers[j].Token == written[i]) {
-        slot = &device->ScreenBuffers[j];
-        break;
-      }
+    const auto *slot = find_slot(device, written[i]);
     if (!slot || slot->Transition || !slot->CopyHeld || !slot->KernelAllocation) {
       ReleaseSRWLockShared(&device->ScreenBufferLock);
       return 0;
@@ -2748,8 +3391,10 @@ static int submit(void *context, const uint64_t *written,
     return device->DrawTerminal ? 2 : 0;
   }
   if (!native_held_ready(device, va)) return device->DrawTerminal ? 2 : 0;
-  /* Return 0, never the accepted/uncertain result 2: no DMA was scheduled. */
-  if (!g4_preflight(device, va, bytes, private_data, private_bytes)) return 0;
+  /* 2 only when its touch was accepted and never seen to complete; otherwise
+   * no DMA was scheduled. */
+  if (!g4_preflight(device, va, bytes, private_data, private_bytes))
+    return device->DrawTerminal ? 2 : 0;
   request.Commands = va;
   request.CommandLength = bytes;
   request.BroadcastContextCount = 1;
@@ -2826,8 +3471,8 @@ static int submit(void *context, const uint64_t *written,
    * retirement but may join the next submission; remember the fence an
    * upload into them must wait for. */
   AcquireSRWLockExclusive(&device->ScreenBufferLock);
-  for(UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(device);++i) {
-    auto *slot=&device->ScreenBuffers[i];
+  for(UINT i=0;i<HELD_COUNT(device);++i) {
+    auto *slot=HELD_SLOT(device,i);
     if(slot->CopyHeld) {slot->CopyHeld=FALSE;slot->LastUseFence=*fence;}
   }
   ReleaseSRWLockExclusive(&device->ScreenBufferLock);

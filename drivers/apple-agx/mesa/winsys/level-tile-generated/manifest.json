@@ -1,0 +1,23 @@
+{
+  "inputs": {
+    "agx_win32_level_tile.cl": "aa5b53c5e55be3a472ddecda5985fa325eafe43b50c172cf14f754380e1d711c",
+    "generate-level-tile.py": "ff3900c4b5efa5e1936c0883220d86bfeec0e2a888c746b0fd291c3f659474c6",
+    "mesa_clc": "66c18e352e0d143668007d710a2eaf774f22f0be60647b0302ea2b94717d7dea",
+    "asahi_clc": "9019c2368ae69fec007b69ae7dda3fc90fa966b9966e7308ac1cb15fafa800a3",
+    "libcl.h": "85dced14fe9802e67efbf4f122aa0f3c7ec40a8d89cf816e971f1274ef96f2a7",
+    "stdint.h": "d345a6cbd8350cac0c48069449f8cc1c22a78694c72e4fc8db45296a7fed90fd",
+    "macros.h": "f965ee46d99dcd390d49c86aa9df63bc62ad706ab13d8e3e2ae1b4db57afb238",
+    "shader_enums.h": "6912964721b5ce26fb295b8d0fba20e5378b1f126755eafca63d4651fb8e59ca"
+  },
+  "outputs": {
+    "agx_win32_level_tile_shaders.h": "49dafc63e76280633bf4875b65f63e18f05d6597afd3a6759b39834f54c21a2a",
+    "agx_win32_level_tile_shaders.c": "df0582517eea6efa6356f710bb06d92b76be4dda58e21201b857377eb3758b2c",
+    "LICENSE.txt": "58bf65df1d6b8cce90d437c1c41eea26c2005f4e2f5f216afaa4188878e73ae4"
+  },
+  "spirv_sha256": "a116e392b82efc8300e4a042234d06e2336068cda444503607c954e6eeb9fdba",
+  "targets": [
+    "g13g",
+    "g13x"
+  ],
+  "license": "MIT; original kernel, Mesa compiler; notices retained"
+}

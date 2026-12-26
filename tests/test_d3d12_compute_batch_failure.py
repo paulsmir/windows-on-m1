@@ -24,7 +24,7 @@ PRELUDE = r'''
 #define PIPE_BUFFER 1
 struct pipe_context { void *screen; };
 struct pipe_resource { void *screen; unsigned target, width0, last_level; };
-struct agx_resource { struct pipe_resource base; };
+struct agx_resource { struct pipe_resource base; struct agx_resource *separate_stencil; };
 struct agx_bo { unsigned size; };
 struct agx_encoder { struct agx_bo *bo; unsigned char *current, *end; };
 struct pipe_framebuffer_state { unsigned width; };
@@ -39,6 +39,15 @@ static struct agx_bo bo = {64};
 static unsigned char encoder[64];
 static unsigned acquisitions, dirty, initializations, reads, writes, fault_site, mode;
 static void agx_dirty_all(struct agx_context *c) {(void)c; ++dirty;}
+/* PF1 (agx_win32_expand_ahead.h): nothing is sealed in these harnesses */
+static void agx_win32_fold_dispatch(struct agx_context *c) {(void)c;}
+static bool agx_win32_fold_defers(struct agx_context *c, struct agx_batch *b, struct agx_batch *r, unsigned k) {
+  (void)c; (void)b; (void)r; (void)k; return false;
+}
+static struct agx_batch *agx_win32_fold_owner(struct agx_batch *b) {(void)b; return NULL;}
+static void agx_win32_fold_cause(struct agx_batch *b, unsigned k) {(void)b; (void)k;}
+#define AGX_WIN32_FOLD_CAUSE_HAZARD 6u
+#define AGX_WIN32_FOLD_CAUSE_RESOURCE 5u
 static void AgxWin32AsahiMarkContextFault(struct agx_context *c, unsigned site) {
   c->any_faults = true; fault_site = site;
 }
@@ -95,6 +104,9 @@ class ComputeBatchFailure(unittest.TestCase):
         cls.getter = ('static struct agx_batch *agx_get_compute_batch(struct agx_context *ctx)\n'
                       + function_body(batch, 'agx_get_compute_batch'))
 
+    plant_tile_to_level = None  # a planted defect in the projected agx_blit.c text (RED proof only)
+    collected = None            # when a list: record (name, mode, returncode) instead of asserting
+
     def run_c(self, name, code, modes):
         src = self.base/(name+'.c'); exe = self.base/name
         src.write_text(code)
@@ -102,6 +114,10 @@ class ComputeBatchFailure(unittest.TestCase):
                                 str(src), '-o', str(exe)], capture_output=True, text=True)
         self.assertEqual(built.returncode, 0, built.stderr)
         for mode in modes:
+            if self.collected is not None:
+                ran = subprocess.run([str(exe), str(mode)], capture_output=True, text=True)
+                self.collected.append((name, mode, ran.returncode))
+                continue
             with self.subTest(mode=mode):
                 ran = subprocess.run([str(exe), str(mode)], capture_output=True, text=True)
                 self.assertEqual(ran.returncode, 0, ran.stderr)
@@ -128,20 +144,27 @@ int main(int argc,char **argv) {
         # first encoder use. The downstream compiler/packer is a sentinel;
         # nothing in the test inserts a failure guard. Inventory all calls so
         # a new unhandled consumer cannot silently bypass this replay.
-        # agx_blit.c: agx_resource_copy_region and rc103's AgxWin32AsahiCopyToLevel
-        expected = {'agx_blit.c': 2, 'agx_pipe.c': 2, 'agx_query.c': 1, 'agx_state.c': 1}
+        # agx_blit.c: agx_resource_copy_region, rc103's AgxWin32AsahiCopyToLevel and LVL-GPU's AgxWin32AsahiTileToLevel
+        # agx_query.c: the native query copy plus GPU-COLD-3 (T)'s timestamp and statistics range resolves
+        expected = {'agx_blit.c': 3, 'agx_pipe.c': 2, 'agx_query.c': 3, 'agx_state.c': 1}
+        replayed = {}
         for filename, count in expected.items():
             text = (self.out/'src/gallium/drivers/asahi'/filename).read_text()
+            if filename == 'agx_blit.c' and self.plant_tile_to_level:
+                text = self.plant_tile_to_level(text)
             starts = list(re.finditer(r'struct agx_batch \*batch = agx_get_compute_batch\([^;]+;', text))
             self.assertEqual(len(starts), count)
             for index, match in enumerate(starts):
+                # the enclosing function: the last top-level definition name before the acquisition
+                owner = re.findall(r'\n(\w+)\(', text[:match.start()])[-1]
+                replayed.setdefault(filename, []).append(owner)
                 # launch_grid uses indirect/query state before init_state;
                 # test its entry up to that first batch-dependent work.
                 stop = text.index('uint64_t indirect = 0;', match.end()) if filename == 'agx_state.c' else text.index('agx_batch_init_state(batch);', match.end())
                 admission = text[match.start():stop]
                 returns_bool = filename == 'agx_query.c'
-                # rc103: the level copy reports a refusal as 0 (its caller blits)
-                returns_int = filename == 'agx_blit.c' and 'AgxWin32AsahiCopyToLevel' in text[:match.start()][-4000:]
+                # rc103 / LVL-GPU: the level copy and the level tiling report a refusal as 0 (their callers fall back)
+                returns_int = owner in ('AgxWin32AsahiCopyToLevel', 'AgxWin32AsahiTileToLevel')
                 decl = 'static bool caller' if returns_bool else 'static int caller' if returns_int else 'static void caller'
                 tail = 'return true;' if returns_bool else 'return 1;' if returns_int else ''
                 invoke = ('assert(caller(&ctx) == (mode == 0));' if returns_bool or returns_int else 'caller(&ctx);')
@@ -156,6 +179,28 @@ int main(int argc,char **argv) {
  assert(initializations==(mode==0?1u:0u));
 }
 ''', [0, 1, 2, 3, 4, 6])
+        self.assertEqual(replayed['agx_blit.c'],
+                         ['agx_resource_copy_region', 'AgxWin32AsahiCopyToLevel', 'AgxWin32AsahiTileToLevel'])
+
+    def test_planted_unchecked_tile_to_level_acquisition_fails(self):
+        # RED proof for the inventory: AgxWin32AsahiTileToLevel without its NULL-batch stop (a copy of the projected
+        # text; the driver is unchanged) must fail the replay in the failing getter modes and pass in mode 0.
+        def plant(text):
+            start = text.index('\nAgxWin32AsahiTileToLevel(')
+            guard = '   if (!batch)\n      return 0;\n'
+            at = text.index(guard, start)
+            return text[:at] + text[at + len(guard):]
+        self.plant_tile_to_level, self.collected = plant, []
+        try:
+            self.test_projected_callers_stop_before_first_batch_use()
+        finally:
+            collected, self.plant_tile_to_level, self.collected = self.collected, None, None
+        tile = {mode: rc for name, mode, rc in collected if name == 'agx_blit.c2'}
+        self.assertEqual(sorted(tile), [0, 1, 2, 3, 4, 6])
+        self.assertEqual(tile[0], 0)
+        self.assertTrue(all(tile[m] != 0 for m in (1, 2, 3, 4, 6)), tile)
+        others = [(name, mode, rc) for name, mode, rc in collected if name != 'agx_blit.c2' and rc]
+        self.assertEqual(others, [])
 
     def test_heap_tracking_stops_on_acquisition_or_hazard_failure(self):
         text = (ROOT/'drivers/apple-agx/mesa/winsys/agx_win32_asahi_scene.c').read_text()
@@ -166,12 +211,13 @@ int main(int argc,char **argv) {
  assert(argc==2);unsigned test=atoi(argv[1]); mode=test%7;
  bool write=(test/7)%2,compute=test/14;
  struct agx_context ctx={0};ctx.base.screen=&ctx;
- struct pipe_resource a={&ctx,PIPE_BUFFER,64,0}, b={&ctx,2,64,2},foreign={0};
- struct pipe_resource *r[]={NULL,&foreign,&a,&b};
+ struct agx_resource s={{&ctx,2,64,2}}; /* b keeps its stencil plane in s */
+ struct agx_resource a={{&ctx,PIPE_BUFFER,64,0}}, b={{&ctx,2,64,2},&s},foreign={{0}};
+ struct pipe_resource *r[]={NULL,&foreign.base,&a.base,&b.base};
  if(mode==6) ctx.any_faults=true;
  if(write) AgxWin32AsahiBatchWriteResources(&ctx.base,r,4,compute);
  else AgxWin32AsahiBatchReadResources(&ctx.base,r,4,compute);
- if(mode==0) assert(initializations==1 && reads==(write?0u:2u) && writes==(write?4u:0u));
+ if(mode==0) assert(initializations==1 && reads==(write?0u:3u) && writes==(write?4u:0u));
  else if(mode==5) assert(ctx.any_faults && reads+writes==1);
  else assert(!initializations && !reads && !writes);
 }

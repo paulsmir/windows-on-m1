@@ -56,7 +56,7 @@ typedef struct {unsigned InterruptType;struct {unsigned PreemptionFenceId,LastCo
 typedef struct {void *DeviceHandle;NTSTATUS (*DxgkCbSynchronizeExecution)(void*,BOOLEAN(*)(void*),void*,ULONG,BOOLEAN*);
  void (*DxgkCbNotifyInterrupt)(void*,DXGKARGCB_NOTIFY_INTERRUPT_DATA*);BOOLEAN (*DxgkCbQueueDpc)(void*);} INTERFACE;
 typedef struct {void *PlatformRuntime;int SchedulerLock,InterfaceValid;volatile LONG SchedulerInitialized,SchedulerFaulted,SchedulerDpcPending;
- volatile LONG PagingPending,PagingDpcPending,PagingDpcsActive;ULONG DispatchedFence;INTERFACE Interface;APPLE_AGX_SCHEDULER Scheduler, PagingScheduler; ULONG LiveAdditivePaging, PagingActiveNode, PagingNodeHead, PagingNodeCount; LONG PagingWorkersActive;} ADMISSION_CONTEXT;
+ ULONG GdiLostFence;volatile LONG GdiLostReporting;volatile LONG PagingPending,PagingDpcPending,PagingDpcsActive;ULONG DispatchedFence;INTERFACE Interface;APPLE_AGX_SCHEDULER Scheduler, PagingScheduler; ULONG LiveAdditivePaging, PagingActiveNode, PagingNodeHead, PagingNodeCount; LONG PagingWorkersActive;} ADMISSION_CONTEXT;
 typedef struct {ADMISSION_CONTEXT *Adapter;int ProviderReady,BackendStarted;struct {int Phase;} Backend;void *WorkItem;
  volatile LONG Stopping,Resetting,WorkScheduled,WorkersActive;int WorkIdle,SlotEvent;} ADMISSION_PLATFORM_RUNTIME;
 typedef struct {ADMISSION_CONTEXT *Context;APPLE_AGX_PREEMPTION Preemption; ULONG Node;} ADMISSION_PREEMPTION_NOTIFICATION;
@@ -70,6 +70,8 @@ static LONG InterlockedCompareExchange(volatile LONG *p,LONG v,LONG e){LONG o=*p
 static LONG InterlockedExchange(volatile LONG *p,LONG v){LONG o=*p;*p=v;return o;}
 static LONG InterlockedDecrement(volatile LONG *p){assert(*p>0);return --*p;}
 static void KeSetEvent(int *p,int n,int w){(void)n;(void)w;if(current&&p==&current->SlotEvent){*p=1;return;}assert(locks);*p=1;}
+/* No GDI fence is lost here. */
+static void AdmissionSchedulerEndLostFence(ADMISSION_CONTEXT *c){(void)c;assert(0);}
 static void AdmissionDispatchQueuedWork(ADMISSION_CONTEXT *c){
  assert(!locks);++dispatches;
  if(enqueueOnDpc && !AppleAgxSchedulerDispatchBlocked(&c->Scheduler) &&

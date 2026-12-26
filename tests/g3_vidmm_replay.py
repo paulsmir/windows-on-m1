@@ -12,39 +12,49 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from m1n1_tree import m1n1_path
+
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "drivers/apple-agx/render-admission/src"
 SHARED = ROOT / "drivers/apple-agx/shared"
-M1N1 = ROOT / "m1n1_windows/src"
+M1N1 = m1n1_path("src")
 
 FUNCTIONS = {
     "receipts.c": ["AdmissionRecordG3CopyQueryFailure", "AdmissionRecordG3LeafHistory", "AdmissionRecordG3CopyTransferFailure", "AdmissionRecordG3PrivateFailure", "AdmissionRecordG3PrivateProcesses", "AdmissionRecordG3PrivatePressure"],
     "gpuva_g3_windows.c": [
-        "AdmissionG3AllocateNode", "AdmissionG3FreeNode",
+        "AdmissionG3AllocateNode", "AdmissionG3FreeNode", "AdmissionG4RecordRefusal",
         "AdmissionGpuvaG3FindProcess", "AdmissionG3BootstrapRoot",
         "AdmissionGpuvaG3BrokerTable", "AdmissionGpuvaG3MirrorTable",
         "AdmissionG3Fnv", "AdmissionG3UscVa", "AdmissionG3TraceUpload", "AdmissionG3VerifyUploads",
         "AdmissionG3CopyPte", "AdmissionG3NativeInvalidate", "AdmissionGpuvaG3NativeQueryEscape", "AdmissionG3CaptureCopyQueryFailure", "AdmissionGpuvaG3CopyEscape",
-        "AdmissionG3PreparePrivateStorageObserved","AdmissionG3PreparePrivateStorage","AdmissionG3PrivateFreeExtent","AdmissionG3PrivateMapExtentObserved","AdmissionG3PrivateMapExtent","AdmissionG3PrivateTables","AdmissionG3PrivateReleaseScene","AdmissionG3PrivateCacheScene","AdmissionG3PrivateTrimCache","AdmissionG3PrivateCachedScene","AdmissionG3PrivateReuseScene","AdmissionG3PrivateEvictCached","AdmissionG3PrivateEvictPressure","AdmissionGpuvaG3PrivateCancel","AdmissionGpuvaG3PrivatePreempt","AdmissionG3PrivateSlotClear","AdmissionG3PrivateSlotPreempted","AdmissionG3PrivateSlotCancelled","AdmissionG3PrivateReap","AdmissionGpuvaG3PrivateReset","AdmissionGpuvaG3PrivateReported","AdmissionGpuvaG3PrivateRetireContext","AdmissionG3PrivateDestroyStorage","AdmissionG3CapturePrivateFailure","AdmissionG3GrowPrivateHeap","AdmissionG3ManagerWord","AdmissionG3TvbUsedPages","AdmissionG3TvbTargetFor","AdmissionG3TvbNowMs","AdmissionG3TvbWantsIdle","AdmissionG3TvbUnmapPages","AdmissionG3TvbEnsureLeaf","AdmissionG3TvbMapBlock","AdmissionG3TvbGrow","AdmissionG3TvbRelease","AdmissionG3TvbReturnLeases","AdmissionG3SnapshotProcesses","AdmissionGpuvaG3PrivateEscape",
+        "AdmissionG3PreparePrivateStorageObserved","AdmissionG3PreparePrivateStorage","AdmissionG3PrivateFreeExtent","AdmissionG3PrivateMapExtentObserved","AdmissionG3PrivateMapExtent","AdmissionG3PrivateTables","AdmissionG3PrivateReleaseScene","AdmissionG3PrivateCacheScene","AdmissionG3PrivateTrimCache","AdmissionG3PrivateCachedScene","AdmissionG3PrivateReuseScene","AdmissionG3PrivateEvictCached","AdmissionG3PrivateIdleScene","AdmissionG3PrivateSceneInRun","AdmissionG3PrivateGrownVictim","AdmissionG3PrivateEvictPressure","AdmissionGpuvaG3PrivateCancel","AdmissionGpuvaG3PrivatePreempt","AdmissionG3PrivateSlotClear","AdmissionG3PrivateSlotPreempted","AdmissionG3PrivateSlotCancelled","AdmissionG3PrivateReap","AdmissionGpuvaG3PrivateReset","AdmissionGpuvaG3PrivateReported","AdmissionGpuvaG3PrivateRetireContext","AdmissionG3PrivateDestroyStorage","AdmissionG3CapturePrivateFailure","AdmissionG3GrowPrivateHeap","AdmissionG3ManagerWord","AdmissionG3TvbUsedPages","AdmissionG3TvbTargetFor","AdmissionG3TvbNowMs","AdmissionG3TvbWantsIdle","AdmissionG3TvbUnmapPages","AdmissionG3TvbEnsureLeaf","AdmissionG3TvbMapBlock","AdmissionG3TvbMapBlocks","AdmissionG3TvbNoteGrowth","AdmissionG3TvbGrow","AdmissionG3TvbRelease","AdmissionG3TvbReturnLeases","AdmissionG3SnapshotProcesses","AdmissionGpuvaG3PrivateEscape",
+        "AdmissionPagingSwitchOn", "AdmissionPagingIndexGrowOn", "AdmissionG3LeafBufferApply", "AdmissionG3PagingIndexApply",
         "AdmissionDdiCreateProcess", "AdmissionDdiDestroyProcess",
-        "AdmissionG3PresentArenaEnsure", "AdmissionGpuvaG3EnsurePresentArena",
+        "AdmissionG3KernelArenaEnsure", "AdmissionGpuvaG3EnsurePresentArena",
+        "AdmissionG3GdiArenaEnsureLocked", "AdmissionGpuvaG3EnsureGdiArena",
         "AdmissionGpuvaG3AttachContext", "AdmissionGpuvaG3DetachContext",
         "AdmissionGpuvaG3ResolveTable", "AdmissionG3RecordSetRootSeen", "AdmissionDdiSetRootPageTable",
         "AdmissionGpuvaG3SubmitVirtualPaging",
         "AdmissionG4GraphAccess", "AdmissionG4LogicalEnvelopeAccess",
-        "AdmissionG4GraphAccessTyped", "AdmissionG3PresentSurfaceBytes", "AdmissionG3PresentAccessible", "AdmissionG4FindPrivateScene","AdmissionG4FindPrivateResubmission","AdmissionG4PrivateGraphAccess","AdmissionG4PrivateGeometry","AdmissionG4PrivateUnqueue","AdmissionGpuvaG3PrivateContextBusy", "AdmissionGpuvaG3BeginJob",
+        "AdmissionG4GraphAccessTyped", "AdmissionG3PresentSurfaceBytes", "AdmissionG3GdiSurfaceAccessible", "AdmissionG3GdiArenaProven", "AdmissionG3GdiProve",
+        "AdmissionG3PresentAccessible", "AdmissionG4FindPrivateScene", "AdmissionG4FindPrivateResubmission", "AdmissionG4PrivateGraphAccess",
+        "AdmissionG4PrivateGeometry", "AdmissionG4PrivateUnqueue", "AdmissionGpuvaG3PrivateContextBusy", "AdmissionGpuvaG3BeginJobAs",
+        "AdmissionGpuvaG3BeginJob",
         "AdmissionG3PublishTimestampLocked", "AdmissionGpuvaG3CompleteJobTimestamp",
         "AdmissionGpuvaG3CompleteJob",
     ],
     "gpuva_g3_paging_windows.c": [
         "AdmissionG3RejectPaging", "AdmissionG3RecordTableEvent", "AdmissionG3PoolPagingRefs", "AdmissionG3RetireSystemSubtree",
         "AdmissionG3ActivateSystemSubtree", "AdmissionG3ResetTableShadow", "AdmissionG3RegisterTable", "AdmissionG3PrepareTableReuse", "AdmissionG3UpdateParent",
-        "AdmissionG3CountLeaf64K", "AdmissionG3NoteSystemShape", "AdmissionG3PoolPlace", "AdmissionG3RecordUnmapOwners", "AdmissionG3UpdateLeaf", "AdmissionG3RecordLeaf", "AdmissionG3RecordLeafEarly", "AdmissionG3FindPagingEdge",
+        "AdmissionG3CountLeaf64K", "AdmissionG3NoteSystemShape", "AdmissionG3PoolPlace", "AdmissionG3NoteLocalPlacement", "AdmissionG3RecordOmitted", "AdmissionG3RecordUnmapOwners",
+        "AdmissionG3LeafHandle", "AdmissionG3GcSegment", "AdmissionG3GcCount", "AdmissionG3LeafGpuPrivate", "AdmissionG3GroupComplete", "AdmissionG3MapGroupRun", "AdmissionG3UpdateLeaf", "AdmissionG3RecordLeaf", "AdmissionG3RecordLeafEarly", "AdmissionG3FindPagingEdge",
         "AdmissionG3ResolveLogicalVa", "AdmissionG3SnapshotAperture",
         "AdmissionG3EncodeVirtualPaging",
         "AdmissionG3MapPagingIpa", "AdmissionG3FillPattern", "AdmissionG3ExecuteVirtualPaging",
-        "AdmissionG3NotePagingWait", "AdmissionG3SnapPagingWait", "AdmissionGpuvaG3NoteAllocationPaging", "AdmissionGpuvaG3BuildPagingBuffer",
+        "AdmissionG3NotePagingWait", "AdmissionG3SnapPagingWait", "AdmissionG3LiveWaitSnapshot", "AdmissionG3LiveTable", "AdmissionG3LiveUpdateReason", "AdmissionGpuvaG3NoteAllocationPaging", "AdmissionGpuvaG3BuildPagingBuffer",
     ],
+    "work_queue_windows.c": ["AdmissionGdiCpuHoldsContext"],
     "callbacks.c": ["AdmissionDdiEscape", "AdmissionDdiCreateContext", "AdmissionDdiDestroyContext"],
     "render_paging.c": ["AdmissionPagingContiguousRun", "AdmissionPagingRecordsValid"],
 }
@@ -70,6 +80,10 @@ def body(source, name):
         if not line or line.startswith("#"):
             break
         start = previous
+    # A comment line may end in ";" too: never begin inside a comment.
+    comment = source.rfind("/*", 0, start)
+    if comment > source.rfind("*/", 0, start):
+        start = comment
     result = source[start:pos]
     if "{" not in result:
         raise ValueError(name)
@@ -78,7 +92,12 @@ def body(source, name):
 
 def generate(revision=None, function_revisions=None):
     function_revisions = function_revisions or {}
-    parts = ['#include "g3_vidmm_replay_shim.h"\n', body((SRC / 'gpuva_g3_private.h').read_text().replace('static inline ', 'static '), 'AdmissionG3NativeInvalidatePtes') + '\n']
+    parts = ['#define G3_REPLAY_ALL_DDI 1\n#include "g3_vidmm_replay_shim.h"\n', body((SRC / 'gpuva_g3_private.h').read_text().replace('static inline ', 'static '), 'AdmissionG3NativeInvalidatePtes') + '\n']
+    # The production defaults of the switches and the retained slot range.
+    for filename, names in (("gpuva_g3_windows.c", r"ADMISSION_\w+_DEFAULT"),
+                            ("gpuva_g3_private.h", r"ADMISSION_G3_RETAINED_\w+")):
+        parts.extend(re.findall(r"(?m)^#define " + names + r" \w+$",
+                                (SRC / filename).read_text()))
     for helper in ('AdmissionG3AttachPrivateLeaves', 'AdmissionG3PrivateLeafSet'):
         private_h = (SRC / 'gpuva_g3_private.h').read_text().replace('static inline ', 'static ')
         if f' {helper}(' in private_h:
@@ -98,17 +117,24 @@ def generate(revision=None, function_revisions=None):
             parts.append("enum { AdmissionG3PagingFailureTableAddress=1, AdmissionG3PagingFailureTableGraph=2, AdmissionG3PagingFailureParentFlags=3, AdmissionG3PagingFailureChildAddress=4, AdmissionG3PagingFailureChildGraph=5, AdmissionG3PagingFailureParentLink=6, AdmissionG3PagingFailureLeafGraph=7, AdmissionG3PagingTableInitialized=8, AdmissionG3PagingFailureTableMirror=9, AdmissionG3PagingFailureSubpage=10 };\n")
         for name in names:
             if filename == "gpuva_g3_windows.c" and name == "AdmissionGpuvaG3CopyEscape":
-                marker = "typedef struct _ADMISSION_G3_COPY_PAGING_QUIESCENCE"
-                if marker in source:
-                    parts.append(source[source.index(marker):
-                                        source.index("NTSTATUS AdmissionGpuvaG3CopyEscape", source.index(marker))])
+                # Its receipt type; with --revision the function is current too.
+                current = (SRC / filename).read_text()
+                marker = current.index("typedef struct _ADMISSION_G3_COPY_PAGING_QUIESCENCE")
+                parts.append(current[marker:
+                                     current.index("NTSTATUS AdmissionGpuvaG3CopyEscape", marker)])
+            if name == "AdmissionG3GdiArenaProven":
+                # Real in test_gdi_cpu_draw.py; no GDI job runs here.
+                parts.append("static BOOLEAN AdmissionG3DrawGdiLocked(ADMISSION_G3_STATE *p, "
+                             "ADMISSION_RENDER_CONTEXT *c, APPLE_AGX_GDI_JOB *j) "
+                             "{ (void)p; (void)c; (void)j; assert(0); return FALSE; }\n")
             parts.append(f'#line 1 "{filename}:{name}"\n')
             function_source = source
             if revision is not None and name in (
                     "AdmissionG3PreparePrivateStorageObserved", "AdmissionG3PrivateMapExtentObserved", "AdmissionG3CapturePrivateFailure",
-                    "AdmissionG3PreparePrivateStorage","AdmissionG3PrivateFreeExtent","AdmissionG3PrivateMapExtent","AdmissionG3PrivateTables","AdmissionG3PrivateReleaseScene","AdmissionG3PrivateCacheScene","AdmissionG3PrivateTrimCache","AdmissionG3PrivateCachedScene","AdmissionG3PrivateReuseScene","AdmissionG3PrivateEvictCached","AdmissionG3PrivateEvictPressure","AdmissionGpuvaG3PrivateCancel","AdmissionGpuvaG3PrivatePreempt","AdmissionG3PrivateSlotClear","AdmissionG3PrivateSlotPreempted","AdmissionG3PrivateSlotCancelled","AdmissionG3PrivateReap","AdmissionGpuvaG3PrivateReset","AdmissionGpuvaG3PrivateReported","AdmissionGpuvaG3PrivateRetireContext","AdmissionG3PrivateDestroyStorage","AdmissionGpuvaG3PrivateEscape", "AdmissionDdiEscape",
+                    "AdmissionG3PreparePrivateStorage","AdmissionG3PrivateFreeExtent","AdmissionG3PrivateMapExtent","AdmissionG3PrivateTables","AdmissionG3PrivateReleaseScene","AdmissionG3PrivateCacheScene","AdmissionG3PrivateTrimCache","AdmissionG3PrivateCachedScene","AdmissionG3PrivateReuseScene","AdmissionG3PrivateEvictCached","AdmissionG3PrivateIdleScene","AdmissionG3PrivateSceneInRun","AdmissionG3PrivateGrownVictim","AdmissionG3PrivateEvictPressure","AdmissionGpuvaG3PrivateCancel","AdmissionGpuvaG3PrivatePreempt","AdmissionG3PrivateSlotClear","AdmissionG3PrivateSlotPreempted","AdmissionG3PrivateSlotCancelled","AdmissionG3PrivateReap","AdmissionGpuvaG3PrivateReset","AdmissionGpuvaG3PrivateReported","AdmissionGpuvaG3PrivateRetireContext","AdmissionG3PrivateDestroyStorage","AdmissionGpuvaG3PrivateEscape", "AdmissionDdiEscape",
                     "AdmissionGpuvaG3BrokerTable",
                     "AdmissionG3RecordTableEvent", "AdmissionG3RecordUnmapOwners", "AdmissionG3PoolPagingRefs", "AdmissionG3PoolPlace",
+                    "AdmissionG3GroupComplete", "AdmissionG3MapGroupRun",
                     "AdmissionG3RetireSystemSubtree", "AdmissionG3ActivateSystemSubtree",
                     "AdmissionG3ResetTableShadow", "AdmissionG3RegisterTable", "AdmissionG3PrepareTableReuse",
                     "AdmissionGpuvaG3MirrorTable",
@@ -127,6 +153,9 @@ def generate(revision=None, function_revisions=None):
                     "AdmissionG3MapPagingIpa",
                     "AdmissionG3FillPattern",
                     "AdmissionG3ExecuteVirtualPaging"):
+                function_source = (SRC / filename).read_text()
+            elif revision is not None and f"{name}(" not in source:
+                # Newer than the replayed revision: only current callers use it.
                 function_source = (SRC / filename).read_text()
             if name in function_revisions:
                 function_source = subprocess.check_output(
@@ -187,6 +216,7 @@ def main(revision=None, function_revisions=None, old_context_flags=False):
                    str(SRC / "render_pool_demand.c"),
                    str(SHARED / "src/apple_agx_g4_submit.c"),
                    str(SHARED / "src/apple_agx_present_job.c"),
+                   str(SHARED / "src/apple_agx_gdi_job.c"),
                    str(SHARED / "src/apple_agx_cdm.c"),
                    str(SHARED / "src/apple_agx_gpuva_g3_graph.c"),
                    str(SHARED / "src/apple_agx_gpuva_broker_v5_client.c"),

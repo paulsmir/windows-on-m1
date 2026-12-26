@@ -2,6 +2,7 @@
 #define ADMISSION_GPUVA_G3_PRIVATE_H
 
 #include "render_admission.h"
+#include "apple_agx_core_topology.h"
 #include "apple_agx_g3_private_storage.h"
 #include "apple_agx_g3_tvb.h"
 #include "apple_agx_render_manager.h"
@@ -80,6 +81,7 @@ typedef struct _ADMISSION_G3_STATE {
   /* Cached, physically contiguous broker mailbox page (NULL: MMIO window). */
   PVOID Mailbox;
   APPLE_AGX_GPUVA_G3_REGISTRY Registry;
+  APPLE_AGX_GPUVA_G3_LEAF_WORK LeafWork;
   APPLE_AGX_G3_PRIVATE_POOL PrivatePool;
   ULONGLONG NextProcessId;
   ULONG ProcessCount;
@@ -94,6 +96,10 @@ typedef struct _ADMISSION_G3_STATE {
    * becomes the active job when that one completes. */
   ADMISSION_RENDER_CONTEXT *SuccessorContext;
   ULONG SuccessorFence;
+  /* C1: the successor's process when it is not ActiveProcess (a compute
+   * job with its own graph job on its own retained lease); NULL for a
+   * same-process successor. Set and cleared with SuccessorFence. */
+  struct _ADMISSION_G3_PROCESS *SuccessorProcess;
   ULONG LastCompletedFence;
   ULONG PrivateCompletionFence;
   ADMISSION_OMITTED_LEAVES OmittedLeaves;
@@ -121,9 +127,37 @@ typedef struct _ADMISSION_G3_STATE {
   ADMISSION_G3_ALLOC_TRACK AllocTrack[ADMISSION_G3_ALLOC_TRACK_COUNT];
   /* EXP1087 receipt-only, under Lock: ADMISSION_G3_PRIVATE_STAT_* counters. */
   ULONGLONG PrivateStats[16];
+  /* Under Lock. Wom1PrivateSceneFit: On as last read, the rest receipt-only
+   * (AdmissionGpuvaG3PagingIndexExport): [0] idle and [1] beside a job; waits
+   * [0] for a job and [1] for tiler heap growth, in 100 ns. */
+  struct {
+    ULONG On;
+    ULONGLONG Reused[2], Bytes, Misses, Waits[2], WaitTicks[2];
+    /* Wom1PrivateEvictGrown (AdmissionG3PrivateGrownVictim): as last read; the
+     * start of the running second (100 ns) and the scenes taken in it; totals. */
+    ULONG EvictGrown, GrownInWindow;
+    ULONGLONG GrownWindow, GrownEvicted, GrownRefused;
+  } SceneFit;
   ULONG PrivatePressure[12]; /* successful foreign-cache reclaim, version 1 */
   /* EXP1114 receipt-only, under Lock: last per-process snapshot (QPC). */
   LONGLONG ProcessReceiptQpc;
+  /* Wom1NativeReadyRuns as last read (interlocked). Receipt-only, under Lock:
+   * native readiness proofs without [0] and with [1] the switch, in QPC ticks;
+   * Fallback: the 16-KiB form refused and the page loop decided; Disagree: the
+   * page loop then accepted (0 unless the 16-KiB form is wrong). */
+  LONG NativeReadyRuns;
+  struct {
+    ULONGLONG Proofs, Pages, Ticks, TicksMax, NotReady;
+  } NativeReadyStats[2];
+  ULONGLONG NativeReadyFallback, NativeReadyDisagree;
+  APPLE_AGX_G3_NATIVE_CACHE_STATS NativeCacheStats; /* receipt-only, under Lock */
+  /* Wom1TvbMapRuns as last read (interlocked), and the TVB window growth steps
+   * under Lock: [0] mapped one block per broker call, [1] with the switch on. */
+  LONG TvbMapRuns;
+  struct {
+    ULONGLONG Steps, Pages, Us, UsMax, Runs, Refused;
+  } TvbGrowth[2];
+  ULONG TvbGrowthReason;
   /* G2 HW2 receipt-only: private VA reservations made and refused, present
    * arenas made and refused. */
   LONG ReserveMade, ReserveRefused, PresentArenasMade, PresentArenasRefused;
@@ -255,7 +289,8 @@ typedef struct _ADMISSION_G3_PRIVATE_SCENE {
   /* EXP1115: TVB blocks backed when this scene's job was built. */
   ULONG HeapBlocks;
   /* EXP1086: released after a reported completion and kept mapped for reuse
-   * by an ACQUIRE of the same context and geometry. */
+   * by an ACQUIRE of the same context and geometry (Wom1PrivateSceneFit: or
+   * of another geometry its storage fits). */
   ULONG Cached;
   ULONGLONG CachedAt; /* EXP1087: LRU order within the process */
 } ADMISSION_G3_PRIVATE_SCENE;
@@ -266,6 +301,10 @@ typedef struct _ADMISSION_G3_PRIVATE_SCENE {
  * misses/s); a scene takes at least six 64 KiB units of the 8 MiB process
  * budget, so pool pressure evicts the oldest entries one at a time. */
 #define ADMISSION_G3_PRIVATE_SCENE_CACHE 8u
+/* Scenes per second that requests above the 246-unit base may take from other
+ * processes. Their owner (the desktop compositor) maps a new scene for each,
+ * so a game at the edge of the pool must not take them frame after frame. */
+#define ADMISSION_G3_PRIVATE_GROWN_EVICTIONS 8u
 
 /* EXP1114 receipt-only: 8 header words, then 16 words for each of the 16
  * processes holding the most private units. */
@@ -298,6 +337,9 @@ typedef struct _ADMISSION_G3_PROCESS {
   /* G2 HW2b: the KMD present arena (apple_agx_present_job.h), an extent of
    * the private range (inside the USC window); 0 Generation until made. */
   APPLE_AGX_G3_PRIVATE_EXTENT PresentArena;
+  /* The same for GDI jobs (apple_agx_gdi_job.h), in a process with a GDI
+   * context while GDI acceleration is on. */
+  APPLE_AGX_G3_PRIVATE_EXTENT GdiArena;
   APPLE_AGX_G3_PRIVATE_MANAGER PrivateManager;
   APPLE_AGX_RENDER_MANAGER_STATE FirmwareManager;
   /* rc80 (apple_agx_g3_tvb.h): the 256 MiB TVB window reserved right after
@@ -399,6 +441,14 @@ NTSTATUS AdmissionGpuvaG3MirrorTable(
     PVOID OriginalCpuAddress);
 NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *Adapter,
                                            DXGKARG_BUILDPAGINGBUFFER *Args);
+/* Draw a GDI job with the CPU, through Windows' own page mappings, and mark
+ * its operations as done (Skip). Only when no GPU job runs. The caller holds
+ * the graph lock, which is given up between slices: what it read under the
+ * lock before has to be read again. FALSE: nothing drawn, the mappings are not Windows' any
+ * more (ADMISSION_GDI_LOST_CONTEXT). */
+BOOLEAN AdmissionG3DrawGdiLocked(ADMISSION_G3_STATE *State,
+                                 ADMISSION_RENDER_CONTEXT *Context,
+                                 APPLE_AGX_GDI_JOB *Job);
 NTSTATUS AdmissionG3ExecuteVirtualPaging(
     ADMISSION_CONTEXT *Adapter, const ADMISSION_PAGING_RECORD *Record);
 NTSTATUS AdmissionGpuvaG3SubmitVirtualPaging(
@@ -413,10 +463,20 @@ BOOLEAN AdmissionGpuvaG3CompleteJob(ADMISSION_CONTEXT *Adapter, ULONG Fence);
  * active job's process lease (AppleAgxGpuvaG3GraphBeginNestedJob) as its
  * successor, with its output proven from its own (kicked) entry's packet.
  * Refused for another process or with a successor already. *Refusal: the
- * failed check (AdmissionGpuvaG3BeginJobAs; 9 = no kicked entry). */
+ * failed check (AdmissionGpuvaG3BeginJobAs; 9 = no kicked entry).
+ * C1 (Adapter->G3CrossProcessPairs): a compute successor of another
+ * process begins its own graph job instead, JOB_BEGIN on the retained
+ * lease its process already holds (AppleAgxGpuvaG3GraphBeginLeasedJob);
+ * 10 = not a compute envelope or no slot table, 11 = no held lease, a job
+ * of its own, or the active job's slot. */
 NTSTATUS AdmissionGpuvaG3BeginSuccessorJob(ADMISSION_CONTEXT *Adapter,
                                            ADMISSION_RENDER_CONTEXT *Context,
                                            ULONG Fence, ULONG *Refusal);
+/* C1: the retained VM slot the context's process holds now (its lease,
+ * not a job's); 0 without a slot table, a lease, or for a poisoned,
+ * uncertain or CPU-only process. PASSIVE, takes the graph lock. */
+ULONG AdmissionGpuvaG3RetainedSlot(ADMISSION_CONTEXT *Adapter,
+                                   ADMISSION_RENDER_CONTEXT *Context);
 /* rc102 (EXP2051): the buffer-manager binding BeginJob will give the bound
  * native render of Fence (its private scene's: the process manager, its
  * key from the scene's lists, heap window and backed blocks). TRUE with

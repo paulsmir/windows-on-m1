@@ -17,10 +17,7 @@ extern "C" {
 
 static ADMISSION_UMD_SCREEN_BUFFER *find(ADMISSION_UMD_DEVICE *d,
                                         APPLE_AGX_U64 token) {
-  for (UINT i=0; i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(d); ++i)
-    if(d->ScreenBuffers[i].Active && d->ScreenBuffers[i].Token==token)
-      return &d->ScreenBuffers[i];
-  return NULL;
+  return AdmissionUmdSlotFind(&d->ScreenBuffers,token);
 }
 static BOOL identity(ADMISSION_UMD_DEVICE *d, ADMISSION_UMD_SCREEN_BUFFER *b,
                      const AGX_WIN32_RELOC_ALLOCATION *a) {
@@ -373,7 +370,7 @@ HRESULT AdmissionUmdDrawDispatch(ADMISSION_UMD_DEVICE *d, ADMISSION_UMD_DRAW_SUB
   ReleaseSRWLockExclusive(&d->ScreenBufferLock);
   result=d->KernelCallbacks->pfnRenderCb(d->RuntimeDevice.handle,&render);
   {
-    UINT_PTR context=(UINT_PTR)render.hContext;
+    ULONGLONG context=(ULONG_PTR)render.hContext; /* 64 bits on x86 too: the upper half is shifted out */
     UINT values[5]={render.RenderCBSequence,(UINT)context,
         (UINT)(context>>32),render.NumAllocations,render.CommandLength};
     AdmissionUmdDiagnostic("native-render-callback",result,values,5u);

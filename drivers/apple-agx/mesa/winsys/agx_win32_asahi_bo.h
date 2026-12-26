@@ -1,6 +1,7 @@
 #ifndef AGX_WIN32_ASAHI_BO_H
 #define AGX_WIN32_ASAHI_BO_H
 
+#include "agx_win32_private_only.h"
 #include "agx_win32_native_device.h"
 #include "agx_win32_wait.h"
 #include "agx_win32_reloc_capture.h"
@@ -16,10 +17,56 @@
 #define AGX_WIN32_BO_GPU_ONLY (1u << 29)
 
 #define AGX_WIN32_BO_CACHE_LIMIT 128u
+/* tries again after a refused GPU VA map or CPU map (low memory) */
+#define AGX_WIN32_PRESSURE_ATTEMPTS 6u
+/* How long a refused creation is tried again, from its first refusal on; the
+ * short time while an earlier one failed for good a moment ago. One creation
+ * takes up to 3.1 s (the kernel's wait included), under 0.3 s for each that
+ * follows. A creation of the application between executions waits outside the
+ * D3D12 owner's lock (AgxWin32CreateOutsideHook): replay and present go on. One
+ * inside a replay keeps the lock, and both stand still with it. That bounds one
+ * creation, not a row of them: about seven refusals in a row pass the 5 s after
+ * which Windows calls a window hung. */
+#define AGX_WIN32_CREATE_RETRY_NS 500000000ll
+/* What the BOs of this backend are when a creation is refused, before anything
+ * is given back (receipt, the first AGX_WIN32_REFUSAL_KINDS refusals). Labels
+ * tell them apart, so nothing is counted on the way there. Virtual BOs own no
+ * memory of their size and are left out. */
+#define AGX_WIN32_REFUSAL_KINDS 4u
+#define AGX_WIN32_LABEL_UPLOAD_RING "Upload ring"
+#define AGX_WIN32_LABEL_DESCRIPTOR_HEAP "Descriptor heap"
+enum {
+  AgxWin32KindRetired,     /* the cache of released BOs */
+  AgxWin32KindStream,      /* geometry stream outputs: idle ones are the spares */
+  AgxWin32KindUploadRing,
+  AgxWin32KindDescriptors, /* shader-visible descriptor heaps */
+  AgxWin32KindShader,      /* shader code and its open pack */
+  AgxWin32KindBuffer,      /* heaps and buffers of the application */
+  AgxWin32KindTexture,     /* textures and targets of the application */
+  AgxWin32KindOther,       /* command pools and small buffers of the driver */
+  AgxWin32KindCount
+};
+/* leave 1: the calling thread leaves the lock around this backend if its caller
+ * allows that; 0: it holds it again. Called in pairs. NULL: always held. */
+extern void (*AgxWin32CreateOutsideHook)(int leave);
+/* values: {KiB, KiB of those no submission in flight names} of each kind */
+extern void (*AgxWin32BoKindsHook)(const unsigned values[2*AgxWin32KindCount]);
+#define AGX_WIN32_CREATE_RETRY_SHORT_NS 100000000ll
+#define AGX_WIN32_CREATE_SHORT_WINDOW_NS 5000000000ll
 #define AGX_WIN32_BO_CACHE_BYTES (64ull << 20)
 /* EXP979/RC71: released VAs deferred until their submissions retire */
 #define AGX_WIN32_PENDING_VA_LIMIT 64u
 
+#define AGX_WIN32_CODE_SPARES_MAX 16u
+#define AGX_WIN32_CODE_SPARE_PAUSE_NS 5000000000ll
+/* agx_bo_create for a spare: a refusal ends it, without a retry, a sleep or a
+ * receipt of a lost creation. */
+#define AGX_WIN32_BO_SPARE (1u << 28)
+enum {
+  AgxWin32CodeSpareTaken, AgxWin32CodeSpareMissed, /* no spare: made in the replay */
+  AgxWin32CodeSpareRefilled, AgxWin32CodeSpareDropped, /* given back at a refusal */
+  AgxWin32CodeSpareRefused, AgxWin32CodeSpareStats
+};
 struct agx_device;
 struct agx_bo;
 struct pipe_screen;
@@ -62,13 +109,18 @@ typedef struct {
   /* Depth/stencil (ZLS) attachments may be submitted: set by the OpenGL ICD
    * (CS 1.6, EXP1149) and the D3D UMD (D3D-G4). */
   int ZlsAttachments;
-  /* D3D-G5: the screen advertises 2x/4x multisampling (D3D UMD only; the
-   * OpenGL ICD keeps AGX_DBG_NOMSAA, EXP1162). */
+  /* D3D-G5: the screen advertises 2x/4x multisampling (the D3D UMDs and the
+   * OpenGL ICD set it; without it the screen has AGX_DBG_NOMSAA). */
   int Multisample;
   /* D3D-H6: the screen's contexts give D3D10/11 out-of-bounds buffer
    * semantics (D3D UMD only; the OpenGL ICD keeps the robustness its
    * contexts ask for). */
   int D3dRobustness;
+  /* T5b step A: the screen's shaders take texture state register c again
+   * for samples whose crawl forced the bindless handle of table entry
+   * c < 16 (D3D12 owner only, under APPLE_AGX_D3D12_CRAWL_BINDFUL=1;
+   * agx_win32_d3d_texture_crawl.h agx_win32_d3d_crawl_bindful). */
+  int D3dCrawlBindful;
   int Failed;
   struct pipe_context *(*ContextCreate)(struct pipe_screen *, void *, unsigned);
   void (*ContextDestroy)(struct pipe_context *);
@@ -83,6 +135,9 @@ typedef struct {
   /* Q21: D3D12 opt-in; return completed batch BOs before new allocations. */
   unsigned ReclaimBeforeBatch;
   unsigned ValidateRefs;
+  /* C2a: the private-only verdict of the compute job being submitted
+   * (agx_win32_private_only.h); every reference added counts. */
+  AGX_WIN32_PRIVATE_ONLY PrivateOnly;
   AGX_WIN32_REF RefOrigin;
   unsigned char RefRoots[6][3][128]; /* Mesa stage, CBV/SRV/UAV, shader slot; root+1 */
   int GpuvaReady;
@@ -102,6 +157,8 @@ typedef struct {
   /* RC71: a release was refused for a full PendingVa; its BO waits for a
    * drain that makes room (AgxWin32AsahiDrainPendingVa). */
   int RefusedRelease;
+  int64_t CreateShortUntil; /* AGX_WIN32_CREATE_RETRY_SHORT_NS applies until then */
+  unsigned RefusalKinds; /* AgxWin32BoKindsHook receipts written */
   /* C53 B1/B4: distinct backing BOs of live virtual BOs -- an upper bound
    * on the references a submission adds by expanding them. */
   APPLE_AGX_U32 VirtualBackingRefs;
@@ -109,6 +166,21 @@ typedef struct {
   struct agx_bo *TileScratch;
   /* C53 Tier 2: the zeroed BO read-only shadows map for unmapped tiles */
   struct agx_bo *TileZero;
+  /* The open buffer of small shader programs, its used bytes and the
+   * submission count it was opened at (agx_win32_shader_code.h). */
+  struct agx_bo *ShaderPack;
+  int ShaderPackSerial; /* the front end runs compiles and submissions of
+                         * this screen one at a time: programs may share */
+  unsigned ShaderPackUsed;
+  uint64_t ShaderPackSubmissions;
+  /* Empty packs for the next one to open, bound and CPU mapped; all under the
+   * owner's lock. Only a pack no program was ever placed in is here: once
+   * taken it does not come back. CodeSpareWanted 0: none. After a refused
+   * allocation none is made until CodeSpareUntil. */
+  struct agx_bo *CodeSpares[AGX_WIN32_CODE_SPARES_MAX];
+  unsigned CodeSpareCount, CodeSpareWanted;
+  int64_t CodeSpareUntil;
+  unsigned CodeSpareStats[AgxWin32CodeSpareStats];
   /* C53 T2D: the next agx_bo_create makes a virtual BO (a reserved
    * texture's image; AgxWin32AsahiArmVirtual) */
   int NextVirtual;
@@ -123,6 +195,12 @@ typedef struct {
    * (0 before the first). */
   APPLE_AGX_U64 TimestampFrequency;
   APPLE_AGX_U64 TimestampOffset;
+  /* BO census (receipt-only, AgxWin32BoCensusHook): BOs under
+   * AGX_WIN32_CENSUS_LINE_BYTES born while the hook was set, and how many
+   * of them a submitted batch has referenced since; BOs at or above it
+   * born and first referenced (each of those also has its own lines). */
+  APPLE_AGX_U64 CensusSmallBytes, CensusSmallRefBytes;
+  APPLE_AGX_U32 CensusSmall, CensusSmallRef, CensusLarge, CensusLargeRef;
 #endif
 } AGX_WIN32_ASAHI_BACKEND;
 
@@ -185,6 +263,11 @@ struct agx_bo *AgxWin32AsahiEncoderCreate(struct agx_device *, size_t,
     unsigned, const char *);
 int AgxWin32AsahiClass(AGX_WIN32_ASAHI_BACKEND *, struct agx_bo *,
     APPLE_AGX_U32 *ClassId);
+#ifdef APPLE_AGX_GPUVA_WINSYS
+/* The CPU map of a BO, or NULL when memory is short: no backend fault, the
+ * caller goes on without it. */
+void *AgxWin32AsahiTryMap(struct agx_device *native,struct agx_bo *base);
+#endif
 struct agx_bo *AgxWin32AsahiImportBo(
     AGX_WIN32_ASAHI_BACKEND *, const AGX_WIN32_SCREEN_BUFFER *,
     const char *Label);
@@ -212,6 +295,9 @@ int AgxWin32AsahiMapVirtualPages(struct agx_bo *Virtual, unsigned FirstPage,
  * included (0 for an ordinary BO); IsTileScratch tells the scratch and the
  * shadow zero BO apart (never CPU-read, so never marked written). */
 unsigned AgxWin32AsahiVirtualBackingCount(struct agx_bo *);
+/* C2a: 1 only for a BO this backend allocated itself (never imported: no
+ * runtime resource, not opened); 0 for anything else or unknown. */
+int AgxWin32AsahiBoPrivate(const AGX_WIN32_ASAHI_BACKEND *, const struct agx_bo *);
 int AgxWin32AsahiVirtualContains(struct agx_bo *, uint64_t Va, uint64_t Bytes);
 struct agx_bo *AgxWin32AsahiVirtualBacking(struct agx_bo *, unsigned Index);
 int AgxWin32AsahiIsTileScratch(AGX_WIN32_ASAHI_BACKEND *, struct agx_bo *);
@@ -241,7 +327,26 @@ struct agx_bo *AgxWin32AsahiVirtualTable(struct agx_bo *);
  * advancing it: agx_flush_render's 5 + 64 byte stream terminator. */
 #define AGX_WIN32_ENCODER_TAIL 0x100u
 int AgxWin32AsahiShadowPublish(struct agx_bo *, size_t Bytes);
+/* BO census (receipt-only): stamp the first reference of every census BO
+ * named by a batch that AgxWin32GpuvaSubmit accepted (Kind 1 render, 2
+ * compute). Refs are the batch's add_bo views (&windows_bo.Gpuva) of this
+ * backend. The caller calls it only while AgxWin32BoCensusHook is set. */
+void AgxWin32AsahiCensusRefs(AGX_WIN32_ASAHI_BACKEND *,
+    const AGX_WIN32_GPUVA_BO *const *Refs, unsigned Count, unsigned Kind);
 #endif
+/* BO census (receipt-only; the owner formats the lines: agx_d3d12_windows.cpp
+ * owner_bo_census). Event 1 born (returns the serial the line got), 2 first
+ * reference by a submitted batch, 3 backend teardown aggregate. Values are
+ * the line's values without its trailing process-time value; the owner
+ * writes the serial into values[0] of event 1. NULL (the default) = off. */
+#define AGX_WIN32_CENSUS_LINE_BYTES (1ull << 20)
+extern unsigned (*AgxWin32BoCensusHook)(unsigned Event, uint32_t *Values,
+                                        unsigned Count);
 struct agx_bo *AgxWin32AsahiLookupBo(struct agx_device *, uint32_t);
+/* Makes one spare; the caller holds the owner's lock and may leave it in the
+ * waits. 1: call again, 0: enough for now. One thread at a time. */
+int AgxWin32AsahiCodeSpareFill(AGX_WIN32_ASAHI_BACKEND *);
+/* of a struct agx_bo, for receipts */
+const char *AgxWin32AsahiBoLabel(const void *Bo);
 
 #endif

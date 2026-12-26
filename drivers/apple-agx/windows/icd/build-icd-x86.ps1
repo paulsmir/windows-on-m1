@@ -4,27 +4,35 @@
 # x86), the umd_* device/screen code, the GPUVA D3DKMT bridge and the AGX WGL
 # target. Compiler flags and include directories are the ones that built the
 # closure (its result.json), so one ABI and one copy of NIR/util result.
+# -Architecture x64 or arm64 links the ICD of 64-bit programs from
+# configure-gl64-nir.ps1's Mesa and a closure of that architecture.
 param(
   [Parameter(Mandatory = $true)][string]$Repository,
   [Parameter(Mandatory = $true)][string]$Closure,
   [Parameter(Mandatory = $true)][string]$Out,
   # EXP1182: the x86 Mesa build the closure was built from (b_ndebug builds).
-  [string]$MesaBuild = ''
+  [string]$MesaBuild = '',
+  [ValidateSet('x86', 'x64', 'arm64')][string]$Architecture = 'x86',
+  # The package version resource; the 64-bit ICDs are System32 files and must
+  # carry the DriverVer (verify-package-version.ps1).
+  [int]$PackageBuild = 0
 )
+if ($Architecture -ne 'x86' -and !$PackageBuild) { throw 'a 64-bit ICD needs -PackageBuild' }
 $builderRoot = if ($env:APPLE_AGX_BUILDER_ROOT) { $env:APPLE_AGX_BUILDER_ROOT } else { 'C:\Users\pauls\APB12E~1\active' }  # builder root: APPLE AGX\active (8.3 alias, no space)
-if (!$MesaBuild) { $MesaBuild = "$builderRoot\AD04-fullcompiler-001\nir-x86" }
+if (!$MesaBuild) { $MesaBuild = "$builderRoot\AD04-fullcompiler-001\nir-$Architecture-gl-unsigned-ndebug" }
 $ErrorActionPreference = 'Stop'
-$mesa = "$builderRoot\AD04-d3d10-frontend-build\mesa"
+$mesa = "$builderRoot\EXP1811-x64-mesa-projected-source\mesa"
+if((Get-FileHash "$mesa\src\compiler\shader_info.h").Hash -ne '551fc36c52943b400bca9a1c7df094f0972609a1c7ba538ce9d3205bc80188ee'){throw "shader_info.h of $mesa is not the output of project-shader-info-abi.py"}
 $build = $MesaBuild
 $tool = 'C:\VS2022Community\VC\Tools\MSVC\14.44.35207'
 $kit = 'C:\Program Files (x86)\Windows Kits\10'
 $clang = "$builderRoot\AD04-asahi-windows-compiler\llvm20\bin"
-$env:PATH = "$clang;$tool\bin\HostX64\x86;$tool\bin\HostX64\x64;" + $env:PATH
+$env:PATH = "$clang;$tool\bin\HostX64\$Architecture;$tool\bin\HostX64\x64;" + $env:PATH
 $env:INCLUDE = "$tool\include;$kit\Include\10.0.26100.0\ucrt;$kit\Include\10.0.26100.0\shared;$kit\Include\10.0.26100.0\um"
-$env:LIB = "$tool\lib\x86;$kit\Lib\10.0.26100.0\ucrt\x86;$kit\Lib\10.0.26100.0\um\x86"
+$env:LIB = "$tool\lib\$Architecture;$kit\Lib\10.0.26100.0\ucrt\$Architecture;$kit\Lib\10.0.26100.0\um\$Architecture"
 New-Item -ItemType Directory -Force $Out | Out-Null
 $result = Get-Content (Join-Path $Closure 'result.json') -Raw | ConvertFrom-Json
-if ($result.exit -ne 0 -or $result.architecture -ne 'x86') { throw 'closure is not a passing x86 build' }
+if ($result.exit -ne 0 -or $result.architecture -ne $Architecture) { throw "closure is not a passing $Architecture build" }
 $cflags = @($result.compiler.c_flags) + @('/DAPPLE_AGX_UMD_NATIVE_FRONTEND=1', '/DADMISSION_UMD_PIPE_FACTORY_TEST=1')
 $cppflags = @($result.compiler.cpp_flags) + @('/DAPPLE_AGX_UMD_NATIVE_FRONTEND=1', '/DADMISSION_UMD_PIPE_FACTORY_TEST=1')
 $agx = Join-Path $Repository 'drivers\apple-agx'
@@ -57,17 +65,28 @@ foreach ($unit in @($cpp | ForEach-Object { @{ Path = $_; Cpp = $true } }) + @($
   if ($LASTEXITCODE) { Get-Content "$obj.log" | Select-String 'error' | Select -First 12; throw "compile failed: $($unit.Path)" }
   $objects += $obj
 }
+if ($PackageBuild) {
+  $res = Join-Path $Out 'package-version.res'
+  & "$clang\llvm-rc.exe" /nologo /DAPPLE_AGX_PACKAGE_DLL=1 "/DAPPLE_AGX_VERSION_BUILD=$PackageBuild" `
+    "/I$agx\render-admission" "/FO$res" "$agx\render-admission\package-version.rc" *> "$Out\rc.log"
+  if ($LASTEXITCODE) { Get-Content "$Out\rc.log" | Select -First 12; throw 'resource compile failed' }
+}
 'COMPILE_PASS ' + $objects.Count
+if ($PackageBuild) { $objects += $res }
 $libs = @('src\gallium\auxiliary\libgallium.a', 'src\compiler\nir\libnir.a', 'src\compiler\libcompiler.a',
   'src\util\libmesa_util.a', 'src\util\libmesa_util_clflush.a', 'src\util\libmesa_util_clflushopt.a',
   'src\util\libmesa_util_simd.a', 'src\util\blake3\libblake3.a', 'src\c11\impl\libmesa_util_c11.a',
   'src\compiler\glsl\libglsl.a', 'src\compiler\glsl\glcpp\libglcpp.a', 'src\mesa\libmesa.a',
   'src\mesa\libmesa_sse41.a', 'src\compiler\spirv\libvtn.a', 'src\mesa\glapi\glapi\libglapi_bridge.a',
   'src\mesa\glapi\shared-glapi\libglapi.a', 'src\gallium\auxiliary\libgalliumvl_stub.a',
-  'src\gallium\frontends\wgl\libwgl.a', 'src\util\libxmlconfig.a') | ForEach-Object { Join-Path $build $_ }
-$dll = Join-Path $Out 'libgallium_wgl.dll'
-$link = @('/nologo', '/DLL', '/machine:x86', '/DEBUG', "/PDB:$Out\libgallium_wgl.pdb",
-  "/DEF:$agx\windows\icd\agx_wgl_icd.def", "/IMPLIB:$Out\libgallium_wgl.lib",
+  'src\gallium\frontends\wgl\libwgl.a', 'src\util\libxmlconfig.a') |
+  Where-Object { $Architecture -ne 'arm64' -or $_ -notmatch 'clflush|sse41' } |  # x86 instruction helpers
+  ForEach-Object { Join-Path $build $_ }
+# The 64-bit ICDs have their package names, which the forwarder's exports name.
+$name = @{ x86 = 'libgallium_wgl'; x64 = 'AppleAgxOpenGLX64'; arm64 = 'AppleAgxOpenGLArm64' }[$Architecture]
+$dll = Join-Path $Out "$name.dll"
+$link = @('/nologo', '/DLL', "/machine:$Architecture", '/DEBUG', "/PDB:$Out\$name.pdb",
+  "/DEF:$agx\windows\icd\agx_wgl_icd.def", "/IMPLIB:$Out\$name.lib",
   "/WHOLEARCHIVE:$build\src\gallium\frontends\wgl\libwgl.a", "/OUT:$dll") + $objects +
   @((Join-Path $Closure 'native_runtime.lib')) + $libs +
   @('ws2_32.lib', 'synchronization.lib', 'kernel32.lib', 'user32.lib', 'gdi32.lib', 'advapi32.lib',

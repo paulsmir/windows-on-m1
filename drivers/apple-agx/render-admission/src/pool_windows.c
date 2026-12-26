@@ -209,6 +209,172 @@ static BOOLEAN AdmissionPoolWindowMap(ADMISSION_CONTEXT *Context, PMDL Mdl,
 #define ADMISSION_POOL_RELEASE_DELAY_MS 2000ULL
 #define ADMISSION_POOL_RECLAIM_PERIOD_MS 500LL
 
+/* Parallel slab allocation (REG_DWORD Wom1PoolParallel: helper threads, absent
+ * 3, 0 off). EXP3248 p1: 792 of 1441 slabs came from the 64 KiB rung and took
+ * 3.01 s (3.8 ms each, one after another under the pool lock), 1.3-1.6 s of
+ * it inside one frame that creates 560 MiB. A reservation (or TVB step) short
+ * of at least MIN_SLABS slabs first allocates them without the pool lock, on
+ * the calling thread and the helpers at once, and AdmissionPoolNewSlab then
+ * hands them out.
+ * Own threads, not work items: a system queue would delay the paging worker
+ * behind these calls (AdmissionPoolPrefillEnabled). */
+#define ADMISSION_POOL_PARALLEL_HELPERS 3u
+#define ADMISSION_POOL_PARALLEL_MIN_SLABS 8ULL
+#define ADMISSION_POOL_PARALLEL_MAX_SLABS 128u
+/* The priority of the system worker threads (DelayedWorkQueue). */
+#define ADMISSION_POOL_PARALLEL_PRIORITY 12
+#define ADMISSION_POOL_PARALLEL_RECEIPT_VERSION 1ULL
+
+/* rc88: what one AdmissionPoolAllocSlab call cost, folded into the runtime
+ * counters under the pool lock (the prefill allocates without it). */
+typedef struct _ADMISSION_POOL_SLAB_COST {
+  ULONGLONG Calls, Us, UsMax, CheckUs, FailUs;
+  ULONGLONG Contiguous, Chunked;
+  ULONGLONG FastMisses, ContiguousUs, ChunkedUs;
+} ADMISSION_POOL_SLAB_COST;
+
+typedef struct _ADMISSION_POOL_PARALLEL {
+  /* Helpers: threads, fixed at pool start; 0: off. Limit: how many of them a
+   * stock may use now, 0: no stock. The receipt export reads the switch
+   * again, so that one boot can compare both settings. */
+  ULONG Helpers;
+  volatile LONG Limit;
+  PVOID Threads[ADMISSION_POOL_PARALLEL_HELPERS];
+  KSEMAPHORE Wake, Exited;
+  volatile LONG Exit;
+  /* One stock at a time; a second caller allocates as before. */
+  volatile LONG Busy;
+  /* JobLock guards Open, Joined and Active. A helper that wakes after the
+   * job closed never touches it, so the caller waits only for helpers that
+   * joined. */
+  KSPIN_LOCK JobLock;
+  KEVENT JobDone;
+  BOOLEAN Open;
+  ULONG Joined, Active, Allowed;
+  /* The open job: slots are claimed through Next, one writer each. */
+  LONG Want;
+  volatile LONG Next, Halt;
+  ADMISSION_POOL_SLAB *Made[ADMISSION_POOL_PARALLEL_MAX_SLABS];
+  ADMISSION_POOL_SLAB_COST Cost[ADMISSION_POOL_PARALLEL_HELPERS + 1u];
+  /* Under the pool lock: stocked slabs not handed out yet, and counters. */
+  ADMISSION_POOL_SLAB *Ready;
+  ULONGLONG ReadyCount;
+  ULONGLONG Stocks, Stocked, Unused, CallUs, WallUs, WallUsMax;
+  ULONGLONG Failures, HelperSlabs, HelperJoins, LowStops;
+} ADMISSION_POOL_PARALLEL;
+
+/* Stock ahead of demand (REG_DWORD Wom1PoolStockAhead: most slabs, absent
+ * STOCK_AHEAD_SLABS, 0 off). EXP3251: with parallel allocation an
+ * application's first large frame still waited 0.8 s for 280 slabs and 0.4 s
+ * for 64 TVB slabs, after seconds without demand. Once a burst of growth is
+ * QUIET_MS old, the Wom1PoolParallel helpers allocate up to half of what the
+ * pool holds, one slab per call, without the pool lock.
+ * Stocked slabs live in Ahead.List / Ahead.Count only, in no Slabs counter:
+ * Trim, the spare cache and HeldGranules do not see them until
+ * AdmissionPoolNewSlab hands one out as a new slab. Held plus stocked slabs
+ * never pass the default share (BaseGranules), and NewSlab empties the stock
+ * before it asks Windows, so MayGrow's headroom rule needs no change.
+ * Memory floor: Windows documents no free-page count for drivers, only
+ * HighMemoryCondition ("allocate aggressively", clear below about 740 MiB
+ * here, EXP1308): the stock grows only while it is set and goes back when it
+ * clears. */
+#define ADMISSION_POOL_AHEAD_SLABS 384u
+#define ADMISSION_POOL_AHEAD_MAX_SLABS 1024u
+/* A burst: this many slabs of growth, and an eighth of what is held. */
+#define ADMISSION_POOL_AHEAD_BURST_SLABS 64ULL
+#define ADMISSION_POOL_AHEAD_QUIET_MS 250ULL
+/* Unused this long, the stock goes back to Windows. */
+#define ADMISSION_POOL_AHEAD_HOLD_MS 10000ULL
+/* The helpers look again this often while a burst or a stock exists. */
+#define ADMISSION_POOL_AHEAD_TICK_MS 100u
+#define ADMISSION_POOL_AHEAD_FOREVER 0xffffffffu
+/* An application thread's priority, only inside the allocation call. */
+#define ADMISSION_POOL_AHEAD_PRIORITY 8
+#define ADMISSION_POOL_AHEAD_RECEIPT_VERSION 1ULL
+/* Refill (REG_DWORD Wom1PoolStockRefill: 0 off, absent or 1 on). A stock was
+ * renewed only by a burst of an eighth of what is held. EXP3253: 104 slabs
+ * used shortly before an application's first large frames were no such burst
+ * (about 145 needed), so by this rule the frames found about 280 slabs, not
+ * 384; the second one waited 0.20-0.25 s. With the switch on, REFILL_SLABS
+ * used since the last stock began renew it too, by the same rules. A stock
+ * that ended early is not retried without new use. */
+#define ADMISSION_POOL_AHEAD_REFILL_SLABS 32ULL
+#define ADMISSION_POOL_AHEAD_REFILL_VERSION 1ULL
+/* Keep (REG_DWORD Wom1PoolStockKeep: absent on, exactly 0 off). HighMemory
+ * clear only means "do not allocate aggressively", yet it returned the whole
+ * stock: EXP3263 f1 lost 187 slabs shortly before it needed them (frames 2
+ * and 3: 1.44 s, 0.93 s with the stock). With the switch on a stock then only
+ * stops growing; LowMemory, HOLD_MS without use, a halved pool or a switch
+ * still return it. EXP3265, 3.85 GB available at the start: off lost 292-376
+ * slabs in 4 of 4 runs, on none in 4 of 4. */
+/* Wom1PoolStockEvents: the last events of the stocks, always recorded, under
+ * the pool lock. A foreground stock shorter than EVENT_MIN_US is left out:
+ * a run has about 20 of them and they would push out the rest. */
+#define ADMISSION_POOL_AHEAD_EVENTS 16u
+#define ADMISSION_POOL_AHEAD_EVENT_WORDS 4u
+#define ADMISSION_POOL_AHEAD_EVENT_MIN_US 1000ULL
+#define ADMISSION_POOL_AHEAD_EVENTS_VERSION 1ULL
+enum {
+  AdmissionPoolEventForeground = 1, /* foreground stock ended */
+  AdmissionPoolEventStock,          /* background stock ended; Detail: reason */
+  AdmissionPoolEventHighClear,      /* Slabs of these four: in stock */
+  AdmissionPoolEventHighSet,
+  AdmissionPoolEventLowSet,
+  AdmissionPoolEventLowClear,
+  AdmissionPoolEventDrop            /* stock returned; Detail: reason */
+};
+/* Why a stock (or a burst before its stock) ended. */
+enum {
+  AdmissionPoolAheadFull,     /* target reached; the slabs stay */
+  AdmissionPoolAheadShare,    /* default share reached; the slabs stay */
+  AdmissionPoolAheadFailed,   /* Windows refused a slab; those stocked stay */
+  AdmissionPoolAheadNotHigh,  /* HighMemory clear; all go back */
+  AdmissionPoolAheadLow,      /* LowMemory set or unknown; all go back */
+  AdmissionPoolAheadSwitch,   /* switched off; all go back */
+  AdmissionPoolAheadExpired,  /* HOLD_MS without use; all go back */
+  AdmissionPoolAheadShrunk,   /* the pool halved (its user left); all go back */
+  AdmissionPoolAheadReasons
+};
+/* Time: performance counter at the end. What: kind | Detail << 32. */
+typedef struct _ADMISSION_POOL_AHEAD_EVENT {
+  ULONGLONG Time, What, Slabs, Us;
+} ADMISSION_POOL_AHEAD_EVENT;
+typedef struct _ADMISSION_POOL_AHEAD {
+  /* Most slabs now; 0: off. Written at start and by the receipt export. */
+  volatile LONG Cap;
+  /* Set: the helpers run AdmissionPoolAheadStep every tick. */
+  volatile LONG Armed;
+  /* 1: renew a used stock. Written like Cap. */
+  volatile LONG Refill;
+  /* 1: HighMemory clear leaves the stock in place. Written like Cap. */
+  volatile LONG Keep;
+  /* All below under the pool lock. */
+  ADMISSION_POOL_SLAB *List;
+  ULONGLONG Count;
+  BOOLEAN Filling, Paused, DropAsked, OverlapOpen;
+  /* Slabs held when growth was last counted from; when this stock began. */
+  ULONGLONG BaseSlabs, HeldAtStart;
+  ULONGLONG Want, Done; /* slabs of this stock: to make, made */
+  ULONG InFlight;       /* helpers inside an allocation call */
+  /* Last new slab for a user; last slab stocked or used. */
+  ULONGLONG LastDemandMs, LastMs;
+  LARGE_INTEGER OverlapStart;
+  /* Receipt. Made = Used + Unused + Count. */
+  ULONGLONG Stocks, Made, Used, Unused, Pauses, CountMax, CallUs;
+  ULONGLONG Overlaps, OverlapUsMax, Ends[AdmissionPoolAheadReasons];
+  /* Refill: Used when the last stock began; this stock is a refill. */
+  ULONGLONG UsedAtStart;
+  BOOLEAN Refilling;
+  /* Receipt. Missed: slabs a user took from Windows while Cap was set. */
+  ULONGLONG Refills, RefillMade, RefillCut, Missed;
+  /* Receipt: event n is in Events[n % EVENTS]. Signals: as last looked at by
+   * AdmissionPoolAheadStep, bit 0 HighMemory set, bit 1 LowMemory set. */
+  LARGE_INTEGER StockStart;
+  ULONG Signals;
+  ULONGLONG EventCount;
+  ADMISSION_POOL_AHEAD_EVENT Events[ADMISSION_POOL_AHEAD_EVENTS];
+} ADMISSION_POOL_AHEAD;
+
 /* M2-f3 demand runtime. One FAST_MUTEX guards the granule state, the MDL
  * per granule and the window range commands. */
 typedef struct _ADMISSION_POOL_RUNTIME {
@@ -231,6 +397,7 @@ typedef struct _ADMISSION_POOL_RUNTIME {
   /* Scratch for one commit run (under Lock). */
   ADMISSION_POOL_SLAB *RunSlab[1024];
   unsigned int RunSlot[1024];
+  UCHAR RunZero[1024];
   ULONGLONG CommitUs, CommitUsMax, ReleaseUs, ReleaseUsMax;
   ULONG LastWindowResult;
   /* Receipt staging: committed granules and failure total last staged. */
@@ -248,6 +415,10 @@ typedef struct _ADMISSION_POOL_RUNTIME {
   ULONGLONG SlabFreeUs, SlabFreeUsMax;
   ULONGLONG ReserveCalls, ReserveUs, ReserveUsMax;
   ULONGLONG LeaseZeroCount, LeaseZeroUs, LeaseZeroSkips;
+  /* Receipt v19. */
+  ULONGLONG CommitZeroGranules, CommitZeroUs;
+  ULONGLONG AheadZeroGranules, AheadZeroUs, AheadZeroUsMax, AheadZeroFailures;
+  ULONGLONG StagedCleared;
   ULONGLONG CacheDrops;
   /* rc86: time of the last reservation; the empty-slab cache ages from it. */
   ULONGLONG LastReserveMs;
@@ -269,12 +440,19 @@ typedef struct _ADMISSION_POOL_RUNTIME {
    * was empty; SlabContiguousUs/SlabChunkedUs: time of the attempts that
    * produced a slab, by shape. */
   BOOLEAN ConstructLargePages;
+  /* POOL-PROBE: REG_DWORD Wom1PoolAllocProbe=1 (AllocProbe) runs
+   * AdmissionPoolAllocProbeLocked once (AllocProbeDone, under Lock) at the
+   * first AdmissionPoolNewSlab slab from the 64 KiB rung. */
+  BOOLEAN AllocProbe, AllocProbeDone;
   ULONGLONG SlabFastMisses, SlabContiguousUs, SlabChunkedUs;
   /* rc104: the floor wait (AdmissionMemoryPoolReserve; budget from
    * Wom1PoolPressureWaitMs), live allocations holding a segment-3 promise,
    * and receipt staging: the pressure counters last staged, the slabs last
    * staged, and a request from the periodic worker to stage exact values. */
   ADMISSION_POOL_PRESSURE Pressure;
+  ADMISSION_POOL_PAGE_FLOW PageFlow;
+  ULONGLONG StagedPaged;
+  ULONGLONG HoldUntilMs; /* end of Slabs.HoldSlots */
   ULONGLONG ReservedAllocations;
   ULONGLONG StagedPressure, StagedSlabs;
   BOOLEAN StageExact;
@@ -287,15 +465,9 @@ typedef struct _ADMISSION_POOL_RUNTIME {
   ULONGLONG BaseGranules, HeadroomRefusals;
   /* rc115: growth past BaseGranules allowed in neutral memory. */
   ULONGLONG NeutralHeadroomGranules;
+  ADMISSION_POOL_PARALLEL Parallel;
+  ADMISSION_POOL_AHEAD Ahead;
 } ADMISSION_POOL_RUNTIME;
-
-/* rc88: what one AdmissionPoolAllocSlab call cost, folded into the runtime
- * counters under the pool lock (the prefill allocates without it). */
-typedef struct _ADMISSION_POOL_SLAB_COST {
-  ULONGLONG Calls, Us, UsMax, CheckUs, FailUs;
-  ULONGLONG Contiguous, Chunked;
-  ULONGLONG FastMisses, ContiguousUs, ChunkedUs;
-} ADMISSION_POOL_SLAB_COST;
 
 static ULONGLONG AdmissionPoolElapsedUs(LARGE_INTEGER Start) {
   LARGE_INTEGER frequency, end = KeQueryPerformanceCounter(&frequency);
@@ -428,26 +600,274 @@ static VOID AdmissionPoolAddSlabCost(ADMISSION_POOL_RUNTIME *Pool,
   Pool->SlabChunkedUs += Cost->ChunkedUs;
 }
 
+/* POOL-PROBE diagnostic (receipt Wom1PoolAllocProbe; layout, arm order and
+ * field meanings: ADMISSION_POOL_ALLOC_PROBE_RECEIPT in render_pool_demand.h).
+ * Splits the ~150 us per 64 KiB chunk of the production 64 KiB rung between
+ * the chunk search and the write-combined conversion: cached against
+ * write-combined 64 KiB arms, larger SkipBytes, and an unchunked
+ * PREFER_CONTIGUOUS arm. Probe MDLs are only allocated, inspected through
+ * their PFN arrays and freed; they are never mapped or given to the pool. */
+#define ADMISSION_POOL_PROBE_CHUNKS \
+  (MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS | MM_ALLOCATE_FULLY_REQUIRED)
+#define ADMISSION_POOL_PROBE_GRANULES \
+  (ADMISSION_POOL_ALLOC_PROBE_PER_ARM * ADMISSION_POOL_SLAB_SLOTS)
+typedef struct _ADMISSION_POOL_PROBE_ARM {
+  MEMORY_CACHING_TYPE CacheType;
+  ULONG SkipBytes;
+  ULONG Flags;
+} ADMISSION_POOL_PROBE_ARM;
+static const ADMISSION_POOL_PROBE_ARM
+    AdmissionPoolProbeArms[ADMISSION_POOL_ALLOC_PROBE_ARMS] = {
+  {MmCached, 0x10000u, ADMISSION_POOL_PROBE_CHUNKS},         /* 0 B1 */
+  {MmCached, 0x10000u, ADMISSION_POOL_PROBE_CHUNKS},         /* 1 B2 */
+  {MmWriteCombined, 0x10000u, ADMISSION_POOL_PROBE_CHUNKS},  /* 2 A1 */
+  {MmWriteCombined, 0x10000u, ADMISSION_POOL_PROBE_CHUNKS},  /* 3 A2 */
+  {MmCached, 0x10000u, ADMISSION_POOL_PROBE_CHUNKS},         /* 4 B3 */
+  {MmWriteCombined, 0x40000u, ADMISSION_POOL_PROBE_CHUNKS},  /* 5 C1 */
+  {MmCached, 0x10000u, ADMISSION_POOL_PROBE_CHUNKS},         /* 6 B4 */
+  {MmWriteCombined, 0x100000u, ADMISSION_POOL_PROBE_CHUNKS}, /* 7 C2 */
+  {MmCached, 0x10000u, ADMISSION_POOL_PROBE_CHUNKS},         /* 8 B5 */
+  {MmWriteCombined, 0u,
+   MM_ALLOCATE_PREFER_CONTIGUOUS | MM_ALLOCATE_FULLY_REQUIRED}, /* 9 D1 */
+  {MmCached, 0x10000u, ADMISSION_POOL_PROBE_CHUNKS},         /* 10 B6 */
+  {MmWriteCombined, 0x10000u, ADMISSION_POOL_PROBE_CHUNKS},  /* 11 A3 */
+};
+/* Working memory, too large for the kernel stack (2 x 2 KiB of frames plus
+ * the 928-byte receipt). */
+typedef struct _ADMISSION_POOL_PROBE_WORK {
+  ADMISSION_POOL_ALLOC_PROBE_RECEIPT Receipt;
+  PMDL Mdl[ADMISSION_POOL_ALLOC_PROBE_PER_ARM];
+  PFN_NUMBER Previous[ADMISSION_POOL_PROBE_GRANULES];
+  PFN_NUMBER Current[ADMISSION_POOL_PROBE_GRANULES];
+} ADMISSION_POOL_PROBE_WORK;
+
+/* Called from AdmissionPoolNewSlab with the pool fast mutex held (APC_LEVEL;
+ * MmAllocatePagesForMdlEx and MmFreePagesFromMdl allow DISPATCH_LEVEL).
+ * Holding the pool lock for the whole probe (96 allocations of 2 MiB, about
+ * one second under load) stalls every pool user once per boot; that is
+ * accepted for the Wom1PoolAllocProbe=1 diagnostic boot only. */
+static VOID AdmissionPoolAllocProbeLocked(ADMISSION_POOL_RUNTIME *Pool) {
+  const ULONGLONG pages = ADMISSION_POOL_DEMAND_GRANULE / PAGE_SIZE;
+  const ULONGLONG slabPages = ADMISSION_POOL_SLAB_BYTES / PAGE_SIZE;
+  ADMISSION_POOL_PROBE_WORK *work;
+  PHYSICAL_ADDRESS low, high, skip;
+  LARGE_INTEGER probeStart = {0};
+  ULONG previous = 0u;
+  ULONG arm;
+  work = (ADMISSION_POOL_PROBE_WORK *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+      sizeof(*work), ADMISSION_POOL_TAG);
+  if (work == NULL) return;
+  probeStart = KeQueryPerformanceCounter(NULL);
+  work->Receipt.Version = ADMISSION_POOL_ALLOC_PROBE_VERSION;
+  work->Receipt.Arms = ADMISSION_POOL_ALLOC_PROBE_ARMS;
+  work->Receipt.PerArm = ADMISSION_POOL_ALLOC_PROBE_PER_ARM;
+  work->Receipt.FieldsPerArm = ADMISSION_POOL_ALLOC_PROBE_FIELDS;
+  work->Receipt.TriggerSlabAllocCalls = Pool->SlabAllocCalls;
+  work->Receipt.TriggerSlabFastMisses = Pool->SlabFastMisses;
+  work->Receipt.TriggerSlabChunked = Pool->SlabChunked;
+  low.QuadPart = 0;
+  high.QuadPart = (LONGLONG)(ADMISSION_HVC_PHYSICAL_LIMIT - 1ULL);
+  for (arm = 0u; arm < ADMISSION_POOL_ALLOC_PROBE_ARMS; ++arm) {
+    const ADMISSION_POOL_PROBE_ARM *spec = &AdmissionPoolProbeArms[arm];
+    unsigned long long *out = work->Receipt.Arm[arm];
+    ULONG current = 0u;
+    ULONG k, i, j;
+    skip.QuadPart = (LONGLONG)spec->SkipBytes;
+    out[ADMISSION_POOL_ALLOC_PROBE_MIN_US] = MAXULONGLONG;
+    for (k = 0u; k < ADMISSION_POOL_ALLOC_PROBE_PER_ARM; ++k) {
+      LARGE_INTEGER start = KeQueryPerformanceCounter(NULL);
+      PMDL mdl = MmAllocatePagesForMdlEx(low, high, skip,
+          (SIZE_T)ADMISSION_POOL_SLAB_BYTES, spec->CacheType, spec->Flags);
+      ULONGLONG us = AdmissionPoolElapsedUs(start);
+      const PFN_NUMBER *frames = NULL;
+      ULONGLONG g = 0ULL, p = 0ULL;
+      BOOLEAN contiguous = FALSE;
+      work->Mdl[k] = mdl;
+      ++out[ADMISSION_POOL_ALLOC_PROBE_CALLS];
+      out[ADMISSION_POOL_ALLOC_PROBE_SUM_US] += us;
+      if (us < out[ADMISSION_POOL_ALLOC_PROBE_MIN_US])
+        out[ADMISSION_POOL_ALLOC_PROBE_MIN_US] = us;
+      if (us > out[ADMISSION_POOL_ALLOC_PROBE_MAX_US])
+        out[ADMISSION_POOL_ALLOC_PROBE_MAX_US] = us;
+      /* A short MDL stays held and is freed with the others. */
+      if (mdl == NULL || MmGetMdlByteCount(mdl) != ADMISSION_POOL_SLAB_BYTES)
+        continue;
+      ++out[ADMISSION_POOL_ALLOC_PROBE_OK];
+      frames = MmGetMdlPfnArray(mdl);
+      contiguous = (BOOLEAN)((frames[0] & (slabPages - 1ULL)) == 0ULL);
+      for (p = 1ULL; contiguous && p < slabPages; ++p)
+        if (frames[p] != frames[0] + p) contiguous = FALSE;
+      if (contiguous) ++out[ADMISSION_POOL_ALLOC_PROBE_CONTIG_2M];
+      for (g = 0ULL; g < ADMISSION_POOL_SLAB_SLOTS; ++g) {
+        const PFN_NUMBER first = frames[g * pages];
+        BOOLEAN granule = (BOOLEAN)((first & (pages - 1ULL)) == 0ULL);
+        work->Current[current++] = first;
+        for (p = 1ULL; granule && p < pages; ++p)
+          if (frames[g * pages + p] != first + p) granule = FALSE;
+        if (granule) ++out[ADMISSION_POOL_ALLOC_PROBE_GRANULES_OK];
+      }
+    }
+    for (i = 0u; i < current; ++i)
+      for (j = 0u; j < previous; ++j)
+        if (work->Current[i] == work->Previous[j]) {
+          ++out[ADMISSION_POOL_ALLOC_PROBE_REUSED];
+          break;
+        }
+    for (i = 0u; i < current; ++i) work->Previous[i] = work->Current[i];
+    previous = current;
+    for (k = 0u; k < ADMISSION_POOL_ALLOC_PROBE_PER_ARM; ++k) {
+      LARGE_INTEGER start = {0};
+      if (work->Mdl[k] == NULL) continue;
+      start = KeQueryPerformanceCounter(NULL);
+      MmFreePagesFromMdl(work->Mdl[k]);
+      out[ADMISSION_POOL_ALLOC_PROBE_FREE_US] += AdmissionPoolElapsedUs(start);
+      ExFreePool(work->Mdl[k]);
+      work->Mdl[k] = NULL;
+    }
+  }
+  work->Receipt.ProbeUs = AdmissionPoolElapsedUs(probeStart);
+  AdmissionRecordM2PoolAllocProbe(Pool->Context, &work->Receipt);
+  ExFreePoolWithTag(work, ADMISSION_POOL_TAG);
+}
+
+static ULONGLONG AdmissionPoolNowMs(VOID);
+/* Growth since the last count that is worth a stock. */
+static BOOLEAN AdmissionPoolAheadBurst(ULONGLONG HeldSlabs, ULONGLONG BaseSlabs) {
+  ULONGLONG growth = HeldSlabs > BaseSlabs ? HeldSlabs - BaseSlabs : 0ULL;
+  return growth >= ADMISSION_POOL_AHEAD_BURST_SLABS && growth >= HeldSlabs / 8ULL
+             ? TRUE : FALSE;
+}
+
+/* Under the pool lock. */
+static VOID AdmissionPoolAheadEvent(ADMISSION_POOL_AHEAD *Ahead, ULONG Kind,
+                                    ULONG Detail, ULONGLONG Slabs, ULONGLONG Us) {
+  ADMISSION_POOL_AHEAD_EVENT *event =
+      &Ahead->Events[Ahead->EventCount++ % ADMISSION_POOL_AHEAD_EVENTS];
+  event->Time = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+  event->What = (ULONGLONG)Kind | ((ULONGLONG)Detail << 32);
+  event->Slabs = Slabs;
+  event->Us = Us;
+}
+
+/* Under the pool lock: records what changed since the last look. The helpers
+ * look only while a burst or a stock exists. */
+static VOID AdmissionPoolAheadSignals(ADMISSION_POOL_RUNTIME *Pool) {
+  ADMISSION_POOL_AHEAD *ahead = &Pool->Ahead;
+  ULONG high = Pool->HighMemory != NULL && KeReadStateEvent(Pool->HighMemory) != 0
+                   ? 1u : 0u;
+  ULONG low = Pool->LowMemory == NULL || KeReadStateEvent(Pool->LowMemory) != 0
+                  ? 2u : 0u;
+  ULONG changed = ahead->Signals ^ (high | low);
+  if (changed & 1u)
+    AdmissionPoolAheadEvent(ahead, high != 0u ? AdmissionPoolEventHighSet
+                                              : AdmissionPoolEventHighClear,
+                            0u, ahead->Count, 0ULL);
+  if (changed & 2u)
+    AdmissionPoolAheadEvent(ahead, low != 0u ? AdmissionPoolEventLowSet
+                                             : AdmissionPoolEventLowClear,
+                            0u, ahead->Count, 0ULL);
+  ahead->Signals = high | low;
+}
+
+/* Under the pool lock: enough of the stock was used to renew it. */
+static BOOLEAN AdmissionPoolAheadRefillDue(ADMISSION_POOL_AHEAD *Ahead) {
+  return InterlockedCompareExchange(&Ahead->Refill, 0, 0) != 0 &&
+                 Ahead->Used - Ahead->UsedAtStart >= ADMISSION_POOL_AHEAD_REFILL_SLABS
+             ? TRUE : FALSE;
+}
+
+/* Under the pool lock, for each new slab of a user: notes the demand, wakes
+ * the helpers for a burst, and hands out a stocked slab if there is one. */
+static ADMISSION_POOL_SLAB *AdmissionPoolAheadTake(ADMISSION_POOL_RUNTIME *Pool,
+                                                   BOOLEAN Take) {
+  ADMISSION_POOL_AHEAD *ahead = &Pool->Ahead;
+  ADMISSION_POOL_SLAB *slab = NULL;
+  LONG limit = InterlockedCompareExchange(&Pool->Parallel.Limit, 0, 0);
+  if (InterlockedCompareExchange(&ahead->Cap, 0, 0) > 0 && limit > 0) {
+    ULONGLONG held = Pool->Slabs.Stats.Slabs;
+    ahead->LastDemandMs = AdmissionPoolNowMs();
+    if (held < ahead->BaseSlabs) ahead->BaseSlabs = held;
+    if (AdmissionPoolAheadBurst(held + 1ULL, ahead->BaseSlabs) &&
+        InterlockedCompareExchange(&ahead->Armed, 1, 0) == 0)
+      (void)KeReleaseSemaphore(&Pool->Parallel.Wake, IO_NO_INCREMENT, limit, FALSE);
+  }
+  if (Take && ahead->List != NULL) {
+    slab = ahead->List;
+    ahead->List = slab->Next;
+    slab->Next = NULL;
+    --ahead->Count;
+    ++ahead->Used;
+    ahead->LastMs = AdmissionPoolNowMs();
+  } else if (InterlockedCompareExchange(&ahead->Cap, 0, 0) > 0 && limit > 0) {
+    ++ahead->Missed;
+  }
+  return slab;
+}
+
 /* ADMISSION_POOL_SLABS.NewSlab: called with the pool lock held. */
 static ADMISSION_POOL_SLAB *AdmissionPoolNewSlab(void *Opaque) {
   ADMISSION_POOL_RUNTIME *pool = (ADMISSION_POOL_RUNTIME *)Opaque;
   ADMISSION_POOL_SLAB_COST cost = {0};
-  ADMISSION_POOL_SLAB *slab = AdmissionPoolAllocSlab(&cost, pool->ConstructLargePages);
+  ADMISSION_POOL_SLAB *slab = pool->Parallel.Ready;
+  if (slab != NULL) { /* stocked; its cost is already counted */
+    pool->Parallel.Ready = slab->Next;
+    slab->Next = NULL;
+    --pool->Parallel.ReadyCount;
+    (void)AdmissionPoolAheadTake(pool, FALSE);
+    return slab;
+  }
+  slab = AdmissionPoolAheadTake(pool, TRUE);
+  if (slab != NULL) return slab;
+  slab = AdmissionPoolAllocSlab(&cost, pool->ConstructLargePages);
   AdmissionPoolAddSlabCost(pool, &cost);
+  /* POOL-PROBE: once per boot, still under the pool lock, when this slab
+   * came from the 64 KiB rung. Switch off: one boolean test. The unlocked
+   * prefill (AdmissionPoolPrefillWork) never triggers it. */
+  if (pool->AllocProbe && !pool->AllocProbeDone && cost.Chunked != 0ULL) {
+    pool->AllocProbeDone = TRUE;
+    AdmissionPoolAllocProbeLocked(pool);
+  }
   return slab;
 }
 
-static VOID AdmissionPoolFreeSlab(void *Opaque, ADMISSION_POOL_SLAB *Slab) {
-  ADMISSION_POOL_RUNTIME *pool = (ADMISSION_POOL_RUNTIME *)Opaque;
+/* Needs no pool lock. Returns the microseconds it took. */
+static ULONGLONG AdmissionPoolReturnSlab(ADMISSION_POOL_SLAB *Slab) {
   LARGE_INTEGER start = KeQueryPerformanceCounter(NULL);
   PMDL mdl = (PMDL)Slab->Handle;
-  ULONGLONG us;
   MmFreePagesFromMdl(mdl);
   ExFreePool(mdl);
   ExFreePoolWithTag(Slab, ADMISSION_POOL_TAG);
-  us = AdmissionPoolElapsedUs(start);
+  return AdmissionPoolElapsedUs(start);
+}
+
+/* Under the pool lock. */
+static VOID AdmissionPoolFreeSlab(void *Opaque, ADMISSION_POOL_SLAB *Slab) {
+  ADMISSION_POOL_RUNTIME *pool = (ADMISSION_POOL_RUNTIME *)Opaque;
+  ULONGLONG us = AdmissionPoolReturnSlab(Slab);
   pool->SlabFreeUs += us;
   if (us > pool->SlabFreeUsMax) pool->SlabFreeUsMax = us;
+}
+
+/* Used slots among the granules just mapped are cleared through the window's
+ * write-combined view, before the caller can publish a PTE for them. Every CPU
+ * view of a slot is write-combined (the page allocation, this window and the
+ * lease mapping), so no cache holds a line that could later overwrite what the
+ * GPU writes; the barrier completes the stores first. */
+static VOID AdmissionPoolZeroRun(ADMISSION_POOL_RUNTIME *Pool, ULONGLONG First,
+                                 ULONGLONG Count) {
+  LARGE_INTEGER start = {0};
+  ULONGLONG i, cleared = 0ULL;
+  for (i = 0ULL; i < Count; ++i) {
+    if (Pool->RunZero[i] != 0u) continue;
+    if (cleared++ == 0ULL) start = KeQueryPerformanceCounter(NULL);
+    RtlZeroMemory((PUCHAR)Pool->Context->PoolCpu +
+                      (SIZE_T)((First + i) * ADMISSION_POOL_DEMAND_GRANULE),
+                  (SIZE_T)ADMISSION_POOL_DEMAND_GRANULE);
+  }
+  if (cleared == 0ULL) return;
+  KeMemoryBarrier();
+  Pool->CommitZeroGranules += cleared;
+  Pool->CommitZeroUs += AdmissionPoolElapsedUs(start);
 }
 
 /* Granules [First, First + Count) take slab slots and are mapped (adjacent
@@ -458,7 +878,8 @@ static int AdmissionPoolCommitRun(void *Opaque, unsigned long long First,
   LARGE_INTEGER start = KeQueryPerformanceCounter(NULL);
   ULONGLONG i, mapped = 0ULL, us;
   if (Count == 0ULL || Count > ADMISSION_POOL_MAX_RUN ||
-      !AdmissionPoolSlabTake(&pool->Slabs, Count, pool->RunSlab, pool->RunSlot))
+      !AdmissionPoolSlabTakeZero(&pool->Slabs, Count, pool->RunSlab,
+                                 pool->RunSlot, pool->RunZero))
     return 0;
   while (mapped < Count) {
     ULONGLONG run = 1ULL;
@@ -473,6 +894,7 @@ static int AdmissionPoolCommitRun(void *Opaque, unsigned long long First,
     if (pool->LastWindowResult != AgxPoolWindowOk) goto Unmap;
     mapped += run;
   }
+  AdmissionPoolZeroRun(pool, First, Count);
   for (i = 0ULL; i < Count; ++i) {
     pool->SlabOf[First + i] = pool->RunSlab[i];
     pool->SlotOf[First + i] = (UCHAR)pool->RunSlot[i];
@@ -575,14 +997,31 @@ static int AdmissionPoolShouldReclaim(ADMISSION_POOL_RUNTIME *Pool) {
          Pool->LowMemory == NULL || KeReadStateEvent(Pool->LowMemory) != 0;
 }
 
+/* Under the pool lock, when HighMemory is clear or LowMemory set: a helper
+ * returns the stock now instead of at its next tick (a kept stock only when
+ * LowMemory is set). It frees the pages
+ * without the pool lock, so the caller does not pay for them. */
+static VOID AdmissionPoolAheadPressureLocked(ADMISSION_POOL_RUNTIME *Pool) {
+  ADMISSION_POOL_AHEAD *ahead = &Pool->Ahead;
+  if ((ahead->Count == 0ULL && !ahead->Filling) || ahead->DropAsked) return;
+  if (InterlockedCompareExchange(&ahead->Keep, 0, 0) != 0 &&
+      Pool->LowMemory != NULL && KeReadStateEvent(Pool->LowMemory) == 0)
+    return;
+  ahead->DropAsked = TRUE;
+  (void)KeReleaseSemaphore(&Pool->Parallel.Wake, IO_NO_INCREMENT, 1, FALSE);
+}
+
 /* Called with the pool mutex held. Pressure bypasses only the idle delay
  * and empty-slab cache: Reclaim still enforces owner/pin/paging/sequence and
  * broker-unmap safety, and slab trimming still preserves promised backing. */
 static VOID AdmissionPoolReclaimLocked(ADMISSION_POOL_RUNTIME *Pool) {
+  if (Pool->Slabs.HoldSlots != 0ULL && AdmissionPoolNowMs() >= Pool->HoldUntilMs)
+    AdmissionPoolSlabHold(&Pool->Slabs, 0ULL);
   if (!AdmissionPoolShouldReclaim(Pool)) {
     (void)AdmissionPoolDemandReclaimAged(&Pool->Demand, AdmissionPoolNowMs());
   } else {
     ULONGLONG spare = Pool->Slabs.SpareLimit;
+    AdmissionPoolAheadPressureLocked(Pool);
     if (AdmissionPoolSlabHasSurplus(&Pool->Slabs, ADMISSION_POOL_SPARE_SLABS))
       ++Pool->CacheDrops;
     Pool->Slabs.SpareLimit = 0ULL;
@@ -620,17 +1059,22 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
       pool->Slabs.Reserved - pool->StagedReserved :
       pool->StagedReserved - pool->Slabs.Reserved;
   ULONGLONG pressure = pool->Pressure.Waits + pool->Pressure.FastFails;
+  ULONGLONG paged = pool->PageFlow.OutBytes + pool->PageFlow.InBytes;
+  ULONGLONG cleared = pool->CommitZeroGranules + pool->AheadZeroGranules;
   /* rc104: the periodic worker stages any change, so the receipt read after
    * an app has exited holds exact values (EXP2033 compared post-app values
    * that could each be up to one step stale). */
   BOOLEAN exact = pool->StageExact &&
-      (moved != 0ULL || reserved != 0ULL ||
+      (moved != 0ULL || reserved != 0ULL || paged != pool->StagedPaged ||
+       cleared != pool->StagedCleared ||
        pool->Slabs.Stats.Slabs != pool->StagedSlabs);
   BOOLEAN stage = moved >= ADMISSION_POOL_DEMAND_RECEIPT_STEP ||
                   reserved >= ADMISSION_POOL_DEMAND_RECEIPT_STEP ||
                   pool->NativeStagingBytes != pool->StagedNativeBytes ||
                   failures != pool->StagedFailures ||
-                  pressure != pool->StagedPressure || exact;
+                  pressure != pool->StagedPressure ||
+                  paged - pool->StagedPaged >= ADMISSION_POOL_DEMAND_RECEIPT_STEP *
+                      ADMISSION_POOL_DEMAND_GRANULE || exact;
   pool->StageExact = FALSE;
   if (stage) {
     receipt.Version = ADMISSION_POOL_DEMAND_RECEIPT_VERSION;
@@ -709,6 +1153,22 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
     receipt.PolicyCpuOnlyMiB = pool->Policy.CpuOnlyMiB;
     receipt.PolicyFlags = pool->PolicyFlags;
     receipt.HeadroomRefusals = pool->HeadroomRefusals;
+    receipt.HoldBytes = pool->Slabs.HoldSlots * ADMISSION_POOL_DEMAND_GRANULE;
+    receipt.PressureWindowWaits = pool->Pressure.WindowWaits;
+    receipt.PressureDropRetries = pool->Pressure.DropRetries;
+    receipt.PagedOutBytes = pool->PageFlow.OutBytes;
+    receipt.PagedInBytes = pool->PageFlow.InBytes;
+    receipt.PageInFlightMax = pool->PageFlow.InFlightMax;
+    receipt.PageInNeedMax = pool->PageFlow.NeedMax;
+    receipt.CommitZeroGranules = pool->CommitZeroGranules;
+    receipt.CommitZeroUs = pool->CommitZeroUs;
+    receipt.AheadZeroGranules = pool->AheadZeroGranules;
+    receipt.AheadZeroUs = pool->AheadZeroUs;
+    receipt.AheadZeroUsMax = pool->AheadZeroUsMax;
+    receipt.AheadZeroFailures = pool->AheadZeroFailures;
+    receipt.DirtyFreeGranules = pool->Slabs.DirtyFree;
+    pool->StagedPaged = paged;
+    pool->StagedCleared = cleared;
     pool->StagedPressure = pressure;
     pool->StagedSlabs = pool->Slabs.Stats.Slabs;
     pool->StagedGranules = stats->CommittedGranules;
@@ -716,8 +1176,10 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
     pool->StagedReserved = pool->Slabs.Reserved;
     pool->StagedNativeBytes = pool->NativeStagingBytes;
   }
-  /* Idle granules and cached empty slabs wait for the periodic reclaim. */
-  if ((pool->Demand.Candidates != 0u ||
+  /* Idle granules, cached empty slabs and uncleared slots wait for the
+   * periodic worker. */
+  if ((pool->Demand.Candidates != 0u || pool->Slabs.HoldSlots != 0u ||
+       pool->Slabs.DirtyFree != 0ULL ||
        AdmissionPoolSlabHasSurplus(&pool->Slabs, ADMISSION_POOL_SPARE_SLABS)) &&
       InterlockedCompareExchange(&pool->Stopping, 0, 0) == 0 &&
       InterlockedCompareExchange(&pool->TimerArmed, 1, 0) == 0) {
@@ -746,14 +1208,20 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolNoteRecord(
       Record->SourceIpa >= Context->PoolIpa)
     AdmissionPoolDemandRecord(demand, Record->SourceIpa - Context->PoolIpa,
                               Record->Bytes, Record->Seq);
+  if (AdmissionPagingPoolDirection(Record) > 0)
+    AdmissionPoolPageInEncoded(&((ADMISSION_POOL_RUNTIME *)Context->PoolDemand)->PageFlow,
+                               Record->Bytes);
   AdmissionMemoryPoolUnlock(Context);
 }
 
 _Use_decl_annotations_ VOID AdmissionMemoryPoolExecuted(
-    ADMISSION_CONTEXT *Context, ULONGLONG Seq) {
+    ADMISSION_CONTEXT *Context, ULONGLONG Seq, ULONGLONG PagedOut,
+    ULONGLONG PagedIn) {
   ADMISSION_POOL_DEMAND *demand = AdmissionMemoryPoolLock(Context);
   if (demand == NULL) return;
   AdmissionPoolDemandExecuted(demand, Seq);
+  AdmissionPoolPageExecuted(&((ADMISSION_POOL_RUNTIME *)Context->PoolDemand)->PageFlow,
+                            PagedOut, PagedIn);
   AdmissionPoolReclaimLocked((ADMISSION_POOL_RUNTIME *)Context->PoolDemand);
   AdmissionMemoryPoolUnlock(Context);
 }
@@ -768,6 +1236,540 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolForget(
   AdmissionMemoryPoolUnlock(Context);
 }
 
+/* A stock takes memory ahead of MayGrow, so its rule is the stricter one: no
+ * low-memory signal, and growth past the default share only in high memory
+ * (the neutral headroom is left to the one-by-one path). */
+static BOOLEAN AdmissionPoolStockAllowed(ULONG HighMemory, ULONG LowMemory,
+                                         ULONGLONG HeldGranules,
+                                         ULONGLONG BaseGranules,
+                                         ULONGLONG CapGranules,
+                                         ULONGLONG Slabs) {
+  if (LowMemory != 0u) return FALSE;
+  return BaseGranules >= CapGranules || HighMemory == 1u ||
+         HeldGranules + Slabs * ADMISSION_POOL_SLAB_SLOTS <= BaseGranules
+             ? TRUE : FALSE;
+}
+
+/* One worker of the open job, without the pool lock. A failed call or the
+ * low-memory signal ends the job for every worker. */
+static VOID AdmissionPoolStockRun(ADMISSION_POOL_RUNTIME *Pool, ULONG Worker) {
+  ADMISSION_POOL_PARALLEL *job = &Pool->Parallel;
+  while (InterlockedCompareExchange(&job->Halt, 0, 0) == 0) {
+    LONG slot;
+    ADMISSION_POOL_SLAB *slab;
+    if (Pool->LowMemory == NULL || KeReadStateEvent(Pool->LowMemory) != 0) {
+      (void)InterlockedCompareExchange(&job->Halt, 2, 0);
+      break;
+    }
+    slot = InterlockedIncrement(&job->Next) - 1;
+    if (slot >= job->Want) break;
+    slab = AdmissionPoolAllocSlab(&job->Cost[Worker], Pool->ConstructLargePages);
+    if (slab == NULL) {
+      (void)InterlockedCompareExchange(&job->Halt, 1, 0);
+      break;
+    }
+    job->Made[slot] = slab;
+  }
+}
+
+static VOID AdmissionPoolStockHelp(ADMISSION_POOL_RUNTIME *Pool) {
+  ADMISSION_POOL_PARALLEL *job = &Pool->Parallel;
+  KIRQL irql;
+  ULONG worker = 0u;
+  KeAcquireSpinLock(&job->JobLock, &irql);
+  if (job->Open && job->Joined < job->Allowed) {
+    worker = ++job->Joined;
+    ++job->Active;
+  }
+  KeReleaseSpinLock(&job->JobLock, irql);
+  if (worker == 0u) return;
+  AdmissionPoolStockRun(Pool, worker);
+  KeAcquireSpinLock(&job->JobLock, &irql);
+  if (--job->Active == 0u && !job->Open)
+    KeSetEvent(&job->JobDone, IO_NO_INCREMENT, FALSE);
+  KeReleaseSpinLock(&job->JobLock, irql);
+}
+
+/* Under the pool lock, which it drops while pages are allocated. Returns the
+ * Ready count below this stock: the caller drains down to it. WorkPending
+ * keeps Stop from freeing the runtime meanwhile. */
+static ULONGLONG AdmissionPoolStockLocked(ADMISSION_POOL_RUNTIME *Pool,
+                                          ULONGLONG Missing) {
+  ADMISSION_POOL_PARALLEL *job = &Pool->Parallel;
+  ULONGLONG before, us, made = 0ULL;
+  LARGE_INTEGER start;
+  KIRQL irql;
+  BOOLEAN wait;
+  ULONG i, high, low;
+  LONG limit = InterlockedCompareExchange(&job->Limit, 0, 0);
+  /* AdmissionPoolNewSlab takes the slabs stocked ahead first. */
+  Missing = Missing > Pool->Ahead.Count ? Missing - Pool->Ahead.Count : 0ULL;
+  if (limit <= 0 || Missing < ADMISSION_POOL_PARALLEL_MIN_SLABS)
+    return job->ReadyCount;
+  if (Missing > ADMISSION_POOL_PARALLEL_MAX_SLABS)
+    Missing = ADMISSION_POOL_PARALLEL_MAX_SLABS;
+  high = Pool->HighMemory == NULL ? 2u :
+      (KeReadStateEvent(Pool->HighMemory) != 0 ? 1u : 0u);
+  low = Pool->LowMemory == NULL ? 2u :
+      (KeReadStateEvent(Pool->LowMemory) != 0 ? 1u : 0u);
+  if (!AdmissionPoolStockAllowed(high, low,
+          (Pool->Slabs.Stats.Slabs + Pool->Ahead.Count) * ADMISSION_POOL_SLAB_SLOTS,
+          Pool->BaseGranules, Pool->Slabs.ReserveCap, Missing) ||
+      InterlockedCompareExchange(&Pool->Stopping, 0, 0) != 0 ||
+      InterlockedCompareExchange(&job->Busy, 1, 0) != 0)
+    return job->ReadyCount;
+  InterlockedIncrement(&Pool->WorkPending);
+  /* A helper inside a background call joins after that call. This job does
+   * not wait for it: it only starts with fewer workers. */
+  if (Pool->Ahead.InFlight != 0u) {
+    ++Pool->Ahead.Overlaps;
+    Pool->Ahead.OverlapOpen = TRUE;
+    Pool->Ahead.OverlapStart = KeQueryPerformanceCounter(NULL);
+  }
+  /* No suspension while this job is open. */
+  KeEnterCriticalRegion();
+  ExReleaseFastMutex(&Pool->Lock);
+  start = KeQueryPerformanceCounter(NULL);
+  RtlZeroMemory(job->Made, sizeof(job->Made));
+  RtlZeroMemory(job->Cost, sizeof(job->Cost));
+  job->Want = (LONG)Missing;
+  InterlockedExchange(&job->Next, 0);
+  InterlockedExchange(&job->Halt, 0);
+  KeClearEvent(&job->JobDone);
+  KeAcquireSpinLock(&job->JobLock, &irql);
+  job->Joined = 0u;
+  job->Active = 0u;
+  job->Allowed = (ULONG)limit;
+  job->Open = TRUE;
+  KeReleaseSpinLock(&job->JobLock, irql);
+  (void)KeReleaseSemaphore(&job->Wake, IO_NO_INCREMENT, limit, FALSE);
+  AdmissionPoolStockRun(Pool, 0u);
+  KeAcquireSpinLock(&job->JobLock, &irql);
+  job->Open = FALSE;
+  wait = job->Active != 0u ? TRUE : FALSE;
+  KeReleaseSpinLock(&job->JobLock, irql);
+  if (wait)
+    (void)KeWaitForSingleObject(&job->JobDone, Executive, KernelMode, FALSE, NULL);
+  us = AdmissionPoolElapsedUs(start);
+  KeLeaveCriticalRegion();
+  ExAcquireFastMutex(&Pool->Lock);
+  if (Pool->Ahead.OverlapOpen) { /* a background call outlasted the job */
+    Pool->Ahead.OverlapOpen = FALSE;
+    if (us > Pool->Ahead.OverlapUsMax) Pool->Ahead.OverlapUsMax = us;
+  }
+  before = job->ReadyCount;
+  for (i = 0u; i < ADMISSION_POOL_PARALLEL_MAX_SLABS; ++i) {
+    ADMISSION_POOL_SLAB *slab = job->Made[i];
+    if (slab == NULL) continue;
+    job->Made[i] = NULL;
+    slab->Next = job->Ready;
+    job->Ready = slab;
+    ++job->ReadyCount;
+    ++made;
+  }
+  for (i = 0u; i <= ADMISSION_POOL_PARALLEL_HELPERS; ++i) {
+    AdmissionPoolAddSlabCost(Pool, &job->Cost[i]);
+    job->CallUs += job->Cost[i].Us;
+    if (i != 0u)
+      job->HelperSlabs += job->Cost[i].Contiguous + job->Cost[i].Chunked;
+  }
+  ++job->Stocks;
+  job->Stocked += made;
+  job->HelperJoins += job->Joined;
+  job->WallUs += us;
+  if (us > job->WallUsMax) job->WallUsMax = us;
+  if (us >= ADMISSION_POOL_AHEAD_EVENT_MIN_US)
+    AdmissionPoolAheadEvent(&Pool->Ahead, AdmissionPoolEventForeground, 0u, made, us);
+  if (job->Halt == 1) ++job->Failures;
+  if (job->Halt == 2) ++job->LowStops;
+  InterlockedExchange(&job->Busy, 0);
+  InterlockedDecrement(&Pool->WorkPending);
+  return before;
+}
+
+/* Under the pool lock: stocked slabs nobody took go back to Windows. */
+static VOID AdmissionPoolReadyDrain(ADMISSION_POOL_RUNTIME *Pool,
+                                    ULONGLONG Keep) {
+  ADMISSION_POOL_PARALLEL *job = &Pool->Parallel;
+  while (job->ReadyCount > Keep) {
+    ADMISSION_POOL_SLAB *slab = job->Ready;
+    job->Ready = slab->Next;
+    --job->ReadyCount;
+    ++job->Unused;
+    AdmissionPoolFreeSlab(Pool, slab);
+  }
+}
+
+/* Why no slab may be stocked ahead now, AdmissionPoolAheadReasons: it may. */
+static ULONG AdmissionPoolAheadBlocked(ADMISSION_POOL_RUNTIME *Pool) {
+  if (InterlockedCompareExchange(&Pool->Ahead.Cap, 0, 0) <= 0 ||
+      InterlockedCompareExchange(&Pool->Parallel.Limit, 0, 0) <= 0)
+    return AdmissionPoolAheadSwitch;
+  if (Pool->LowMemory == NULL || KeReadStateEvent(Pool->LowMemory) != 0)
+    return AdmissionPoolAheadLow;
+  if (Pool->HighMemory == NULL || KeReadStateEvent(Pool->HighMemory) == 0)
+    return AdmissionPoolAheadNotHigh;
+  return AdmissionPoolAheadReasons;
+}
+
+/* Under the pool lock: the background stock ends for `Reason`. */
+static VOID AdmissionPoolAheadEndLocked(ADMISSION_POOL_AHEAD *Ahead, ULONG Reason) {
+  Ahead->Filling = FALSE;
+  AdmissionPoolAheadEvent(Ahead, AdmissionPoolEventStock, Reason, Ahead->Done,
+                          AdmissionPoolElapsedUs(Ahead->StockStart));
+}
+
+/* Under the pool lock: ends the stock and takes its list; the caller frees
+ * it without the lock (AdmissionPoolAheadFree). A helper still inside a call
+ * finds Filling clear and returns its slab itself. */
+static ADMISSION_POOL_SLAB *AdmissionPoolAheadDetachLocked(
+    ADMISSION_POOL_RUNTIME *Pool, ULONG Reason) {
+  ADMISSION_POOL_AHEAD *ahead = &Pool->Ahead;
+  ADMISSION_POOL_SLAB *list = ahead->List;
+  if (ahead->Filling && ahead->Refilling) ++ahead->RefillCut;
+  if (ahead->Filling) AdmissionPoolAheadEndLocked(ahead, Reason);
+  if (ahead->Count != 0ULL)
+    AdmissionPoolAheadEvent(ahead, AdmissionPoolEventDrop, Reason, ahead->Count, 0ULL);
+  ahead->List = NULL;
+  ahead->Unused += ahead->Count;
+  ahead->Count = 0ULL;
+  ahead->UsedAtStart = ahead->Used;
+  ahead->Filling = ahead->Paused = ahead->DropAsked = FALSE;
+  ahead->BaseSlabs = Pool->Slabs.Stats.Slabs;
+  InterlockedExchange(&ahead->Armed, 0);
+  return list;
+}
+
+static VOID AdmissionPoolAheadFree(ADMISSION_POOL_SLAB *List) {
+  while (List != NULL) {
+    ADMISSION_POOL_SLAB *next = List->Next;
+    (void)AdmissionPoolReturnSlab(List);
+    List = next;
+  }
+}
+
+/* One look by a helper, at most one allocation call. Returns the
+ * milliseconds until its next look (0: at once), AHEAD_FOREVER: until it is
+ * woken. A foreground job is never delayed by more than this one call. */
+static ULONG AdmissionPoolAheadStep(ADMISSION_POOL_RUNTIME *Pool) {
+  ADMISSION_POOL_AHEAD *ahead = &Pool->Ahead;
+  ADMISSION_POOL_SLAB_COST cost = {0};
+  ADMISSION_POOL_SLAB *slab;
+  ULONGLONG now, held, share, cap;
+  ULONG reason;
+  BOOLEAN keep;
+  if (InterlockedCompareExchange(&ahead->Armed, 0, 0) == 0)
+    return ADMISSION_POOL_AHEAD_FOREVER;
+  ExAcquireFastMutex(&Pool->Lock);
+  if (InterlockedCompareExchange(&Pool->Stopping, 0, 0) != 0 ||
+      InterlockedCompareExchange(&ahead->Armed, 0, 0) == 0) {
+    /* Stopping: AdmissionPoolQuiesceRuntime frees the stock. */
+    ExReleaseFastMutex(&Pool->Lock);
+    return ADMISSION_POOL_AHEAD_FOREVER;
+  }
+  now = AdmissionPoolNowMs();
+  held = Pool->Slabs.Stats.Slabs;
+  AdmissionPoolAheadSignals(Pool);
+  reason = AdmissionPoolAheadBlocked(Pool);
+  keep = reason == AdmissionPoolAheadNotHigh && ahead->Count != 0ULL &&
+         InterlockedCompareExchange(&ahead->Keep, 0, 0) != 0 ? TRUE : FALSE;
+  if (keep && ahead->Filling) {
+    /* A helper still inside a call returns its slab itself. */
+    ++ahead->Ends[reason];
+    if (ahead->Refilling) ++ahead->RefillCut;
+    ahead->Paused = FALSE;
+    AdmissionPoolAheadEndLocked(ahead, reason);
+  }
+  if ((reason == AdmissionPoolAheadReasons || keep) && ahead->Count != 0ULL) {
+    if (held < ahead->HeldAtStart / 2ULL)
+      reason = AdmissionPoolAheadShrunk;
+    else if (!ahead->Filling && now - ahead->LastMs >= ADMISSION_POOL_AHEAD_HOLD_MS)
+      reason = AdmissionPoolAheadExpired;
+  }
+  if (keep && reason == AdmissionPoolAheadNotHigh) {
+    /* Nothing is made while the signal is clear; the stock stays usable. */
+    ahead->DropAsked = FALSE;
+    if (held < ahead->BaseSlabs) ahead->BaseSlabs = held;
+    ExReleaseFastMutex(&Pool->Lock);
+    return ADMISSION_POOL_AHEAD_TICK_MS;
+  }
+  if (reason != AdmissionPoolAheadReasons) {
+    ++ahead->Ends[reason];
+    slab = AdmissionPoolAheadDetachLocked(Pool, reason);
+    InterlockedIncrement(&Pool->WorkPending);
+    ExReleaseFastMutex(&Pool->Lock);
+    AdmissionPoolAheadFree(slab);
+    InterlockedDecrement(&Pool->WorkPending);
+    return ADMISSION_POOL_AHEAD_FOREVER;
+  }
+  ahead->DropAsked = FALSE;
+  if (held < ahead->BaseSlabs) ahead->BaseSlabs = held;
+  if (!ahead->Filling && !AdmissionPoolAheadBurst(held, ahead->BaseSlabs) &&
+      !AdmissionPoolAheadRefillDue(ahead)) {
+    /* Nothing to make; without a stock to watch the helpers sleep. */
+    if (ahead->Count == 0ULL) InterlockedExchange(&ahead->Armed, 0);
+    ExReleaseFastMutex(&Pool->Lock);
+    return ADMISSION_POOL_AHEAD_TICK_MS;
+  }
+  /* A foreground job or fresh demand goes first. */
+  if (InterlockedCompareExchange(&Pool->Parallel.Busy, 0, 0) != 0 ||
+      now - ahead->LastDemandMs < ADMISSION_POOL_AHEAD_QUIET_MS) {
+    if (ahead->Filling && !ahead->Paused) {
+      ahead->Paused = TRUE;
+      ++ahead->Pauses;
+    }
+    ExReleaseFastMutex(&Pool->Lock);
+    return ADMISSION_POOL_AHEAD_TICK_MS;
+  }
+  ahead->Paused = FALSE;
+  if (!ahead->Filling) {
+    cap = (ULONGLONG)InterlockedCompareExchange(&ahead->Cap, 0, 0);
+    if (held / 2ULL < cap) cap = held / 2ULL;
+    ahead->Filling = TRUE;
+    ahead->Refilling = AdmissionPoolAheadBurst(held, ahead->BaseSlabs) ? FALSE : TRUE;
+    if (ahead->Refilling) ++ahead->Refills;
+    ahead->UsedAtStart = ahead->Used;
+    ahead->Want = cap > ahead->Count ? cap - ahead->Count : 0ULL;
+    ahead->Done = 0ULL;
+    ahead->HeldAtStart = held;
+    ahead->BaseSlabs = held;
+    ahead->LastMs = now;
+    ahead->StockStart = KeQueryPerformanceCounter(NULL);
+    ++ahead->Stocks;
+  }
+  share = (Pool->BaseGranules < Pool->Slabs.ReserveCap ?
+      Pool->BaseGranules : Pool->Slabs.ReserveCap) / ADMISSION_POOL_SLAB_SLOTS;
+  if (ahead->Done + ahead->InFlight >= ahead->Want)
+    reason = AdmissionPoolAheadFull;
+  else if (held + ahead->Count + ahead->InFlight >= share)
+    reason = AdmissionPoolAheadShare;
+  if (reason != AdmissionPoolAheadReasons ||
+      ahead->InFlight >= (ULONG)InterlockedCompareExchange(&Pool->Parallel.Limit, 0, 0)) {
+    if (reason != AdmissionPoolAheadReasons && ahead->InFlight == 0u) {
+      AdmissionPoolAheadEndLocked(ahead, reason);
+      ++ahead->Ends[reason];
+    }
+    ExReleaseFastMutex(&Pool->Lock);
+    return ADMISSION_POOL_AHEAD_TICK_MS;
+  }
+  ++ahead->InFlight;
+  InterlockedIncrement(&Pool->WorkPending);
+  ExReleaseFastMutex(&Pool->Lock);
+  (void)KeSetPriorityThread(KeGetCurrentThread(), ADMISSION_POOL_AHEAD_PRIORITY);
+  slab = AdmissionPoolAllocSlab(&cost, Pool->ConstructLargePages);
+  /* Never hold the pool lock at the lower priority. */
+  (void)KeSetPriorityThread(KeGetCurrentThread(),
+                            ADMISSION_POOL_PARALLEL_PRIORITY);
+  ExAcquireFastMutex(&Pool->Lock);
+  --ahead->InFlight;
+  AdmissionPoolAddSlabCost(Pool, &cost);
+  ahead->CallUs += cost.Us;
+  if (ahead->OverlapOpen) {
+    ULONGLONG us = AdmissionPoolElapsedUs(ahead->OverlapStart);
+    if (us > ahead->OverlapUsMax) ahead->OverlapUsMax = us;
+    if (ahead->InFlight == 0u) ahead->OverlapOpen = FALSE;
+  }
+  if (slab == NULL) {
+    if (ahead->Filling) {
+      AdmissionPoolAheadEndLocked(ahead, AdmissionPoolAheadFailed);
+      if (ahead->Refilling) ++ahead->RefillCut;
+      ++ahead->Ends[AdmissionPoolAheadFailed];
+    }
+  } else {
+    ++ahead->Made;
+    if (ahead->Filling &&
+        InterlockedCompareExchange(&Pool->Stopping, 0, 0) == 0 &&
+        AdmissionPoolAheadBlocked(Pool) == AdmissionPoolAheadReasons) {
+      ++ahead->Done;
+      if (ahead->Refilling) ++ahead->RefillMade;
+      slab->Next = ahead->List;
+      ahead->List = slab;
+      slab = NULL;
+      if (++ahead->Count > ahead->CountMax) ahead->CountMax = ahead->Count;
+      ahead->LastMs = AdmissionPoolNowMs();
+    } else {
+      ++ahead->Unused;
+    }
+  }
+  ExReleaseFastMutex(&Pool->Lock);
+  if (slab != NULL) {
+    slab->Next = NULL;
+    AdmissionPoolAheadFree(slab);
+  }
+  InterlockedDecrement(&Pool->WorkPending);
+  return 0u;
+}
+
+/* The TVB step under the G3 lock (APC_LEVEL): MmAllocatePagesForMdlEx and
+ * the wait for the helpers are both allowed there, and the helpers take no
+ * lock of the caller. TRUE: call AdmissionMemoryPoolTvbStockEnd. */
+_Use_decl_annotations_ BOOLEAN AdmissionMemoryPoolTvbStock(
+    ADMISSION_CONTEXT *Context, ULONGLONG Granules) {
+  ADMISSION_POOL_RUNTIME *pool;
+  ULONGLONG before;
+  BOOLEAN stocked;
+  if (Context == NULL || Context->PoolDemand == NULL) return FALSE;
+  pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
+  if (InterlockedCompareExchange(&pool->Parallel.Limit, 0, 0) <= 0) return FALSE;
+  ExAcquireFastMutex(&pool->Lock);
+  before = AdmissionPoolStockLocked(pool,
+      AdmissionPoolSlabMissingPrivate(&pool->Slabs, Granules));
+  stocked = pool->Parallel.ReadyCount > before ? TRUE : FALSE;
+  ExReleaseFastMutex(&pool->Lock);
+  return stocked;
+}
+
+/* Nothing else is in Ready between two holds of the pool lock: a
+ * reservation drains its own stock before it unlocks, and the G3 lock
+ * admits one TVB step at a time. */
+_Use_decl_annotations_ VOID AdmissionMemoryPoolTvbStockEnd(
+    ADMISSION_CONTEXT *Context) {
+  ADMISSION_POOL_RUNTIME *pool;
+  if (Context == NULL || Context->PoolDemand == NULL) return;
+  pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
+  ExAcquireFastMutex(&pool->Lock);
+  AdmissionPoolReadyDrain(pool, 0ULL);
+  ExReleaseFastMutex(&pool->Lock);
+}
+
+/* Wom1PoolParallelReceipt: QWORDs version, bytes, helpers allowed now, stocks, slabs
+ * stocked, slabs unused, us summed over the allocation calls, wall us of the
+ * stocks, longest stock us, stocks ended by a failed call, slabs made by
+ * helpers, helper joins, stocks ended by low memory. Call us / wall us is
+ * the parallelism reached. A busy pool lock skips this one export. */
+static ULONG AdmissionPoolParallelHelpers(ADMISSION_CONTEXT *Context);
+static ULONG AdmissionPoolAheadCap(ADMISSION_CONTEXT *Context);
+static ULONG AdmissionPoolAheadRefillOn(ADMISSION_CONTEXT *Context);
+static ULONG AdmissionPoolAheadKeepOn(ADMISSION_CONTEXT *Context);
+static VOID AdmissionPoolAheadExport(ADMISSION_CONTEXT *Context, HANDLE Key);
+_Use_decl_annotations_ VOID AdmissionMemoryPoolParallelExport(
+    ADMISSION_CONTEXT *Context, HANDLE Key) {
+  ADMISSION_POOL_RUNTIME *pool;
+  UNICODE_STRING name;
+  ULONGLONG words[13];
+  ULONG helpers;
+  if (Context == NULL || Context->PoolDemand == NULL || Key == NULL ||
+      KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return;
+  pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
+  AdmissionPoolAheadExport(Context, Key);
+  helpers = AdmissionPoolParallelHelpers(Context);
+  if (!ExTryToAcquireFastMutex(&pool->Lock)) return;
+  if (helpers > pool->Parallel.Helpers) helpers = pool->Parallel.Helpers;
+  InterlockedExchange(&pool->Parallel.Limit, (LONG)helpers);
+  words[0] = ADMISSION_POOL_PARALLEL_RECEIPT_VERSION;
+  words[1] = sizeof(words);
+  words[2] = helpers;
+  words[3] = pool->Parallel.Stocks;
+  words[4] = pool->Parallel.Stocked;
+  words[5] = pool->Parallel.Unused;
+  words[6] = pool->Parallel.CallUs;
+  words[7] = pool->Parallel.WallUs;
+  words[8] = pool->Parallel.WallUsMax;
+  words[9] = pool->Parallel.Failures;
+  words[10] = pool->Parallel.HelperSlabs;
+  words[11] = pool->Parallel.HelperJoins;
+  words[12] = pool->Parallel.LowStops;
+  ExReleaseFastMutex(&pool->Lock);
+  RtlInitUnicodeString(&name, L"Wom1PoolParallelReceipt");
+  (void)ZwSetValueKey(Key, &name, 0u, REG_BINARY, words, sizeof(words));
+}
+
+/* Wom1PoolStockAheadReceipt, QWORDs: 0 version, 1 bytes, 2 cap in slabs now,
+ * 3 stocks started, 4 slabs made, 5 used, 6 returned unused, 7 in stock now,
+ * 8 most in stock, 9 us summed over the background calls, 10 pauses for
+ * demand, 11 foreground stocks that began during a background call, 12 the
+ * longest such call's rest in us (the foreground stock ran with fewer
+ * workers, it did not wait), 13-20 ends by reason: full, default share,
+ * failed call, HighMemory clear, LowMemory set, switched off, hold expired,
+ * pool halved. 4 = 5 + 6 + 7. A changed switch takes effect here; the
+ * helpers return a stock switched off at their next tick.
+ * Wom1PoolStockRefillReceipt, QWORDs: 0 version, 1 bytes, 2 switch now,
+ * 3 refills begun, 4 slabs they stocked, 5 refills cut (failed call, memory
+ * signal, switch), 6 slabs users took from Windows while the cap was set.
+ * With Wom1PoolStockKeep on, AheadReceipt's "HighMemory clear" also counts a
+ * stock that only stopped growing.
+ * Wom1PoolStockEvents, QWORDs: 0 version, 1 bytes, 2 keep switch now, 3 events
+ * since the pool started, 4 counter frequency, 5 counter now, then the last
+ * 16 events, oldest first, unused ones zero, four QWORDs each: counter at the
+ * event (a stock: at its end), kind | detail << 32, slabs, duration in us.
+ * Kinds: 1 foreground stock of 1 ms or more (slabs made), 2 background stock
+ * ended (detail: index of the reason in 13-20 above, 8 pool stopped; slabs
+ * made), 3 HighMemory clear, 4 set, 5 LowMemory set, 6 clear (slabs in stock;
+ * seen by the helpers, which look every 100 ms while a burst or a stock
+ * exists), 7 stock returned to Windows (detail as for 2, slabs returned). */
+static VOID AdmissionPoolAheadExport(ADMISSION_CONTEXT *Context, HANDLE Key) {
+  ADMISSION_POOL_RUNTIME *pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
+  const ADMISSION_POOL_AHEAD *ahead = &pool->Ahead;
+  UNICODE_STRING name;
+  ULONGLONG words[13 + AdmissionPoolAheadReasons];
+  ULONGLONG refill[7];
+  ULONGLONG events[6u + ADMISSION_POOL_AHEAD_EVENTS * ADMISSION_POOL_AHEAD_EVENT_WORDS] = {0};
+  ULONGLONG n;
+  LARGE_INTEGER frequency = {0};
+  ULONG i, cap = AdmissionPoolAheadCap(Context);
+  ULONG on = AdmissionPoolAheadRefillOn(Context);
+  ULONG keep = AdmissionPoolAheadKeepOn(Context);
+  if (!ExTryToAcquireFastMutex(&pool->Lock)) return;
+  InterlockedExchange(&pool->Ahead.Cap, (LONG)cap);
+  /* Only use after the switch counts. */
+  if (on != 0u && InterlockedCompareExchange(&pool->Ahead.Refill, 0, 0) == 0)
+    pool->Ahead.UsedAtStart = ahead->Used;
+  InterlockedExchange(&pool->Ahead.Refill, (LONG)on);
+  InterlockedExchange(&pool->Ahead.Keep, (LONG)keep);
+  words[0] = ADMISSION_POOL_AHEAD_RECEIPT_VERSION;
+  words[1] = sizeof(words);
+  words[2] = cap;
+  words[3] = ahead->Stocks;
+  words[4] = ahead->Made;
+  words[5] = ahead->Used;
+  words[6] = ahead->Unused;
+  words[7] = ahead->Count;
+  words[8] = ahead->CountMax;
+  words[9] = ahead->CallUs;
+  words[10] = ahead->Pauses;
+  words[11] = ahead->Overlaps;
+  words[12] = ahead->OverlapUsMax;
+  for (i = 0u; i < AdmissionPoolAheadReasons; ++i) words[13u + i] = ahead->Ends[i];
+  refill[0] = ADMISSION_POOL_AHEAD_REFILL_VERSION;
+  refill[1] = sizeof(refill);
+  refill[2] = on;
+  refill[3] = ahead->Refills;
+  refill[4] = ahead->RefillMade;
+  refill[5] = ahead->RefillCut;
+  refill[6] = ahead->Missed;
+  events[0] = ADMISSION_POOL_AHEAD_EVENTS_VERSION;
+  events[1] = sizeof(events);
+  events[2] = keep;
+  events[3] = ahead->EventCount;
+  events[5] = (ULONGLONG)KeQueryPerformanceCounter(&frequency).QuadPart;
+  events[4] = (ULONGLONG)frequency.QuadPart;
+  n = ahead->EventCount > ADMISSION_POOL_AHEAD_EVENTS
+          ? ahead->EventCount - ADMISSION_POOL_AHEAD_EVENTS : 0ULL;
+  for (i = 6u; n < ahead->EventCount; ++n) {
+    const ADMISSION_POOL_AHEAD_EVENT *event =
+        &ahead->Events[n % ADMISSION_POOL_AHEAD_EVENTS];
+    events[i++] = event->Time;
+    events[i++] = event->What;
+    events[i++] = event->Slabs;
+    events[i++] = event->Us;
+  }
+  ExReleaseFastMutex(&pool->Lock);
+  RtlInitUnicodeString(&name, L"Wom1PoolStockAheadReceipt");
+  (void)ZwSetValueKey(Key, &name, 0u, REG_BINARY, words, sizeof(words));
+  RtlInitUnicodeString(&name, L"Wom1PoolStockRefillReceipt");
+  (void)ZwSetValueKey(Key, &name, 0u, REG_BINARY, refill, sizeof(refill));
+  RtlInitUnicodeString(&name, L"Wom1PoolStockEvents");
+  (void)ZwSetValueKey(Key, &name, 0u, REG_BINARY, events, sizeof(events));
+}
+
+/* rc104: the refusals that wait for the memory manager (rc109: also the
+ * headroom floor of an enlarged segment, which waits for HighMemory). */
+static BOOLEAN AdmissionPoolPressureWaits(ULONG Reason) {
+  return Reason == ADMISSION_POOL_REFUSAL_LOW_MEMORY ||
+         Reason == ADMISSION_POOL_REFUSAL_HEADROOM;
+}
+
 /* One reservation attempt (the whole pre-rc104 AdmissionMemoryPoolReserve).
  * *Reason: the refusal reason, ADMISSION_POOL_REFUSAL_NONE when reserved. */
 static BOOLEAN AdmissionPoolReserveOnce(ADMISSION_CONTEXT *Context,
@@ -775,12 +1777,17 @@ static BOOLEAN AdmissionPoolReserveOnce(ADMISSION_CONTEXT *Context,
   ADMISSION_POOL_RUNTIME *pool;
   BOOLEAN reserved;
   ADMISSION_POOL_RESERVE_FAILURE attempt = {0};
-  ULONGLONG slabFailures, us;
+  ULONGLONG slabFailures, us, granules, ready;
   LARGE_INTEGER start;
   *Reason = ADMISSION_POOL_REFUSAL_NONE;
   if (Bytes == 0ULL || AdmissionMemoryPoolLock(Context) == NULL) return TRUE;
   pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
   start = KeQueryPerformanceCounter(NULL);
+  granules = (Bytes + ADMISSION_POOL_DEMAND_GRANULE - 1ULL) /
+             ADMISSION_POOL_DEMAND_GRANULE;
+  /* May drop and retake the lock; everything below samples afterwards. */
+  ready = AdmissionPoolStockLocked(pool,
+      AdmissionPoolSlabMissingReserve(&pool->Slabs, granules));
   /* No policy call for a fully backed promise. If the allocator rejects
    * before MayGrow, its only refusal is checked arithmetic overflow. */
   attempt.HighMemory = attempt.LowMemory = 2u;
@@ -791,9 +1798,8 @@ static BOOLEAN AdmissionPoolReserveOnce(ADMISSION_CONTEXT *Context,
   attempt.PrivateGranules = pool->Slabs.PrivateCount;
   pool->ReserveAttempt = attempt;
   slabFailures = pool->Slabs.Stats.NewSlabFailures;
-  reserved = AdmissionPoolSlabReserve(&pool->Slabs,
-      (Bytes + ADMISSION_POOL_DEMAND_GRANULE - 1ULL) /
-          ADMISSION_POOL_DEMAND_GRANULE) ? TRUE : FALSE;
+  reserved = AdmissionPoolSlabReserve(&pool->Slabs, granules) ? TRUE : FALSE;
+  AdmissionPoolReadyDrain(pool, ready);
   if (!reserved) {
     /* The last policy sample belongs to the slab that failed, including
      * partial growth. Preserve it across rollback and later reclaim calls. */
@@ -812,6 +1818,12 @@ static BOOLEAN AdmissionPoolReserveOnce(ADMISSION_CONTEXT *Context,
     pool->LastReserveFailure.CommittedBytes =
         pool->Demand.Stats.CommittedGranules * ADMISSION_POOL_DEMAND_GRANULE;
     *Reason = pool->LastReserveFailure.Reason;
+    /* What the caller frees now is for this request: keep it a while. */
+    if (AdmissionPoolPressureWaits(*Reason) && pool->Pressure.BudgetMs != 0ULL &&
+        granules <= ADMISSION_POOL_HOLD_MAX_GRANULES) {
+      AdmissionPoolSlabHold(&pool->Slabs, granules);
+      pool->HoldUntilMs = AdmissionPoolNowMs() + ADMISSION_POOL_HOLD_MS;
+    }
   } else {
     ++pool->ReservedAllocations;
   }
@@ -826,13 +1838,6 @@ static BOOLEAN AdmissionPoolReserveOnce(ADMISSION_CONTEXT *Context,
     pool->LastLargeReserveMs = pool->LastReserveMs;
   AdmissionMemoryPoolUnlock(Context);
   return reserved;
-}
-
-/* rc104: the refusals that wait for the memory manager (rc109: also the
- * headroom floor of an enlarged segment, which waits for HighMemory). */
-static BOOLEAN AdmissionPoolPressureWaits(ULONG Reason) {
-  return Reason == ADMISSION_POOL_REFUSAL_LOW_MEMORY ||
-         Reason == ADMISSION_POOL_REFUSAL_HEADROOM;
 }
 
 /* rc104: sampled without the pool lock on a referenced event. */
@@ -864,23 +1869,34 @@ static ULONGLONG AdmissionPoolPressureSleep(PKEVENT HighMemory, ULONGLONG Ms) {
  * slab is taken while LowMemory is set, and a still-set LowMemory is not
  * retried (one FloorRefusal per dip, not per step). rc109: a headroom
  * refusal (growth past the default share without HighMemoryCondition) waits
- * the same way and is retried once HighMemory is set. Other refusals
+ * the same way and is retried once HighMemory is set. Either is also retried
+ * when ended promises cover it: that takes no slab. No driver lock is held in
+ * the wait. dxgkrnl calls this DDI at synchronization level zero: other
+ * processes (DWM, the display path) enter the driver meanwhile, other threads
+ * of the calling process do not, so its own frees show only in its next
+ * creation (AdmissionPoolSlabHold keeps them for it). Other refusals
  * (backing, no signal, arithmetic) never wait. Microsoft (DxgkDdiCreateAllocation):
  * STATUS_NO_MEMORY only when memory the call needs cannot be allocated. */
 _Use_decl_annotations_ BOOLEAN AdmissionMemoryPoolReserve(
     ADMISSION_CONTEXT *Context, ULONGLONG Bytes) {
   ADMISSION_POOL_RUNTIME *pool;
   ULONG reason = ADMISSION_POOL_REFUSAL_NONE;
-  ULONGLONG charged = 0ULL, wall = 0ULL, step;
+  ULONGLONG charged = 0ULL, wall = 0ULL, grant = 0ULL, step;
   PKEVENT high = NULL, low = NULL;
+  int granted = 0, inWindow = 0;
+  BOOLEAN dropped = FALSE;
   BOOLEAN reserved = AdmissionPoolReserveOnce(Context, Bytes, &reason);
   if (reserved || !AdmissionPoolPressureWaits(reason)) return reserved;
   for (;;) {
     if (AdmissionMemoryPoolLock(Context) == NULL) break;
     pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
+    if (!granted) {
+      grant = AdmissionPoolPressureGrant(&pool->Pressure, AdmissionPoolNowMs(),
+                                         &inWindow);
+      granted = 1;
+    }
     step = InterlockedCompareExchange(&pool->Stopping, 0, 0) != 0 ? 0ULL :
-        AdmissionPoolPressureNextWait(&pool->Pressure, AdmissionPoolNowMs(),
-                                      charged);
+        AdmissionPoolPressureNextWait(grant, charged);
     if (step != 0ULL && low == NULL && pool->LowMemory != NULL) {
       /* Hold the events across the unlocked wait. */
       low = pool->LowMemory;
@@ -892,8 +1908,17 @@ _Use_decl_annotations_ BOOLEAN AdmissionMemoryPoolReserve(
     if (step == 0ULL || low == NULL) break;
     wall += AdmissionPoolPressureSleep(high, step);
     charged += step;
+    dropped = FALSE;
+    if (AdmissionMemoryPoolLock(Context) == NULL) break;
+    pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
+    dropped = AdmissionPoolSlabMissingReserve(&pool->Slabs,
+        (Bytes + ADMISSION_POOL_DEMAND_GRANULE - 1ULL) /
+            ADMISSION_POOL_DEMAND_GRANULE) == 0ULL ? TRUE : FALSE;
+    AdmissionMemoryPoolUnlock(Context);
     /* Retry once the event that refused it has changed. */
-    if (AdmissionPoolPressureEventSet(low) ||
+    if (dropped) {
+      /* Covered by slabs already held. */
+    } else if (AdmissionPoolPressureEventSet(low) ||
         (reason == ADMISSION_POOL_REFUSAL_HEADROOM &&
          !AdmissionPoolPressureEventSet(high)))
       continue;
@@ -903,7 +1928,7 @@ _Use_decl_annotations_ BOOLEAN AdmissionMemoryPoolReserve(
   if (AdmissionMemoryPoolLock(Context) != NULL) {
     pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
     AdmissionPoolPressureDone(&pool->Pressure, AdmissionPoolNowMs(), charged,
-                              wall, reserved ? 1 : 0);
+                              wall, inWindow, reserved ? 1 : 0, dropped ? 1 : 0);
     AdmissionMemoryPoolUnlock(Context);
   }
   if (high != NULL) ObDereferenceObject(high);
@@ -972,39 +1997,48 @@ VOID AdmissionMemoryPoolUnchargeNative(ADMISSION_CONTEXT *Context,
 }
 #endif
 
-/* rc80: a lease granule is slot `Slot` of its slab, bytes [Slot * 64 KiB,
- * +64 KiB) of the slab's page MDL in both slab shapes (AdmissionPoolNewSlab:
- * Pa[i] is frame i * 16). Map exactly those pages write-combined, as they
- * were allocated, and clear them. */
-static BOOLEAN AdmissionPoolZeroLease(const ADMISSION_POOL_PRIVATE *Lease) {
+/* Slot `Slot` of a slab is bytes [Slot * 64 KiB, + 64 KiB) of its page MDL in
+ * both slab shapes (AdmissionPoolNewSlab: Pa[i] is frame i * 16). Map exactly
+ * the pages of slots [Slot, Slot + Count) write-combined, as they were
+ * allocated, and clear them. The slots must be the caller's alone. */
+static BOOLEAN AdmissionPoolZeroSlots(const ADMISSION_POOL_SLAB *Slab, ULONG Slot,
+                                      ULONG Count) {
+  const ULONG bytes = Count * (ULONG)ADMISSION_POOL_DEMAND_GRANULE;
   PMDL source, part;
   PUCHAR base;
   PVOID cpu;
-  if (Lease == NULL || Lease->Slab == NULL || Lease->Slab->Handle == NULL ||
-      Lease->Slot >= ADMISSION_POOL_SLAB_SLOTS) return FALSE;
-  source = (PMDL)Lease->Slab->Handle;
+  ULONG i;
+  if (Slab == NULL || Slab->Handle == NULL || Count == 0u ||
+      Slot >= ADMISSION_POOL_SLAB_SLOTS ||
+      Count > ADMISSION_POOL_SLAB_SLOTS - Slot) return FALSE;
+  source = (PMDL)Slab->Handle;
   base = (PUCHAR)MmGetMdlVirtualAddress(source) +
-         (SIZE_T)Lease->Slot * (SIZE_T)ADMISSION_POOL_DEMAND_GRANULE;
-  part = IoAllocateMdl(base, (ULONG)ADMISSION_POOL_DEMAND_GRANULE, FALSE,
-                       FALSE, NULL);
+         (SIZE_T)Slot * (SIZE_T)ADMISSION_POOL_DEMAND_GRANULE;
+  part = IoAllocateMdl(base, bytes, FALSE, FALSE, NULL);
   if (part == NULL) return FALSE;
-  IoBuildPartialMdl(source, part, base, (ULONG)ADMISSION_POOL_DEMAND_GRANULE);
-  if (((ULONGLONG)MmGetMdlPfnArray(part)[0] << PAGE_SHIFT) !=
-      Lease->Slab->Pa[Lease->Slot]) {
-    IoFreeMdl(part);
-    return FALSE;
-  }
+  IoBuildPartialMdl(source, part, base, bytes);
+  for (i = 0u; i < Count; ++i)
+    if (((ULONGLONG)MmGetMdlPfnArray(part)[
+             i * (ULONG)(ADMISSION_POOL_DEMAND_GRANULE / PAGE_SIZE)] << PAGE_SHIFT) !=
+        Slab->Pa[Slot + i]) {
+      IoFreeMdl(part);
+      return FALSE;
+    }
   cpu = MmMapLockedPagesSpecifyCache(part, KernelMode, MmWriteCombined, NULL,
       FALSE, NormalPagePriority | MdlMappingNoExecute);
   if (cpu == NULL) {
     IoFreeMdl(part);
     return FALSE;
   }
-  RtlZeroMemory(cpu, (SIZE_T)ADMISSION_POOL_DEMAND_GRANULE);
+  RtlZeroMemory(cpu, (SIZE_T)bytes);
   KeMemoryBarrier();
   MmUnmapLockedPages(cpu, part);
   IoFreeMdl(part);
   return TRUE;
+}
+
+static BOOLEAN AdmissionPoolZeroLease(const ADMISSION_POOL_PRIVATE *Lease) {
+  return Lease != NULL && AdmissionPoolZeroSlots(Lease->Slab, Lease->Slot, 1u);
 }
 
 /* Counters are approximate: lease zeroing runs outside the pool lock. */
@@ -1079,6 +2113,48 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolReclaim(ADMISSION_CONTEXT *Contex
   AdmissionMemoryPoolUnlock(Context);
 }
 
+/* Clears used free slots before their next use, so that a commit, which runs
+ * inside a page-table update, seldom has to. One short run per hold of the
+ * pool lock: a free slot is always either available or being cleared under the
+ * lock, so a waiting commit never misses it. The lock is not fair: whoever
+ * asks first gets it, so without a gap this loop could take it again and again
+ * past a page-table update that waits for it and holds the G3 lock. */
+#define ADMISSION_POOL_CLEAN_RUN 8u       /* 512 KiB per hold */
+#define ADMISSION_POOL_CLEAN_GAP_US 50u   /* without the lock, after each */
+#define ADMISSION_POOL_CLEAN_GRANULES 512u /* 32 MiB per wake */
+static VOID AdmissionPoolCleanAhead(ADMISSION_POOL_RUNTIME *Pool) {
+  ULONG left = ADMISSION_POOL_CLEAN_GRANULES;
+  while (left != 0u && InterlockedCompareExchange(&Pool->Stopping, 0, 0) == 0) {
+    ADMISSION_POOL_SLAB *slab = NULL;
+    unsigned int slot = 0u, count;
+    BOOLEAN cleared = FALSE;
+    if (AdmissionMemoryPoolLock(Pool->Context) == NULL) return;
+    count = AdmissionPoolSlabNextDirty(&Pool->Slabs,
+        left < ADMISSION_POOL_CLEAN_RUN ? left : ADMISSION_POOL_CLEAN_RUN,
+        &slab, &slot);
+    if (count != 0u) {
+      LARGE_INTEGER start = KeQueryPerformanceCounter(NULL);
+      ULONGLONG us;
+      cleared = AdmissionPoolZeroSlots(slab, slot, count);
+      us = AdmissionPoolElapsedUs(start);
+      Pool->AheadZeroUs += us;
+      if (us > Pool->AheadZeroUsMax) Pool->AheadZeroUsMax = us;
+      if (cleared) {
+        AdmissionPoolSlabNoteZero(&Pool->Slabs, slab, slot, count);
+        Pool->AheadZeroGranules += count;
+      } else {
+        ++Pool->AheadZeroFailures; /* the commit clears them instead */
+      }
+    }
+    if (Pool->Slabs.DirtyFree == 0ULL) Pool->StageExact = TRUE;
+    AdmissionMemoryPoolUnlock(Pool->Context);
+    if (!cleared) return;
+    left -= count;
+    if (left == 0u || InterlockedCompareExchange(&Pool->Stopping, 0, 0) != 0) return;
+    KeStallExecutionProcessor(ADMISSION_POOL_CLEAN_GAP_US);
+  }
+}
+
 static IO_WORKITEM_ROUTINE AdmissionPoolReclaimWork;
 static VOID AdmissionPoolReclaimWork(_In_ PDEVICE_OBJECT Device,
                                      _In_opt_ PVOID Opaque) {
@@ -1111,6 +2187,7 @@ static VOID AdmissionPoolReclaimWork(_In_ PDEVICE_OBJECT Device,
       }
       pool->StageExact = TRUE;
       AdmissionMemoryPoolUnlock(pool->Context);
+      AdmissionPoolCleanAhead(pool);
     }
   }
   InterlockedDecrement(&pool->WorkPending);
@@ -1242,17 +2319,96 @@ static VOID AdmissionPoolDemandFree(ADMISSION_POOL_RUNTIME *Pool) {
   ExFreePoolWithTag(Pool, ADMISSION_POOL_TAG);
 }
 
-/* Window pages leave before their pages return to Windows. Outstanding private
- * leases or a refused UNMAP_ALL retain the entire runtime, not just the pages:
- * slab ownership and callbacks still belong to this object (PoolLeaks). */
-static VOID AdmissionPoolDemandStop(ADMISSION_CONTEXT *Context) {
-  ADMISSION_POOL_RUNTIME *pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
-  ULONGLONG i;
-  BOOLEAN unmapped;
+static KSTART_ROUTINE AdmissionPoolParallelThread;
+static VOID AdmissionPoolParallelThread(_In_ PVOID Opaque) {
+  ADMISSION_POOL_RUNTIME *pool = (ADMISSION_POOL_RUNTIME *)Opaque;
+  (void)KeSetPriorityThread(KeGetCurrentThread(),
+                            ADMISSION_POOL_PARALLEL_PRIORITY);
+  for (;;) {
+    ULONG ms = AdmissionPoolAheadStep(pool);
+    LARGE_INTEGER due;
+    due.QuadPart = -(LONGLONG)ms * 10000LL;
+    (void)KeWaitForSingleObject(&pool->Parallel.Wake, Executive, KernelMode,
+        FALSE, ms == ADMISSION_POOL_AHEAD_FOREVER ? NULL : &due);
+    if (InterlockedCompareExchange(&pool->Parallel.Exit, 0, 0) != 0) break;
+    AdmissionPoolStockHelp(pool);
+  }
+  (void)KeReleaseSemaphore(&pool->Parallel.Exited, IO_NO_INCREMENT, 1, FALSE);
+  (void)PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+/* PASSIVE_LEVEL. Ends and joins the first `Created` helpers; idempotent. */
+static VOID AdmissionPoolParallelJoin(ADMISSION_POOL_RUNTIME *Pool,
+                                      ULONG Created) {
+  ADMISSION_POOL_PARALLEL *job = &Pool->Parallel;
+  ULONG i;
+  if (Created == 0u) return;
+  InterlockedExchange(&job->Exit, 1);
+  (void)KeReleaseSemaphore(&job->Wake, IO_NO_INCREMENT, (LONG)Created, FALSE);
+  for (i = 0u; i < Created; ++i)
+    (void)KeWaitForSingleObject(&job->Exited, Executive, KernelMode, FALSE, NULL);
+  for (i = 0u; i < Created; ++i) {
+    if (job->Threads[i] == NULL) continue;
+    (void)KeWaitForSingleObject(job->Threads[i], Executive, KernelMode, FALSE,
+                                NULL);
+    ObDereferenceObject(job->Threads[i]);
+    job->Threads[i] = NULL;
+  }
+  job->Helpers = 0u;
+  InterlockedExchange(&job->Limit, 0);
+}
+
+/* PASSIVE_LEVEL, before the pool is published. Without its threads the pool
+ * runs as with Wom1PoolParallel=0. */
+static VOID AdmissionPoolParallelStart(ADMISSION_POOL_RUNTIME *Pool,
+                                       ULONG Helpers) {
+  ADMISSION_POOL_PARALLEL *job = &Pool->Parallel;
+  OBJECT_ATTRIBUTES attributes;
+  ULONG created = 0u;
+  BOOLEAN failed = FALSE;
+  if (Helpers == 0u) return;
+  KeInitializeSemaphore(&job->Wake, 0, MAXLONG);
+  KeInitializeSemaphore(&job->Exited, 0, MAXLONG);
+  KeInitializeEvent(&job->JobDone, NotificationEvent, FALSE);
+  KeInitializeSpinLock(&job->JobLock);
+  InitializeObjectAttributes(&attributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+  while (!failed && created < Helpers) {
+    HANDLE thread = NULL;
+    if (!NT_SUCCESS(PsCreateSystemThread(&thread, THREAD_ALL_ACCESS,
+            &attributes, NULL, NULL, AdmissionPoolParallelThread, Pool)))
+      break;
+    if (!NT_SUCCESS(ObReferenceObjectByHandle(thread, SYNCHRONIZE,
+            *PsThreadType, KernelMode, &job->Threads[created], NULL))) {
+      job->Threads[created] = NULL;
+      failed = TRUE; /* it cannot be joined by object: stop them all */
+    }
+    ++created;
+    (void)ZwClose(thread);
+  }
+  if (failed)
+    AdmissionPoolParallelJoin(Pool, created);
+  else {
+    job->Helpers = created;
+    InterlockedExchange(&job->Limit, (LONG)created);
+  }
+}
+
+/* After the helpers ended. Stocked slabs were never mapped anywhere, so they
+ * go back whatever else the pool still holds. Idempotent. */
+static VOID AdmissionPoolAheadQuiesce(ADMISSION_POOL_RUNTIME *Pool) {
+  ADMISSION_POOL_SLAB *stock;
+  ExAcquireFastMutex(&Pool->Lock);
+  stock = AdmissionPoolAheadDetachLocked(Pool, AdmissionPoolAheadReasons);
+  ExReleaseFastMutex(&Pool->Lock);
+  AdmissionPoolAheadFree(stock);
+}
+
+/* No reclaim runs past this point: no new arm or queue, the armed timer
+ * cancelled, running DPCs drained, queued work items finished (bounded,
+ * 10 s). Idempotent. RQ-1 (EXP3181): also the first step of RemoveDevice,
+ * whatever its later refusals. Returns FALSE when a work item still runs. */
+static BOOLEAN AdmissionPoolQuiesceRuntime(ADMISSION_POOL_RUNTIME *pool) {
   ULONG waited;
-  if (pool == NULL) return;
-  /* No reclaim runs past this point: no new arm or queue, the armed timer
-   * cancelled, running DPCs drained, queued work items finished. */
   InterlockedExchange(&pool->Stopping, 1);
   /* rc88: an unlock that saw Stopping clear queues its prefill item, and
    * counts it in WorkPending, before it releases the pool lock: after this
@@ -1267,6 +2423,29 @@ static VOID AdmissionPoolDemandStop(ADMISSION_CONTEXT *Context) {
     delay.QuadPart = -10000LL; /* 1 ms */
     (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
   }
+  /* No stock starts once Stopping is set. Always joined, also when an item
+   * is still pending: no thread may outlive the driver image (RQ-1). */
+  AdmissionPoolParallelJoin(pool, pool->Parallel.Helpers);
+  AdmissionPoolAheadQuiesce(pool);
+  return InterlockedCompareExchange(&pool->WorkPending, 0, 0) == 0;
+}
+
+_Use_decl_annotations_ BOOLEAN AdmissionMemoryPoolQuiesce(ADMISSION_CONTEXT *Context) {
+  ADMISSION_POOL_RUNTIME *pool;
+  if (Context == NULL) return TRUE;
+  pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
+  return pool == NULL ? TRUE : AdmissionPoolQuiesceRuntime(pool);
+}
+
+/* Window pages leave before their pages return to Windows. Outstanding private
+ * leases or a refused UNMAP_ALL retain the entire runtime, not just the pages:
+ * slab ownership and callbacks still belong to this object (PoolLeaks). */
+static VOID AdmissionPoolDemandStop(ADMISSION_CONTEXT *Context) {
+  ADMISSION_POOL_RUNTIME *pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
+  ULONGLONG i;
+  BOOLEAN unmapped;
+  if (pool == NULL) return;
+  (void)AdmissionPoolQuiesceRuntime(pool);
   if (InterlockedCompareExchange(&pool->WorkPending, 0, 0) != 0 ||
       pool->Slabs.PrivateCount != 0ULL) {
     /* A worker or private lease still owns the runtime. Private grants/copies
@@ -1485,6 +2664,32 @@ static BOOLEAN AdmissionPoolPrefillEnabled(ADMISSION_CONTEXT *Context) {
   return enabled;
 }
 
+/* REG_DWORD Wom1PoolParallel: helper threads for slab allocation. Absent or
+ * mistyped: all of them; 0 restores one-by-one allocation under the lock. */
+static ULONG AdmissionPoolParallelHelpers(ADMISSION_CONTEXT *Context) {
+  HANDLE key = NULL;
+  UNICODE_STRING name;
+  ULONG bytes = 0u, helpers = ADMISSION_POOL_PARALLEL_HELPERS;
+  union {
+    ULONGLONG Alignment;
+    UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+  } data;
+  PKEY_VALUE_PARTIAL_INFORMATION value =
+      (PKEY_VALUE_PARTIAL_INFORMATION)data.Buffer;
+  if (Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return helpers;
+  RtlInitUnicodeString(&name, L"Wom1PoolParallel");
+  if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation,
+                                 value, sizeof(data.Buffer), &bytes)) &&
+      value->Type == REG_DWORD && value->DataLength == sizeof(ULONG) &&
+      *(const ULONG *)value->Data < ADMISSION_POOL_PARALLEL_HELPERS)
+    helpers = *(const ULONG *)value->Data;
+  ZwClose(key);
+  return helpers;
+}
+
 /* rc93 kill switch: only REG_DWORD Wom1PoolConstructLargePages=1 lets the
  * 2 MiB slab attempt construct large pages (the pre-rc93 flags); absent or
  * other values keep MM_ALLOCATE_FAST_LARGE_PAGES. */
@@ -1513,6 +2718,33 @@ static BOOLEAN AdmissionPoolConstructLargePagesEnabled(ADMISSION_CONTEXT *Contex
   return enabled;
 }
 
+/* POOL-PROBE: only REG_DWORD Wom1PoolAllocProbe=1 arms the one-shot
+ * allocation probe (AdmissionPoolAllocProbeLocked); absent or other values
+ * leave it off. */
+static BOOLEAN AdmissionPoolAllocProbeEnabled(ADMISSION_CONTEXT *Context) {
+  HANDLE key = NULL;
+  UNICODE_STRING name;
+  ULONG bytes = 0u;
+  BOOLEAN enabled = FALSE;
+  union {
+    ULONGLONG Alignment;
+    UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+  } data;
+  PKEY_VALUE_PARTIAL_INFORMATION value =
+      (PKEY_VALUE_PARTIAL_INFORMATION)data.Buffer;
+  if (Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return FALSE;
+  RtlInitUnicodeString(&name, L"Wom1PoolAllocProbe");
+  if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation,
+                                 value, sizeof(data.Buffer), &bytes)) &&
+      value->Type == REG_DWORD && value->DataLength == sizeof(ULONG) &&
+      *(const ULONG *)value->Data == 1u)
+    enabled = TRUE;
+  ZwClose(key);
+  return enabled;
+}
 
 /* rc104: REG_DWORD Wom1PoolPressureWaitMs is the floor-wait budget of one
  * creation in milliseconds; 0 is the kill switch (refuse on the first
@@ -1560,6 +2792,49 @@ static BOOLEAN AdmissionPoolReadDword(HANDLE Key, PCWSTR Name, ULONG *Value) {
     return FALSE;
   *Value = *(const ULONG *)value->Data;
   return TRUE;
+}
+
+/* REG_DWORD Wom1PoolStockAhead: most slabs stocked ahead of demand. Absent or
+ * mistyped: the default; 0: none. */
+static ULONG AdmissionPoolAheadCap(ADMISSION_CONTEXT *Context) {
+  HANDLE key = NULL;
+  ULONG cap = ADMISSION_POOL_AHEAD_SLABS;
+  if (Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return cap;
+  if (!AdmissionPoolReadDword(key, L"Wom1PoolStockAhead", &cap))
+    cap = ADMISSION_POOL_AHEAD_SLABS;
+  ZwClose(key);
+  return cap < ADMISSION_POOL_AHEAD_MAX_SLABS ? cap : ADMISSION_POOL_AHEAD_MAX_SLABS;
+}
+
+/* REG_DWORD Wom1PoolStockRefill: 0 leaves a used stock alone. Absent or
+ * mistyped: 1, a used stock is renewed (EXP3257: 0.27 s of start stall). */
+static ULONG AdmissionPoolAheadRefillOn(ADMISSION_CONTEXT *Context) {
+  HANDLE key = NULL;
+  ULONG on = 1u;
+  if (Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return on;
+  if (!AdmissionPoolReadDword(key, L"Wom1PoolStockRefill", &on)) on = 1u;
+  ZwClose(key);
+  return on != 0u ? 1u : 0u;
+}
+
+/* REG_DWORD Wom1PoolStockKeep: 0 returns the stock when HighMemory clears.
+ * Absent or mistyped: 1. */
+static ULONG AdmissionPoolAheadKeepOn(ADMISSION_CONTEXT *Context) {
+  HANDLE key = NULL;
+  ULONG on = 1u;
+  if (Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return on;
+  if (!AdmissionPoolReadDword(key, L"Wom1PoolStockKeep", &on)) on = 1u;
+  ZwClose(key);
+  return on != 0u ? 1u : 0u;
 }
 
 /* rc109: the machine policy VidMm sized TotalSystemMemoryAvailableForGraphics
@@ -1681,6 +2956,172 @@ static BOOLEAN AdmissionSysmemShadowRequested(ADMISSION_CONTEXT *Context) {
   return enabled;
 }
 
+/* TRUE when the device value Name is exactly REG_DWORD 1; read once at start
+ * like the switches above. Each takes one correctness fix away for a
+ * comparison:
+ *  - Wom1PresentStagingOff: redirected (blt-model) presents get their staging
+ *    surface; 1 restores the refusal.
+ *  - Wom1PresentSkipOff: a present that cannot be copied completes without a
+ *    copy; 1 restores the error.
+ *  - Wom1LocalChargeOff: a scan-out primary beyond segment 2 is refused at
+ *    creation; 1 only records.
+ * Wom1GdiAccel is the opposite kind: 1 turns GDI acceleration on. */
+static BOOLEAN AdmissionStartSwitch(ADMISSION_CONTEXT *Context, PCWSTR Name) {
+  HANDLE key = NULL;
+  UNICODE_STRING name;
+  ULONG bytes = 0u;
+  BOOLEAN off = FALSE;
+  union {
+    ULONGLONG Alignment;
+    UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+  } data;
+  PKEY_VALUE_PARTIAL_INFORMATION value =
+      (PKEY_VALUE_PARTIAL_INFORMATION)data.Buffer;
+  if (Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return FALSE;
+  RtlInitUnicodeString(&name, Name);
+  if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation,
+                                 value, sizeof(data.Buffer), &bytes)) &&
+      value->Type == REG_DWORD && value->DataLength == sizeof(ULONG) &&
+      *(const ULONG *)value->Data == 1u)
+    off = TRUE;
+  ZwClose(key);
+  return off;
+}
+
+/* KMD-D1 (A5-F1b): previous-instance record in the VOLATILE subkey
+ * Wom1PoolRestart of the device hardware key (gone after a reboot, exactly like
+ * dxgmms2's in-memory limit; kept across a driver update). PASSIVE_LEVEL. */
+#define ADMISSION_POOL_RESTART_KEY L"Wom1PoolRestart"
+#define ADMISSION_POOL_RESTART_VALUE L"Record"
+typedef struct _ADMISSION_POOL_RESTART_RECEIPT {
+  ULONG Version, Bytes, RecordState, WriteStatus;
+  ULONGLONG ShareBytes, ConfirmedBefore, UnconfirmedBefore, PreviousBytes;
+  ULONGLONG BaseBytes, ChosenBytes;
+  ULONG Instances, UnconfirmedStarts;
+  LONGLONG ConfirmQpc;
+} ADMISSION_POOL_RESTART_RECEIPT;
+
+static NTSTATUS AdmissionPoolRestartOpen(ADMISSION_CONTEXT *Context,
+                                         BOOLEAN Create, HANDLE *Sub) {
+  HANDLE dev = NULL;
+  UNICODE_STRING name;
+  OBJECT_ATTRIBUTES attrs;
+  NTSTATUS status;
+  *Sub = NULL;
+  if (Context->PhysicalDeviceObject == NULL) return STATUS_INVALID_DEVICE_STATE;
+  status = IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+      PLUGPLAY_REGKEY_DEVICE,
+      KEY_CREATE_SUB_KEY | KEY_QUERY_VALUE | KEY_SET_VALUE, &dev);
+  if (!NT_SUCCESS(status)) return status;
+  RtlInitUnicodeString(&name, ADMISSION_POOL_RESTART_KEY);
+  InitializeObjectAttributes(&attrs, &name,
+                             OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, dev, NULL);
+  if (Create)
+    status = ZwCreateKey(Sub, KEY_QUERY_VALUE | KEY_SET_VALUE, &attrs, 0, NULL,
+                         REG_OPTION_VOLATILE, NULL);
+  else
+    status = ZwOpenKey(Sub, KEY_QUERY_VALUE, &attrs);
+  ZwClose(dev);
+  return status;
+}
+
+/* 0 absent, 1 valid, 2 corrupt (present with the wrong type or size). */
+static ULONG AdmissionPoolRestartRead(ADMISSION_CONTEXT *Context,
+                                      ADMISSION_POOL_RESTART_RECORD *Record) {
+  HANDLE sub = NULL;
+  UNICODE_STRING name;
+  ULONG bytes = 0u, state = 0u;
+  union {
+    ULONGLONG Alignment;
+    UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) +
+                 sizeof(ADMISSION_POOL_RESTART_RECORD)];
+  } data;
+  PKEY_VALUE_PARTIAL_INFORMATION value = (PKEY_VALUE_PARTIAL_INFORMATION)data.Buffer;
+  NTSTATUS status;
+  RtlZeroMemory(Record, sizeof(*Record));
+  if (!NT_SUCCESS(AdmissionPoolRestartOpen(Context, FALSE, &sub))) return 0u;
+  RtlInitUnicodeString(&name, ADMISSION_POOL_RESTART_VALUE);
+  status = ZwQueryValueKey(sub, &name, KeyValuePartialInformation, value,
+                           sizeof(data.Buffer), &bytes);
+  if (status == STATUS_OBJECT_NAME_NOT_FOUND) {
+    state = 0u;
+  } else if (NT_SUCCESS(status) && value->Type == REG_BINARY &&
+             value->DataLength == sizeof(*Record)) {
+    RtlCopyMemory(Record, value->Data, sizeof(*Record));
+    state = 1u;
+  } else {
+    state = 2u;
+  }
+  ZwClose(sub);
+  return state;
+}
+
+static NTSTATUS AdmissionPoolRestartWrite(ADMISSION_CONTEXT *Context,
+    const ADMISSION_POOL_RESTART_RECORD *Record) {
+  HANDLE sub = NULL;
+  UNICODE_STRING name;
+  NTSTATUS status = AdmissionPoolRestartOpen(Context, TRUE, &sub);
+  if (!NT_SUCCESS(status)) return status;
+  RtlInitUnicodeString(&name, ADMISSION_POOL_RESTART_VALUE);
+  status = ZwSetValueKey(sub, &name, 0, REG_BINARY, (PVOID)Record,
+                         (ULONG)sizeof(*Record));
+  ZwClose(sub);
+  return status;
+}
+
+/* Non-volatile receipt Wom1PoolRestart in the device key. */
+static VOID AdmissionPoolRestartReceipt(ADMISSION_CONTEXT *Context,
+    const ADMISSION_POOL_RESTART_RECORD *Before,
+    const ADMISSION_POOL_RESTART_RECORD *After, ULONGLONG Chosen,
+    NTSTATUS WriteStatus, LONGLONG ConfirmQpc) {
+  ADMISSION_POOL_RESTART_RECEIPT receipt;
+  HANDLE key = NULL;
+  UNICODE_STRING name;
+  RtlZeroMemory(&receipt, sizeof(receipt));
+  receipt.Version = 1u;
+  receipt.Bytes = (ULONG)sizeof(receipt);
+  receipt.RecordState = Context->PoolRestartState;
+  receipt.WriteStatus = (ULONG)WriteStatus;
+  receipt.ShareBytes = Context->PoolRestartShare;
+  receipt.ConfirmedBefore = Before->ConfirmedBytes;
+  receipt.UnconfirmedBefore = Before->UnconfirmedMaxBytes;
+  receipt.PreviousBytes = Context->PoolRestartPrevious;
+  receipt.BaseBytes = Context->PoolRestartBase;
+  receipt.ChosenBytes = Chosen;
+  receipt.Instances = After->Instances;
+  receipt.UnconfirmedStarts = After->UnconfirmedStarts;
+  receipt.ConfirmQpc = ConfirmQpc;
+  if (Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key)))
+    return;
+  RtlInitUnicodeString(&name, L"Wom1PoolRestart");
+  (void)ZwSetValueKey(key, &name, 0, REG_BINARY, &receipt, (ULONG)sizeof(receipt));
+  (void)ZwFlushKey(key);
+  ZwClose(key);
+}
+
+_Use_decl_annotations_ VOID AdmissionMemoryPoolRestartConfirm(
+    ADMISSION_CONTEXT *Context) {
+  ADMISSION_POOL_RESTART_RECORD before, after;
+  ULONG state;
+  NTSTATUS status;
+  if (Context == NULL || Context->PoolBytes == 0ULL ||
+      KeGetCurrentIrql() != PASSIVE_LEVEL ||
+      InterlockedCompareExchange(&Context->PoolRestartConfirmed, 1, 0) != 0)
+    return;
+  state = AdmissionPoolRestartRead(Context, &before);
+  after = before;
+  if (state != 1u) return; /* the start write failed or the record is gone */
+  AdmissionPoolRestartOnConfirm(&after, Context->PoolBytes);
+  status = AdmissionPoolRestartWrite(Context, &after);
+  AdmissionPoolRestartReceipt(Context, &before, &after, Context->PoolBytes,
+                              status, KeQueryPerformanceCounter(NULL).QuadPart);
+}
+
 /* An empty segment over the window, sized for this machine (M2-f4a), with
  * an optional smaller residency bound. FALSE leaves no state behind. */
 static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
@@ -1697,6 +3138,9 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
   ULONG policyFlags = 0u, percent;
   ULONGLONG share, baseBytes, bytes, count;
   PHYSICAL_ADDRESS base;
+  ADMISSION_POOL_RESTART_RECORD restartBefore, restartAfter;
+  ULONG restartState;
+  NTSTATUS restartWrite;
   /* rc109: the machine policy VidMm enforces bounds Wom1PoolPercent; the
    * default formula alone (the kill switch) gives the base size. */
   AdmissionPoolGraphicsPolicyRead(&policy, &policyFlags);
@@ -1707,6 +3151,18 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
   bytes = AdmissionPoolSegmentBytesShare(ram, Window->RequestedBytes,
       Context->PoolBrokerBytes, halfSize, threeQuarter, reserve, share);
   if (bytes < baseBytes) baseBytes = bytes; /* a lowered machine policy */
+  /* KMD-D1: an in-boot restart sizes against the previous instance. */
+  restartState = AdmissionPoolRestartRead(Context, &restartBefore);
+  Context->PoolRestartState = restartState;
+  Context->PoolRestartShare = share;
+  Context->PoolRestartBase = bytes;
+  Context->PoolRestartPrevious = AdmissionPoolRestartPrevious(
+      restartState == 0u ? NULL : &restartBefore, restartState == 1u, share,
+      bytes);
+  Context->PoolRestartConfirmed = 0;
+  bytes = AdmissionPoolDemandRestartBytes(bytes, share,
+                                          Context->PoolRestartPrevious);
+  if (bytes < baseBytes) baseBytes = bytes;
   count = bytes / ADMISSION_POOL_DEMAND_GRANULE;
   if (bytes == 0ULL) {
     Window->Status = ADMISSION_POOL_WINDOW_DEMAND_TOO_SMALL;
@@ -1749,6 +3205,7 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
   /* rc88: without its work item the pool runs as before, unprefilled. */
   pool->PrefillEnabled = AdmissionPoolPrefillEnabled(Context);
   pool->ConstructLargePages = AdmissionPoolConstructLargePagesEnabled(Context);
+  pool->AllocProbe = AdmissionPoolAllocProbeEnabled(Context);
   pool->Pressure.BudgetMs = AdmissionPoolPressureBudgetMs(Context);
   if (pool->PrefillEnabled)
     pool->PrefillWork = IoAllocateWorkItem(Context->PhysicalDeviceObject);
@@ -1777,12 +3234,27 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
     AdmissionPoolDemandFree(pool);
     return FALSE;
   }
+  InterlockedExchange(&pool->Ahead.Cap, (LONG)AdmissionPoolAheadCap(Context));
+  InterlockedExchange(&pool->Ahead.Refill, (LONG)AdmissionPoolAheadRefillOn(Context));
+  InterlockedExchange(&pool->Ahead.Keep, (LONG)AdmissionPoolAheadKeepOn(Context));
+  /* Last: from here only AdmissionPoolDemandStop frees the runtime. */
+  AdmissionPoolParallelStart(pool, AdmissionPoolParallelHelpers(Context));
   Context->PoolIpa = Window->SkipBytes;
   Context->PoolBytes = bytes;
   Context->PoolDemand = pool;
   Window->Status = ADMISSION_POOL_WINDOW_DEMAND;
   Window->RequestedBytes = bytes;
   Window->ObtainedBytes = 0ULL;
+  /* KMD-D1: raise UnconfirmedMax before StartDevice returns, i.e. before the
+   * QUERYSEGMENT4 answer VidMm budgets. A failed write is today's behaviour
+   * for the next start (absent record) and is recorded. */
+  restartAfter = restartBefore;
+  AdmissionPoolRestartOnStart(&restartAfter, restartState, share,
+                              Context->PoolRestartBase, bytes);
+  restartWrite = AdmissionPoolRestartWrite(Context, &restartAfter);
+  if (!NT_SUCCESS(restartWrite)) Context->PoolRestartState = 3u;
+  AdmissionPoolRestartReceipt(Context, &restartBefore, &restartAfter, bytes,
+                              restartWrite, 0);
   return TRUE;
 }
 
@@ -1824,6 +3296,16 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolStart(ADMISSION_CONTEXT *Context)
     return;
   Context->SysmemSpill = AdmissionSysmemSpillEnabled(Context);
   Context->SysmemShadow = AdmissionSysmemShadowRequested(Context);
+  Context->PresentStagingOff = AdmissionStartSwitch(Context, L"Wom1PresentStagingOff");
+  Context->LocalChargeOff = AdmissionStartSwitch(Context, L"Wom1LocalChargeOff");
+  Context->PresentSkipOff = AdmissionStartSwitch(Context, L"Wom1PresentSkipOff");
+  Context->GdiAccelRequested = AdmissionStartSwitch(Context, L"Wom1GdiAccel");
+  Context->GdiAccel =
+      Context->GdiAccelRequested && ADMISSION_GDI_RENDER_IMPLEMENTED != 0;
+  AdmissionNotePresentStaging(Context, AdmissionPresentStagingStart, 0u,
+                              STATUS_SUCCESS, NULL, 0u);
+  AdmissionNoteGdiSurface(Context, AdmissionGdiStart, 0u, 0u, 0ULL,
+                          STATUS_SUCCESS, NULL, 0u);
   RtlZeroMemory(&receipt, sizeof(receipt));
   receipt.Version = ADMISSION_POOL_PROBE_VERSION;
   receipt.Bytes = sizeof(receipt);

@@ -6,7 +6,7 @@
 #include "pipe/p_context.h"
 #include "pipe/p_state.h"
 static bool empty(const struct agx_owned_nir_pipe_state *v){
- if(v->state||v->token_stage||v->shared_bytes||v->bindings.active||v->bindings.count)return false;
+ if(v->state||v->token_stage||v->shared_bytes||v->uav_no_store||v->bindings.active||v->bindings.count)return false;
  for(unsigned i=0;i<3;i++)if(v->block[i])return false;
  for(unsigned i=0;i<DXBC_BINDING_MAP_MAX;i++){
   const struct dxbc_binding *b=&v->bindings.bindings[i];
@@ -41,6 +41,7 @@ enum agx_owned_nir_pipe_status agx_owned_nir_create_pipe_state(
  }
  if(!dxbc_nir_srv_dimensions(source->nir,local.srv_dimensions)||
     !dxbc_nir_uav_dimensions(source->nir,local.uav_dimensions))return AGX_OWNED_NIR_PIPE_UNSUPPORTED;
+ local.uav_no_store=dxbc_nir_uav_no_store(source->nir);
  local.bindings=source->map;
  struct nir_shader *clone=nir_shader_clone(NULL,source->nir);
  if(!clone)return AGX_OWNED_NIR_PIPE_CLONE_FAILED;

@@ -15,6 +15,8 @@ import subprocess
 import tempfile
 import unittest
 
+import umd_slot_mock  # umd_slot_array.h is on the include path
+
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "drivers/apple-agx/render-admission/umd/src/umd_win32_screen.c"
 
@@ -41,6 +43,7 @@ typedef unsigned long long ULONGLONG, APPLE_AGX_U64; typedef void *HANDLE;
 #define TRUE 1
 #define FALSE 0
 #define S_OK 0
+#define E_FAIL ((HRESULT)0x80004005u)
 #define FAILED(x) ((x)<0)
 #define APPLE_AGX_GPUVA_WINSYS 1
 #define MEM_RELEASE 0x8000u
@@ -49,7 +52,7 @@ typedef unsigned long long ULONGLONG, APPLE_AGX_U64; typedef void *HANDLE;
 typedef int SRWLOCK;
 static void AcquireSRWLockExclusive(SRWLOCK*){} static void ReleaseSRWLockExclusive(SRWLOCK*){}
 static int VirtualFree(void*,size_t,unsigned){return 1;}
-struct ADMISSION_UMD_SCREEN_BUFFER { ADMISSION_UMD_CPU_ACCESS CpuAccess; ULONGLONG Bytes; void *LockedBase; BOOL Active,Mapped,Transition,CopyHeld,Direct,Resident,Borrowed,SystemDirect;
+struct ADMISSION_UMD_SCREEN_BUFFER { ADMISSION_UMD_CPU_ACCESS CpuAccess; ULONGLONG Bytes; void *LockedBase; BOOL UploadMissed,Active,Mapped,Transition,CopyHeld,Direct,Resident,Borrowed,SystemDirect;
   APPLE_AGX_U64 Token; void *NativeBo; UINT SourceHolds,SubmissionHolds;
   D3DKMT_HANDLE KernelAllocation,StagingAllocation; ULONGLONG CanonicalGpuVa; unsigned char *PrivateStaging, *HeapStagingShadow; };
 struct D3DDDI_EVICT_FLAGS { union { struct { UINT EvictOnlyIfNecessary:1; UINT NotWrittenTo:1; UINT Reserved:30; }; UINT Value; }; };
@@ -59,7 +62,9 @@ static unsigned evicts, onlyIfNecessary, notWrittenTo, deallocations;
 static HRESULT ev(HANDLE,const D3DDDICB_EVICT*e){++evicts;onlyIfNecessary+=e->Flags.EvictOnlyIfNecessary;notWrittenTo+=e->Flags.NotWrittenTo;return S_OK;}
 static HRESULT de(HANDLE,const D3DDDICB_DEALLOCATE*){++deallocations;return S_OK;}
 struct CB { HRESULT(*pfnEvictCb)(HANDLE,const D3DDDICB_EVICT*); HRESULT(*pfnDeallocateCb)(HANDLE,const D3DDDICB_DEALLOCATE*); };
-struct ADMISSION_UMD_DEVICE { ULONGLONG OwnerCookie; ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[4]; SRWLOCK ScreenBufferLock; BOOL DrawTerminal;
+#define AdmissionUmdGpuvaLastUpload(d, s) ((void)0)
+#include "umd_slot_array.h"
+struct ADMISSION_UMD_DEVICE { UINT CopyBusyLost, UploadsPending; ULONGLONG OwnerCookie; ADMISSION_UMD_SLOT_ARRAY<ADMISSION_UMD_SCREEN_BUFFER,4> ScreenBuffers; SRWLOCK ScreenBufferLock; BOOL DrawTerminal;
   CB *KernelCallbacks; struct { HANDLE handle; } RuntimeDevice; HRESULT LastScreenError; };
 static void AdmissionUmdVaRecordDeallocate(const void*,ULONGLONG,D3DKMT_HANDLE,ULONGLONG,HRESULT){}
 static unsigned cpu_receipts;

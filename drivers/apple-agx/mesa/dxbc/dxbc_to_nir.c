@@ -20,7 +20,7 @@
 
 #define MAX_TEMPS 4096
 #define MAX_REGS 32          /* input/output registers per stage */
-#define MAX_ITEMPS 64
+#define MAX_ITEMPS 4096 /* D3D: r# and the elements of all x# together */
 #define MAX_RESOURCES 128
 #define MAX_SAMPLERS 16
 #define MAX_CF 64
@@ -80,8 +80,8 @@ struct ctx {
 
    nir_def *temps[MAX_TEMPS];
    unsigned num_temps;
-   nir_variable *itemps[MAX_ITEMPS];
-   unsigned itemp_count[MAX_ITEMPS];
+   nir_variable **itemps; /* x#, up to the highest one declared */
+   unsigned num_itemps;
    nir_variable *icb;
    unsigned icb_count;
 
@@ -95,19 +95,19 @@ struct ctx {
    nir_def *outputs[MAX_REGS];
    struct output_sink sinks[MAX_REGS][4];
    unsigned num_sinks[MAX_REGS];
-   nir_def *depth_reg, *mask_reg;
-   nir_variable *depth_var, *mask_var;
+   nir_def *depth_reg, *mask_reg, *stencil_reg;
+   nir_variable *depth_var, *mask_var, *stencil_var;
    unsigned clip_slots, cull_slots;
 
    struct {
       bool declared;
       uint8_t dim;
       nir_alu_type type;
-   } res[MAX_RESOURCES + DXBC_HEAP_RANGE_MAX]; /* C47: heap ranges follow the slots */
+   } *res; /* MAX_RESOURCES slots, then (C47) the program's heap ranges */
    struct {
       bool declared;
       bool comparison;
-   } samp[MAX_SAMPLERS + DXBC_HEAP_RANGE_MAX]; /* C47: heap sampler ranges follow the slots */
+   } *samp; /* MAX_SAMPLERS slots, then likewise */
    /* C34: the register part of an SM5.1 resource/sampler range index, added
     * to the texture instruction being built (texture_/sampler_offset) */
    nir_def *dyn_texture, *dyn_sampler;
@@ -131,13 +131,13 @@ struct ctx {
       nir_variable *image;   /* MEM_TYPED */
       uint8_t dim;
       nir_alu_type type;
-   } uav[MAX_UAVS + DXBC_HEAP_RANGE_MAX]; /* C47: heap UAVs follow the slots */
+   } *uav; /* MAX_UAVS slots, then likewise */
    struct {
       nir_variable *var;     /* uint array */
       uint32_t stride;       /* 0: raw */
    } tgsm[MAX_TGSM];
-   uint8_t res_kind[MAX_RESOURCES + DXBC_HEAP_RANGE_MAX];
-   uint32_t res_stride[MAX_RESOURCES + DXBC_HEAP_RANGE_MAX];
+   uint8_t *res_kind;     /* as res */
+   uint32_t *res_stride;
    unsigned gs_stream;    /* the stream later output declarations belong to */
 
    /* tessellation: patch constants vpc# (inputs of the domain shader), each
@@ -180,6 +180,18 @@ struct ctx {
    unsigned loop_depth;   /* NIR loops, switches included */
    bool main_done;        /* the top-level ret of the main program */
 };
+
+static void
+ctx_free(struct ctx *c)
+{
+   free(c->itemps);
+   free(c->res);
+   free(c->samp);
+   free(c->uav);
+   free(c->res_kind);
+   free(c->res_stride);
+   free(c);
+}
 
 static void
 fail(struct ctx *c, const struct dxbc_instruction *insn, const char *fmt, ...)
@@ -250,6 +262,7 @@ static nir_def *load_patch_constant(struct ctx *c, const struct dxbc_instruction
 static nir_deref_instr *hs_pc_reg(struct ctx *c, const struct dxbc_instruction *insn,
                                   const struct dxbc_index *index);
 static void hs_store_cp_outputs(struct ctx *c);
+static nir_def *heap_first(struct ctx *c, unsigned h);
 
 /* imm + relative register component, as a 32-bit integer */
 static nir_def *
@@ -288,16 +301,55 @@ range_slots(const struct ctx *c, const struct dxbc_operand *o)
              ? (unsigned)o->index[1].imm : 1u;
 }
 
+nir_def *
+dxbc_nir_heap_cbv_row(nir_builder *b, nir_def *heap, nir_def *row)
+{
+   nir_def *bytes = nir_iadd_imm(b, nir_imul_imm(b, heap, DXBC_HEAP_DESCRIPTOR_STRIDE), DXBC_HEAP_DESCRIPTOR_AGX_OFFSET);
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, 2);
+   tex->op = nir_texop_txf;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_BUF;
+   tex->coord_components = 1;
+   tex->dest_type = nir_type_uint32;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, row);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle,
+                                     nir_bindless_image_agx(b, bytes, .desc_set = DXBC_HEAP_HANDLE_MARK));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   return &tex->def;
+}
+
+/* C34: an SM5.1 range index at run time, from the range's first slot (which
+ * is the texture/sampler index); NULL for a constant one. An index outside
+ * the range takes its last register, as Mesa's nir_lower_samplers does for
+ * the DXIL frontend: never a neighbour, nor a slot without an address. */
+static nir_def *
+range_register(struct ctx *c, const struct dxbc_instruction *insn, const struct dxbc_operand *o)
+{
+   if (index_direct(&o->index[0]))
+      return NULL;
+   nir_def *index = nir_channel(&c->b, read_src(c, insn, o->index[0].relative, nir_type_int32), 0);
+   return nir_umin_imm(&c->b, nir_iadd_imm(&c->b, index, (int32_t)o->range_offset), o->range_last);
+}
+
 static nir_def *
 load_cb(struct ctx *c, const struct dxbc_instruction *insn,
         const struct dxbc_operand *o)
 {
    nir_def *slot, *offset;
-   if (o->index_dimension != 2 || !index_direct(&o->index[0])) {
+   if (c->p->heap_ranges && o->index_dimension == 3 && o->index[0].imm < c->p->heap_ranges) {
+      /* binding tier 3: [heap range][register offset][vector] */
+      nir_def *heap = nir_iadd(&c->b, heap_first(c, (unsigned)o->index[0].imm), index_value(c, insn, &o->index[1]));
+      return dxbc_nir_heap_cbv_row(&c->b, heap, index_value(c, insn, &o->index[2]));
+   }
+   /* the slot of an SM5.1 range may be indexed by a register */
+   if (o->index_dimension != 2 ||
+       (!index_direct(&o->index[0]) && !(c->p->major == 5 && c->p->minor == 1))) {
       fail(c, insn, "constant buffer operand form");
       return zero4(c);
    }
-   slot = nir_imm_int(&c->b, (int)o->index[0].imm);
+   slot = range_register(c, insn, o);
+   slot = slot ? nir_iadd_imm(&c->b, slot, o->index[0].imm)
+               : index_value(c, insn, &o->index[0]);
    offset = nir_ishl_imm(&c->b, index_value(c, insn, &o->index[1]), 4);
    return nir_load_ubo(&c->b, 4, 32, slot, offset, .align_mul = 16,
                        .align_offset = 0, .range_base = 0, .range = ~0u);
@@ -366,7 +418,7 @@ load_file(struct ctx *c, const struct dxbc_instruction *insn,
    case DXBC_OPERAND_INDEXABLE_TEMP: {
       unsigned x = (unsigned)o->index[0].imm;
       if (o->index_dimension != 2 || !index_direct(&o->index[0]) ||
-          x >= MAX_ITEMPS || !c->itemps[x]) {
+          x >= c->num_itemps || !c->itemps[x]) {
          fail(c, insn, "indexable temp operand");
          return zero4(c);
       }
@@ -514,7 +566,7 @@ write_dst(struct ctx *c, const struct dxbc_instruction *insn,
    case DXBC_OPERAND_INDEXABLE_TEMP: {
       unsigned x = (unsigned)o->index[0].imm;
       if (o->index_dimension == 2 && index_direct(&o->index[0]) &&
-          x < MAX_ITEMPS && c->itemps[x]) {
+          x < c->num_itemps && c->itemps[x]) {
          nir_store_deref(b, nir_build_deref_array(b,
             nir_build_deref_var(b, c->itemps[x]), index_value(c, insn, &o->index[1])),
             value, mask);
@@ -533,6 +585,12 @@ write_dst(struct ctx *c, const struct dxbc_instruction *insn,
    case DXBC_OPERAND_OUTPUT_COVERAGE_MASK:
       if (c->mask_reg) {
          nir_build_store_reg(b, value, c->mask_reg, .write_mask = 1);
+         return;
+      }
+      break;
+   case DXBC_OPERAND_OUTPUT_STENCIL_REF:
+      if (c->stencil_reg) {
+         nir_build_store_reg(b, value, c->stencil_reg, .write_mask = 1);
          return;
       }
       break;
@@ -954,6 +1012,13 @@ declare_output(struct ctx *c, const struct dxbc_instruction *insn)
                                 FRAG_RESULT_SAMPLE_MASK, "mask");
       }
       return;
+   case DXBC_OPERAND_OUTPUT_STENCIL_REF:
+      if (!c->stencil_reg) {
+         c->stencil_reg = nir_decl_reg(&c->b, 4, 32, 0);
+         c->stencil_var = make_var(c, nir_var_shader_out, glsl_uint_type(),
+                                   FRAG_RESULT_STENCIL, "stencil");
+      }
+      return;
    default:
       fail(c, insn, "output declaration of operand type %u", o->type);
       return;
@@ -1080,7 +1145,16 @@ declare(struct ctx *c, const struct dxbc_instruction *insn)
          fail(c, insn, "indexable temp declaration");
          return;
       }
-      c->itemp_count[x] = insn->payload[1];
+      if (x >= c->num_itemps) {
+         nir_variable **itemps = realloc(c->itemps, (x + 1) * sizeof(*itemps));
+         if (!itemps) {
+            fail(c, insn, "no memory for indexable temps");
+            return;
+         }
+         memset(itemps + c->num_itemps, 0, (x + 1 - c->num_itemps) * sizeof(*itemps));
+         c->itemps = itemps;
+         c->num_itemps = x + 1;
+      }
       c->itemps[x] = nir_local_variable_create(b->impl,
          glsl_array_type(glsl_uvec4_type(), insn->payload[1], 0), "x");
       return;
@@ -1104,16 +1178,18 @@ declare(struct ctx *c, const struct dxbc_instruction *insn)
       }
       return; /* comments, debug info */
    case DXBC_OP_DCL_CONSTANT_BUFFER:
-      if (!o || o->index_dimension != 2 || o->index[0].imm >= 15) {
+      if (o && c->p->heap_ranges && o->index_dimension == 3 && o->index[0].imm < c->p->heap_ranges)
+         return; /* read through the heap */
+      if (!o || o->index_dimension != 2 || o->index[0].imm >= 15 || o->index[2].imm > 15 - o->index[0].imm) {
          fail(c, insn, "constant buffer declaration");
          return;
       }
-      b->shader->info.num_ubos = MAX2(b->shader->info.num_ubos, (uint8_t)(o->index[0].imm + 1));
+      b->shader->info.num_ubos = MAX2(b->shader->info.num_ubos, (uint8_t)(o->index[0].imm + MAX2(o->index[2].imm, 1u)));
       return;
    case DXBC_OP_DCL_SAMPLER:
       if (o && heap_operand(c, o)) {
          /* C47: a heap sampler range */
-         if (o->index[0].imm >= DXBC_HEAP_RANGE_MAX) {
+         if (o->index[0].imm >= c->p->heap_ranges) {
             fail(c, insn, "heap sampler declaration");
             return;
          }
@@ -1139,7 +1215,7 @@ declare(struct ctx *c, const struct dxbc_instruction *insn)
    case DXBC_OP_DCL_RESOURCE:
       if (o && heap_operand(c, o)) {
          /* C47: a heap range (dxbc_prepare_static_bindings) */
-         if (o->index[0].imm >= DXBC_HEAP_RANGE_MAX || !insn->num_payload) {
+         if (o->index[0].imm >= c->p->heap_ranges || !insn->num_payload) {
             fail(c, insn, "heap range declaration");
             return;
          }
@@ -1301,7 +1377,7 @@ declare(struct ctx *c, const struct dxbc_instruction *insn)
       struct tex_shape shape;
       nir_alu_type type;
       const bool heap = o && heap_operand(c, o); /* C47 */
-      if (heap && u < DXBC_HEAP_RANGE_MAX && insn->num_payload &&
+      if (heap && u < c->p->heap_ranges && insn->num_payload &&
           tex_shape((insn->token0 >> 11) & 0x1fu, &shape) && shape.dim != GLSL_SAMPLER_DIM_MS &&
           shape.dim != GLSL_SAMPLER_DIM_CUBE) {
          c->uav[MAX_UAVS + u].kind = MEM_TYPED;
@@ -1333,7 +1409,7 @@ declare(struct ctx *c, const struct dxbc_instruction *insn)
       bool structured = insn->opcode == DXBC_OP_DCL_UAV_STRUCTURED;
       const bool heap = o && heap_operand(c, o); /* C47: a buffer image in the heap */
       rov_declaration(c, insn);
-      if (u >= (heap ? DXBC_HEAP_RANGE_MAX : c->uav_slots) ||
+      if (u >= (heap ? c->p->heap_ranges : c->uav_slots) ||
           (structured && (!insn->num_payload || !insn->payload[0] || (insn->payload[0] & 3)))) {
          fail(c, insn, "buffer UAV declaration");
          return;
@@ -1351,7 +1427,7 @@ declare(struct ctx *c, const struct dxbc_instruction *insn)
       unsigned t = o ? (unsigned)o->index[0].imm : MAX_RESOURCES;
       bool structured = insn->opcode == DXBC_OP_DCL_RESOURCE_STRUCTURED;
       const bool heap = o && heap_operand(c, o); /* C47: an R32_UINT buffer texture in the heap */
-      if (t >= (heap ? DXBC_HEAP_RANGE_MAX : MAX_RESOURCES) ||
+      if (t >= (heap ? c->p->heap_ranges : MAX_RESOURCES) ||
           (structured && (!insn->num_payload || !insn->payload[0] || (insn->payload[0] & 3)))) {
          fail(c, insn, "buffer SRV declaration");
          return;
@@ -1376,6 +1452,10 @@ declare(struct ctx *c, const struct dxbc_instruction *insn)
          c->res[t].type = nir_type_uint32;
          c->res_kind[t] = structured ? MEM_STRUCTURED : MEM_RAW;
          c->res_stride[t] = structured ? insn->payload[0] : 0;
+         /* SRV-1: also read-only shader buffer DXBC_NIR_SRV_SSBO_SLOT + t */
+         if (c->p->srv_ssbo && t < DXBC_NIR_MAX_SRV_SSBOS)
+            b->shader->info.num_ssbos = MAX2(b->shader->info.num_ssbos,
+                                             (uint8_t)(DXBC_NIR_SRV_SSBO_SLOT + t + 1));
          BITSET_SET(b->shader->info.textures_used, t);
          BITSET_SET(b->shader->info.textures_used_by_txf, t);
       }
@@ -1414,6 +1494,8 @@ store_outputs(struct ctx *c)
       nir_store_var(b, c->depth_var, nir_channel(b, nir_load_reg(b, c->depth_reg), 0), 1);
    if (c->mask_reg)
       nir_store_var(b, c->mask_var, nir_channel(b, nir_load_reg(b, c->mask_reg), 0), 1);
+   if (c->stencil_reg)
+      nir_store_var(b, c->stencil_var, nir_channel(b, nir_load_reg(b, c->stencil_reg), 0), 1);
 }
 
 /* ---------------------------------------------------------------------
@@ -1926,16 +2008,6 @@ tex_shape(unsigned dim, struct tex_shape *s)
    }
 }
 
-/* C34: the register part of an SM5.1 range index (the slot's immediate
- * part is the texture/sampler index) */
-static nir_def *
-range_register(struct ctx *c, const struct dxbc_instruction *insn, const struct dxbc_operand *o)
-{
-   if (index_direct(&o->index[0]))
-      return NULL;
-   return nir_channel(&c->b, read_src(c, insn, o->index[0].relative, nir_type_int32), 0);
-}
-
 static unsigned
 resource_index(struct ctx *c, const struct dxbc_instruction *insn,
                const struct dxbc_operand *o)
@@ -1943,7 +2015,7 @@ resource_index(struct ctx *c, const struct dxbc_instruction *insn,
    if (o->type == DXBC_OPERAND_RESOURCE && heap_operand(c, o)) {
       /* C47: [heap range][register offset] */
       const unsigned t = MAX_RESOURCES + (unsigned)o->index[0].imm;
-      if (o->index[0].imm >= DXBC_HEAP_RANGE_MAX || !c->res[t].declared || c->heap_offset ||
+      if (o->index[0].imm >= c->p->heap_ranges || !c->res[t].declared || c->heap_offset ||
           c->dyn_texture) {
          fail(c, insn, "heap resource operand");
          return 0;
@@ -1969,7 +2041,7 @@ sampler_index(struct ctx *c, const struct dxbc_instruction *insn,
    if (o->type == DXBC_OPERAND_SAMPLER && heap_operand(c, o)) {
       /* C47: [heap sampler range][register offset] */
       const unsigned s = MAX_SAMPLERS + (unsigned)o->index[0].imm;
-      if (o->index[0].imm >= DXBC_HEAP_RANGE_MAX || !c->samp[s].declared || c->sampler_heap_offset || c->dyn_sampler) {
+      if (o->index[0].imm >= c->p->heap_ranges || !c->samp[s].declared || c->sampler_heap_offset || c->dyn_sampler) {
          fail(c, insn, "heap sampler operand");
          return 0;
       }
@@ -1992,7 +2064,7 @@ static nir_def *
 heap_first(struct ctx *c, unsigned h)
 {
    return nir_channel(&c->b, nir_load_ubo(&c->b, 4, 32, nir_imm_int(&c->b, DXBC_HEAP_TABLE_CB),
-                                          nir_imm_int(&c->b, (int)(h * 16u)), .align_mul = 16,
+                                          nir_imm_int(&c->b, (int)dxbc_heap_range_offset(h)), .align_mul = 16,
                                           .align_offset = 0, .range_base = 0, .range = ~0u), 0);
 }
 
@@ -2023,15 +2095,15 @@ uav_heap_counter(struct ctx *c, const struct dxbc_instruction *insn, const struc
 
 /* C47: a UAV operand's entry -- its slot, or MAX_UAVS + heap range for a heap
  * UAV ([range][register offset], dxbc_prepare_static_bindings) -- without
- * emitting code; MAX_UAVS + DXBC_HEAP_RANGE_MAX when malformed */
+ * emitting code; MAX_UAVS + the heap ranges when malformed */
 static unsigned
 uav_entry(const struct ctx *c, const struct dxbc_operand *o)
 {
-   const unsigned none = MAX_UAVS + DXBC_HEAP_RANGE_MAX;
+   const unsigned none = MAX_UAVS + c->p->heap_ranges;
    if (o->type != DXBC_OPERAND_UNORDERED_ACCESS_VIEW || !index_direct(&o->index[0]))
       return none;
    if (heap_operand(c, o))
-      return o->index[0].imm < DXBC_HEAP_RANGE_MAX && c->uav[MAX_UAVS + o->index[0].imm].kind
+      return o->index[0].imm < c->p->heap_ranges && c->uav[MAX_UAVS + o->index[0].imm].kind
                 ? MAX_UAVS + (unsigned)o->index[0].imm : none;
    return o->index[0].imm < c->uav_slots ? (unsigned)o->index[0].imm : none;
 }
@@ -2071,7 +2143,7 @@ heap_sampler(struct ctx *c, nir_tex_instr *tex, unsigned num_srcs, nir_def **min
 {
    nir_builder *b = &c->b;
    nir_def *range = nir_load_ubo(b, 4, 32, nir_imm_int(b, DXBC_HEAP_TABLE_CB),
-                                 nir_imm_int(b, (int)(c->sampler_heap_range * 16u)), .align_mul = 16,
+                                 nir_imm_int(b, (int)dxbc_heap_range_offset(c->sampler_heap_range)), .align_mul = 16,
                                  .align_offset = 0, .range_base = 0, .range = ~0u);
    nir_def *entry = nir_isub(b, nir_iadd(b, nir_channel(b, range, 0), c->sampler_heap_offset), nir_channel(b, range, 1));
    nir_def *word = nir_load_ubo(b, 1, 32, nir_imm_int(b, DXBC_HEAP_TABLE_CB),
@@ -2249,7 +2321,8 @@ emit_ld(struct ctx *c, const struct dxbc_instruction *insn)
       fail(c, insn, "ld resource dimension");
       return;
    }
-   BITSET_SET(b->shader->info.textures_used_by_txf, t);
+   if (t < MAX_RESOURCES) /* a heap range has no slot */
+      BITSET_SET(b->shader->info.textures_used_by_txf, t);
    tex = tex_begin(c, ms ? nir_texop_txf_ms : nir_texop_txf, t, 0, false, 4,
                    &shape, c->res[t].type);
    address = SRC(1, I);
@@ -2342,7 +2415,11 @@ emit_resinfo(struct ctx *c, const struct dxbc_instruction *insn)
       dims = shape.array ? 3 : 2;
    tex = tex_begin(c, nir_texop_txs, t, 0, false, 1, &shape, nir_type_uint32);
    tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+   /* the second query names the same register of the range */
+   nir_def *const dyn_texture = c->dyn_texture, *const heap_offset = c->heap_offset;
    size = tex_finish(c, tex, 1, dims);
+   c->dyn_texture = dyn_texture;
+   c->heap_offset = heap_offset;
    tex = tex_begin(c, nir_texop_query_levels, t, 0, false, 0, &shape, nir_type_uint32);
    levels = tex_finish(c, tex, 0, 1);
    for (unsigned i = 0; i < 3; ++i)
@@ -2765,7 +2842,7 @@ mem_address(struct ctx *c, const struct dxbc_instruction *insn,
    switch (target->type) {
    case DXBC_OPERAND_UNORDERED_ACCESS_VIEW:
       index = uav_entry(c, target);
-      if (index >= MAX_UAVS + DXBC_HEAP_RANGE_MAX || c->uav[index].kind < MEM_RAW) {
+      if (index >= MAX_UAVS + c->p->heap_ranges || c->uav[index].kind < MEM_RAW) {
          fail(c, insn, "buffer UAV u%u", index);
          return nir_imm_int(&c->b, 0);
       }
@@ -2780,9 +2857,9 @@ mem_address(struct ctx *c, const struct dxbc_instruction *insn,
       break;
    case DXBC_OPERAND_RESOURCE:
       if (heap_operand(c, target))
-         index = target->index[0].imm < DXBC_HEAP_RANGE_MAX ? MAX_RESOURCES + (unsigned)target->index[0].imm
-                                                              : MAX_RESOURCES + DXBC_HEAP_RANGE_MAX;
-      if (index >= MAX_RESOURCES + DXBC_HEAP_RANGE_MAX || c->res_kind[index] < MEM_RAW) {
+         index = target->index[0].imm < c->p->heap_ranges ? MAX_RESOURCES + (unsigned)target->index[0].imm
+                                                              : MAX_RESOURCES + c->p->heap_ranges;
+      if (index >= MAX_RESOURCES + c->p->heap_ranges || c->res_kind[index] < MEM_RAW) {
          fail(c, insn, "buffer SRV t%u", index);
          return nir_imm_int(&c->b, 0);
       }
@@ -2823,6 +2900,18 @@ mem_load(struct ctx *c, const struct dxbc_instruction *insn,
       return nir_load_ssbo(b, n, 32, nir_imm_int(b, (int)index), byte_address,
                            .align_mul = 4, .align_offset = 0);
    const bool heap = target->type == DXBC_OPERAND_RESOURCE && heap_operand(c, target);
+   /* the register part of a slot range's index (NULL: a constant register) */
+   nir_def *const dynamic = target->type == DXBC_OPERAND_RESOURCE && !heap ? range_register(c, insn, target) : NULL;
+   /* SRV-1: a raw/structured SRV slot with a shader-buffer twin is one
+    * device load of n dwords (the D3D robustness pass bounds it); a range
+    * indexed at run time reads its texel-buffer views (shader-buffer slots
+    * take no dynamic index) */
+   if (target->type == DXBC_OPERAND_RESOURCE && !heap && !dynamic && c->p->srv_ssbo &&
+       index < DXBC_NIR_MAX_SRV_SSBOS &&
+       (c->res_kind[index] == MEM_RAW || c->res_kind[index] == MEM_STRUCTURED))
+      return nir_load_ssbo(b, n, 32, nir_imm_int(b, (int)(DXBC_NIR_SRV_SSBO_SLOT + index)), byte_address,
+                           .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER,
+                           .align_mul = 4, .align_offset = 0);
    if (heap)
       index = MAX_RESOURCES + (unsigned)target->index[0].imm; /* C47: mem_address validated it */
    for (unsigned i = 0; i < n; ++i) {
@@ -2837,6 +2926,7 @@ mem_load(struct ctx *c, const struct dxbc_instruction *insn,
       } else {
          struct tex_shape shape;
          nir_tex_instr *tex;
+         c->dyn_texture = dynamic;
          tex_shape(DXBC_DIM_BUFFER, &shape);
          tex = tex_begin(c, nir_texop_txf, index, 0, false, 1, &shape, nir_type_uint32);
          tex->coord_components = 1;
@@ -2935,7 +3025,7 @@ uav_image(struct ctx *c, const struct dxbc_instruction *insn, const struct dxbc_
 {
    unsigned u = uav_entry(c, o);
    *bindless = false;
-   if (u >= MAX_UAVS + DXBC_HEAP_RANGE_MAX || c->uav[u].kind != MEM_TYPED) {
+   if (u >= MAX_UAVS + c->p->heap_ranges || c->uav[u].kind != MEM_TYPED) {
       fail(c, insn, "typed UAV operand");
       return NULL;
    }
@@ -3029,7 +3119,7 @@ emit_atomic(struct ctx *c, const struct dxbc_instruction *insn)
    }
    if (target->type == DXBC_OPERAND_UNORDERED_ACCESS_VIEW)
       index = uav_entry(c, target);
-   if (target->type == DXBC_OPERAND_UNORDERED_ACCESS_VIEW && index < MAX_UAVS + DXBC_HEAP_RANGE_MAX &&
+   if (target->type == DXBC_OPERAND_UNORDERED_ACCESS_VIEW && index < MAX_UAVS + c->p->heap_ranges &&
        c->uav[index].kind == MEM_TYPED) {
       struct tex_shape shape;
       bool bindless;
@@ -3100,7 +3190,7 @@ emit_counter(struct ctx *c, const struct dxbc_instruction *insn)
    if (uav->type == DXBC_OPERAND_UNORDERED_ACCESS_VIEW && heap_operand(c, uav)) {
       /* C47: a heap UAV's counter word, an R32_UINT buffer image */
       const unsigned entry = uav_entry(c, uav);
-      if (entry >= MAX_UAVS + DXBC_HEAP_RANGE_MAX || c->uav[entry].kind != MEM_STRUCTURED) {
+      if (entry >= MAX_UAVS + c->p->heap_ranges || c->uav[entry].kind != MEM_STRUCTURED) {
          fail(c, insn, "counter of a non-structured UAV");
          return;
       }
@@ -3148,7 +3238,7 @@ emit_bufinfo(struct ctx *c, const struct dxbc_instruction *insn)
    nir_def *count = NULL;
    if (o->type == DXBC_OPERAND_UNORDERED_ACCESS_VIEW)
       index = uav_entry(c, o);
-   if (o->type == DXBC_OPERAND_UNORDERED_ACCESS_VIEW && index < MAX_UAVS + DXBC_HEAP_RANGE_MAX &&
+   if (o->type == DXBC_OPERAND_UNORDERED_ACCESS_VIEW && index < MAX_UAVS + c->p->heap_ranges &&
        c->uav[index].kind >= MEM_RAW) {
       /* C47: a heap buffer UAV's R32_UINT texels are its dwords */
       count = index >= MAX_UAVS
@@ -3158,7 +3248,7 @@ emit_bufinfo(struct ctx *c, const struct dxbc_instruction *insn)
       if (c->uav[index].kind == MEM_STRUCTURED)
          count = nir_udiv_imm(b, count, c->uav[index].stride);
    } else if (o->type == DXBC_OPERAND_RESOURCE &&
-              (heap_operand(c, o) ? o->index[0].imm < DXBC_HEAP_RANGE_MAX : index < MAX_RESOURCES) &&
+              (heap_operand(c, o) ? o->index[0].imm < c->p->heap_ranges : index < MAX_RESOURCES) &&
               c->res[heap_operand(c, o) ? MAX_RESOURCES + (unsigned)o->index[0].imm : index].declared &&
               c->res[heap_operand(c, o) ? MAX_RESOURCES + (unsigned)o->index[0].imm : index].dim == DXBC_DIM_BUFFER) {
       struct tex_shape shape;
@@ -3168,6 +3258,8 @@ emit_bufinfo(struct ctx *c, const struct dxbc_instruction *insn)
          index = MAX_RESOURCES + (unsigned)o->index[0].imm;
          c->heap_offset = index_value(c, insn, &o->index[1]);
          c->heap_range = (unsigned)o->index[0].imm;
+      } else {
+         c->dyn_texture = range_register(c, insn, o);
       }
       tex_shape(DXBC_DIM_BUFFER, &shape);
       tex = tex_begin(c, nir_texop_txs, index, 0, false, 1, &shape, nir_type_uint32);
@@ -3394,7 +3486,8 @@ hs_begin_phase(struct ctx *c, const struct dxbc_instruction *insn, unsigned kind
    /* registers and indexable temporaries are phase-local */
    memset(c->temps, 0, sizeof(c->temps));
    memset(c->outputs, 0, sizeof(c->outputs));
-   memset(c->itemps, 0, sizeof(c->itemps));
+   if (c->num_itemps)
+      memset(c->itemps, 0, c->num_itemps * sizeof(*c->itemps));
    c->num_temps = 0;
    c->main_done = false;
 }
@@ -3668,6 +3761,16 @@ translate(const struct dxbc_program *program, const struct nir_shader_compiler_o
    if (!c)
       return NULL;
    c->p = program;
+   const unsigned ranges = program->heap_ranges;
+   c->res = calloc(MAX_RESOURCES + ranges, sizeof(*c->res));
+   c->samp = calloc(MAX_SAMPLERS + ranges, sizeof(*c->samp));
+   c->uav = calloc(MAX_UAVS + ranges, sizeof(*c->uav));
+   c->res_kind = calloc(MAX_RESOURCES + ranges, sizeof(*c->res_kind));
+   c->res_stride = calloc(MAX_RESOURCES + ranges, sizeof(*c->res_stride));
+   if (!c->res || !c->samp || !c->uav || !c->res_kind || !c->res_stride) {
+      ctx_free(c);
+      return NULL;
+   }
    c->error = error;
    c->passthrough_registers = passthrough_registers;
    c->passthrough_positions = passthrough_positions;
@@ -3739,7 +3842,7 @@ translate(const struct dxbc_program *program, const struct nir_shader_compiler_o
 
    if (c->failed) {
       ralloc_free(nir);
-      free(c);
+      ctx_free(c);
       return NULL;
    }
    nir->info.num_textures = 0;
@@ -3762,10 +3865,10 @@ translate(const struct dxbc_program *program, const struct nir_shader_compiler_o
       snprintf(error->message, sizeof(error->message), "more than %u buffer UAVs and counters",
                UAV11_SHADER_BUFFERS);
       ralloc_free(nir);
-      free(c);
+      ctx_free(c);
       return NULL;
    }
-   free(c);
+   ctx_free(c);
    return nir;
 }
 
@@ -3790,6 +3893,24 @@ void
 dxbc_nir_lower_fragment_position(nir_shader *nir)
 {
    NIR_PASS(_, nir, nir_lower_wpos_center);
+}
+
+/* The run-time indexed arrays that leave the registers (dxbc_nir_finalize).
+ * One of more than 256 bytes outside compute stays for agx_preprocess_nir. */
+static void
+dxbc_nir_scratch_arrays(struct util_dynarray *vars, void *data)
+{
+   const bool compute = *(const bool *)data;
+   const unsigned one = compute ? DXBC_NIR_SCRATCH_ARRAY_BYTES : DXBC_NIR_ASAHI_SCRATCH_ARRAY_BYTES;
+   unsigned small = 0, size, align;
+   util_dynarray_foreach(vars, nir_variable *, var) {
+      glsl_get_natural_size_align_bytes((*var)->type, &size, &align);
+      small += size <= one ? size : 0;
+   }
+   util_dynarray_foreach(vars, nir_variable *, var) {
+      glsl_get_natural_size_align_bytes((*var)->type, &size, &align);
+      (*var)->data.pass_flags = size > one ? compute : small > DXBC_NIR_SCRATCH_SUM_BYTES;
+   }
 }
 
 void
@@ -3870,32 +3991,34 @@ dxbc_nir_finalize(nir_shader *nir)
     * APPLE_AGX_D3D_SCRATCH_ARRAYS=0 keeps Asahi's rule alone, for a hardware
     * comparison. */
    const char *scratch_arrays = getenv("APPLE_AGX_D3D_SCRATCH_ARRAYS");
-   if (nir->info.stage == MESA_SHADER_COMPUTE && (!scratch_arrays || strcmp(scratch_arrays, "0")))
-      NIR_PASS(_, nir, nir_lower_vars_to_scratch, DXBC_NIR_SCRATCH_ARRAY_BYTES, glsl_get_natural_size_align_bytes,
-               glsl_get_word_size_align_bytes);
+   bool compute = nir->info.stage == MESA_SHADER_COMPUTE;
+   if (!scratch_arrays || strcmp(scratch_arrays, "0"))
+      NIR_PASS(_, nir, nir_lower_vars_to_scratch_global, glsl_get_word_size_align_bytes, dxbc_nir_scratch_arrays,
+               &compute);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
    nir_validate_shader(nir, "dxbc_nir_finalize");
 }
 
-/* RC75: masks[0] constant-buffer slots, masks[1] UAV (shader-buffer) slots */
+/* RC75: masks[0] constant-buffer slots, masks[1] UAV (shader-buffer) slots;
+ * masks[2] and masks[3]: those with an unchecked access */
 static bool
 dxbc_nir_mark_root_view(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   const uint32_t *masks = (const uint32_t *)data;
-   uint32_t mask;
+   uint32_t *masks = (uint32_t *)data;
+   unsigned kind;
    unsigned src;
    (void)b;
    switch (intr->intrinsic) {
    case nir_intrinsic_load_ubo:
-      mask = masks[0];
+      kind = 0;
       src = 0;
       break;
    case nir_intrinsic_load_ssbo:
-      mask = masks[1];
+      kind = 1;
       src = 0;
       break;
    case nir_intrinsic_store_ssbo:
-      mask = masks[1];
+      kind = 1;
       src = 1;
       break;
    default:
@@ -3904,22 +4027,62 @@ dxbc_nir_mark_root_view(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (!nir_src_is_const(intr->src[src]))
       return false;
    const uint64_t slot = nir_src_as_uint(intr->src[src]);
-   if (slot >= 32u || !(mask & (1u << slot)) || (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS))
+   if (slot >= 32u || !(masks[kind] & (1u << slot)))
+      return false;
+   masks[2 + kind] |= 1u << slot;
+   if (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS)
       return false;
    nir_intrinsic_set_access(intr, (enum gl_access_qualifier)(nir_intrinsic_access(intr) | ACCESS_IN_BOUNDS));
    return true;
 }
 
 bool
-dxbc_nir_mark_root_views(nir_shader *nir, uint32_t cbv_slots, uint32_t uav_slots)
+dxbc_nir_mark_root_views(nir_shader *nir, uint32_t cbv_slots, uint32_t uav_slots, uint32_t used[2])
 {
-   /* root UAVs have no counter (their slots are below DXBC_NIR_UAV_COUNTER_SLOT) */
-   const uint32_t masks[2] = {cbv_slots, uav_slots & ((1u << DXBC_NIR_MAX_UAVS) - 1u)};
+   if (used)
+      used[0] = used[1] = 0u;
+   /* root UAVs have no counter (their slots are below DXBC_NIR_UAV_COUNTER_SLOT);
+    * SRV-1: root SRVs read as shader buffers sit at DXBC_NIR_SRV_SSBO_SLOT + t */
+   const uint32_t srv_bits = ((1u << DXBC_NIR_MAX_SRV_SSBOS) - 1u) << DXBC_NIR_SRV_SSBO_SLOT;
+   uint32_t masks[4] = {cbv_slots, uav_slots & (((1u << DXBC_NIR_MAX_UAVS) - 1u) | srv_bits), 0u, 0u};
    if (!nir || (!masks[0] && !masks[1]))
       return false;
    /* slot indices built as base + array index fold to constants */
    NIR_PASS(_, nir, nir_opt_constant_folding);
-   return nir_shader_intrinsics_pass(nir, dxbc_nir_mark_root_view, nir_metadata_all, (void *)masks);
+   const bool marked = nir_shader_intrinsics_pass(nir, dxbc_nir_mark_root_view, nir_metadata_all, masks);
+   if (used) {
+      used[0] = masks[2];
+      used[1] = masks[3];
+   }
+   return marked;
+}
+
+bool
+dxbc_nir_move_constant_buffer(nir_shader *nir, unsigned from, unsigned to)
+{
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   for (unsigned pass = 0; pass < 2; ++pass)
+      nir_foreach_function_impl(impl, nir) {
+         nir_builder b = nir_builder_create(impl);
+         nir_foreach_block(block, impl)
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+               if (load->intrinsic != nir_intrinsic_load_ubo)
+                  continue;
+               if (!nir_src_is_const(load->src[0]))
+                  return false;
+               if (!pass || nir_src_as_uint(load->src[0]) != from)
+                  continue;
+               b.cursor = nir_before_instr(instr);
+               nir_src_rewrite(&load->src[0], nir_imm_int(&b, (int)to));
+            }
+         if (pass)
+            nir_progress(true, impl, nir_metadata_control_flow);
+      }
+   nir->info.num_ubos = MAX2(nir->info.num_ubos, (uint8_t)(to + 1u));
+   return true;
 }
 
 void
@@ -4168,6 +4331,81 @@ fail:
    return false;
 }
 
+static bool dxbc_nir_intrinsic_reads_memory(const nir_intrinsic_instr *intr)
+{
+   const char *name = nir_intrinsic_infos[intr->intrinsic].name;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_deref:
+   case nir_intrinsic_store_deref:
+   case nir_intrinsic_deref_atomic:
+   case nir_intrinsic_deref_atomic_swap:
+      return nir_deref_mode_may_be(nir_src_as_deref(intr->src[0]), nir_var_mem_ssbo | nir_var_mem_global |
+                                   nir_var_image);
+   default:
+      return strstr(name, "image") || strstr(name, "ssbo") || strstr(name, "global") || strstr(name, "atomic");
+   }
+}
+
+unsigned dxbc_nir_memory_access(const struct nir_shader *nir)
+{
+   unsigned access = DXBC_NIR_MEMORY_NONE;
+   if (!nir) return DXBC_NIR_MEMORY_WRITE;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic) continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (nir_intrinsic_writes_external_memory(intr)) return DXBC_NIR_MEMORY_WRITE;
+            if (dxbc_nir_intrinsic_reads_memory(intr)) access = DXBC_NIR_MEMORY_READ;
+         }
+      }
+   }
+   return access;
+}
+
+uint32_t dxbc_nir_uav_no_store(const struct nir_shader *nir)
+{
+   uint32_t none = DXBC_NIR_NO_TABLE_STORE | ((1u << DXBC_UAV_DIMENSION_SLOTS) - 1u);
+   if (!nir) return 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic) continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            unsigned source = 0;
+            bool image = false;
+            if (!nir_intrinsic_writes_external_memory(intr)) continue;
+            switch (intr->intrinsic) {
+            case nir_intrinsic_image_store:
+            case nir_intrinsic_image_atomic:
+            case nir_intrinsic_image_atomic_swap:
+               image = true;
+               break;
+            case nir_intrinsic_store_ssbo: source = 1; break;
+            case nir_intrinsic_ssbo_atomic:
+            case nir_intrinsic_ssbo_atomic_swap:
+               break;
+            case nir_intrinsic_bindless_image_store:
+            case nir_intrinsic_bindless_image_atomic:
+            case nir_intrinsic_bindless_image_atomic_swap:
+               none &= ~DXBC_NIR_NO_TABLE_STORE;
+               continue;
+            default:
+               return 0; /* global, deref and anything new */
+            }
+            if (!nir_src_is_const(intr->src[source])) return 0;
+            unsigned slot = nir_src_as_uint(intr->src[source]);
+            if (!image && slot >= DXBC_NIR_UAV_COUNTER_SLOT &&
+                slot < DXBC_NIR_UAV_COUNTER_SLOT + DXBC_UAV_DIMENSION_SLOTS)
+               slot -= DXBC_NIR_UAV_COUNTER_SLOT;
+            if (slot >= DXBC_UAV_DIMENSION_SLOTS) return 0;
+            none &= ~(1u << slot);
+         }
+      }
+   }
+   return none;
+}
+
 /* C23: retain only the new 1D/non-1D distinction; existing other UAV
  * dimensions keep their prior owner policy. Gather before native consumes NIR. */
 bool dxbc_nir_uav_dimensions(const struct nir_shader *nir,
@@ -4215,6 +4453,11 @@ bool dxbc_nir_uav_dimensions(const struct nir_shader *nir,
             }
             if (!nir_src_is_const(intr->src[source])) goto fail;
             unsigned slot = nir_src_as_uint(intr->src[source]);
+            /* SRV-1: shader buffers DXBC_NIR_SRV_SSBO_SLOT.. are SRVs, not UAVs
+             * (EXP2389: counting them refused the pipeline, device removed) */
+            if (!image && slot >= DXBC_NIR_SRV_SSBO_SLOT &&
+                slot < DXBC_NIR_SRV_SSBO_SLOT + DXBC_NIR_MAX_SRV_SSBOS)
+               continue;
             if (!image && slot >= DXBC_NIR_UAV_COUNTER_SLOT &&
                 slot < DXBC_NIR_UAV_COUNTER_SLOT + DXBC_UAV_DIMENSION_SLOTS)
                slot -= DXBC_NIR_UAV_COUNTER_SLOT;

@@ -107,7 +107,7 @@ int main(void) {
 typedef int NTSTATUS, BOOLEAN;
 typedef struct { void *GpuvaG3State; int SysmemGpuMap,LiveRequested; unsigned LiveAdditivePaging; unsigned GpuPrivateCached; struct {unsigned PagingNode;} ObjectAdapter; } ADMISSION_CONTEXT;
 typedef struct { ADMISSION_CONTEXT *Adapter; int Lock,JobEvent,Processes;
- APPLE_AGX_GPUVA_V5_CLIENT Client; } ADMISSION_G3_STATE;
+ APPLE_AGX_GPUVA_V5_CLIENT Client; int Registry,NativeReadyRuns; } ADMISSION_G3_STATE;
 #define PASSIVE_LEVEL 0
 #define STATUS_INVALID_DEVICE_STATE -1
 #define STATUS_INSUFFICIENT_RESOURCES -2
@@ -138,12 +138,24 @@ bool AppleAgxGpuvaV5ClientHasSysmem(APPLE_AGX_GPUVA_V5_CLIENT *c) {(void)c;++que
 bool AppleAgxGpuvaV5ClientHasPrivateCached(APPLE_AGX_GPUVA_V5_CLIENT *c) {(void)c;assert(0);return false;}
 bool AppleAgxGpuvaV5ClientHasLiveAdditive(APPLE_AGX_GPUVA_V5_CLIENT *c) {(void)c;++live_queries;return live_supported;}
 static void AdmissionG3AttachMailbox(ADMISSION_G3_STATE *s) {(void)s;++attached;}
+static int AdmissionBrokerRunDisabled(ADMISSION_CONTEXT *c) {assert(irql==0);(void)c;return 0;}
+bool AppleAgxGpuvaV5ClientEnableRuns(APPLE_AGX_GPUVA_V5_CLIENT *c) {(void)c;return false;}
+/* Wom1PagingIndexGrow: read once, before the state is published. */
+static int AdmissionPagingIndexGrowOn(ADMISSION_CONTEXT *c) {assert(irql==0);assert(!c->GpuvaG3State);return 0;}
+/* Wom1NativeReadyRuns: read at most once, before the state is published. */
+static int ready_reads;
+static int __attribute__((unused)) AdmissionNativeReadyRunsOn(ADMISSION_CONTEXT *c)
+{assert(irql==0);assert(!c->GpuvaG3State);++ready_reads;return 1;}
+static void AdmissionG3FreeNode(void *o,void *p) {(void)o;(void)p;}
+static void AppleAgxGpuvaG3RegistrySetIndexGrow(int *r,bool grow,void (*f)(void *,void *),void *o)
+{assert(!grow && f==AdmissionG3FreeNode && !o);*r=0;}
 static void AdmissionG3RecordLiveAdditiveState(ADMISSION_CONTEXT *a,int requested,
  const APPLE_AGX_GPUVA_V5_CLIENT *c) {(void)a;(void)requested;(void)c;}
 ''' + start + r'''
 int main(void) {
  ADMISSION_CONTEXT c={0};
  assert(AdmissionGpuvaG3Start(&c)==0 && !queries && attached==1);
+ assert(ready_reads<=1 && ((ADMISSION_G3_STATE *)c.GpuvaG3State)->NativeReadyRuns==ready_reads);
  assert(!live_queries&&!c.LiveAdditivePaging&&!c.ObjectAdapter.PagingNode);
  free(c.GpuvaG3State);c.GpuvaG3State=NULL;c.SysmemGpuMap=1;
  assert(AdmissionGpuvaG3Start(&c)==STATUS_NOT_SUPPORTED);

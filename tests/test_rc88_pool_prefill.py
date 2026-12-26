@@ -176,7 +176,11 @@ class PoolPrefill(unittest.TestCase):
         unlock = function(source, 'AdmissionMemoryPoolUnlock')
         self.assertLess(unlock.index('AdmissionPoolPrefillQueueLocked(pool);'),
                         unlock.index('ExReleaseFastMutex(&pool->Lock);'))
-        stop = function(source, 'AdmissionPoolDemandStop')
+        # RQ-1: the stop head is AdmissionPoolQuiesceRuntime, run by
+        # AdmissionPoolDemandStop and first by RemoveDevice.
+        self.assertIn('AdmissionPoolQuiesceRuntime(pool);',
+                      function(source, 'AdmissionPoolDemandStop'))
+        stop = function(source, 'AdmissionPoolQuiesceRuntime')
         barrier = stop.index('ExAcquireFastMutex(&pool->Lock);')
         self.assertLess(stop.index('InterlockedExchange(&pool->Stopping, 1);'), barrier)
         self.assertLess(barrier, stop.index('InterlockedCompareExchange(&pool->WorkPending, 0, 0)'))

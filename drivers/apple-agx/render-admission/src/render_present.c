@@ -14,20 +14,112 @@ static int RectContains(const APPLE_AGX_GDI_RECT *outer,
       inner->Bottom <= outer->Bottom;
 }
 
-static int GeometryValid(const ADMISSION_PRESENT_BLT_COMMAND *c) {
+unsigned int AdmissionPresentFormatPair(unsigned int Source,
+                                        unsigned int Destination) {
+  unsigned int swap, opaque;
+  if ((Destination != ADMISSION_ALLOCATION_FORMAT_A8R8G8B8 &&
+       Destination != ADMISSION_ALLOCATION_FORMAT_X8R8G8B8) ||
+      (Source != ADMISSION_ALLOCATION_FORMAT_A8R8G8B8 &&
+       Source != ADMISSION_ALLOCATION_FORMAT_X8R8G8B8 &&
+       Source != ADMISSION_ALLOCATION_FORMAT_A8B8G8R8 &&
+       Source != ADMISSION_ALLOCATION_FORMAT_X8B8G8R8))
+    return ADMISSION_PRESENT_PAIR_REFUSED;
+  swap = Source == ADMISSION_ALLOCATION_FORMAT_A8B8G8R8 ||
+         Source == ADMISSION_ALLOCATION_FORMAT_X8B8G8R8;
+  opaque = Destination == ADMISSION_ALLOCATION_FORMAT_A8R8G8B8 &&
+           (Source == ADMISSION_ALLOCATION_FORMAT_X8R8G8B8 ||
+            Source == ADMISSION_ALLOCATION_FORMAT_X8B8G8R8);
+  return ADMISSION_PRESENT_PAIR_COPY |
+         (swap ? ADMISSION_PRESENT_PAIR_SWAP : 0u) |
+         (opaque ? ADMISSION_PRESENT_PAIR_OPAQUE : 0u);
+}
+
+unsigned int AdmissionPresentPair(
+    const ADMISSION_PRESENT_BLT_COMMAND *Command) {
+  unsigned int source = Command->SourceDescription.Format;
+  unsigned int destination = Command->DestinationDescription.Format;
+  /* Red and blue exchanged on both sides is the same work. 21/22 and 32/33
+   * are the BGRA and RGBA formats in the same order. */
+  if (Command->Version == ADMISSION_PRESENT_BLT_GPUONLY_VERSION &&
+      (destination == ADMISSION_ALLOCATION_FORMAT_A8B8G8R8 ||
+       destination == ADMISSION_ALLOCATION_FORMAT_X8B8G8R8)) {
+    const unsigned int apart = ADMISSION_ALLOCATION_FORMAT_A8B8G8R8 -
+                               ADMISSION_ALLOCATION_FORMAT_A8R8G8B8;
+    destination -= apart;
+    if (source == ADMISSION_ALLOCATION_FORMAT_A8B8G8R8 ||
+        source == ADMISSION_ALLOCATION_FORMAT_X8B8G8R8)
+      source -= apart;
+    else if (source == ADMISSION_ALLOCATION_FORMAT_A8R8G8B8 ||
+             source == ADMISSION_ALLOCATION_FORMAT_X8R8G8B8)
+      source += apart;
+  }
+  return AdmissionPresentFormatPair(source, destination);
+}
+
+static int SignedRectValid(const APPLE_AGX_GDI_RECT *r) {
+  const int left = (int)r->Left, top = (int)r->Top;
+  const int right = (int)r->Right, bottom = (int)r->Bottom;
+  const int limit = ADMISSION_PRESENT_BLT_MAX_EXTENT;
+  return left >= -limit && top >= -limit && right <= limit &&
+         bottom <= limit && left < right && top < bottom;
+}
+
+/* The destination rectangle may reach past the destination surface: a window
+ * smaller than its back buffer. The sub-rects are what is written, and every
+ * one of them must lie inside both (SubRectValid). */
+static unsigned int GeometryRefusal(const ADMISSION_PRESENT_BLT_COMMAND *c) {
+  const int gpu_only = c->Version == ADMISSION_PRESENT_BLT_GPUONLY_VERSION;
   const ADMISSION_ALLOCATION_DESCRIPTION *s = &c->SourceDescription;
   const ADMISSION_ALLOCATION_DESCRIPTION *d = &c->DestinationDescription;
-  return AdmissionAllocationDescriptionValid(s) &&
-      AdmissionAllocationDescriptionValid(d) &&
-      s->BytesPerPixel == 4u && d->BytesPerPixel == 4u &&
-      s->Format == 21u && d->Format == 21u && c->ContextToken != 0ULL &&
-      RectValid(&c->SourceRect) && RectValid(&c->DestinationRect) &&
-      c->SourceRect.Right <= s->Width && c->SourceRect.Bottom <= s->Height &&
-      c->DestinationRect.Right <= d->Width && c->DestinationRect.Bottom <= d->Height &&
-      c->SourceRect.Right - c->SourceRect.Left ==
-          c->DestinationRect.Right - c->DestinationRect.Left &&
-      c->SourceRect.Bottom - c->SourceRect.Top ==
-          c->DestinationRect.Bottom - c->DestinationRect.Top;
+  if (c->ContextToken == 0ULL)
+    return ADMISSION_PRESENT_BLT_BAD_ARGUMENT;
+  if (!AdmissionAllocationDescriptionValid(s) ||
+      !AdmissionAllocationDescriptionValid(d) ||
+      s->BytesPerPixel != 4u || d->BytesPerPixel != 4u)
+    return ADMISSION_PRESENT_BLT_BAD_DESCRIPTION;
+  if (AdmissionPresentPair(c) == ADMISSION_PRESENT_PAIR_REFUSED)
+    return ADMISSION_PRESENT_BLT_BAD_FORMAT_PAIR;
+  if (!RectValid(&c->SourceRect) ||
+      !(gpu_only ? SignedRectValid(&c->DestinationRect)
+                 : RectValid(&c->DestinationRect)) ||
+      c->SourceRect.Right > s->Width || c->SourceRect.Bottom > s->Height)
+    return ADMISSION_PRESENT_BLT_BAD_RECT;
+  if (gpu_only)
+    return ADMISSION_PRESENT_BLT_ACCEPTED;
+  if (c->SourceRect.Right - c->SourceRect.Left !=
+          c->DestinationRect.Right - c->DestinationRect.Left ||
+      c->SourceRect.Bottom - c->SourceRect.Top !=
+          c->DestinationRect.Bottom - c->DestinationRect.Top)
+    return ADMISSION_PRESENT_BLT_STRETCH;
+  return ADMISSION_PRESENT_BLT_ACCEPTED;
+}
+
+static int GeometryValid(const ADMISSION_PRESENT_BLT_COMMAND *c) {
+  return GeometryRefusal(c) == ADMISSION_PRESENT_BLT_ACCEPTED;
+}
+
+static int SubRectValid(const ADMISSION_PRESENT_BLT_COMMAND *c,
+                        const APPLE_AGX_GDI_RECT *r) {
+  if (c->Version == ADMISSION_PRESENT_BLT_GPUONLY_VERSION
+          ? !RectValid(r) || r->Right > ADMISSION_PRESENT_BLT_MAX_EXTENT ||
+                r->Bottom > ADMISSION_PRESENT_BLT_MAX_EXTENT ||
+                (int)r->Left < (int)c->DestinationRect.Left ||
+                (int)r->Top < (int)c->DestinationRect.Top ||
+                (int)r->Right > (int)c->DestinationRect.Right ||
+                (int)r->Bottom > (int)c->DestinationRect.Bottom
+          : !RectContains(&c->DestinationRect, r))
+    return 0;
+  return r->Right <= c->DestinationDescription.Width &&
+      r->Bottom <= c->DestinationDescription.Height;
+}
+
+int AdmissionPresentBltFlags(unsigned int Flags) {
+  return (Flags & ~ADMISSION_PRESENT_FLAG_LINEAR_TO_SRGB) == 1u;
+}
+
+int AdmissionPresentColourReady(unsigned int Flags, unsigned int SrgbEncoded) {
+  return (Flags & ADMISSION_PRESENT_FLAG_LINEAR_TO_SRGB) == 0u ||
+      SrgbEncoded != 0u;
 }
 
 int AdmissionPresentLocationEncode(unsigned int Segment,
@@ -61,7 +153,7 @@ int AdmissionPresentBltEncode(const ADMISSION_PRESENT_BLT_INPUT *Input,
       !GeometryValid(&Input->Command) || Capacity < sizeof(c) + sizeof(*Input->Rects))
     return 0;
   for (index = 0; index < Input->RectCount; ++index)
-    if (!RectContains(&Input->Command.DestinationRect, &Input->Rects[index]))
+    if (!SubRectValid(&Input->Command, &Input->Rects[index]))
       return 0;
   if (Capacity > ADMISSION_PRESENT_BLT_DMA_MAX)
     Capacity = ADMISSION_PRESENT_BLT_DMA_MAX;
@@ -80,9 +172,9 @@ int AdmissionPresentBltEncode(const ADMISSION_PRESENT_BLT_INPUT *Input,
     return 0;
   c = Input->Command;
   c.Magic = ADMISSION_PRESENT_BLT_MAGIC;
-  c.Version = Input->Command.Version == ADMISSION_PRESENT_BLT_GPUVA_VERSION ?
-                  ADMISSION_PRESENT_BLT_GPUVA_VERSION :
-                  ADMISSION_PRESENT_BLT_VERSION;
+  c.Version = Input->Command.Version == ADMISSION_PRESENT_BLT_GPUVA_VERSION ||
+              Input->Command.Version == ADMISSION_PRESENT_BLT_GPUONLY_VERSION ?
+                  Input->Command.Version : ADMISSION_PRESENT_BLT_VERSION;
   c.RectCount = count;
   c.Bytes = (unsigned int)sizeof(c) + count * (unsigned int)sizeof(*Input->Rects);
   memcpy(Buffer, &c, sizeof(c));
@@ -91,6 +183,24 @@ int AdmissionPresentBltEncode(const ADMISSION_PRESENT_BLT_INPUT *Input,
   *BytesUsed = c.Bytes;
   *NextRect = Input->MultipassOffset + count;
   return 1;
+}
+
+/* For an input AdmissionPresentBltEncode has just refused with room for one
+ * rectangle: what is left for a valid input is the split overlap. */
+unsigned int AdmissionPresentBltRefusal(
+    const ADMISSION_PRESENT_BLT_INPUT *Input) {
+  unsigned int index, reason;
+  if (!Input || !Input->Rects || !Input->RectCount ||
+      Input->MultipassOffset >= Input->RectCount)
+    return ADMISSION_PRESENT_BLT_BAD_ARGUMENT;
+  reason = GeometryRefusal(&Input->Command);
+  if (reason != ADMISSION_PRESENT_BLT_ACCEPTED)
+    return reason;
+  for (index = 0u; index < Input->RectCount; ++index)
+    if (!SubRectValid(&Input->Command, &Input->Rects[index]))
+      return ADMISSION_PRESENT_BLT_BAD_SUBRECT;
+  return Input->SameAllocation ? ADMISSION_PRESENT_BLT_SPLIT_OVERLAP
+                               : ADMISSION_PRESENT_BLT_ACCEPTED;
 }
 
 int AdmissionPresentBltValidate(const void *Buffer, unsigned int Bytes,
@@ -104,12 +214,13 @@ int AdmissionPresentBltValidate(const void *Buffer, unsigned int Bytes,
   memcpy(&c, Buffer, sizeof(c));
   if (c.Magic != ADMISSION_PRESENT_BLT_MAGIC ||
       (c.Version != ADMISSION_PRESENT_BLT_VERSION &&
-       c.Version != ADMISSION_PRESENT_BLT_GPUVA_VERSION) ||
+       c.Version != ADMISSION_PRESENT_BLT_GPUVA_VERSION &&
+       c.Version != ADMISSION_PRESENT_BLT_GPUONLY_VERSION) ||
       c.Bytes != Bytes || !c.RectCount ||
       c.RectCount > (Bytes - sizeof(c)) / sizeof(rect) ||
       Bytes != sizeof(c) + c.RectCount * sizeof(rect) || !GeometryValid(&c))
     return 0;
-  if (c.Version == ADMISSION_PRESENT_BLT_GPUVA_VERSION) {
+  if (c.Version != ADMISSION_PRESENT_BLT_VERSION) {
     if (c.SourceLocation < 0x4000ULL ||
         c.DestinationLocation < 0x4000ULL ||
         c.SourceLocation >= (1ULL << 39) ||
@@ -127,7 +238,7 @@ int AdmissionPresentBltValidate(const void *Buffer, unsigned int Bytes,
   }
   for (index = 0; index < c.RectCount; ++index) {
     memcpy(&rect, (const unsigned char *)Buffer + sizeof(c) + index * sizeof(rect), sizeof(rect));
-    if (!RectContains(&c.DestinationRect, &rect))
+    if (!SubRectValid(&c, &rect))
       return 0;
   }
   *Command = c;
@@ -137,7 +248,9 @@ int AdmissionPresentBltValidate(const void *Buffer, unsigned int Bytes,
 int AdmissionPresentBltScratchBytes(const ADMISSION_PRESENT_BLT_COMMAND *Command,
     unsigned int *Bytes) {
   unsigned long long size;
-  if (!Command || !Bytes || !GeometryValid(Command))
+  if (!Command || !Bytes ||
+      Command->Version == ADMISSION_PRESENT_BLT_GPUONLY_VERSION ||
+      !GeometryValid(Command))
     return 0;
   size = (unsigned long long)(Command->SourceRect.Right - Command->SourceRect.Left) *
       (Command->SourceRect.Bottom - Command->SourceRect.Top) * 4ULL;
@@ -157,7 +270,10 @@ int AdmissionPresentBltExecute(const void *Buffer, unsigned int Bytes,
   unsigned long long source_offset, destination_offset, scratch_offset;
   if (!ReadSource || !WriteDestination || !Scratch || !BytesCopied ||
       !AdmissionPresentBltValidate(Buffer, Bytes, 1, &c) ||
-      !AdmissionPresentBltScratchBytes(&c, &needed) || ScratchBytes < needed)
+      !AdmissionPresentBltScratchBytes(&c, &needed) || ScratchBytes < needed ||
+      /* The CPU copies pixels unchanged; only the GPU job converts. */
+      AdmissionPresentFormatPair(c.SourceDescription.Format,
+          c.DestinationDescription.Format) != ADMISSION_PRESENT_PAIR_COPY)
     return 0;
   *BytesCopied = 0;
   width = c.SourceRect.Right - c.SourceRect.Left;

@@ -58,6 +58,8 @@ dispatches as counts, and ignore other processes.
 """
 from pathlib import Path
 import importlib.util
+import re
+import subprocess
 import tempfile
 import unittest
 
@@ -140,6 +142,25 @@ class CompiledCost(unittest.TestCase):
         self.assertTrue(robust and unchecked, source)
         return robust, unchecked
 
+    def test_64_bit_integer_shaders_compile_to_agx(self):
+        # WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? The driver reports
+        # Int64Ops: arithmetic, division, conversion, buffer and groupshared
+        # access and wave operations on 64-bit integers must pass the real
+        # backend (an instruction it cannot select aborts the process) and
+        # stay in registers.
+        for name in ('arith', 'local', 'wave'):
+            for cost in self.costs(ROOT / f'tests/fixtures/dxil/c44/int64_{name}.dxil'):
+                self.assertEqual((cost['spills'], cost['scratch']), (0, 0), name)
+
+    def test_stencil_reference_shader_compiles_to_agx(self):
+        # WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? The driver reports
+        # ShaderSpecifiedStencilRef: a discarding pixel shader that writes the
+        # stencil value must pass the real backend, not only the translation.
+        r = subprocess.run([str(self.binary), str(ROOT / 'tests/fixtures/dxil/c44/stencil_ref_ps.dxil'), '--fs-backend'],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout[-400:] + r.stderr[-400:])
+        self.assertRegex(r.stdout, r'COST stage')
+
     def test_uav_reads_overlap_and_the_store_is_one_branch(self):
         # WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? RC74: the loads of
         # a shader must not each sit in their own branch (the backend waits
@@ -175,6 +196,21 @@ class CompiledCost(unittest.TestCase):
         self.assertEqual(small, self.tool.cost(self.binary, '--synthetic-local-array=16', env=asahi_rule))
         self.assertEqual(small['scratch'], 0)
 
+    def test_many_small_temp_arrays_live_on_the_stack(self):
+        # WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? 80 arrays of 64 bytes each passed the size rule one by one:
+        # all of them in registers, with an if tree at every access.
+        asahi_rule = {'APPLE_AGX_D3D_SCRATCH_ARRAYS': '0'}
+        for arrays, elements in ((9, 16), (33, 4), (40, 16)):
+            with self.subTest(arrays=arrays, elements=elements):
+                source = f'--synthetic-local-array={elements}x{arrays}'
+                stack = self.tool.cost(self.binary, source)
+                registers = self.tool.cost(self.binary, source, env=asahi_rule)
+                self.assertGreaterEqual(stack['scratch'], 4 * elements * arrays)
+                self.assertLess(stack['instrs'], registers['instrs'])
+                self.assertLessEqual(stack['gprs'], registers['gprs'])
+        few = self.tool.cost(self.binary, '--synthetic-local-array=16x8')  # 512 bytes, the register file
+        self.assertEqual(few, self.tool.cost(self.binary, '--synthetic-local-array=16x8', env=asahi_rule))
+
     def test_root_descriptor_slots_compile_unchecked(self):
         for source in ('--synthetic-uav-reads=4', FIXTURE):
             with self.subTest(source=str(source)):
@@ -187,6 +223,68 @@ class CompiledCost(unittest.TestCase):
                 # a slot that is not a root descriptor keeps its checks
                 table = self.tool.cost(self.binary, source, '--root-views=0,0')
                 self.assertEqual(table, robust)
+
+    def test_dxil_buffer_srvs_become_shader_buffer_loads_under_srv1(self):
+        # WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? SRV-1 must reach the
+        # DXIL frontend too: dxil-spirv reads a raw/structured SRV bound as an
+        # R32_UINT texel buffer one dword per fetch. Under --srv-ssbo
+        # (APPLE_AGX_D3D12_SRV_SSBO) c44/par_cs's ByteAddressBuffer t2 and
+        # StructuredBuffer<uint2> t3 reads leave the texture unit (the typed
+        # Buffer<float4> t1 and Texture2D t0 stay texture reads), and the
+        # shader gets cheaper.
+        source = ROOT / 'tests/fixtures/dxil/c44/par_cs.dxil'
+        off = self.tool.cost(self.binary, source, '--root-views=0,0', '--production')
+        on = self.tool.cost(self.binary, source, '--root-views=0,0', '--production', '--srv-ssbo')
+        self.assertEqual((off['nir-tex'], on['nir-tex']), (11, 7))
+        self.assertLess(on['instrs'], off['instrs'])
+
+    def test_12_byte_texels_never_reach_the_texture_unit(self):
+        # WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? The texture unit has no 12-byte format: a fetch past the end of
+        # such a view left other data in the destination (EXP3223 SRV2A). Every 12-byte memory load must sit under a test
+        # of the format code (0x36) alone, so that the fetch in the else branch never sees the format.
+        header = (ROOT / 'drivers/apple-agx/windows/icd/agx_d3d12_probe_cs_srv2.h').read_text()
+        data = bytes(int(x) & 255 for x in re.findall(r'(-?\d+)\s*[,}]', header[header.index('{'):]))
+        at = data.index(b'SHEX')
+        with tempfile.TemporaryDirectory(prefix='texel12-') as directory:
+            tokens = Path(directory) / 'srv2.bin'
+            tokens.write_bytes(data[at + 8:at + 8 + int.from_bytes(data[at + 4:at + 8], 'little')])
+            nir = subprocess.run([str(self.binary), str(tokens), '--print-nir'], capture_output=True, text=True, check=True)
+        lines = (nir.stdout + nir.stderr).splitlines()
+        condition, tests = None, []
+        for line in lines:
+            if match := re.match(r'\s*if (%\d+) \{', line):
+                condition = match.group(1)
+            elif re.search(r'32x3\s+%\d+ = @load_global_constant', line):
+                tests.append(next(l for l in lines if re.search(r'\s' + condition + r' = ', l)))
+        self.assertEqual(len(tests), 10) # typed4, typed8, typed12, typed2, 3 + 3 structured words
+        for line in tests:
+            self.assertRegex(line, r'= ieq %\d+, %\d+ \(0x36\)')
+
+    def test_typed_buffer_uavs_add_the_start_of_their_view(self):
+        # WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? A typed buffer UAV that starts between two multiples of 16 bytes
+        # wrote up to 15 bytes too early (EXP3223 SRV2D): only a bindless buffer image adds buffer_offset_sw. Both stores
+        # and the load of the SRV2 shader must be bindless, at a coordinate computed from a descriptor load.
+        header = (ROOT / 'drivers/apple-agx/windows/icd/agx_d3d12_probe_cs_srv2.h').read_text()
+        data = bytes(int(x) & 255 for x in re.findall(r'(-?\d+)\s*[,}]', header[header.index('{'):]))
+        at = data.index(b'SHEX')
+        with tempfile.TemporaryDirectory(prefix='typed-uav-') as directory:
+            tokens = Path(directory) / 'srv2.bin'
+            tokens.write_bytes(data[at + 8:at + 8 + int.from_bytes(data[at + 4:at + 8], 'little')])
+            nir = subprocess.run([str(self.binary), str(tokens), '--print-nir'], capture_output=True, text=True, check=True)
+        text = nir.stdout + nir.stderr
+        self.assertIsNone(re.search(r'@image_(load|store) ', text), 'a buffer UAV access without its descriptor')
+        defs = {m.group(1): m.group(2) for m in re.finditer(r'(%\d+) = (.*)', text)}
+
+        def reads_descriptor(value, seen):
+            if value in seen or value not in defs:
+                return False
+            seen.add(value)
+            line = defs[value]
+            return '@load_global_constant' in line or any(reads_descriptor(v, seen) for v in re.findall(r'%\d+', line))
+        accesses = re.findall(r'@bindless_image_(?:load|store) \(%\d+, (%\d+),', text)
+        self.assertEqual(len(accesses), 3)
+        for coordinate in accesses:
+            self.assertTrue(reads_descriptor(coordinate, set()), coordinate)
 
     def test_array_sample_crawls_run_in_the_preamble(self):
         asahi_rule = {'APPLE_AGX_D3D_CRAWL_SPECULATE': '0'}

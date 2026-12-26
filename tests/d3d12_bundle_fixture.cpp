@@ -61,8 +61,9 @@ int main() {
  BundledRootConstants<false>(b,0,65,k,0);assert(bundle.error==E_INVALIDARG);bundle.error=0;
  // growth keeps every record: 600 draws after the three calls above
  bundle.closed=0;for(UINT i=0;i<600;++i)Bundled<DrawInstanced>::call(b,i,1,0,0);
- BundledVertexBuffers(b,0,0,nullptr);bundle.closed=1;ExecuteBundle(d,b);
- char tail[128];std::snprintf(tail,sizeof tail,"draw %p 599 1 0 0;vb %p 0 0;",(void *)&direct,(void *)&direct);
+ BundledVertexBuffers(b,31,2,views);assert(bundle.error==E_INVALIDARG);bundle.error=0; /* past slot 31 */
+ BundledVertexBuffers(b,31,1,nullptr);bundle.closed=1;ExecuteBundle(d,b);
+ char tail[128];std::snprintf(tail,sizeof tail,"draw %p 599 1 0 0;vb %p 31 1;",(void *)&direct,(void *)&direct);
  const size_t n=std::strlen(trace),t=std::strlen(tail);assert(!direct.error && n>t && !std::strcmp(trace+n-t,tail));
  assert(bundle.bundle_capacity>4096);std::free(bundle.bundle);
  std::puts("PASS C30 bundle call log: by-value copies, caller-handle replay, repeat, growth, refusals");

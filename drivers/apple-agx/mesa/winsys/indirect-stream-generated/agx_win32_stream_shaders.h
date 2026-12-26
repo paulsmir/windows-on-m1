@@ -17,8 +17,16 @@ struct libagx_win32_indirect_stream_args {
 static_assert(offsetof(struct libagx_win32_indirect_stream_args, p) == 0, "");
 static_assert(sizeof(struct libagx_win32_indirect_stream_args) == 8, "");
 
+struct libagx_win32_indirect_stream_multi_args {
+   uint64_t m;
+} PACKED;
+
+static_assert(offsetof(struct libagx_win32_indirect_stream_multi_args, m) == 0, "");
+static_assert(sizeof(struct libagx_win32_indirect_stream_multi_args) == 8, "");
+
 enum libagx_program {
     LIBAGX_WIN32_INDIRECT_STREAM = 0,
+    LIBAGX_WIN32_INDIRECT_STREAM_MULTI = 1,
     LIBAGX_NUM_PROGRAMS,
 };
 
@@ -31,6 +39,16 @@ enum libagx_program {
 #define libagx_win32_indirect_stream(_context, _grid, _barrier, p) do { \
    struct libagx_win32_indirect_stream_args _args = {p};\
    MESA_DISPATCH_PRECOMP(_context, _grid, _barrier, LIBAGX_WIN32_INDIRECT_STREAM, &_args, sizeof(_args)); \
+} while(0);
+
+#define libagx_win32_indirect_stream_multi_struct(_context, _grid, _barrier, _data) do { \
+   struct libagx_win32_indirect_stream_multi_args _args = _data;\
+   MESA_DISPATCH_PRECOMP(_context, _grid, _barrier, LIBAGX_WIN32_INDIRECT_STREAM_MULTI, &_args, sizeof(_args)); \
+} while(0);
+
+#define libagx_win32_indirect_stream_multi(_context, _grid, _barrier, m) do { \
+   struct libagx_win32_indirect_stream_multi_args _args = {m};\
+   MESA_DISPATCH_PRECOMP(_context, _grid, _barrier, LIBAGX_WIN32_INDIRECT_STREAM_MULTI, &_args, sizeof(_args)); \
 } while(0);
 
 

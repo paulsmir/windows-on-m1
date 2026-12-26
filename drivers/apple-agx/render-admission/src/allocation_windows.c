@@ -121,6 +121,21 @@ static BOOLEAN AdmissionR105ParsePrivate(
 C_ASSERT(D3DKMDT_GDISURFACE_STAGING_CPUVISIBLE ==
          ADMISSION_WIN32_ALLOCATION_STAGING_CPUVISIBLE);
 C_ASSERT(D3DDDIFMT_A8 == ADMISSION_WIN32_ALLOCATION_FORMAT_A8);
+C_ASSERT(D3DDDIFMT_A8R8G8B8 == ADMISSION_ALLOCATION_FORMAT_A8R8G8B8);
+C_ASSERT(D3DDDIFMT_X8R8G8B8 == ADMISSION_ALLOCATION_FORMAT_X8R8G8B8);
+C_ASSERT(D3DDDIFMT_A8B8G8R8 == ADMISSION_ALLOCATION_FORMAT_A8B8G8R8);
+C_ASSERT(D3DDDIFMT_X8B8G8R8 == ADMISSION_ALLOCATION_FORMAT_X8B8G8R8);
+/* The staging Type is private: no GDI surface type may ever equal it. */
+C_ASSERT(D3DKMDT_GDISURFACE_EXISTINGSYSMEM <
+         ADMISSION_ALLOCATION_TYPE_PRESENT_STAGING);
+/* PITCH-1: the allocator's display class names the WDK GDI texture type. */
+C_ASSERT(D3DKMDT_GDISURFACE_TEXTURE ==
+         ADMISSION_ALLOCATION_TYPE_GDI_TEXTURE);
+C_ASSERT(D3DKMDT_GDISURFACE_STAGING_CPUVISIBLE ==
+         ADMISSION_ALLOCATION_TYPE_GDI_STAGING_CPUVISIBLE);
+C_ASSERT(D3DKMDT_GDISURFACE_LOOKUPTABLE ==
+         ADMISSION_ALLOCATION_TYPE_GDI_LOOKUPTABLE);
+C_ASSERT(D3DDDIFMT_A8 == ADMISSION_ALLOCATION_FORMAT_A8);
 
 #if defined(APPLE_AGX_SUBMIT_QUALIFICATION)
 static VOID AdmissionOpenAllocationTraceWrite(
@@ -250,10 +265,19 @@ static NTSTATUS AdmissionGetStandardAllocationDriverDataImpl(
     DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA *StandardAllocation) {
   D3DKMDT_GDISURFACEDATA *surface = NULL;
   D3DKMDT_SHADOWSURFACEDATA *shadow = NULL;
+  D3DKMDT_STAGINGSURFACEDATA *staging = NULL;
   ADMISSION_ALLOCATION_DESCRIPTION description;
+  ADMISSION_PRESENT_RESOURCE_DATA resource = {0};
   ULONG bytesPerPixel;
-  UINT suppliedBytes;
+  UINT suppliedBytes, suppliedResource;
   BOOLEAN cpuVisible;
+  /* Wom1GdiAccel: a GDI surface carries resource data. CreateAllocation tells
+   * it by that from the shared primary, and D3D11 and D3D12 open it as the
+   * texture its DXGI_FORMAT names. */
+  const BOOLEAN gdi = Adapter != NULL && StandardAllocation != NULL &&
+      ((const ADMISSION_CONTEXT *)Adapter)->GdiAccel &&
+      StandardAllocation->StandardAllocationType ==
+          D3DKMDT_STANDARDALLOCATION_GDISURFACE;
 
   if (Adapter == NULL || StandardAllocation == NULL ||
       (StandardAllocation->StandardAllocationType !=
@@ -261,17 +285,32 @@ static NTSTATUS AdmissionGetStandardAllocationDriverDataImpl(
        StandardAllocation->StandardAllocationType !=
            D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE &&
        StandardAllocation->StandardAllocationType !=
-           D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE) ||
+           D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE &&
+       (StandardAllocation->StandardAllocationType !=
+            D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE ||
+        ((const ADMISSION_CONTEXT *)Adapter)->PresentStagingOff)) ||
       StandardAllocation->PhysicalAdapterIndex != 0u ||
-      StandardAllocation->pResourcePrivateDriverData != NULL)
+      (StandardAllocation->pResourcePrivateDriverData != NULL && !gdi))
     return STATUS_INVALID_PARAMETER;
+  /* EXISTINGSYSMEM is memory of the caller, pinned page by page: scattered
+   * 4 KiB pages fill no 16 KiB page of this GPU, so it could never be the
+   * source of a GPU blt. An allocation nothing can read would come out as a
+   * hole in the window; without one GDI has to use its own surface. */
+  if (gdi && StandardAllocation->pCreateGdiSurfaceData != NULL &&
+      StandardAllocation->pCreateGdiSurfaceData->Type ==
+          D3DKMDT_GDISURFACE_EXISTINGSYSMEM)
+    return STATUS_NO_MEMORY;
   suppliedBytes = StandardAllocation->AllocationPrivateDriverDataSize;
+  suppliedResource = StandardAllocation->ResourcePrivateDriverDataSize;
   StandardAllocation->AllocationPrivateDriverDataSize = sizeof(description);
-  StandardAllocation->ResourcePrivateDriverDataSize = 0u;
+  StandardAllocation->ResourcePrivateDriverDataSize =
+      gdi ? (UINT)sizeof(resource) : 0u;
   /* The sizing phase must not modify the standard creation-data union. */
   if (StandardAllocation->pAllocationPrivateDriverData == NULL)
     return STATUS_SUCCESS;
-  if (suppliedBytes < sizeof(description))
+  if (suppliedBytes < sizeof(description) ||
+      (gdi && (StandardAllocation->pResourcePrivateDriverData == NULL ||
+               suppliedResource < sizeof(resource))))
     return STATUS_BUFFER_TOO_SMALL;
 
   if (StandardAllocation->StandardAllocationType ==
@@ -304,6 +343,20 @@ static NTSTATUS AdmissionGetStandardAllocationDriverDataImpl(
             (UINT)D3DKMDT_GDISURFACE_STAGING_CPUVISIBLE,
             (UINT)shadow->Format, 1u, &description))
       return STATUS_INVALID_PARAMETER;
+  } else if (StandardAllocation->StandardAllocationType ==
+             D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE) {
+    /* A redirected (blt-model) present: dxgkrnl blts the back buffer into
+     * this surface through DxgkDdiPresent, locks it and lets win32k draw it
+     * into the window with the Pitch returned here. Refusing it makes every
+     * such present PRESENT_OCCLUDED: the application runs, nothing is shown.
+     * The creation data has no format; win32k reads a 32-bpp BGRX bitmap. */
+    staging = StandardAllocation->pCreateStagingSurfaceData;
+    if (staging == NULL ||
+        !AdmissionAllocationDescribe(
+            staging->Width, staging->Height, 4u,
+            ADMISSION_ALLOCATION_TYPE_PRESENT_STAGING,
+            (UINT)D3DDDIFMT_X8R8G8B8, 1u, &description))
+      return STATUS_INVALID_PARAMETER;
   } else {
     surface = StandardAllocation->pCreateGdiSurfaceData;
     if (surface == NULL || surface->Flags.Value != 0u ||
@@ -313,13 +366,19 @@ static NTSTATUS AdmissionGetStandardAllocationDriverDataImpl(
         !AdmissionAllocationDescribe(
             surface->Width, surface->Height, bytesPerPixel,
             (UINT)surface->Type, (UINT)surface->Format,
-            cpuVisible ? 1u : 0u, &description))
+            cpuVisible ? 1u : 0u, &description) ||
+        (gdi && !AdmissionGdiSurfaceResource(&description, &resource)))
       return STATUS_INVALID_PARAMETER;
   }
+  if (gdi)
+    RtlCopyMemory(StandardAllocation->pResourcePrivateDriverData, &resource,
+                  sizeof(resource));
   if (surface != NULL)
     surface->Pitch = description.Pitch;
   if (shadow != NULL)
     shadow->Pitch = description.Pitch;
+  if (staging != NULL)
+    staging->Pitch = description.Pitch;
   RtlCopyMemory(StandardAllocation->pAllocationPrivateDriverData,
                 &description, sizeof(description));
   return STATUS_SUCCESS;
@@ -335,6 +394,48 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiGetStandardAllocationDriverData(
   AdmissionRecordG1bDdiFailure(
       context == NULL ? NULL : context->PhysicalDeviceObject, 1u, status);
 #endif
+  if (Adapter != NULL && StandardAllocation != NULL &&
+      ((const ADMISSION_CONTEXT *)Adapter)->GdiAccel &&
+      StandardAllocation->StandardAllocationType ==
+          D3DKMDT_STANDARDALLOCATION_GDISURFACE &&
+      StandardAllocation->pCreateGdiSurfaceData != NULL &&
+      (!NT_SUCCESS(status) ||
+       StandardAllocation->pAllocationPrivateDriverData != NULL)) {
+    const D3DKMDT_GDISURFACEDATA *data =
+        StandardAllocation->pCreateGdiSurfaceData;
+    ULONG surface[6] = {(ULONG)data->Type, (ULONG)data->Format, data->Width,
+                        data->Height, (ULONG)status, data->Flags.Value};
+    AdmissionNoteGdiSurface((ADMISSION_CONTEXT *)Adapter,
+        NT_SUCCESS(status) ? AdmissionGdiDescribed : AdmissionGdiRefused,
+        (ULONG)data->Type, 0u, 0ULL, status, surface, RTL_NUMBER_OF(surface));
+  }
+  if (Adapter != NULL && StandardAllocation != NULL &&
+      (!NT_SUCCESS(status) ||
+       StandardAllocation->StandardAllocationType ==
+           D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE)) {
+    ULONG detail[3] = {(ULONG)StandardAllocation->StandardAllocationType};
+    ULONG reason = ADMISSION_PRESENT_STAGING_DESCRIBE_DATA;
+    if (StandardAllocation->StandardAllocationType ==
+        D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE) {
+      if (StandardAllocation->pCreateStagingSurfaceData != NULL) {
+        detail[1] = StandardAllocation->pCreateStagingSurfaceData->Width;
+        detail[2] = StandardAllocation->pCreateStagingSurfaceData->Height;
+      }
+      if (((const ADMISSION_CONTEXT *)Adapter)->PresentStagingOff)
+        reason = ADMISSION_PRESENT_STAGING_DESCRIBE_OFF;
+    } else if (StandardAllocation->StandardAllocationType !=
+                   D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE &&
+               StandardAllocation->StandardAllocationType !=
+                   D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE &&
+               StandardAllocation->StandardAllocationType !=
+                   D3DKMDT_STANDARDALLOCATION_GDISURFACE) {
+      reason = ADMISSION_PRESENT_STAGING_DESCRIBE_TYPE;
+    }
+    AdmissionNotePresentStaging((ADMISSION_CONTEXT *)Adapter,
+        NT_SUCCESS(status) ? AdmissionPresentStagingDescribed
+                           : AdmissionPresentStagingDescribeRefused,
+        reason, status, detail, RTL_NUMBER_OF(detail));
+  }
   return status;
 }
 
@@ -352,6 +453,84 @@ static ADMISSION_ALLOCATION_LIFE_ENTRY *AdmissionAllocationLifeSlot(
   return e;
 }
 
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+/* MP-2 (measurement only): device value Wom1LocalPlacementMinMiB, read at
+ * each GPU-only allocation of >= 16 MiB so a probe script can change it
+ * between arms of one boot. A GPU-only class allocation of at least that
+ * many MiB skips the pool segment and takes the local segment (2, the
+ * physically contiguous firmware reserve). Absent or 0: unchanged. */
+static ULONGLONG AdmissionLocalPlacementMinBytes(ADMISSION_CONTEXT *Context) {
+  HANDLE key = NULL;
+  UNICODE_STRING name;
+  ULONG bytes = 0u;
+  ULONGLONG minimum = 0ULL;
+  union {
+    ULONGLONG Alignment;
+    UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+  } data;
+  PKEY_VALUE_PARTIAL_INFORMATION value =
+      (PKEY_VALUE_PARTIAL_INFORMATION)data.Buffer;
+  if (Context == NULL || Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return 0ULL;
+  RtlInitUnicodeString(&name, L"Wom1LocalPlacementMinMiB");
+  if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation,
+                                 value, sizeof(data.Buffer), &bytes)) &&
+      value->Type == REG_DWORD && value->DataLength == sizeof(ULONG))
+    minimum = (ULONGLONG)*(const ULONG *)value->Data << 20;
+  ZwClose(key);
+  return minimum;
+}
+#endif
+
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+/* D1: records what the creating process holds in segment 2; FALSE only when
+ * its scan-out primaries alone exceed the segment (render_local_charge.h).
+ * DxgkDdiCreateAllocation runs in the context of the creating process. */
+static BOOLEAN AdmissionLocalChargeBegin(ADMISSION_CONTEXT *Context,
+    ADMISSION_ALLOCATION_HANDLE *Allocation, ULONGLONG Bytes) {
+  const ULONGLONG limit = Context->LocalChargeOff ? 0ULL :
+      AdmissionMemoryVidMmLocalBytes(&Context->Memory);
+  const ULONGLONG process = (ULONGLONG)(ULONG_PTR)PsGetCurrentProcessId();
+  KIRQL irql;
+  UINT slot;
+  KeAcquireSpinLock(&Context->LocalChargeLock, &irql);
+  slot = AdmissionLocalChargeAdd(&Context->LocalCharge, process, Bytes,
+                                 Allocation->WrittenPrimary != 0u, limit);
+  KeReleaseSpinLock(&Context->LocalChargeLock, irql);
+  AdmissionRecordLocalCharge(Context, slot == ADMISSION_LOCAL_CHARGE_REFUSED);
+  if (slot == ADMISSION_LOCAL_CHARGE_REFUSED) return FALSE;
+  if (slot != ADMISSION_LOCAL_CHARGE_UNCOUNTED) {
+    Allocation->LocalChargeSlot = slot;
+    Allocation->LocalChargeBytes = Bytes;
+  }
+  return TRUE;
+}
+
+static VOID AdmissionLocalChargeEnd(ADMISSION_CONTEXT *Context,
+                                    ADMISSION_ALLOCATION_HANDLE *Allocation) {
+  KIRQL irql;
+  if (Allocation->LocalChargeSlot == 0u) return;
+  KeAcquireSpinLock(&Context->LocalChargeLock, &irql);
+  AdmissionLocalChargeRelease(&Context->LocalCharge,
+      Allocation->LocalChargeSlot, Allocation->LocalChargeBytes,
+      Allocation->WrittenPrimary != 0u);
+  KeReleaseSpinLock(&Context->LocalChargeLock, irql);
+  Allocation->LocalChargeSlot = 0u;
+  AdmissionRecordLocalCharge(Context, FALSE); /* the totals after a burst */
+}
+
+static VOID AdmissionLocalChargeTarget(ADMISSION_CONTEXT *Context,
+                                       ULONGLONG Bytes, BOOLEAN Placed) {
+  KIRQL irql;
+  KeAcquireSpinLock(&Context->LocalChargeLock, &irql);
+  AdmissionLocalChargePool(&Context->LocalCharge, Bytes, Placed);
+  KeReleaseSpinLock(&Context->LocalChargeLock, irql);
+  AdmissionRecordLocalCharge(Context, !Placed);
+}
+#endif
+
 static NTSTATUS AdmissionCreateAllocationImpl(
     HANDLE Adapter, DXGKARG_CREATEALLOCATION *Args) {
   ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)Adapter;
@@ -362,6 +541,12 @@ static NTSTATUS AdmissionCreateAllocationImpl(
   ADMISSION_WIN32_TRANSPORT_RESULT parseResult;
   ADMISSION_ALLOCATION_HANDLE *allocation;
   ULONGLONG aligned;
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  BOOLEAN localPlacement = FALSE; /* MP-2 measurement switch */
+  BOOLEAN presentStaging = FALSE; /* a redirected present's staging surface */
+  BOOLEAN poolTarget = FALSE; /* a render target that is no back buffer */
+  BOOLEAN gdiSurface = FALSE; /* Wom1GdiAccel: described by this driver */
+#endif
   APPLE_AGX_U32 classId = 0u;
   APPLE_AGX_U32 flags = 0u;
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
@@ -472,17 +657,24 @@ static NTSTATUS AdmissionCreateAllocationImpl(
   allocation->WrittenPrimary = resourceData != NULL &&
       (resourceData->Flags & ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY) != 0u;
   allocation->Presentation = resourceData != NULL && classId == 0u;
+  allocation->SrgbEncoded = resourceData != NULL &&
+      (resourceData->Flags & ADMISSION_PRESENT_RESOURCE_SRGB_ENCODED) != 0u;
   /* rc110 (EXP2049): scanout admits only a plain linear description, never
    * an R105 native resource (its layout is the Mesa layer's), and only a
-   * GPU-only 32-bpp GDI-surface texture in a broker format. */
+   * GPU-only 32-bpp GDI-surface texture in a broker format.  PITCH-1: that
+   * class is the allocator's display class, whose pitch is 64-byte aligned
+   * (render_allocation.h), so no scan-out-capable allocation carries a
+   * stride the broker refuses. */
   allocation->ScanoutCapable =
-      !r105Enabled && description->Type == (UINT)D3DKMDT_GDISURFACE_TEXTURE &&
-              description->CpuVisible == 0u &&
-              description->BytesPerPixel == 4u &&
+      !r105Enabled &&
+              AdmissionAllocationDisplayClass(description->Type,
+                                              description->BytesPerPixel,
+                                              description->CpuVisible) &&
               AdmissionScanoutFormatSupported(
                   context, (D3DDDIFORMAT)description->Format)
           ? 1u
           : 0u;
+  allocation->NativeLayout = r105Enabled || classId != 0u ? 1u : 0u;
   AdmissionPresentResourceRefreshRate(resourceData,
                                       &allocation->PrimaryRefreshNumerator,
                                       &allocation->PrimaryRefreshDenominator);
@@ -514,8 +706,50 @@ static NTSTATUS AdmissionCreateAllocationImpl(
    * staging) with a section; VidMm bugchecked in VIDMM_GLOBAL::Rotate when
    * such an allocation was CPU-locked inside the CPU-visible memory segment
    * (kernel dump: section at global alloc +0xE0, NULL interface at +0xF0).
-   * Keep them in the aperture, where section-backed surfaces are supported. */
-  if (classId == 0u && description->CpuVisible != 0u) {
+   * Keep them in the aperture, where section-backed surfaces are supported.
+   * With Wom1GdiAccel=1 the CDD's STAGING_CPUVISIBLE surface is created
+   * Protected (dxgkrnl DxgkCddCreateAllocation 0x14025bca0). That is again a
+   * section with NULL at +0xF0 (dxgmms2 0x140085b38), and the lock path into
+   * Rotate for a CPU-visible memory segment makes no exception for it, so it
+   * belongs here as well, as D3DKMDT_GDISURFACETYPE demands ("in a cache-
+   * coherent GPU aperture segment"). VidMm asks for 64 KiB pages
+   * (SEC_64K_PAGES) for a section whose only segment is the aperture, and
+   * those fill whole 16 KiB AGX groups; Wom1GdiSurface counts the groups that
+   * were mapped and the ones that were not.
+   * A present's staging surface is not one of them. Guest build 26100.9974,
+   * by disassembly (dxgkrnl with symbols; dxgmms2 without, so its functions
+   * go by address, image base 0x140000000):
+   *  - VIDMM_GLOBAL::Rotate (dxgmms2 0x14009b540) loads the heap interface
+   *    from global alloc +0xF0 and faults at +0x30 when it is NULL.
+   *  - The backing store is made at allocation creation by dxgmms2
+   *    0x140085fd0. It stores the heap interface at +0xF0 (0x1400860ac)
+   *    unless bit 19 of the dword at +0x1C is set (0x14008604c); then it
+   *    maps the section and +0xF0 stays NULL. Other ways to a NULL there:
+   *    Protected, HardwareProtected, ExistingSysMem and ExistingKernelSysMem
+   *    (this driver reports none of them for class0) and two bits set for a
+   *    process with bit 8 of its flags (+0x198) only.
+   *  - Bit 19 is set at one place (0x1400887cc), from bit 29 of the creation
+   *    flags without ExistingSysMem. Bit 29 is the shared allocation: dxgkrnl
+   *    CreateDriverAllocations sets it from D3DKMT CreateShared.
+   *  - DXGDEVICE::CreateStagingSurface2 (0x1402716c0) zeroes the Flags of its
+   *    D3DKM_CREATESTANDARDALLOCATION (+0x94) and passes no section; from
+   *    these CreateStandardAllocation (0x140249630, +0x674) can set only
+   *    CreateResource. ADAPTER_DISPLAY::CreateCddAllocations (0x1400fe348)
+   *    creates the CDD's shadow with Flags 0x803: shared, hence the section.
+   * This is a reading of one build's code, not a documented contract, and no
+   * hardware run has locked this surface yet. Another build that shares it
+   * would show the old bugcheck 0x7E in Rotate at the first windowed present;
+   * Wom1PresentStagingOff=1 takes the surface away again. In practice a
+   * CPU-visible Mesa class BO (below) has the same shape, and its CPU lock in
+   * segment 3 works.
+   * The aperture is no place for the surface: its 4 KiB system pages leave
+   * 16 KiB AGX groups unmapped, so nothing could be copied in. dxgkrnl's
+   * standard allocations carry no resource data (the DDI returns none). */
+  presentStaging = classId == 0u && !r105Enabled && resourceData == NULL &&
+      AdmissionAllocationPresentStaging(description);
+  gdiSurface = classId == 0u && !r105Enabled && resourceData != NULL &&
+      (resourceData->Flags & ADMISSION_PRESENT_RESOURCE_GDI) != 0u;
+  if (classId == 0u && description->CpuVisible != 0u && !presentStaging) {
     info->PreferredSegment.SegmentId0 = ADMISSION_MEMORY_APERTURE_SEGMENT;
     info->SupportedReadSegmentSet = ADMISSION_APERTURE_SEGMENT_SET;
     info->SupportedWriteSegmentSet = ADMISSION_APERTURE_SEGMENT_SET;
@@ -542,7 +776,32 @@ static NTSTATUS AdmissionCreateAllocationImpl(
    * alone. Segment 2 is the fixed firmware reserve; 4 x 64 MiB targets
    * exhausted it. Without an aperture in its set VidMm evicts it to system
    * memory (paging TRANSFER) instead of making it resident there. */
-  if (classId != 0u &&
+  if (classId != 0u && (flags & AppleAgxWin32BufferGpuOnly) != 0u &&
+      description->CpuVisible == 0u && aligned >= (16ULL << 20)) {
+    const ULONGLONG local_min = AdmissionLocalPlacementMinBytes(context);
+    localPlacement = local_min != 0ULL && aligned >= local_min;
+  }
+  /* D1 (EXP3282, EXP3279, EXP3283): a D3D9On12 game keeps 13 full-screen
+   * render targets, all of them presentation allocations. In segment 2 they
+   * filled the fixed reserve, VidMm found no place for a page of a running
+   * device ("Unrecoverable page in failure") and marked the device in error.
+   * User mode asks for the pool when the runtime did not mark the heap as a
+   * primary. Such a surface is reached through GPU VAs only (render, the
+   * present blt of a virtual-addressing context, DWM's shared open), as the
+   * class BOs and the staging surface already there. Segment 2 alone is what
+   * a flip may scan out (scanout_windows.c, mpo_windows.c), so it is not
+   * ScanoutCapable, not even in the fallback: user mode answers "no direct
+   * flip" for it either way. Fallback: a pool that is absent or, after its
+   * own reclaim and pressure wait, has no memory for it leaves the surface in
+   * segment 2 with the shape it had there before this change.
+   * Wom1GdiAccel: the GDI surfaces the CPU never sees (one texture for each
+   * window) are of this kind, reached by the GDI commands, the present blt
+   * and DWM through GPU VAs. */
+  poolTarget = classId == 0u && !r105Enabled && resourceData != NULL &&
+      (resourceData->Flags & ADMISSION_PRESENT_RESOURCE_POOL) != 0u &&
+      description->CpuVisible == 0u;
+  if (poolTarget) allocation->ScanoutCapable = 0u;
+  if ((classId != 0u || presentStaging || poolTarget) && !localPlacement &&
 #ifdef APPLE_AGX_NATIVE_STAGING
       info->PrivateDriverDataSize != sizeof(ADMISSION_NATIVE_STAGING_ALLOCATION) &&
 #endif
@@ -552,12 +811,19 @@ static NTSTATUS AdmissionCreateAllocationImpl(
      * the paging process) never fails for memory. Microsoft
      * (DxgkDdiCreateAllocation): STATUS_NO_MEMORY when memory the call needs
      * cannot be allocated; the runtime reports E_OUTOFMEMORY. */
-    if (!AdmissionMemoryPoolReserve(context, aligned)) {
+    if (AdmissionMemoryPoolReserve(context, aligned)) {
+      allocation->PoolReserved = aligned;
+    } else if (!poolTarget) {
+      if (presentStaging)
+        AdmissionNotePresentStaging(context,
+            AdmissionPresentStagingCreateRefused, 0u, STATUS_NO_MEMORY,
+            NULL, 0u);
       (void)AdmissionAllocationDestroy(&allocation->Object);
       ExFreePoolWithTag(allocation, ADMISSION_POOL_TAG);
       return STATUS_NO_MEMORY;
     }
-    allocation->PoolReserved = aligned;
+  }
+  if (allocation->PoolReserved != 0u) {
     info->PreferredSegment.Value = 0u;
     info->PreferredSegment.SegmentId0 = ADMISSION_MEMORY_POOL_SEGMENT;
     info->SupportedReadSegmentSet = ADMISSION_POOL_SEGMENT_SET;
@@ -616,6 +882,25 @@ static NTSTATUS AdmissionCreateAllocationImpl(
    * memory. EXP836 admitted write set 0x3 with it set and never tested it
    * clear. Class0 surfaces (CDD/GDI staging, primaries) keep it. */
   info->FlagsWddm2.AccessedPhysically = classId == 0u;
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  if (poolTarget) {
+    if (allocation->PoolReserved != 0u)
+      info->FlagsWddm2.AccessedPhysically = 0u;
+    if (!gdiSurface) /* D1's receipt counts render targets */
+      AdmissionLocalChargeTarget(context, aligned,
+                                 allocation->PoolReserved != 0u);
+  }
+  /* Every GDI context of this driver addresses its surfaces by GPU VA. */
+  if (gdiSurface) info->FlagsWddm2.AccessedPhysically = 0u;
+  /* The present blt addresses its staging surface through the GPU VA. */
+  if (presentStaging) {
+    info->FlagsWddm2.AccessedPhysically = 0u;
+    AdmissionNotePresentStaging(context,
+        allocation->PoolReserved != 0u ? AdmissionPresentStagingCreatedPool
+                                       : AdmissionPresentStagingCreatedLocal,
+        0u, STATUS_SUCCESS, NULL, 0u);
+  }
+#endif
   info->pAllocationUsageHint = NULL;
   info->AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
   info->Flags2.Value = 0u;
@@ -643,11 +928,31 @@ static NTSTATUS AdmissionCreateAllocationImpl(
   }
 #endif
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  /* D1: a back buffer (or a D3D10/11 shared surface) has no other place than
+   * segment 2. All are recorded; refused is a scan-out primary that can never
+   * be resident with the other primaries of its process.
+   * dxgkrnl's own standard allocations carry no resource data, but for the
+   * GDI surfaces of Wom1GdiAccel=1 that found no room in the pool. */
+  if (classId == 0u && !r105Enabled && resourceData != NULL &&
+      description->CpuVisible == 0u &&
+      info->SupportedWriteSegmentSet == ADMISSION_LOCAL_SEGMENT_SET &&
+      !AdmissionLocalChargeBegin(context, allocation, aligned)) {
+    info->hAllocation = NULL;
+    (void)AdmissionAllocationDestroy(&allocation->Object);
+    ExFreePoolWithTag(allocation, ADMISSION_POOL_TAG);
+    return STATUS_NO_MEMORY;
+  }
   if (r105Enabled) {
     AdmissionR105Apply(info, &r105);
     AdmissionR105RecordEcho(context->PhysicalDeviceObject, &r105, classId,
                             ((const ADMISSION_WIN32_ALLOCATION_CREATE *)
                                  info->pPrivateDriverData)->Reserved[1], info);
+  }
+  if (gdiSurface) {
+    allocation->GdiType = description->Type;
+    allocation->GdiSegment = info->PreferredSegment.SegmentId0;
+    AdmissionNoteGdiSurface(context, AdmissionGdiCreated, allocation->GdiType,
+        allocation->GdiSegment, aligned, STATUS_SUCCESS, NULL, 0u);
   }
 #endif
   return STATUS_SUCCESS;
@@ -735,6 +1040,15 @@ static NTSTATUS AdmissionDestroyAllocationImpl(
     AdmissionMemoryPoolForget(context, &allocation->PoolPlacement);
     /* M2-f5: so does its reservation. */
     AdmissionMemoryPoolUnreserve(context, allocation->PoolReserved);
+    AdmissionLocalChargeEnd(context, allocation);
+    if (allocation->GdiType != 0u) {
+      ULONGLONG bytes = 0ULL;
+      (void)AdmissionAllocationAlign64K(allocation->Object.Description.Size,
+                                        &bytes);
+      AdmissionNoteGdiSurface(context, AdmissionGdiDestroyed,
+          allocation->GdiType, allocation->GdiSegment, bytes, STATUS_SUCCESS,
+          NULL, 0u);
+    }
 #endif
 #ifdef APPLE_AGX_NATIVE_STAGING
     AdmissionNativeStagingUnbind(allocation->NativeStagingBinding);
@@ -795,6 +1109,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiDestroyAllocation(
   }
   AdmissionDwmDdiProbeRecordWindows((ADMISSION_CONTEXT *)Adapter, &event);
 #endif
+  if (Args != NULL && Args->pAllocationList != NULL) {
+    UINT ended;
+    for (ended = 0u; ended < Args->NumAllocations; ++ended)
+      AdmissionScanoutForget((ADMISSION_CONTEXT *)Adapter,
+                             Args->pAllocationList[ended], TRUE);
+  }
   status = AdmissionDestroyAllocationImpl(Adapter, Args);
 #if ADMISSION_GPUVA_G1B_PAGE_PROFILE != 0
   /* Keep the first bounded failure after the last-event DWM probe advances. */
@@ -1003,6 +1323,7 @@ static NTSTATUS AdmissionOpenAllocationImpl(
         &device->Win32Generation, 0, 0);
     opened->Win32ClassId = allocation->Win32ClassId;
     opened->Win32Flags = allocation->Win32Flags;
+    opened->NativeLayout = allocation->NativeLayout;
     info->hDeviceSpecificAllocation = opened;
     ++device->Object.AllocationCount;
 #if defined(APPLE_AGX_SUBMIT_QUALIFICATION)

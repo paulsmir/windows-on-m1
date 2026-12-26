@@ -25,7 +25,7 @@ class WorkerLifetimeTests(unittest.TestCase):
 #define FALSE 0
 #define AppleAgxBackendRuntimeReady 0
 typedef int BOOLEAN;typedef int32_t LONG;
-typedef struct {APPLE_AGX_SCHEDULER Scheduler;ADMISSION_RENDER_PACKET RenderPacket;unsigned DispatchedFence;} ADMISSION_CONTEXT;
+typedef struct {APPLE_AGX_SCHEDULER Scheduler;ADMISSION_RENDER_PACKET RenderPacket;unsigned DispatchedFence;volatile LONG GdiLostReporting;} ADMISSION_CONTEXT;
 typedef struct {volatile LONG Stopping,Resetting;int BackendStarted;struct {int Phase;} Backend;} RUNTIME;
 static LONG InterlockedCompareExchange(volatile LONG *p,LONG v,LONG e){LONG o=*p;if(o==e)*p=v;return o;}
 static int enter_worker(ADMISSION_CONTEXT *adapter,RUNTIME *runtime){
@@ -43,7 +43,9 @@ int main(void){
  assert(enter_worker(&a,&r)==0 && a.Scheduler.ActiveFence==3);
  assert(AppleAgxSchedulerCompleteActiveFence(&a.Scheduler,0,0,3));
  assert(enter_worker(&a,&r)==0 && a.Scheduler.QueuedFence==4); /* prior notification still reserved */
- a.DispatchedFence=0;assert(enter_worker(&a,&r)==1);
+ a.DispatchedFence=0;a.GdiLostReporting=2;
+ assert(enter_worker(&a,&r)==0 && a.Scheduler.QueuedFence==4); /* a lost GDI fence is still being reported */
+ a.GdiLostReporting=0;assert(enter_worker(&a,&r)==1);
  assert(a.Scheduler.ActiveFence==4 && a.DispatchedFence==4);return 0;
 }
 '''

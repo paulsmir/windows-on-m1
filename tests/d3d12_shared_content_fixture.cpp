@@ -21,6 +21,7 @@
 #define D3DDDIFMT_A8R8G8B8 21u
 #define D3DDDIFMT_A8B8G8R8 32u
 #include "agx_d3d12_shared_open.h"
+#include "umd_primary_backbuffer.h"
 using UINT=unsigned; using HRESULT=int; using BOOLEAN=int;
 #define TRUE 1
 #define FALSE 0
@@ -42,6 +43,7 @@ struct D3D11DDIARG_CREATERESOURCE {
  void *pInitialDataUP; Primary *pPrimaryDesc;
 };
 #include "direct_flip_contract.h"
+static int RgbaPrimary=1;static int AdmissionUmdRgbaPrimaryEnabled(void){return RgbaPrimary;}
 /* ACTUAL_DESCRIBE */
 #define S_OK 0
 #define E_INVALIDARG (-1)
@@ -52,6 +54,7 @@ struct AGX_D3D12_BUFFER {void *Resource; unsigned long long GpuVa,Bytes;};
 struct AGX_D3D12_OWNER {pipe_context *Context; unsigned PendingCopies; pipe_screen *Screen; pipe_resource *UploadStaging,*DownloadStaging;};
 struct OwnerLock {explicit OwnerLock(AGX_D3D12_OWNER*) {}};
 static void AgxD3d12OwnerRecordError(AGX_D3D12_OWNER *, HRESULT) {} // receipt sink
+static int AgxWin32TileCachedEnabled(void) {const char *v=getenv("APPLE_AGX_D3D12_TILE_CACHED");return v&&v[0]=='1'&&!v[1];} // agx_win32_tile_cached.h
 /* ACTUAL_COPY_RECORD */
 static bool reserved_texture(pipe_resource*) {return false;}
 static HRESULT copy_reserved_texture(AGX_D3D12_OWNER*,const AGX_D3D12_TEXTURE_COPY*) {return E_INVALIDARG;}
@@ -131,6 +134,7 @@ int main() {
   ADMISSION_UMD_DIRECT_FLIP_RESOURCE description={};
   assert(AdmissionUmdDescribePrimary(CreateResource,&description));
   ADMISSION_PRESENT_RESOURCE_DATA resourceData={};const UINT MetadataFlags=0;
+  const UINT CreateFlags=0;ADMISSION_UMD_PRIMARY_MAPPING primary={};
   struct {const void *pPrivateDriverData;unsigned PrivateDriverDataSize;} allocate={},allocationInfo={};
 /* ACTUAL_SERIALIZE */
   const auto &a=description.Allocation;const auto &r=resourceData;

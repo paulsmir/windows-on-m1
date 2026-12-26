@@ -4,6 +4,8 @@ import subprocess
 import tempfile
 import unittest
 
+from m1n1_tree import m1n1_path
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SHARED = ROOT / "drivers" / "apple-agx" / "shared"
@@ -18,7 +20,7 @@ class AppleAgxScanoutTests(unittest.TestCase):
     def test_v2_capability_bits_match_m1n1(self):
         public = (SHARED / "include" / "apple_agx_scanout.h").read_text()
         broker = (
-            ROOT / "m1n1_windows" / "src" / "hv_agx_scanout_broker.h"
+            m1n1_path() / "src" / "hv_agx_scanout_broker.h"
         ).read_text()
         for name, bit in (
             ("REPEATED_PRESENT", 4),

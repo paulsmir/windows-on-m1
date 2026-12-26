@@ -522,6 +522,53 @@ static NTSTATUS AdmissionG3PoolPlace(ADMISSION_CONTEXT *adapter,
   return status;
 }
 
+/* CUR-1 receipt input: a user process's update whose valid PTEs all map
+ * the allocation in the local segment (segment 2) at one base records
+ * that base (1 + offset into the local view); any other valid mapping
+ * clears it.  The paging process maps eviction destinations and is
+ * ignored.  Read only by the Check3 clip receipt; nothing else uses it. */
+static VOID AdmissionG3NoteLocalPlacement(ADMISSION_CONTEXT *adapter,
+    const ADMISSION_G3_PROCESS *process,
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *update,
+    const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *ptes, UINT first, UINT count) {
+  ADMISSION_ALLOCATION_HANDLE *handle =
+      (ADMISSION_ALLOCATION_HANDLE *)update->hAllocation;
+  ULONGLONG key = (ULONGLONG)(ULONG_PTR)update->hAllocation;
+  ADMISSION_SCANOUT_MEMORY_VIEW view;
+  ULONGLONG base = MAXULONGLONG, offset;
+  BOOLEAN local = FALSE, consistent = TRUE;
+  UINT i;
+  /* Only while the receipt switch is on: a boot without it runs none of
+   * this, so a speed difference between the two is attributable. */
+  if (InterlockedCompareExchange(&adapter->Mpo.ClipReadSwitch, 0, 0) == 0 ||
+      handle == NULL || process->CpuOnlyMappings ||
+      (key & (ULONGLONG)(sizeof(ULONG_PTR) - 1u)) != 0ULL ||
+      handle->Object.Magic != ADMISSION_ALLOCATION_OBJECT_MAGIC ||
+      !NT_SUCCESS(AdmissionMemoryRuntimeLocalView(adapter, &view)))
+    return;
+  for (i = first; i < first + count; ++i) {
+    if (!ptes[i].Flags) continue;
+    if (ptes[i].SegmentId != ADMISSION_MEMORY_LOCAL_SEGMENT ||
+        ptes[i].GuestIpa < view.GuestIpaAddress) {
+      consistent = FALSE;
+      break;
+    }
+    local = TRUE;
+    offset = ptes[i].GuestIpa - view.GuestIpaAddress;
+    if (ptes[i].AllocationOffset > offset ||
+        (base != MAXULONGLONG && base != offset - ptes[i].AllocationOffset)) {
+      consistent = FALSE;
+      break;
+    }
+    base = offset - ptes[i].AllocationOffset;
+  }
+  if (!local && consistent) return;
+  InterlockedExchange64(&handle->LocalPlacement,
+                        local && consistent && base < view.Bytes
+                            ? (LONG64)(base + 1ULL)
+                            : 0);
+}
+
 /* Called only after successful native publication and logical commit. */
 static VOID AdmissionG3RecordOmitted(ADMISSION_G3_PROCESS *process,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *update,
@@ -740,6 +787,80 @@ static VOID AdmissionG3NativeStagingRebase(PVOID binding,
 /* GC (opt-in, Wom1GpuPrivateCached): a GPU-only allocation the CPU never
  * maps and the display never scans out; hAllocation is the KMD's own pointer
  * (validated as in the shape receipt above) or the leaf stays coherent. */
+/* MP-1 coverage: the KMD's own allocation behind a leaf update, or NULL. */
+static const ADMISSION_ALLOCATION_HANDLE *AdmissionG3LeafHandle(
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *update) {
+  const ULONGLONG allocation = (ULONGLONG)(ULONG_PTR)update->hAllocation;
+  const ADMISSION_ALLOCATION_HANDLE *handle =
+      (const ADMISSION_ALLOCATION_HANDLE *)(ULONG_PTR)allocation;
+  return handle != NULL &&
+         (allocation & (ULONGLONG)(sizeof(ULONG_PTR) - 1u)) == 0ULL &&
+         handle->Object.Magic == ADMISSION_ALLOCATION_OBJECT_MAGIC ? handle : NULL;
+}
+
+/* GC scope: the local segment (Wom1GpuPrivateCached = 1), or also the pool
+ * segment (= 2, MP-1b measurement only: pool pages are CPU-mapped by the KMD
+ * and get no cache maintenance). */
+static bool AdmissionG3GcSegment(const ADMISSION_CONTEXT *adapter, UINT segment) {
+  return !ADMISSION_G3_FRAME_SEGMENT(segment) ||
+         (adapter != NULL && adapter->GpuPrivateCached == 2u &&
+          segment == ADMISSION_MEMORY_POOL_SEGMENT);
+}
+
+/* MP-1 coverage receipt (render_admission.h GcLeaves): one published 16 KiB
+ * leaf group of this update, classified by segment, eligibility and the
+ * graph's cached switch. */
+static VOID AdmissionG3GcCount(ADMISSION_CONTEXT *adapter,
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *update,
+    const ADMISSION_G3_PROCESS *process, UINT segment, bool gpu_private,
+    ULONGLONG ipa) {
+  const bool local = !ADMISSION_G3_FRAME_SEGMENT(segment);
+  const bool cached = AdmissionG3GcSegment(adapter, segment) && gpu_private &&
+                      process->Graph.PrivateCached;
+  const ADMISSION_ALLOCATION_HANDLE *gc = AdmissionG3LeafHandle(update);
+  if (adapter == NULL) return;
+  InterlockedIncrement(&adapter->GcLeaves[cached ? 0 : !local ? 3 : gpu_private ? 1 : 2]);
+  /* MP-2 placement receipt: allocations of >= 64 MiB */
+  if (gc != NULL && gc->Object.Description.Size >= (64ULL << 20)) {
+    const ULONG key = (ULONG)(ULONG_PTR)gc;
+    ULONG r;
+    for (r = 0u; r < 4u && adapter->Mp2[r].Handle != key; ++r) {}
+    if (r == 4u) {
+      r = (ULONG)(InterlockedIncrement(&adapter->Mp2Next) - 1) & 3u;
+      RtlZeroMemory(&adapter->Mp2[r], sizeof(adapter->Mp2[r]));
+      adapter->Mp2[r].Handle = key;
+      adapter->Mp2[r].SizeMib = (ULONG)(gc->Object.Description.Size >> 20);
+      adapter->Mp2[r].FirstIpa = ipa;
+    }
+    {
+      const ULONGLONG frame = ipa >> 14;
+      adapter->Mp2[r].Segments |= 1u << (segment & 31u);
+      if (adapter->Mp2[r].Groups != 0u && ipa == adapter->Mp2[r].LastIpa + 0x4000ULL) {
+        ++adapter->Mp2[r].Current;
+      } else {
+        ++adapter->Mp2[r].Runs;
+        adapter->Mp2[r].Current = 1u;
+      }
+      if (adapter->Mp2[r].Current > adapter->Mp2[r].LargestRun)
+        adapter->Mp2[r].LargestRun = adapter->Mp2[r].Current;
+      ++adapter->Mp2[r].Groups;
+      adapter->Mp2[r].LastIpa = ipa;
+      ++adapter->Mp2[r].Mod16[frame & 15u];
+      adapter->Mp2[r].Bitmap1024[(frame & 1023u) >> 5] |= 1u << (frame & 31u);
+    }
+  }
+  if (gc != NULL && gc->Object.Description.Size >= (16ULL << 20)) {
+    InterlockedIncrement(&adapter->GcLeaves[cached ? 4 : 5]);
+    InterlockedExchange(&adapter->GcLeaves[6],
+        (LONG)(gc->Object.Description.Size >> 20 > 0x7fffffffULL ? 0x7fffffffULL :
+               gc->Object.Description.Size >> 20));
+    InterlockedExchange(&adapter->GcLeaves[7],
+        (LONG)((gc->Object.Description.CpuVisible ? 1u : 0u) |
+               (gc->Presentation ? 2u : 0u) | (gc->WrittenPrimary ? 4u : 0u) |
+               (gpu_private ? 8u : 0u) | ((segment & 0xffu) << 8)));
+  }
+}
+
 static BOOLEAN AdmissionG3LeafGpuPrivate(
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *update) {
   const ULONGLONG allocation = (ULONGLONG)(ULONG_PTR)update->hAllocation;
@@ -752,6 +873,57 @@ static BOOLEAN AdmissionG3LeafGpuPrivate(
          !handle->WrittenPrimary ? TRUE : FALSE;
 }
 
+/* A 16-KiB group is published only as four consecutive 4-KiB PTEs of one
+ * segment and flags inside the segment's window; anything else is omitted. */
+static BOOLEAN AdmissionG3GroupComplete(
+    const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *group,
+    const ADMISSION_SCANOUT_MEMORY_VIEW *pool,
+    const ADMISSION_SCANOUT_MEMORY_VIEW *view) {
+  ULONGLONG ipa = group[0].GuestIpa;
+  UINT segment = group[0].SegmentId, flags = group[0].Flags, j;
+  BOOLEAN complete = (flags & APPLE_AGX_GPUVA_G3_VALID) && ipa &&
+      !(ipa & 0x3fffULL) && ipa <= MAXULONGLONG - 0x3fffULL;
+  for (j = 1u; complete && j < 4u; ++j)
+    if (group[j].Flags != flags || group[j].SegmentId != segment ||
+        group[j].GuestIpa != ipa + (ULONGLONG)j * 0x1000ULL) complete = FALSE;
+  if (complete && segment == ADMISSION_MEMORY_POOL_SEGMENT &&
+      !AppleAgxGpuvaG3TableSpanWithinLocal(pool->GuestIpaAddress, pool->Bytes,
+                                           ipa, 0x4000ULL)) complete = FALSE;
+  if (complete && segment != 0u && segment != ADMISSION_MEMORY_POOL_SEGMENT &&
+      (segment != ADMISSION_MEMORY_LOCAL_SEGMENT ||
+       !AppleAgxGpuvaG3TableSpanWithinLocal(view->GuestIpaAddress, view->Bytes,
+                                            ipa, 0x4000ULL))) complete = FALSE;
+  return complete;
+}
+
+/* Map the groups from candidate[0] on that one MAP_RUN can take: complete,
+ * empty before, and with the segment and flags of the first one. Returns the
+ * mapped count; the caller's loop then finds those leaves already published. */
+static UINT AdmissionG3MapGroupRun(ADMISSION_G3_PROCESS *process,
+    ADMISSION_CONTEXT *adapter, ULONGLONG table_ipa, UINT index,
+    const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *candidate,
+    const APPLE_AGX_GPUVA_G3_NATIVE_LEAF *before, UINT groups,
+    const ADMISSION_SCANOUT_MEMORY_VIEW *pool,
+    const ADMISSION_SCANOUT_MEMORY_VIEW *view, bool gpu_private,
+    bool *refused) {
+  unsigned long long pages[AGX_GPUVA_V5_RUN_PAGES];
+  const UINT segment = candidate[0].SegmentId, flags = candidate[0].Flags;
+  UINT n;
+  for (n = 0u; n < groups && n < AGX_GPUVA_V5_RUN_PAGES; ++n) {
+    const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *group = candidate + n * 4u;
+    if (before[n].GuestIpa || group[0].SegmentId != segment ||
+        group[0].Flags != flags || !AdmissionG3GroupComplete(group, pool, view))
+      break;
+    pages[n] = group[0].GuestIpa;
+  }
+  if (n < 2u) return 0u;
+  return AppleAgxGpuvaG3GraphMapRun(&process->Graph, table_ipa, index, pages, n,
+      (flags & APPLE_AGX_GPUVA_G3_WRITE) != 0u,
+      ADMISSION_G3_FRAME_SEGMENT(segment) ? AppleAgxGpuvaG3SystemBacking :
+                                            AppleAgxGpuvaG3LocalBacking,
+      AdmissionG3GcSegment(adapter, segment) && gpu_private, refused);
+}
+
 static NTSTATUS AdmissionG3UpdateLeaf(
     ADMISSION_G3_PROCESS *process, ULONGLONG table_ipa,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *update,
@@ -762,11 +934,22 @@ static NTSTATUS AdmissionG3UpdateLeaf(
   APPLE_AGX_GPUVA_G3_NATIVE_LEAF *before = NULL;
   ADMISSION_G3_TABLE_SHADOW *shadow;
   UINT i, j, first, count, first_group, groups, acquired = 0u, published = 0u;
+  UINT run_end = 0u; /* groups below it are mapped or were offered to a run */
+  APPLE_AGX_GPUVA_G3_LEAF_WORK *work = &process->State->LeafWork;
+  /* With the kept table: a first resident record, installed on success. */
+  APPLE_AGX_GPUVA_G3_LOGICAL_PTE *resident = NULL;
+  const UINT table_bytes = (UINT)(8192u * sizeof(*candidate));
+  ULONGLONG started, spent = 0ULL, touched = 0ULL, phase;
+  UINT kept, group_bytes;
+  BOOLEAN runs = process->State->Client.RunPages != 0u;
   UINT scale = update->Flags.Use64KBPages ? 16u : 1u;
   UINT limit = update->Flags.Use64KBPages ? 512u : 8192u;
   ULONGLONG step = (ULONGLONG)scale * 0x1000ULL;
   NTSTATUS status = STATUS_INVALID_PARAMETER;
   const bool gpu_private = AdmissionG3LeafGpuPrivate(update) ? true : false;
+  const ADMISSION_ALLOCATION_HANDLE *gdi = AdmissionG3LeafHandle(update);
+  const bool gdi_staging = gdi != NULL &&
+      gdi->GdiType == ADMISSION_ALLOCATION_TYPE_GDI_STAGING_CPUVISIBLE;
 #ifdef APPLE_AGX_NATIVE_STAGING
   /* pSystemMem is a separate runtime input: the private token alone cannot
    * prove that VidMm mapped the authenticated native bytes. */
@@ -799,16 +982,46 @@ static NTSTATUS AdmissionG3UpdateLeaf(
   for (shadow = process->TableShadows; shadow; shadow = shadow->Next)
     if (shadow->BrokerIpa == table_ipa) break;
   if (!shadow || shadow->PendingPtes) return STATUS_INVALID_DEVICE_STATE;
-  candidate = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+  group_bytes = (UINT)(groups * 4u * sizeof(*candidate));
+  started = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+  if (work->On && !work->Buffer) {
+    work->Buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+        8192u * sizeof(*candidate), ADMISSION_POOL_TAG);
+    if (work->Buffer) ++work->Allocated; else ++work->Refused;
+  }
+  kept = work->On && work->Buffer ? 1u : 0u;
+  candidate = kept ? work->Buffer : ExAllocatePool2(POOL_FLAG_NON_PAGED,
       8192u * sizeof(*candidate), ADMISSION_POOL_TAG);
   before = ExAllocatePool2(POOL_FLAG_NON_PAGED,
       groups * sizeof(*before), ADMISSION_POOL_TAG);
   if (!candidate || !before) { status = STATUS_INSUFFICIENT_RESOURCES; goto Done; }
-  RtlZeroMemory(candidate, 8192u * sizeof(*candidate));
   RtlZeroMemory(before, groups * sizeof(*before));
-  if (shadow->ResidentPtes)
-    RtlCopyMemory(candidate, shadow->ResidentPtes, 8192u * sizeof(*candidate));
+  if (kept) {
+    /* Everything below reads and writes whole groups of this update only, so
+     * these are made valid here and nothing else ever is. */
+    if (!shadow->ResidentPtes && !process->CpuOnlyMappings) {
+      resident = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+          8192u * sizeof(*resident), ADMISSION_POOL_TAG);
+      if (!resident) { status = STATUS_INSUFFICIENT_RESOURCES; goto Done; }
+      RtlZeroMemory(resident, 8192u * sizeof(*resident));
+      touched += table_bytes;
+    }
+    if (shadow->ResidentPtes)
+      RtlCopyMemory(candidate + first_group * 4u,
+                    shadow->ResidentPtes + first_group * 4u, group_bytes);
+    else
+      RtlZeroMemory(candidate + first_group * 4u, group_bytes);
+    touched += group_bytes;
+  } else {
+    RtlZeroMemory(candidate, 8192u * sizeof(*candidate));
+    touched += table_bytes;
+    if (shadow->ResidentPtes) {
+      RtlCopyMemory(candidate, shadow->ResidentPtes, 8192u * sizeof(*candidate));
+      touched += table_bytes;
+    }
+  }
   RtlZeroMemory(candidate + first, count * sizeof(*candidate));
+  spent = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart - started;
   if (!shadow->LogicalPtes) {
     shadow->LogicalPtes = ExAllocatePool2(POOL_FLAG_NON_PAGED,
         8192u * sizeof(*candidate), ADMISSION_POOL_TAG);
@@ -856,16 +1069,25 @@ static NTSTATUS AdmissionG3UpdateLeaf(
     }
   }
 #ifdef APPLE_AGX_NATIVE_STAGING
-  if (native_binding)
+  if (native_binding) {
+    /* A run does not know the per-group rule of AdmissionG3NativeStagingGroup. */
+    runs = FALSE;
     AdmissionG3NativeStagingRebase(native_binding, candidate, first, count);
+  }
 #endif
   if (process->Graph.MappingGeneration > MAXULONGLONG - (2ULL * groups + 1ULL)) {
     status = STATUS_INTEGER_OVERFLOW;
     goto Done;
   }
+  phase = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
   status = AdmissionG3PoolPlace(adapter, process, update, candidate, first,
                                 count);
   if (!NT_SUCCESS(status)) goto Done;
+  AdmissionG3NoteLocalPlacement(adapter, process, update, candidate, first,
+                                count);
+  started = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+  work->Phase[APPLE_AGX_GPUVA_G3_PHASE_PLACE] += started - phase;
+  phase = started;
   status = STATUS_INVALID_PARAMETER;
   if (process->CpuOnlyMappings) {
     /* Only the CPU paging executor reads paging-process VAs (it resolves
@@ -890,6 +1112,9 @@ static NTSTATUS AdmissionG3UpdateLeaf(
     }
     ++acquired;
   }
+  started = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+  work->Phase[APPLE_AGX_GPUVA_G3_PHASE_FRAMES] += started - phase;
+  phase = started;
   for (i = 0u; i < groups; ++i) {
     const APPLE_AGX_GPUVA_G3_NODE *leaf =
         AppleAgxGpuvaG3GraphLeaf(&process->Graph, table_ipa, first_group + i);
@@ -904,18 +1129,7 @@ static NTSTATUS AdmissionG3UpdateLeaf(
     const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *group = candidate + (first_group + i) * 4u;
     ULONGLONG ipa = group[0].GuestIpa;
     UINT segment = group[0].SegmentId, flags = group[0].Flags;
-    BOOLEAN complete = (flags & APPLE_AGX_GPUVA_G3_VALID) && ipa &&
-        !(ipa & 0x3fffULL) && ipa <= MAXULONGLONG - 0x3fffULL;
-    for (j = 1u; complete && j < 4u; ++j)
-      if (group[j].Flags != flags || group[j].SegmentId != segment ||
-          group[j].GuestIpa != ipa + (ULONGLONG)j * 0x1000ULL) complete = FALSE;
-    if (complete && segment == ADMISSION_MEMORY_POOL_SEGMENT &&
-        !AppleAgxGpuvaG3TableSpanWithinLocal(pool.GuestIpaAddress, pool.Bytes,
-                                             ipa, 0x4000ULL)) complete = FALSE;
-    if (complete && segment != 0u && segment != ADMISSION_MEMORY_POOL_SEGMENT &&
-        (segment != ADMISSION_MEMORY_LOCAL_SEGMENT ||
-         !AppleAgxGpuvaG3TableSpanWithinLocal(view.GuestIpaAddress, view.Bytes,
-                                              ipa, 0x4000ULL))) complete = FALSE;
+    BOOLEAN complete = AdmissionG3GroupComplete(group, &pool, &view);
 #ifdef APPLE_AGX_NATIVE_STAGING
     /* A native-staging group is published only from its own ring pages;
      * every other legal VidMm mapping stays logical-only (omitted). */
@@ -924,6 +1138,16 @@ static NTSTATUS AdmissionG3UpdateLeaf(
             &native_noted))
       complete = FALSE;
 #endif
+    if (runs && i >= run_end) {
+      bool run_refused = false;
+      UINT mapped = AdmissionG3MapGroupRun(process, adapter, table_ipa,
+          first_group + i, group, before + i, groups - i, &pool, &view,
+          gpu_private, &run_refused);
+      /* The single calls take the refused group and handle its refusal. After
+       * a run that mapped nothing they take the rest of this update too. */
+      run_end = i + mapped + (run_refused ? 1u : 0u);
+      if (run_refused && !mapped) runs = FALSE;
+    }
     bool unavailable = false;
     BOOLEAN refused = FALSE;
     BOOLEAN updated = AppleAgxGpuvaG3GraphTryLeafBackingEx(&process->Graph, table_ipa,
@@ -932,7 +1156,7 @@ static NTSTATUS AdmissionG3UpdateLeaf(
         ADMISSION_G3_FRAME_SEGMENT(segment) ? AppleAgxGpuvaG3SystemBacking :
                                               AppleAgxGpuvaG3LocalBacking,
         &unavailable,
-        !ADMISSION_G3_FRAME_SEGMENT(segment) && gpu_private);
+        AdmissionG3GcSegment(adapter, segment) && gpu_private);
     if (!updated && unavailable) {
       /* VidMm's logical mapping may be CPU-only under the retained broker
        * contract. Retire any previous GPU leaf before acknowledging it. */
@@ -969,12 +1193,16 @@ static NTSTATUS AdmissionG3UpdateLeaf(
         RtlZeroMemory(candidate + first + count,
             (8192u - first - count) * sizeof(*candidate));
         shadow->PendingPtes = candidate;
+        if (kept) work->Buffer = NULL; /* the shadow owns it now */
         candidate = NULL;
         acquired = 0u;
       }
       goto Done;
     }
     ++published;
+    if (gdi_staging && flags) AdmissionNoteGdiGroup(complete);
+    if (complete)
+      AdmissionG3GcCount(adapter, update, process, segment, gpu_private, ipa);
     if (!complete) {
       BOOLEAN valid = FALSE;
       /* Count only valid PTEs belonging to this update, including a group
@@ -1020,6 +1248,9 @@ static NTSTATUS AdmissionG3UpdateLeaf(
         process->State->UnpublishedGroups[segment] != MAXULONGLONG)
       ++process->State->UnpublishedGroups[segment];
   }
+  started = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+  work->Phase[APPLE_AGX_GPUVA_G3_PHASE_PUBLISH] += started - phase;
+  phase = started;
   /* Publication and TLB acknowledgement precede release of the old lifetime. */
   AdmissionG3NativeInvalidatePtes(process, shadow->ResidentPtes,
       first_group * 4u, groups * 4u);
@@ -1030,9 +1261,22 @@ static NTSTATUS AdmissionG3UpdateLeaf(
       if (shadow->ResidentPtes[i].Flags &&
           ADMISSION_G3_FRAME_SEGMENT(shadow->ResidentPtes[i].SegmentId))
         AppleAgxGpuvaG3MappingRelease(&process->Graph, shadow->ResidentPtes[i].GuestIpa);
-    ExFreePoolWithTag(shadow->ResidentPtes, ADMISSION_POOL_TAG);
   }
-  shadow->ResidentPtes = candidate;
+  started = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+  if (kept) {
+    if (!shadow->ResidentPtes) {
+      shadow->ResidentPtes = resident;
+      resident = NULL;
+    }
+    RtlCopyMemory(shadow->ResidentPtes + first_group * 4u,
+                  candidate + first_group * 4u, group_bytes);
+    touched += group_bytes;
+  } else {
+    if (shadow->ResidentPtes)
+      ExFreePoolWithTag(shadow->ResidentPtes, ADMISSION_POOL_TAG);
+    shadow->ResidentPtes = candidate;
+  }
+  spent += (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart - started;
   candidate = NULL;
   acquired = 0u;
   /* M2-a: a 64-KiB PTE is sixteen 4-KiB envelope entries (an invalid one
@@ -1046,13 +1290,21 @@ static NTSTATUS AdmissionG3UpdateLeaf(
   status = STATUS_SUCCESS;
   AdmissionG3CountLeaf64K(process->State, update);
   AdmissionG3RecordOmitted(process, update, &omitted);
+  work->Phase[APPLE_AGX_GPUVA_G3_PHASE_RECORD] +=
+      (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart - phase;
 Done:
   for (i = 0u; i < acquired; ++i)
     if (candidate[first + i].Flags &&
         ADMISSION_G3_FRAME_SEGMENT(candidate[first + i].SegmentId))
       AppleAgxGpuvaG3MappingRelease(&process->Graph, candidate[first + i].GuestIpa);
   if (before) ExFreePoolWithTag(before, ADMISSION_POOL_TAG);
-  if (candidate) ExFreePoolWithTag(candidate, ADMISSION_POOL_TAG);
+  started = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+  if (candidate && !kept) ExFreePoolWithTag(candidate, ADMISSION_POOL_TAG);
+  if (resident) ExFreePoolWithTag(resident, ADMISSION_POOL_TAG);
+  spent += (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart - started;
+  ++work->Updates[kept];
+  work->Bytes[kept] += touched;
+  work->Ticks[kept] += spent;
   return status;
 }
 
@@ -1505,6 +1757,141 @@ NTSTATUS AdmissionG3ExecuteVirtualPaging(
   return status;
 }
 
+typedef struct _ADMISSION_G3_GDI_CPU {
+  ADMISSION_G3_PROCESS *Process;
+  ADMISSION_SCANOUT_MEMORY_VIEW Local;
+  LONGLONG SliceEnd; /* performance counter */
+  PVOID Mapping[APPLE_AGX_GDI_CPU_ROLES];
+} ADMISSION_G3_GDI_CPU;
+
+/* APPLE_AGX_GDI_CPU_MAP. Windows maps 4 KiB pages; the GPU only whole
+ * 16 KiB groups of them, so the CPU reaches surfaces the GPU does not. */
+static unsigned char *AdmissionG3GdiCpuPage(void *opaque, unsigned long long va,
+                                            unsigned int role) {
+  ADMISSION_G3_GDI_CPU *cpu = (ADMISSION_G3_GDI_CPU *)opaque;
+  ADMISSION_CONTEXT *adapter = cpu->Process->State->Adapter;
+  PUCHAR address = NULL;
+  ULONGLONG ipa = 0ULL;
+  UINT segment = 0u;
+  if (cpu->Mapping[role] != NULL) {
+    MmUnmapIoSpace(cpu->Mapping[role], APPLE_AGX_GDI_CPU_PAGE_BYTES);
+    cpu->Mapping[role] = NULL;
+  }
+  if (!NT_SUCCESS(AdmissionG3ResolveLogicalVa(cpu->Process,
+          cpu->Process->Graph.RootIpa, va,
+          role == APPLE_AGX_GDI_CPU_DESTINATION ? TRUE : FALSE, &ipa,
+          &segment)) ||
+      !NT_SUCCESS(AdmissionG3SnapshotAperture(adapter, &ipa, &segment)) ||
+      !NT_SUCCESS(AdmissionG3MapPagingIpa(adapter, &cpu->Local, ipa, segment,
+          APPLE_AGX_GDI_CPU_PAGE_BYTES - (UINT)(ipa & 0xfffu), &address,
+          &cpu->Mapping[role])))
+    return NULL;
+  return address;
+}
+
+/* Whether the page tables kept here are the ones Windows believes in; under
+ * state->Lock. They are not once an update was refused: Windows is told
+ * SUCCESS all the same (BuildPagingBufferChecked poisons the process) and may
+ * give the pages away. The other ways to a stale table:
+ * - Graph.Uncertain: a change of the graph ended half done;
+ * - a refused SetRootPageTable before the process was reached: the context
+ *   has no root and is poisoned, the process still has the old one. (A GPU
+ *   reset poisons the context too, but leaves its root: the table is good.)
+ * - teardown: the context is closing or has left its process.
+ * An update still being refused has not been answered yet: Windows owns its
+ * pages until then, and the poison waits for this lock. */
+static BOOLEAN AdmissionG3GdiTableCurrent(const ADMISSION_G3_STATE *state,
+    const ADMISSION_RENDER_CONTEXT *context) {
+  const ADMISSION_G3_PROCESS *process =
+      (const ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
+  return process != NULL && process->State == state && !process->Poisoned &&
+      process->Graph.Created && !process->Graph.Uncertain &&
+      !context->GpuvaG3Closing &&
+      !(context->GpuvaG3Poisoned && context->GpuvaG3RootIpa == 0ULL)
+      ? TRUE : FALSE;
+}
+
+/* APPLE_AGX_GDI_CPU_STOP */
+static int AdmissionG3GdiCpuStop(void *opaque) {
+  const ADMISSION_G3_GDI_CPU *cpu = (const ADMISSION_G3_GDI_CPU *)opaque;
+  return KeQueryPerformanceCounter(NULL).QuadPart >= cpu->SliceEnd;
+}
+
+/* The lock is held at entry and at return, but not all the time between: no
+ * longer than one slice at a time, so that page table updates and other
+ * processes go on. A slice trusts nothing from the one before: it checks the
+ * tables again, and finds and maps every page anew. */
+_Use_decl_annotations_ BOOLEAN AdmissionG3DrawGdiLocked(
+    ADMISSION_G3_STATE *state, ADMISSION_RENDER_CONTEXT *context,
+    APPLE_AGX_GDI_JOB *job) {
+  ADMISSION_CONTEXT *adapter = state->Adapter;
+  ADMISSION_G3_GDI_CPU cpu;
+  APPLE_AGX_GDI_CPU_CURSOR at;
+  LARGE_INTEGER frequency;
+  LONGLONG now = KeQueryPerformanceCounter(&frequency).QuadPart, slice, end;
+  ULONGLONG lost;
+  UINT i;
+  BOOLEAN current = TRUE, finished = FALSE;
+  if (!AdmissionG3GdiTableCurrent(state, context)) return FALSE;
+  slice = frequency.QuadPart * ADMISSION_GDI_CPU_SLICE_US / 1000000;
+  end = now + frequency.QuadPart * ADMISSION_GDI_CPU_LIMIT_MS / 1000;
+  RtlZeroMemory(&at, sizeof(at));
+  while (current && now < end) {
+    RtlZeroMemory(&cpu, sizeof(cpu));
+    cpu.Process = (ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
+    cpu.SliceEnd = now + slice < end ? now + slice : end;
+    if (!NT_SUCCESS(AdmissionMemoryRuntimeLocalView(adapter, &cpu.Local)))
+      break;
+    finished = AppleAgxGdiJobDrawCpu(job, AdmissionG3GdiCpuPage,
+                   AdmissionG3GdiCpuStop, &cpu, &at) ? TRUE : FALSE;
+    KeMemoryBarrier();
+    for (i = 0u; i < APPLE_AGX_GDI_CPU_ROLES; ++i)
+      if (cpu.Mapping[i] != NULL)
+        MmUnmapIoSpace(cpu.Mapping[i], APPLE_AGX_GDI_CPU_PAGE_BYTES);
+    if (finished) break;
+    ExReleaseFastMutex(&state->Lock);
+    /* A fast mutex goes to whoever asks first: give a waiter time to wake. */
+    KeStallExecutionProcessor(ADMISSION_GDI_CPU_GAP_US);
+    ExAcquireFastMutex(&state->Lock);
+    current = AdmissionG3GdiTableCurrent(state, context);
+    now = KeQueryPerformanceCounter(NULL).QuadPart;
+  }
+  for (i = 0u; i < job->OpCount && i < APPLE_AGX_GDI_JOB_MAX_OPS; ++i)
+    job->Ops[i].Skip = 1u;
+  InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobCpu]);
+  lost = at.Lost + AppleAgxGdiJobCpuRest(job, &at);
+  if (lost == 0ULL) return TRUE;
+  InterlockedExchangeAdd(&adapter->GdiJobs[AdmissionGdiJobCpuPixelsLost],
+                         lost > 0xffffffULL ? 0xffffff : (LONG)lost);
+  InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobLost]);
+  InterlockedExchange(&adapter->GdiJobs[AdmissionGdiJobLostWhy],
+                      current ? ADMISSION_GDI_LOST_PIXELS
+                              : ADMISSION_GDI_LOST_CONTEXT);
+  return TRUE;
+}
+
+/* The paging worker, for an ADMISSION_CPU_PACKET_GDI: its fence is active on
+ * node 0, so every earlier job of the node has ended and no later one runs,
+ * also between two slices. The context lives as long as its fence. */
+_Use_decl_annotations_ void AdmissionGpuvaG3DrawGdi(
+    ADMISSION_CONTEXT *Adapter, ADMISSION_GDI_SUBMISSION *Submission) {
+  ADMISSION_RENDER_CONTEXT *context =
+      (ADMISSION_RENDER_CONTEXT *)(ULONG_PTR)Submission->ContextToken;
+  ADMISSION_G3_STATE *state = (ADMISSION_G3_STATE *)Adapter->GpuvaG3State;
+  BOOLEAN drawn = FALSE;
+  if (state != NULL) {
+    ExAcquireFastMutex(&state->Lock);
+    drawn = AdmissionG3DrawGdiLocked(state, context, &Submission->Job);
+    ExReleaseFastMutex(&state->Lock);
+  }
+  if (!drawn) {
+    InterlockedIncrement(&Adapter->GdiJobs[AdmissionGdiJobLost]);
+    InterlockedExchange(&Adapter->GdiJobs[AdmissionGdiJobLostWhy],
+                        ADMISSION_GDI_LOST_CONTEXT);
+  }
+  AdmissionRecordGdiJobs(Adapter);
+}
+
 /* EXP987 receipt-only: account one R155/R165 wait (G3 lock held). */
 static VOID AdmissionG3NotePagingWait(ADMISSION_CONTEXT *adapter,
     ULONG operation, UINT iterations, ULONGLONG ticks, BOOLEAN timedOut,
@@ -1820,6 +2207,7 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *adapter,
   UINT wait_ms;
   const UINT job_wait_limit_ms = 3000u; /* > TdrDelay (2 s) */
   LARGE_INTEGER delay;
+  ULONGLONG locked_at, phase, now;
   NTSTATUS status;
   if (adapter == NULL || args == NULL ||
       KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
@@ -2102,6 +2490,7 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *adapter,
       (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart - wait_start,
       timed_out, &at);
   }
+  locked_at = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
   RtlCopyMemory(unpublished_before, state->UnpublishedGroups,
                 sizeof(unpublished_before));
   RtlCopyMemory(leaf64k_before, state->Leaf64KPtes, sizeof(leaf64k_before));
@@ -2147,6 +2536,7 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *adapter,
           STATUS_INVALID_ADDRESS);
       goto PagingDone;
     }
+    phase = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
     /* GraphRegisterTable is idempotent for an existing page.  Clear only a
      * newly admitted page, before the broker sees its physical contents.  A
      * page VidMm reuses at another level (EXP846) is new at that level. */
@@ -2175,6 +2565,8 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *adapter,
           AdmissionG3PagingFailureTableGraph, MAXULONG, NULL, 0ULL,
           STATUS_INVALID_ADDRESS);
     } else {
+      state->LeafWork.Phase[APPLE_AGX_GPUVA_G3_PHASE_TABLE] +=
+          (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart - phase;
       if (update->PageTableLevel == 0u) {
         status = AdmissionG3UpdateLeaf(process, table_ipa, update, adapter,
                                        &failure);
@@ -2184,12 +2576,15 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *adapter,
                                          &failure);
       }
     }
+    phase = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
     if (NT_SUCCESS(status) &&
         !NT_SUCCESS(AdmissionGpuvaG3MirrorTable(
             process, original_table_ipa, table_words)))
       status = AdmissionG3RejectPaging(&failure,
           AdmissionG3PagingFailureTableMirror, MAXULONG, NULL, 0ULL,
           STATUS_DEVICE_HARDWARE_ERROR);
+    now = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+    state->LeafWork.Phase[APPLE_AGX_GPUVA_G3_PHASE_MIRROR] += now - phase;
     /* UpdatePageTable names both the owning process and the target table.
      * WDDM level2 is our native root (level0). Select its acknowledged shadow
      * here: CPU staging can precede the context's SetRootPageTable callback.
@@ -2235,6 +2630,9 @@ PagingDone:
   /* Staged under the state lock: the receipt copies the slots itself. */
   if (state->SystemShapesGeneration != shapes_before)
     AdmissionRecordGpuvaG3SystemShapes(adapter, state->SystemShapes);
+  now = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+  state->LeafWork.Phase[APPLE_AGX_GPUVA_G3_PHASE_ALL] += now - locked_at;
+  ++state->LeafWork.PhaseUpdates;
   ExReleaseFastMutex(&state->Lock);
   if (unpublished_changed)
     AdmissionRecordGpuvaG3UnpublishedGroups(adapter, unpublished_after);

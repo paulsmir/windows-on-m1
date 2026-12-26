@@ -47,7 +47,8 @@ class AppleAgxRenderPlatformTests(unittest.TestCase):
         memory = (RENDER / "src" / "memory_runtime_windows.c").read_text()
         self.assertIn("APPLE_AGX_RENDER_TEMPLATE_FIXED_INPUT_FIRST_OBJECT", memory)
         self.assertIn("0x1100010000ULL", memory)
-        self.assertIn("AppleAgxUatGpuSharedReadWrite", memory)
+        # 985e80815: the fixed inputs use the native pipeline attributes.
+        self.assertIn("AppleAgxUatGpuPipelineShared", memory)
         self.assertIn("AppleAgxSchedulerActiveFence", source)
         self.assertIn("AppleAgxSchedulerCompleteActiveFence", source)
         self.assertIn("AdmissionRenderPacketComplete", source)
@@ -117,7 +118,12 @@ class AppleAgxRenderPlatformTests(unittest.TestCase):
     def test_bootstrap_profile_excludes_physical_agx_irq_routes(self):
         source = (RENDER / "src" / "backend_platform_windows.c").read_text()
         self.assertIn("memory_count == 5u", source)
-        self.assertIn("interrupt_count == 1u", source)
+        # IRQ-completion step 1: exactly one latched (synthetic scanout) line
+        # and at most one level line (the ASC mailbox recv-not-empty route,
+        # present only in the Mu AGX_MAILBOX_IRQ build); no GSIV literal.
+        self.assertIn("edge_count == 1u", source)
+        self.assertIn("level_count <= 1u", source)
+        self.assertIn("CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE", source)
         self.assertIn(
             "J313_AGX_ABI_ADMISSION_SYNTHETIC_SCANOUT_GUEST_INTID", source)
         for irq in range(880, 889):

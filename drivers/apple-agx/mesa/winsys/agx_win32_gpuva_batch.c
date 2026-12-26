@@ -8,6 +8,7 @@
 #include <string.h>
 #include "util/os_time.h"
 #include "util/format/u_format.h"
+#include "agx_win32_lease_reclaim.h"
 
 #ifndef APPLE_AGX_GPUVA_WINSYS
 #error This batch path is only for APPLE_AGX_GPUVA_WINSYS
@@ -64,17 +65,6 @@ _Static_assert(offsetof(struct drm_asahi_cmd_compute,ts)==
                offsetof(APPLE_AGX_G4_NATIVE_COMPUTE,Timestamps), "compute timestamps");
 _Static_assert(offsetof(APPLE_AGX_G4_COMPUTE_ENVELOPE,Native)==
                sizeof(APPLE_AGX_G4_PRIVATE_HEADER_COMPUTE), "compute envelope layout");
-/* The UMD bridge marks at most this many written allocations per submission
- * (ADMISSION_UMD_WRITTEN_LIMIT in umd_gpuva_windows.c submit). EXP1851: 16
- * (the WDK's written-primaries bound) refused a D3D12 compute batch with the
- * frame's dispatches; only direct displayable slots count as primaries.
- * EXP1994 RC73B: 128 refused one compute batch writing 128 UAV buffers, the
- * readback copy target and the timestamp (130; reject-batch {3, line of the
- * writer add_written in AgxWin32AsahiBatchFinishCompute}). The list is only
- * the UMD's CPU-copy refresh set (distinct active slots, no WDK bound); 1024
- * entries are 8 KiB of stack per submission. */
-#define AGX_G4_WRITTEN_LIMIT 1024u
-
 typedef struct {
   struct agx_bo *Command;
   struct agx_bo *Timestamp;
@@ -408,6 +398,12 @@ void (*AgxWin32VdmTraceHook)(uint64_t va, const uint32_t *words,
  * sample while clears and copies reach them): the render fields that carry
  * the sample count, for every multisampled render, as submitted. */
 void (*AgxWin32RenderTraceHook)(const uint32_t *values, unsigned count);
+/* Receipt: the private scenes this process's submissions hold, after an
+ * ACQUIRE that had to wait and at each new peak: {fence of the last wait (0:
+ * a peak, no wait), newest older fence, waits, scenes held before (at the
+ * wait), their 64 KiB units, units of the new scene (0: refused), width |
+ * height << 16, utile width << 8 | height}. */
+void (*AgxWin32SceneUseHook)(const unsigned *values, unsigned count);
 /* rc110 receipt-only: the tile-buffer configuration of every distinct
  * render layout this process submits (sample bytes, samples, utile width and
  * height, render width and height), once each: the hardware proof of the
@@ -417,34 +413,58 @@ void (*AgxWin32TileLayoutHook)(const uint32_t *values, unsigned count);
  * conflict mask, reads, writes} per submitted batch (MSVC only, like the
  * render trace: the host models extract the submit bodies alone). */
 void (*AgxWin32BatchDepsHook)(const uint32_t *values, unsigned count);
+/* N4c-v4 receipt-only: measure-batch-deps-exact (agx_win32_batch_deps.h
+ * AgxWin32BatchExactCommit, AGX_WIN32_BATCH_EXACT_VALUES values) of every
+ * submitted batch, only with the OV2 cross-lead feature; the owner keeps
+ * the rows it asked for. */
+void (*AgxWin32BatchDepsExactHook)(const uint32_t *values, unsigned count);
 /* OV1/OV2 (agx_d3d12_job_barriers.h): every submitted batch, kind 1 render /
  * 2 compute, before a compute envelope is composed; nonzero for a compute
  * batch the D3D12 owner proved independent of the render submitted just
  * before it (only while the KMD reports
- * AGX_WIN32_DEVICE_FEATURE_INDEPENDENT_SUBQUEUE). */
+ * AGX_WIN32_DEVICE_FEATURE_INDEPENDENT_SUBQUEUE). PF1: kind carries
+ * AGX_WIN32_FOLD_KIND_FLAG for a batch that took part in a fold
+ * (agx_win32_expand_ahead.h); the owner never flags such a compute batch. */
 unsigned (*AgxWin32BatchKindHook)(unsigned kind);
 extern volatile unsigned AgxWin32Ov2Feature;
+/* N4c-v2: or AGX_WIN32_DEVICE_FEATURE_OV2_CROSS_LEAD */
+extern volatile unsigned AgxWin32Ov2CrossFeature;
+/* C2a: the KMD reports AGX_WIN32_DEVICE_FEATURE_PRIVATE_ONLY_COMPUTE
+ * (MSVC only, like the hooks: the host models extract the submit bodies). */
+extern volatile unsigned AgxWin32PrivateOnlyFeature;
 /* OV5: read-only, before the render packet is built: nonzero when the
  * D3D12 owner proved the render's vertex/TA work independent of the compute
  * batch submitted just before it (prelude: the packet has a compute command;
  * the owner never flags those) -- only while the KMD reports
- * AGX_WIN32_DEVICE_FEATURE_RENDER_TA_INDEPENDENT. */
+ * AGX_WIN32_DEVICE_FEATURE_RENDER_TA_INDEPENDENT. PF1: the render passes
+ * AGX_D3D12_JOB_FOLDED (2) when it reads a stream a compute batch wrote
+ * (agx_win32_fold_kind >> 8); the owner then refuses (reason 13). */
 unsigned (*AgxWin32RenderTaHook)(unsigned prelude);
 extern volatile unsigned AgxWin32Ov5Feature;
 #ifdef _MSC_VER
 #include "agx_win32_batch_deps.h"
 static AGX_WIN32_BATCH_DEPS batch_deps;
+static AGX_WIN32_BATCH_EXACT batch_exact;
 static void note_batch_deps(struct agx_batch *batch, unsigned kind) {
   int h;
+  const int exact=AgxWin32BatchDepsExactHook && AgxWin32Ov2CrossFeature;
   if(!AgxWin32BatchDepsHook) return;
   AgxWin32BatchDepsBegin(&batch_deps,kind);
-  AGX_BATCH_FOREACH_BO_HANDLE(batch,h)
-    AgxWin32BatchDepsAdd(&batch_deps,(unsigned)h,
-        agx_writer_get(batch->ctx,(unsigned)h)==batch);
+  if(exact) AgxWin32BatchExactBegin(&batch_exact);
+  AGX_BATCH_FOREACH_BO_HANDLE(batch,h) {
+    const int writer=agx_writer_get(batch->ctx,(unsigned)h)==batch;
+    AgxWin32BatchDepsAdd(&batch_deps,(unsigned)h,writer);
+    if(exact) AgxWin32BatchExactAdd(&batch_exact,(unsigned)h,writer);
+  }
   {
     const unsigned reads=batch_deps.Current.Reads,writes=batch_deps.Current.Writes;
     const uint32_t values[4]={kind,AgxWin32BatchDepsCommit(&batch_deps),reads,writes};
     AgxWin32BatchDepsHook(values,4u);
+  }
+  if(exact) {
+    uint32_t values[AGX_WIN32_BATCH_EXACT_VALUES];
+    AgxWin32BatchExactCommit(&batch_exact,kind,values);
+    AgxWin32BatchDepsExactHook(values,AGX_WIN32_BATCH_EXACT_VALUES);
   }
 }
 #endif
@@ -746,6 +766,9 @@ static int add_bo(AGX_WIN32_ASAHI_BACKEND *b,
     if(refs[i]->Allocation==view->Allocation) return 1;
   if(*count==limit) return 0;
   refs[(*count)++]=view;
+#ifdef _MSC_VER /* C2a; the host models extract this body with their own backend */
+  AgxWin32PrivateOnlyAdd(&b->PrivateOnly,AgxWin32AsahiBoPrivate(b,bo));
+#endif
   /* C53 B1: a virtual BO's tiles read and write its backing BOs (B4: each
    * distinct one, the tile scratch included) */
   for(unsigned i=0,n=AgxWin32AsahiVirtualBackingCount(bo);i<n;++i)
@@ -755,21 +778,25 @@ static int add_bo(AGX_WIN32_ASAHI_BACKEND *b,
 }
 
 /* A BO the batch writes, for the UMD's CPU-copy refresh; a virtual BO
- * (C53 B1) marks its backing BOs. */
+ * (C53 B1) marks its backing BOs. Every written BO is also a reference of the
+ * submission, so the written list has the room of the reference list and no
+ * limit of its own (16, then 128, then 1024 entries each refused a batch or
+ * could: EXP1851, EXP1994). Only direct displayable slots are the WDK's
+ * written primaries; the UMD bounds those. */
 static int add_written(AGX_WIN32_ASAHI_BACKEND *b,const AGX_WIN32_GPUVA_BO **written,
-                       unsigned *written_count,struct agx_bo *bo) {
+                       unsigned *written_count,unsigned limit,struct agx_bo *bo) {
   const AGX_WIN32_GPUVA_BO *mapped=AgxWin32AsahiGpuvaBo(b,bo);
   unsigned duplicate=0;
   if(!mapped) return 0;
   for(unsigned j=0;j<*written_count;++j)
     if(written[j]==mapped) duplicate=1;
   if(!duplicate) {
-    if(*written_count==AGX_G4_WRITTEN_LIMIT) return 0;
+    if(*written_count==limit) return 0;
     written[(*written_count)++]=mapped;
   }
   for(unsigned i=0,n=AgxWin32AsahiVirtualBackingCount(bo);i<n;++i) {
     struct agx_bo *backing=AgxWin32AsahiVirtualBacking(bo,i);
-    if(!AgxWin32AsahiIsTileScratch(b,backing) && !add_written(b,written,written_count,backing))
+    if(!AgxWin32AsahiIsTileScratch(b,backing) && !add_written(b,written,written_count,limit,backing))
       return 0;
   }
   return 1;
@@ -847,6 +874,111 @@ static int prepare_process_buffers(AGX_WIN32_ASAHI_BACKEND *b,AGX_G4_BATCH *g,
   memcpy(ranges,request.Ranges,sizeof(request.Ranges));
   return g->Lease.ManagerId && g->Lease.ManagerGeneration &&
       g->Lease.SceneId && g->Lease.SceneGeneration;
+}
+
+/* P1 lease reclaim (agx_win32_lease_reclaim.h, PORTAL2-SCENE-QUOTA-DESIGN): before
+ * this batch's ACQUIRE, return the scene leases of the older submissions the GPU
+ * completed (3079: lease only, they retire and evict at the old points); a
+ * refusal waits for the oldest that still holds one and retries, bounded.
+ * prepare_process_buffers itself is unchanged; exactly "0" in
+ * APPLE_AGX_D3D12_LEASE_RECLAIM calls it once, as before. */
+int AgxWin32AsahiLeaseReclaimWords(const unsigned add[4], unsigned out[4]) {
+  static unsigned words[4];
+  for(unsigned i=0;i<4u;++i) {
+    if(add) words[i]+=add[i];
+    if(out) { out[i]=words[i]; words[i]=0; }
+  }
+  return agx_win32_lease_reclaim_enabled();
+}
+static unsigned lease_older_count(void *c) {
+  return ((AGX_WIN32_ASAHI_BACKEND *)((AGX_WIN32_LEASE_RECLAIM_BINDING *)c)->backend)->Gpuva.OlderCount;
+}
+static uint64_t lease_older_fence(void *c,unsigned i) {
+  return ((AGX_WIN32_ASAHI_BACKEND *)((AGX_WIN32_LEASE_RECLAIM_BINDING *)c)->backend)->Gpuva.Older[i].Fence;
+}
+static int lease_complete(void *c,uint64_t fence) {
+  return AgxWin32GpuvaComplete(&((AGX_WIN32_ASAHI_BACKEND *)((AGX_WIN32_LEASE_RECLAIM_BINDING *)c)->backend)->Gpuva,fence);
+}
+static int release_lease(AGX_WIN32_ASAHI_BACKEND *b,AGX_G4_BATCH *g) {
+  APPLE_AGX_G3_PRIVATE_REQUEST request={0};
+  if(!g->Lease.SceneId) return 1;
+  request.Magic=APPLE_AGX_G3_PRIVATE_MAGIC;request.Version=APPLE_AGX_G3_PRIVATE_VERSION;
+  request.Bytes=sizeof(request);request.Operation=APPLE_AGX_G3_PRIVATE_RELEASE;
+  request.ManagerId=g->Lease.ManagerId;request.ManagerGeneration=g->Lease.ManagerGeneration;
+  request.SceneId=g->Lease.SceneId;request.SceneGeneration=g->Lease.SceneGeneration;
+  if(!b->Gpuva.Ops.PrivateEscape ||
+     !b->Gpuva.Ops.PrivateEscape(b->Gpuva.Context,&request)) return 0;
+  memset(&g->Lease,0,sizeof(g->Lease));
+  return 1;
+}
+static void lease_held(AGX_WIN32_LEASE_RECLAIM_BINDING *x) {
+  AGX_WIN32_ASAHI_BACKEND *b=(AGX_WIN32_ASAHI_BACKEND *)x->backend;
+  x->held=x->units=0;
+  for(unsigned i=0;i<b->Gpuva.OlderCount;++i) {
+    struct agx_batch *old=submitted_at((struct agx_batch *)x->batch,b->Gpuva.Older[i].Fence);
+    AGX_G4_BATCH *og=old ? capsule(old) : NULL;
+    if(!og || !og->Lease.SceneId) continue;
+    ++x->held;
+    x->units+=agx_win32_scene_units(og->Lease.SceneId,0);
+  }
+}
+static int lease_release(void *c,unsigned index,unsigned timeout) {
+  /* 3079: return only the scene lease of older submission `index`. The batch is
+   * not marked Retired and its residency set stays in the space (no Evict here);
+   * it retires at the old points (BatchBegin sweep, retire_held, BatchPoll), whose
+   * release_lease then finds no lease. A set of another WGL context's batch is
+   * left alone: that batch releases its own lease when it is polled. */
+  AGX_WIN32_LEASE_RECLAIM_BINDING *x=(AGX_WIN32_LEASE_RECLAIM_BINDING *)c;
+  AGX_WIN32_ASAHI_BACKEND *b=(AGX_WIN32_ASAHI_BACKEND *)x->backend;
+  if(index>=b->Gpuva.OlderCount) return AGX_WIN32_LEASE_NONE;
+  const uint64_t fence=b->Gpuva.Older[index].Fence;
+  struct agx_batch *old=submitted_at((struct agx_batch *)x->batch,fence);
+  AGX_G4_BATCH *og=old ? capsule(old) : NULL;
+  if(!og || !og->Lease.SceneId) return AGX_WIN32_LEASE_NONE;
+  if(!timeout) {
+    if(!AgxWin32GpuvaComplete(&b->Gpuva,fence)) return AGX_WIN32_LEASE_FAILED;
+  } else {
+    if(AgxWin32SceneUseHook) lease_held(x);
+    x->waited=fence; ++x->waits;
+    unsigned wait_token=AgxWin32WaitBegin(AgxWaitBatchPoll);
+    const int done=!b->Gpuva.Terminal && b->Gpuva.Ops.WaitRender &&
+        b->Gpuva.Ops.WaitRender(b->Gpuva.Context,fence);
+    AgxWin32WaitEnd(wait_token);
+    if(!done) return AGX_WIN32_LEASE_FAILED;
+  }
+  return release_lease(b,og) ? AGX_WIN32_LEASE_RELEASED : AGX_WIN32_LEASE_FAILED;
+}
+static int lease_acquire(void *c) {
+  AGX_WIN32_LEASE_RECLAIM_BINDING *x=(AGX_WIN32_LEASE_RECLAIM_BINDING *)c;
+  return prepare_process_buffers((AGX_WIN32_ASAHI_BACKEND *)x->backend,(AGX_G4_BATCH *)x->capsule,
+      (const APPLE_AGX_G4_NATIVE_RENDER *)x->render,(APPLE_AGX_G4_PROCESS_RANGE *)x->ranges);
+}
+static int lease_reclaim_prepare(struct agx_batch *batch,AGX_WIN32_ASAHI_BACKEND *b,AGX_G4_BATCH *g,
+    const APPLE_AGX_G4_NATIVE_RENDER *render,
+    APPLE_AGX_G4_PROCESS_RANGE ranges[APPLE_AGX_G4_PROCESS_RANGE_COUNT]) {
+  AGX_WIN32_LEASE_RECLAIM_BINDING x={batch,b,g,render,ranges,0,0,0,0};
+  const AGX_WIN32_LEASE_RECLAIM_OPS ops={&x,lease_older_count,lease_older_fence,
+      lease_complete,lease_release,lease_acquire};
+  unsigned words[4]={0};
+  const int ok=agx_win32_lease_acquire(&ops,agx_win32_lease_reclaim_enabled(),words);
+  (void)AgxWin32AsahiLeaseReclaimWords(words,NULL);
+  if(AgxWin32SceneUseHook) {
+    unsigned units=0;
+    if(ok) {
+      for(unsigned i=3;i<APPLE_AGX_G4_PROCESS_RANGE_COUNT;++i)
+        units+=(unsigned)((ranges[i].Bytes+0xffffu)>>16);
+      (void)agx_win32_scene_units(g->Lease.SceneId,units);
+    }
+    if(!x.waits) lease_held(&x);
+    if(x.waits || !ok || agx_win32_scene_peak(x.held+1u,x.units+units)) {
+      const unsigned values[AGX_WIN32_SCENE_USE_WORDS]={(unsigned)x.waited,
+          b->Gpuva.OlderCount ? (unsigned)b->Gpuva.Older[b->Gpuva.OlderCount-1u].Fence : 0u,
+          x.waits,x.held,x.units,units,render->WidthPx|((unsigned)render->HeightPx<<16),
+          ((unsigned)render->UtileWidthPx<<8)|render->UtileHeightPx};
+      AgxWin32SceneUseHook(values,AGX_WIN32_SCENE_USE_WORDS);
+    }
+  }
+  return ok;
 }
 
 
@@ -932,7 +1064,7 @@ int AgxWin32AsahiBatchFinish(struct agx_batch *batch,
   AGX_WIN32_ASAHI_BACKEND *b=backend(batch);
   AGX_G4_BATCH *g=capsule(batch);
   const AGX_WIN32_GPUVA_BO **refs=NULL;
-  const AGX_WIN32_GPUVA_BO *written[AGX_G4_WRITTEN_LIMIT]={0};
+  const AGX_WIN32_GPUVA_BO **written=NULL; /* second half of refs */
   unsigned written_count=0;
   unsigned count=0,limit;
   size_t pool_count, pipeline_count;
@@ -1010,7 +1142,7 @@ int AgxWin32AsahiBatchFinish(struct agx_batch *batch,
   /* The first G13 scene constructor uses one cluster. Asahi selects this
    * firmware path with the UAPI NO_VERTEX_CLUSTERING bit. */
   native_render.Flags|=1u<<2;
-  if(!prepare_process_buffers(b,g,&native_render,ranges)) { fail_site=__LINE__; goto fail; }
+  if(!lease_reclaim_prepare(batch,b,g,&native_render,ranges)) { fail_site=__LINE__; goto fail; }
 #ifdef _MSC_VER
   /* rc110 receipt (MSVC only, like the render trace: the host models extract
    * this function's body without the file-scope helper) */
@@ -1051,7 +1183,8 @@ int AgxWin32AsahiBatchFinish(struct agx_batch *batch,
    * (the KMD moves that wait to its 3D ring) */
   command_header=compute ? agx_cmd_header(false,DRM_ASAHI_BARRIER_NONE,1) :
 #ifdef _MSC_VER
-                 AgxWin32Ov5Feature && AgxWin32RenderTaHook && AgxWin32RenderTaHook(0u) ?
+                 AgxWin32Ov5Feature && AgxWin32RenderTaHook &&
+                 AgxWin32RenderTaHook(agx_win32_fold_kind(batch) >> 8) ?
                            agx_cmd_header(false,0,DRM_ASAHI_BARRIER_NONE) :
 #endif
                            agx_cmd_header(false,0,0);
@@ -1089,10 +1222,11 @@ int AgxWin32AsahiBatchFinish(struct agx_batch *batch,
     private_bytes=with_compute->Header.V3.V2.Base.HeaderBytes+
         packet.Header.V2.Base.CommandBytes;
   }
-  refs=calloc(limit,sizeof(*refs));
+  refs=calloc(limit,2u*sizeof(*refs));
   if(!refs) { fail_site=__LINE__; goto fail; }
+  written=refs+limit;
   if(!add_bo(b,refs,&count,limit,g->Timestamp) ||
-     !add_written(b,written,&written_count,g->Timestamp) ||
+     !add_written(b,written,&written_count,limit,g->Timestamp) ||
      !add_bo(b,refs,&count,limit,g->Command) ||
      !add_bo(b,refs,&count,limit,batch->vdm.bo) ||
      !add_bo(b,refs,&count,limit,agx_screen(batch->ctx->base.screen)->rodata) ||
@@ -1115,7 +1249,10 @@ int AgxWin32AsahiBatchFinish(struct agx_batch *batch,
       unsigned duplicate=0;
       for(unsigned j=0;j<written_count;++j)
         if(written[j]==mapped) duplicate=1;
-      if(!duplicate) written[written_count++]=mapped;
+      if(!duplicate) {
+        if(written_count==limit) { fail_site=__LINE__; goto fail; }
+        written[written_count++]=mapped;
+      }
     }
   }
   if(batch->key.zsbuf.texture) {
@@ -1134,7 +1271,10 @@ int AgxWin32AsahiBatchFinish(struct agx_batch *batch,
       unsigned duplicate=0;
       for(unsigned j=0;j<written_count;++j)
         if(written[j]==mapped) duplicate=1;
-      if(!duplicate) written[written_count++]=mapped;
+      if(!duplicate) {
+        if(written_count==limit) { fail_site=__LINE__; goto fail; }
+        written[written_count++]=mapped;
+      }
     }
   }
   int handle;
@@ -1147,7 +1287,7 @@ int AgxWin32AsahiBatchFinish(struct agx_batch *batch,
      * writer of, as for a G2 compute batch, so the UMD refreshes their CPU
      * copies after the job. */
     if(compute && agx_writer_get(batch->ctx,(unsigned)handle)==batch) {
-      if(!add_written(b,written,&written_count,referenced)) { fail_site=__LINE__; goto fail; }
+      if(!add_written(b,written,&written_count,limit,referenced)) { fail_site=__LINE__; goto fail; }
     }
   }
   util_dynarray_foreach(&batch->pool.bos,struct agx_bo *,bo) {
@@ -1159,8 +1299,11 @@ int AgxWin32AsahiBatchFinish(struct agx_batch *batch,
   if(!publish_shadows(batch)) { fail_site=__LINE__; goto fail; }
   capture_render_addresses(batch,render);
 #ifdef _MSC_VER
-  /* OV5 receipt: 0x100 = the render has a CDM prelude (it queues on compute) */
-  if(AgxWin32BatchKindHook) (void)AgxWin32BatchKindHook(1u | (batch->cdm.bo ? 0x100u : 0u));
+  /* OV5 receipt: 0x100 = the render has a CDM prelude (it queues on compute);
+   * PF1: AGX_WIN32_FOLD_KIND_FLAG = it reads a stream a compute batch wrote */
+  if(AgxWin32BatchKindHook)
+    (void)AgxWin32BatchKindHook(1u | (batch->cdm.bo ? 0x100u : 0u) | agx_win32_fold_kind(batch) |
+                                agx_win32_fold_seal_kind(batch));
   note_batch_deps(batch,1u);
 #endif
   capture_native_refs(batch);
@@ -1173,6 +1316,10 @@ int AgxWin32AsahiBatchFinish(struct agx_batch *batch,
   b->Gpuva.Validation=NULL;
   g->Submitted=1;
   if(g->Fence>b->NewestFence) b->NewestFence=g->Fence;
+#ifdef _MSC_VER
+  /* BO census (receipt-only): off = this one branch per batch */
+  if(AgxWin32BoCensusHook) AgxWin32AsahiCensusRefs(b,refs,count,1u);
+#endif
   free(with_compute);
   free(refs);
   return 1;
@@ -1202,7 +1349,7 @@ int AgxWin32AsahiBatchFinishCompute(struct agx_batch *batch,
   AGX_WIN32_ASAHI_BACKEND *b=backend(batch);
   AGX_G4_BATCH *g=capsule(batch);
   const AGX_WIN32_GPUVA_BO **refs=NULL;
-  const AGX_WIN32_GPUVA_BO *written[AGX_G4_WRITTEN_LIMIT]={0};
+  const AGX_WIN32_GPUVA_BO **written=NULL; /* second half of refs */
   unsigned written_count=0,count=0,limit;
   size_t pool_count,pipeline_count;
   APPLE_AGX_G4_COMPUTE_ENVELOPE envelope;
@@ -1247,8 +1394,10 @@ int AgxWin32AsahiBatchFinishCompute(struct agx_batch *batch,
    * feature and then waives its depth-two lead Barrier's wait. */
 #ifdef _MSC_VER
   command_header=agx_cmd_header(true,
-      AgxWin32BatchKindHook && AgxWin32BatchKindHook(2u) &&
-      AgxWin32Ov2Feature ? DRM_ASAHI_BARRIER_NONE : 0,0);
+      AgxWin32BatchKindHook && AgxWin32BatchKindHook(2u | agx_win32_fold_kind(batch) | agx_win32_expansion_kind(batch) |
+          (batch->windows_cdm_stream_unexplained ? AGX_WIN32_BATCH_KIND_UNEXPLAINED : 0u) |
+          (batch->windows_cdm_stream_unnamed ? AGX_WIN32_BATCH_KIND_UNNAMED : 0u)) &&
+      (AgxWin32Ov2Feature || AgxWin32Ov2CrossFeature) ? DRM_ASAHI_BARRIER_NONE : 0,0);
 #else
   command_header=agx_cmd_header(true,0,0);
 #endif
@@ -1264,10 +1413,14 @@ int AgxWin32AsahiBatchFinishCompute(struct agx_batch *batch,
   if(!cpu || !AppleAgxG4ComposeHeaderCompute(&envelope.Header,
       g->Command->va->addr,command_bytes,&preemption)) { fail_site=__LINE__; goto fail; }
   memcpy(cpu,&envelope.Native,command_bytes);
-  refs=calloc(limit,sizeof(*refs));
+  refs=calloc(limit,2u*sizeof(*refs));
   if(!refs) { fail_site=__LINE__; goto fail; }
+  written=refs+limit;
+#ifdef _MSC_VER
+  AgxWin32PrivateOnlyBegin(&b->PrivateOnly); /* C2a: every add_bo below counts */
+#endif
   if(!add_bo(b,refs,&count,limit,g->Timestamp) ||
-     !add_written(b,written,&written_count,g->Timestamp) ||
+     !add_written(b,written,&written_count,limit,g->Timestamp) ||
      !add_bo(b,refs,&count,limit,g->Command) ||
      !add_bo(b,refs,&count,limit,batch->cdm.bo) ||
      !add_bo(b,refs,&count,limit,g->Preemption) ||
@@ -1281,7 +1434,7 @@ int AgxWin32AsahiBatchFinishCompute(struct agx_batch *batch,
     if(!referenced || !add_bo(b,refs,&count,limit,referenced))
       { fail_site=__LINE__; goto fail; }
     if(agx_writer_get(batch->ctx,(unsigned)handle)==batch) {
-      if(!add_written(b,written,&written_count,referenced)) { fail_site=__LINE__; goto fail; }
+      if(!add_written(b,written,&written_count,limit,referenced)) { fail_site=__LINE__; goto fail; }
     }
   }
   util_dynarray_foreach(&batch->pool.bos,struct agx_bo *,bo) {
@@ -1290,6 +1443,12 @@ int AgxWin32AsahiBatchFinishCompute(struct agx_batch *batch,
   util_dynarray_foreach(&batch->pipeline_pool.bos,struct agx_bo *,bo) {
     if(!*bo || !add_bo(b,refs,&count,limit,*bo)) { fail_site=__LINE__; goto fail; }
   }
+  /* C2a: the reference list is complete: every allocation the KMD binds for
+   * this job. Private-only (and only with the device feature) goes into the
+   * envelope header; the command in the DMA buffer is unchanged. */
+#ifdef _MSC_VER
+  envelope.Header.Base.Reserved=AgxWin32PrivateOnlyFlag(&b->PrivateOnly,AgxWin32PrivateOnlyFeature);
+#endif
   if(!publish_shadows(batch)) { fail_site=__LINE__; goto fail; }
 #ifdef _MSC_VER
   note_batch_deps(batch,2u);
@@ -1303,6 +1462,10 @@ int AgxWin32AsahiBatchFinishCompute(struct agx_batch *batch,
   b->Gpuva.Validation=NULL;
   g->Submitted=1;
   if(g->Fence>b->NewestFence) b->NewestFence=g->Fence;
+#ifdef _MSC_VER
+  /* BO census (receipt-only): off = this one branch per batch */
+  if(AgxWin32BoCensusHook) AgxWin32AsahiCensusRefs(b,refs,count,2u);
+#endif
   free(refs);
   return 1;
 fail:
@@ -1318,18 +1481,6 @@ fail:
  * job. Return it as soon as the submission retires: with several open
  * batches flushed back to back, holding every lease until cleanup exhausted
  * the process range (D3DERR_OUTOFVIDEOMEMORY in apps). */
-static int release_lease(AGX_WIN32_ASAHI_BACKEND *b,AGX_G4_BATCH *g) {
-  APPLE_AGX_G3_PRIVATE_REQUEST request={0};
-  if(!g->Lease.SceneId) return 1;
-  request.Magic=APPLE_AGX_G3_PRIVATE_MAGIC;request.Version=APPLE_AGX_G3_PRIVATE_VERSION;
-  request.Bytes=sizeof(request);request.Operation=APPLE_AGX_G3_PRIVATE_RELEASE;
-  request.ManagerId=g->Lease.ManagerId;request.ManagerGeneration=g->Lease.ManagerGeneration;
-  request.SceneId=g->Lease.SceneId;request.SceneGeneration=g->Lease.SceneGeneration;
-  if(!b->Gpuva.Ops.PrivateEscape ||
-     !b->Gpuva.Ops.PrivateEscape(b->Gpuva.Context,&request)) return 0;
-  memset(&g->Lease,0,sizeof(g->Lease));
-  return 1;
-}
 /* EXP1202 receipt-only: time per phase of the native draw body (phase 0
  * starts the clock once the batch is taken; 1-5 add the time since the
  * previous mark). Game thread only; read and reset by the ICD receipt. */

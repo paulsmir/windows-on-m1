@@ -7,6 +7,10 @@ texture view called pipe->clear_texture unconditionally. It uses the hook
 when the driver has one and Gallium's u_default_clear_texture otherwise,
 over the view's level and slices; buffer views keep clear_buffer. Runs the
 real clear_typed against stubs.
+
+DXGI rotates the storage of a flip-model swap chain's buffers: an unordered
+access view made before the rotation would write the buffer on the screen. The
+real follow_rotation moves such a view, and no other, to its resource's storage.
 """
 from pathlib import Path
 import os
@@ -33,7 +37,9 @@ struct pipe_context {
 struct Device { pipe_context *pipe; };
 struct ImageView { pipe_resource *resource; pipe_format format;
   struct { struct { unsigned offset, size; } buf; struct { unsigned level, first_layer, last_layer; } tex; } u; };
-struct AgxUnorderedAccessView { ImageView image; };
+struct Resource { void *presentation; pipe_resource *resource; };
+struct AgxUnorderedAccessView { ImageView image; bool typed; Resource *owner_resource; };
+static void pipe_resource_reference(pipe_resource **to, pipe_resource *from) { *to = from; }
 static unsigned u_minify(unsigned v, unsigned l) { v >>= l; return v ? v : 1; }
 static void u_box_3d(int x, int y, int z, int w, int h, int d, pipe_box *b) { *b = {x, y, z, w, h, d}; }
 static int util_format_get_blocksize(pipe_format) { return 4; }
@@ -57,6 +63,13 @@ int main() {
   AgxUnorderedAccessView b = {{&buf, FMT, {{16, 64}, {0, 0, 0}}}};
   d.pipe = &asahi; clear_typed(&d, &b, pixel);
   assert(buffers == 1 && defaults == 1);
+  pipe_resource rotated = {PIPE_TEXTURE_2D, 64, 32, 1};
+  Resource back = {&d, &rotated}, plain = {nullptr, &rotated};
+  AgxUnorderedAccessView u = {{&tex, FMT, {{0, 0}, {0, 0, 0}}}, true, &plain};
+  clear_typed(&d, &u, pixel);
+  assert(u.image.resource == &tex);
+  u.owner_resource = &back; clear_typed(&d, &u, pixel);
+  assert(u.image.resource == &rotated);
   return 0;
 }
 '''
@@ -65,7 +78,8 @@ int main() {
 class D3d11ClearUavTextureHook(unittest.TestCase):
     def test_missing_clear_texture_uses_the_gallium_default(self):
         text = SRC.read_text()
-        function = re.search(r"static void\nclear_typed\(.*?\n\}", text, re.S).group(0)
+        function = "\n".join(re.search(r"static void\n" + name + r"\(.*?\n\}", text, re.S).group(0)
+                             for name in ("follow_rotation", "clear_typed"))
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "c.cpp"; exe = Path(tmp) / "c"
             src.write_text(PROGRAM.replace("@@FUNCTION@@", function))

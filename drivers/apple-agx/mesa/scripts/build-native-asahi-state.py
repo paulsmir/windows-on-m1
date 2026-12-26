@@ -28,6 +28,108 @@ def project_3d_pbe_base_depth(state):
                               '                              : view->u.tex.last_layer - layer + 1;', 1)
 
 
+def project_viewport_depth_range(state):
+    """Each viewport's scissor descriptor gets that viewport's depth range.
+
+    The pinned loop writes one descriptor per viewport but reads the depth
+    range of viewport 0 every time, so depth in viewports 1 to 15 is clamped to
+    the wrong range.
+    """
+    old = '      util_viewport_zmin_zmax(vp, clip_halfz, &minz, &maxz);'
+    if state.count(old) != 1:
+        raise SystemExit('Ambiguous viewport depth range anchor')
+    return state.replace(
+        old, '      util_viewport_zmin_zmax(&vp[i], clip_halfz, &minz, &maxz);')
+
+
+def project_depth_staging_tiled(pipe):
+    """A staging texture with a depth or stencil format is GPU tiled.
+
+    agx_linear_allowed refuses linear only for PIPE_BIND_DEPTH_STENCIL. A
+    staging texture has no such bind, so it became linear, but a copy into it
+    draws depth, and the hardware always stores depth tiled: the CPU then read
+    tiled data as rows (EXP3297, D3D12 depth texture to buffer). Tiled without
+    compression, the CPU map needs no second staging texture.
+    """
+    old = ('   if (agx_linear_allowed(pres) && pres->base.usage == PIPE_USAGE_STAGING)\n'
+           '      return DRM_FORMAT_MOD_LINEAR;\n')
+    if pipe.count(old) != 1:
+        raise SystemExit('Ambiguous staging modifier anchor')
+    return pipe.replace(old, """   if (pres->base.usage == PIPE_USAGE_STAGING &&
+       util_format_is_depth_or_stencil(pres->base.format) &&
+       agx_twiddled_allowed(pres))
+      return DRM_FORMAT_MOD_APPLE_GPU_TILED;
+
+""" + old)
+
+
+def project_buffer_view_offset(state):
+    """Buffer views that do not start at a multiple of 16 bytes.
+
+    The texture and PBE address fields hold address >> 4, so a view of a
+    structured buffer (stride 12, 20, ...) or of a small typed format lost its
+    low four bits and read earlier elements (EXP3221 SRV1A).  As Honeykrisp
+    does (hk_buffer_view.c), the address keeps the multiple of 16 and
+    buffer_offset_sw the rest in elements; the buffer texture lowering adds it
+    after its bounds check.  The search also covers 12-byte elements, whose
+    rest may need a step back over a 16-byte boundary.  Known limit: a view of
+    the maximum size (2^28 elements) that also starts off a multiple of 16 can
+    lose its last elements, up to 15.
+    """
+    def once(text, old, new):
+        if text.count(old) != 1:
+            raise ValueError('Ambiguous native buffer view anchor: ' + old.strip()[:60])
+        return text.replace(old, new, 1)
+    state = once(state, 'static void\nagx_pack_texture(', '''/* the elements between *address, moved back to a multiple of 16, and the
+ * start of the view; a view that is not element aligned stays as it is */
+static unsigned
+agx_win32_buffer_tail_el(uint64_t *address, unsigned size_B)
+{
+   for (unsigned tail = 0; tail < 16; ++tail) {
+      if (!((*address - (uint64_t)tail * size_B) & 0xf)) {
+         *address -= (uint64_t)tail * size_B;
+         return tail;
+      }
+   }
+   return 0;
+}
+
+static unsigned
+agx_win32_buffer_height(unsigned size_el, unsigned tail_el)
+{
+   return DIV_ROUND_UP(MIN2(size_el + tail_el, AGX_TEXTURE_BUFFER_MAX_SIZE),
+                       AGX_TEXTURE_BUFFER_WIDTH);
+}
+
+static void
+agx_pack_texture(''')
+    state = once(state, '''      if (state->target == PIPE_BUFFER)
+         cfg.address += state->u.buf.offset;
+''', '''      if (state->target == PIPE_BUFFER) {
+         uint64_t address = cfg.address + state->u.buf.offset;
+         cfg.buffer_offset_sw = agx_win32_buffer_tail_el(
+            &address, util_format_get_blocksize(format));
+         cfg.address = address;
+         cfg.height =
+            agx_win32_buffer_height(cfg.buffer_size_sw, cfg.buffer_offset_sw);
+      }
+''')
+    return once(state, '''         cfg.buffer += view->u.buf.offset;
+
+         /* Use a 2D texture to increase the maximum size */
+         cfg.width = AGX_TEXTURE_BUFFER_WIDTH;
+         cfg.height = DIV_ROUND_UP(size_el, cfg.width);
+''', '''         uint64_t address = cfg.buffer + view->u.buf.offset;
+         cfg.buffer_offset_sw = agx_win32_buffer_tail_el(
+            &address, util_format_get_blocksize(view->format));
+         cfg.buffer = address;
+
+         /* Use a 2D texture to increase the maximum size */
+         cfg.width = AGX_TEXTURE_BUFFER_WIDTH;
+         cfg.height = agx_win32_buffer_height(size_el, cfg.buffer_offset_sw);
+''')
+
+
 def project_constructor_nir_consumption(state):
     """Consume admitted NIR even when the first shader allocation fails.
 
@@ -70,6 +172,429 @@ agx_create_compute_state(struct pipe_context *pctx,
                           '      return NULL;\n   }', 1)
         state = state.replace(old, new, 1)
     return state
+
+
+VARIANT_CACHE_KEY = r'''
+/* Windows: a process-lifetime, in-memory variant store
+ * (winsys/agx_win32_variant_cache.h) stands in for Mesa's disk cache, which
+ * this build does not have (no ENABLE_SHADER_CACHE; agx_disk_cache_init is
+ * removed, screen->disk_cache is NULL). With APPLE_AGX_D3D12_DISK_CACHE=1 the
+ * same entries also go to the D3D12 runtime's cache (agx_win32_disk_cache.h),
+ * whose own key adds the driver build, the GPU and every environment switch.
+ *
+ * Key completeness. agx_compile_variant(dev, pctx, so, key) reads:
+ *  - so->serialized_nir: covered by so->nir_blake3, which
+ *    agx_create_shader_state computes from exactly those bytes after every
+ *    pass (Asahi's key; the Windows passes in agx_shader_initialize, D3D
+ *    robustness, crawl hoisting, also run before serialization);
+ *  - so->type: the stage word below (Asahi folds it in implicitly through
+ *    the NIR; it is explicit here);
+ *  - key->vs for VERTEX/TESS_EVAL, key->fs for FRAGMENT, nothing else
+ *    (Asahi's agx_disk_cache_compute_key; asahi_fs_shader_key has no holes,
+ *    asserted in agx_state.h);
+ *  - the device: dev->debug (AGX_DBG_SMALLTILE in agx_compile_variant,
+ *    and Asahi keys its cache on screen->dev.debug as driver_flags),
+ *    agx_gather_device_key(dev) (agx_compile_nir's key.dev) and the
+ *    Windows-added agx_win32_soft_faults(dev) (agx_compile_nir speculates
+ *    loads, native-asahi-batch-lifecycle.py project_soft_faults). Asahi's
+ *    disk cache covers these with its per-device cache identity; this store
+ *    is per process, possibly across screens, so they are in the key;
+ *  - pctx->debug only receives statistics (agx2_stats_util_debug), and
+ *    so->variants only names the variant number in perf_debug;
+ *  - process-constant compiler state (the latency scheduler's environment
+ *    switches, read once) cannot change within the store's lifetime, which
+ *    is the process; between processes it is in the disk identity. With compiler debug flags (AGX_MESA_DEBUG) nothing is
+ *    stored or found, as Asahi's agx_disk_cache_init disables its cache;
+ *    dev->debug is keyed instead of gating (the Windows screen sets
+ *    AGX_DBG_NOMSAA by default).
+ * GEOMETRY is not stored: read_shader gives the pre-GS program the GS stage
+ * while agx_compile_variant compiles it as COMPUTE (compiled->stage drives
+ * descriptor access), so a restored GS would not equal a compiled one.
+ * Lookups compare the full key bytes. */
+#define AGX_WIN32_VARIANT_KEY_MAX                                            \
+   (4 + BLAKE3_KEY_LEN + sizeof(union asahi_shader_key) + 8 + 4 + 4 + 4)
+
+static size_t
+agx_win32_variant_key(struct agx_device *dev,
+                      const struct agx_uncompiled_shader *uncompiled,
+                      const union asahi_shader_key *shader_key, uint8_t *data)
+{
+   size_t key_size, n = 0;
+   if (uncompiled->type == MESA_SHADER_VERTEX ||
+       uncompiled->type == MESA_SHADER_TESS_EVAL)
+      key_size = sizeof(shader_key->vs);
+   else if (uncompiled->type == MESA_SHADER_FRAGMENT)
+      key_size = sizeof(shader_key->fs);
+   else if (uncompiled->type == MESA_SHADER_GEOMETRY)
+      return 0;
+   else
+      key_size = 0;
+   if (agx_get_compiler_debug())
+      return 0;
+
+   const struct agx_device_key device = agx_gather_device_key(dev);
+   const uint32_t stage = (uint32_t)uncompiled->type;
+   const uint64_t debug = dev->debug;
+   const uint32_t coherency = (uint32_t)device.needs_g13x_coherency;
+   const uint32_t soft_fault = device.soft_fault ? 1u : 0u;
+   const uint32_t windows_soft_faults = agx_win32_soft_faults(dev) ? 1u : 0u;
+
+   memcpy(data + n, &stage, sizeof(stage)), n += sizeof(stage);
+   memcpy(data + n, uncompiled->nir_blake3, BLAKE3_KEY_LEN), n += BLAKE3_KEY_LEN;
+   if (key_size)
+      memcpy(data + n, shader_key, key_size), n += key_size;
+   memcpy(data + n, &debug, sizeof(debug)), n += sizeof(debug);
+   memcpy(data + n, &coherency, sizeof(coherency)), n += sizeof(coherency);
+   memcpy(data + n, &soft_fault, sizeof(soft_fault)), n += sizeof(soft_fault);
+   memcpy(data + n, &windows_soft_faults, sizeof(windows_soft_faults)),
+      n += sizeof(windows_soft_faults);
+   assert(n <= AGX_WIN32_VARIANT_KEY_MAX);
+   return n;
+}
+
+static void
+agx_win32_free_read_shader(struct agx_device *dev,
+                           struct agx_compiled_shader *binary)
+{
+   if (!binary)
+      return;
+   agx_win32_free_read_shader(dev, binary->gs_count);
+   agx_win32_free_read_shader(dev, binary->pre_gs);
+   agx_win32_free_read_shader(dev, binary->gs_copy);
+   free(binary->b.binary);
+   if (binary->bo)
+      agx_bo_unreference(dev, binary->bo);
+   FREE(binary);
+}
+'''
+
+VARIANT_CACHE_READ = r'''
+   struct agx_compiled_shader *binary = CALLOC_STRUCT(agx_compiled_shader);
+   if (!binary)
+      return NULL;
+   binary->stage = uncompiled->type;
+   binary->so = uncompiled;
+
+   blob_copy_bytes(blob, &binary->b.info, sizeof(binary->b.info));
+   size_t size = binary->b.info.binary_size;
+   if (blob->overrun || size > (size_t)(blob->end - blob->current))
+      goto fail;
+
+   if (uncompiled->type == MESA_SHADER_VERTEX ||
+       uncompiled->type == MESA_SHADER_TESS_EVAL ||
+       uncompiled->type == MESA_SHADER_FRAGMENT) {
+
+      binary->b.binary = malloc(size ? size : 1);
+      if (!binary->b.binary)
+         goto fail;
+      blob_copy_bytes(blob, binary->b.binary, size);
+
+      if (size) {
+         binary->bo = agx_bo_create(&screen->dev, size, 0,
+                                    AGX_BO_EXEC | AGX_BO_LOW_VA, "Executable");
+         void *mapped = binary->bo ? agx_bo_map(binary->bo) : NULL;
+         if (!mapped)
+            goto fail;
+         memcpy(mapped, binary->b.binary, size);
+      }
+   } else if (size) {
+      binary->bo = agx_bo_create(&screen->dev, size, 0,
+                                 AGX_BO_EXEC | AGX_BO_LOW_VA, "Executable");
+      void *mapped = binary->bo ? agx_bo_map(binary->bo) : NULL;
+      if (!mapped)
+         goto fail;
+      blob_copy_bytes(blob, mapped, size);
+   }
+
+   blob_copy_bytes(blob, &binary->uvs, sizeof(binary->uvs));
+   blob_copy_bytes(blob, &binary->attrib_components_read,
+                   sizeof(binary->attrib_components_read));
+   blob_copy_bytes(blob, &binary->epilog_key, sizeof(binary->epilog_key));
+   binary->push_range_count = blob_read_uint32(blob);
+   if (binary->push_range_count > ARRAY_SIZE(binary->push))
+      goto fail;
+   blob_copy_bytes(blob, binary->push,
+                   sizeof(binary->push[0]) * binary->push_range_count);
+
+   if (is_root && uncompiled->type == MESA_SHADER_GEOMETRY) {
+      blob_copy_bytes(blob, &binary->gs, sizeof(binary->gs));
+      binary->pre_gs = read_shader(screen, blob, uncompiled, false);
+      if (!binary->pre_gs)
+         goto fail;
+
+      if (blob_read_uint8(blob)) {
+         binary->gs_copy = read_shader(screen, blob, uncompiled, false);
+         if (!binary->gs_copy)
+            goto fail;
+      }
+
+      if (blob_read_uint8(blob)) {
+         binary->gs_count = read_shader(screen, blob, uncompiled, false);
+         if (!binary->gs_count)
+            goto fail;
+      }
+   }
+
+   if (blob->overrun)
+      goto fail;
+   return binary;
+
+fail:
+   agx_win32_free_read_shader(&screen->dev, binary);
+   return NULL;
+'''
+
+# An entry of an earlier run: nothing the driver's processor side later uses as
+# a size, an index or an offset may be beyond what the compiler can give. The
+# asserts of the readers are compiled out in the shipped driver. The code itself
+# cannot be checked (agx_win32_disk_cache.h).
+VARIANT_CACHE_VALID = r'''
+/* a bool read from outside, as the byte it is */
+#define AGX_WIN32_BOOL(field) (*(const uint8_t *)&(field) <= 1)
+
+static bool
+agx_win32_uvs_valid(const struct agx_unlinked_uvs_layout *uvs)
+{
+   static const struct agx_unlinked_uvs_layout none;
+   if (!memcmp(uvs, &none, sizeof(none)))
+      return true; /* not a hardware vertex shader */
+   uint64_t written = 0;
+   unsigned user = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(uvs->components); ++i) {
+      if (uvs->components[i] > 4)
+         return false;
+      if (uvs->components[i] && i != VARYING_SLOT_POS && i != VARYING_SLOT_PSIZ &&
+          i != VARYING_SLOT_LAYER) {
+         written |= BITFIELD64_BIT(i);
+         user += uvs->components[i];
+      }
+   }
+   const uint8_t *at = uvs->group_offs;
+   return uvs->written == written && uvs->user_size == user &&
+          at[UVS_POSITION] == 0 && at[UVS_VARYINGS] == 4 &&
+          at[UVS_PSIZ] == 4 + user &&
+          (unsigned)(at[UVS_LAYER_VIEWPORT] - at[UVS_PSIZ]) <= 1 &&
+          (unsigned)(at[UVS_CLIP_DIST] - at[UVS_LAYER_VIEWPORT]) <= 1 &&
+          (unsigned)(uvs->size - at[UVS_CLIP_DIST]) <= 8;
+}
+
+static bool
+agx_win32_disk_shader_valid(const struct agx_compiled_shader *shader)
+{
+   const struct agx_shader_info *info = &shader->b.info;
+   const bool fragment = shader->stage == MESA_SHADER_FRAGMENT;
+   const uint32_t size = info->binary_size;
+
+   if ((unsigned)info->stage >= MESA_SHADER_STAGES ||
+       (info->stage == MESA_SHADER_FRAGMENT) != fragment)
+      return false;
+   /* a linked main part may be empty (a null pixel shader); a compute program
+    * runs from its own buffer, and there is none for no bytes */
+   if (!size && info->stage == MESA_SHADER_COMPUTE)
+      return false;
+
+   /* the linker copies main_size bytes from main_offset */
+   if (info->main_offset > size || info->main_size > size - info->main_offset ||
+       !AGX_WIN32_BOOL(info->has_preamble) ||
+       (info->has_preamble && info->preamble_offset >= size))
+      return false;
+   if (info->rodata.size_16 &&
+       (info->rodata.offset > size ||
+        2u * info->rodata.size_16 > size - info->rodata.offset ||
+        (unsigned)info->rodata.base_uniform + info->rodata.size_16 > 512))
+      return false;
+
+   /* 512 uniforms and 256 registers of 16 bits; agx_scratch.c: 128 Ki dwords */
+   if (info->push_count > 512 || info->nr_gprs > 256 ||
+       info->nr_preamble_gprs > 256 || info->scratch_size > 131072 ||
+       info->preamble_scratch_size > 131072 || info->local_size > 32768 ||
+       (info->local_size && info->imageblock_stride) ||
+       (unsigned)info->depth_layout > FRAG_DEPTH_LAYOUT_UNCHANGED)
+      return false;
+   if (!AGX_WIN32_BOOL(info->reads_tib) ||
+       !AGX_WIN32_BOOL(info->early_fragment_tests) ||
+       !AGX_WIN32_BOOL(info->nonzero_viewport) ||
+       !AGX_WIN32_BOOL(info->writes_layer_viewport) ||
+       !AGX_WIN32_BOOL(info->writes_sample_mask) ||
+       !AGX_WIN32_BOOL(info->tag_write_disable) ||
+       !AGX_WIN32_BOOL(info->disable_tri_merging) ||
+       !AGX_WIN32_BOOL(info->uses_draw_id) ||
+       !AGX_WIN32_BOOL(info->uses_base_param) ||
+       !AGX_WIN32_BOOL(info->uses_txf) ||
+       !AGX_WIN32_BOOL(info->uses_sampler_heap))
+      return false;
+
+   if (fragment) {
+      /* the linker adds up to 8 bindings and registers for cull distances */
+      const struct agx_varyings_fs *fs = &info->varyings.fs;
+      if (fs->nr_bindings > ARRAY_SIZE(fs->bindings) - 8 || fs->nr_cf > 256 - 8 ||
+          !AGX_WIN32_BOOL(fs->reads_z))
+         return false;
+      for (unsigned i = 0; i < fs->nr_bindings; ++i) {
+         const struct agx_cf_binding *b = &fs->bindings[i];
+         if ((unsigned)b->slot >= VARYING_SLOT_MAX ||
+             (unsigned)b->cf_base + b->count > fs->nr_cf)
+            return false;
+      }
+   }
+
+   for (unsigned i = 0; i < shader->push_range_count; ++i) {
+      const struct agx_push_range *p = &shader->push[i];
+      if (p->table >= AGX_NUM_SYSVAL_TABLES || p->uniform + p->length > 512 ||
+          p->offset + 2u * p->length > sizeof(struct agx_stage_uniforms))
+         return false;
+   }
+   return agx_win32_uvs_valid(&shader->uvs);
+}
+'''
+
+VARIANT_CACHE_STORE = r'''
+   if (!screen || !binary)
+      return;
+
+   uint8_t data[AGX_WIN32_VARIANT_KEY_MAX];
+   size_t size = agx_win32_variant_key(&screen->dev, uncompiled, key, data);
+   if (!size)
+      return;
+
+   struct blob blob;
+   blob_init(&blob);
+
+   write_shader(&blob, binary, uncompiled->type == MESA_SHADER_GEOMETRY);
+
+   /* receipts only: which D3D shader filled the entry, with which code */
+   struct agx_win32_variant_origin origin = {0};
+   uint64_t (*shader)(unsigned) = AgxWin32VariantCacheShaderHook;
+   if (shader) {
+      origin.shader_hash = shader((unsigned)uncompiled->type);
+      origin.code_hash = agx_win32_variant_code_hash(
+         binary->b.binary, binary->b.info.binary_size);
+   }
+
+   if (!blob.out_of_memory) {
+      agx_win32_variant_cache_put(data, size, blob.data, blob.size, &origin);
+      agx_win32_disk_put(AGX_WIN32_DISK_NATIVE, data, size, blob.data, blob.size);
+   }
+   blob_finish(&blob);
+'''
+
+VARIANT_CACHE_RETRIEVE = r'''
+   uint8_t data[AGX_WIN32_VARIANT_KEY_MAX];
+   size_t size = agx_win32_variant_key(&screen->dev, uncompiled, key, data);
+   if (!size)
+      return NULL;
+
+   size_t blob_size = 0;
+   struct agx_win32_variant_origin origin = {0};
+   void *buffer = agx_win32_variant_cache_get(data, size, uncompiled->nir_blake3,
+                                              &blob_size, &origin);
+   const bool disk = !buffer; /* an earlier run of the program made it */
+   if (disk)
+      buffer = agx_win32_disk_get(AGX_WIN32_DISK_NATIVE, data, size, &blob_size);
+   if (!buffer)
+      return NULL;
+
+   struct blob_reader blob;
+   blob_reader_init(&blob, buffer, blob_size);
+
+   struct agx_compiled_shader *binary =
+      read_shader(screen, &blob, uncompiled, true);
+   if (binary && (blob.current != blob.end ||
+                  (disk && !agx_win32_disk_shader_valid(binary)))) {
+      agx_win32_free_read_shader(&screen->dev, binary);
+      binary = NULL;
+   }
+   if (disk && binary)
+      agx_win32_variant_cache_put(data, size, buffer, blob_size, &origin);
+   else if (disk)
+      agx_win32_disk_reject();
+
+   free(buffer);
+
+   /* One receipt per hit, where a compile would have left its own. The code
+    * hash is read from the executable memory this variant will run from. */
+   void (*report)(const uint32_t *, unsigned) = AgxWin32VariantCacheHitHook;
+   uint64_t (*shader)(unsigned) = AgxWin32VariantCacheShaderHook;
+   if (binary && report && shader) {
+      const uint64_t self = shader((unsigned)uncompiled->type);
+      const uint8_t *nir = uncompiled->nir_blake3;
+      const uint32_t code_size = binary->b.info.binary_size;
+      uint32_t words[AGX_WIN32_VHIT_WORDS];
+      words[AGX_WIN32_VHIT_SHADER_HI] = (uint32_t)(self >> 32);
+      words[AGX_WIN32_VHIT_SHADER_LO] = (uint32_t)self;
+      words[AGX_WIN32_VHIT_SOURCE_HI] = (uint32_t)(origin.shader_hash >> 32);
+      words[AGX_WIN32_VHIT_SOURCE_LO] = (uint32_t)origin.shader_hash;
+      words[AGX_WIN32_VHIT_STAGE] = (uint32_t)uncompiled->type;
+      words[AGX_WIN32_VHIT_NIR_LO] = nir[0] | (uint32_t)nir[1] << 8 |
+                                     (uint32_t)nir[2] << 16 | (uint32_t)nir[3] << 24;
+      words[AGX_WIN32_VHIT_NIR_HI] = nir[4] | (uint32_t)nir[5] << 8 |
+                                     (uint32_t)nir[6] << 16 | (uint32_t)nir[7] << 24;
+      words[AGX_WIN32_VHIT_CODE_SIZE] = code_size;
+      words[AGX_WIN32_VHIT_CODE_HASH] = agx_win32_variant_code_hash(
+         code_size ? agx_bo_map(binary->bo) : NULL, code_size);
+      words[AGX_WIN32_VHIT_SOURCE_CODE_HASH] = origin.code_hash;
+      report(words, AGX_WIN32_VHIT_WORDS);
+   }
+   return binary;
+'''
+
+
+def project_variant_cache(state, disk_cache, disk_cache_h):
+    """Route agx_get_shader_variant's retrieve/store to a process-lifetime,
+    in-memory store (winsys/agx_win32_variant_cache.h).
+
+    EXP3199: every new shader object compiled every variant from NIR (no disk
+    cache in this build), explorer 27-45 compiles per virtual-desktop switch.
+    The stored value is Asahi's write_shader blob, read back by Asahi's
+    read_shader (with allocation failures checked); the key is Asahi's
+    agx_disk_cache_compute_key material plus the stage and the device inputs
+    of agx_compile_variant, compared on its full bytes (VARIANT_CACHE_KEY).
+    agx_disk_cache_init stays removed: no filesystem cache of our own; across
+    process runs the D3D12 runtime's cache is asked (agx_win32_disk_cache.h).
+    """
+    def replace_once(source, old, new):
+        if source.count(old) != 1:
+            raise ValueError('Ambiguous variant cache anchor: ' + old[:72])
+        return source.replace(old, new, 1)
+
+    def replace_body(source, signature, body):
+        if source.count(signature) != 1:
+            raise ValueError('Ambiguous variant cache function: ' + signature[:72])
+        start = source.index('{', source.index(signature)) + 1
+        depth, end = 1, start
+        while depth:
+            depth += {'{': 1, '}': -1}.get(source[end], 0)
+            end += 1
+        return source[:start] + body + source[end - 1:]
+
+    state = replace_once(state,
+        '      agx_disk_cache_store(screen->disk_cache, so, key, compiled);',
+        '      agx_disk_cache_store(screen, so, key, compiled);')
+    disk_cache_h = replace_once(disk_cache_h,
+        'void agx_disk_cache_store(struct disk_cache *cache,',
+        'void agx_disk_cache_store(struct agx_screen *screen,')
+    disk_cache = replace_once(disk_cache, '#include "agx_state.h"\n',
+        '#include "agx_state.h"\n#include "agx_win32_disk_cache.h"\n#include "agx_win32_variant_cache.h"\n')
+    disk_cache = replace_once(disk_cache, '''static void
+write_shader(''', VARIANT_CACHE_KEY.lstrip('\n') + '''
+static void
+write_shader(''')
+    disk_cache = replace_body(disk_cache, '''static struct agx_compiled_shader *
+read_shader(struct agx_screen *screen, struct blob_reader *blob,
+            const struct agx_uncompiled_shader *uncompiled, bool is_root)''',
+        VARIANT_CACHE_READ)
+    disk_cache = replace_once(disk_cache, '''void
+agx_disk_cache_store(struct disk_cache *cache,''', VARIANT_CACHE_VALID.lstrip('\n') + '''
+void
+agx_disk_cache_store(struct disk_cache *cache,''')
+    disk_cache = replace_once(disk_cache, '''void
+agx_disk_cache_store(struct disk_cache *cache,''', '''void
+agx_disk_cache_store(struct agx_screen *screen,''')
+    disk_cache = replace_body(disk_cache, '''void
+agx_disk_cache_store(struct agx_screen *screen,''', VARIANT_CACHE_STORE)
+    disk_cache = replace_body(disk_cache, '''struct agx_compiled_shader *
+agx_disk_cache_retrieve(struct agx_screen *screen,''', VARIANT_CACHE_RETRIEVE)
+    return state, disk_cache, disk_cache_h
 
 
 def project_shader_failure(state, shader, device):
@@ -1472,18 +1997,97 @@ SetError(D3D10DDI_HDEVICE hDevice, HRESULT hr)
       Device *pDevice = CastDevice(hDevice);
       pDevice->UMCallbacks.pfnSetErrorCb(pDevice->hRTCoreLayer, hr);
    }
-}''','''static inline void
+}''','''/* A Create* or OpenResource DDI may report only E_OUTOFMEMORY or a removed
+ * device (WDK "Handling Errors", AllowOutOfMemory); the runtime takes any
+ * other code as a critical error and removes the device. An object that is
+ * refused must cost the application this one creation. That helps programs that
+ * check their creations; the desktop compositor ends itself on E_OUTOFMEMORY
+ * from CreateResource as well (EXP877, EXP879, EXP881, EXP1057), so a refusal
+ * it can meet needs its own cure. The receipt (reject-seterror) keeps the first
+ * code. APPLE_AGX_CREATE_REFUSAL_REMOVES=1 reports that code as before. */
+static inline HRESULT
+AgxCreateRefusal(const char *origin, HRESULT hr)
+{
+   if (strncmp(origin, "Create", 6) && strncmp(origin, "create_", 7) &&
+       strcmp(origin, "OpenResource"))
+      return hr;
+   if (hr != E_NOTIMPL && hr != E_INVALIDARG && hr != E_FAIL)
+      return hr;
+   return AgxD3d10WindowsDiagnosticSwitch("APPLE_AGX_CREATE_REFUSAL_REMOVES") ?
+      hr : E_OUTOFMEMORY;
+}
+
+static inline void
 AgxSetErrorWithOrigin(D3D10DDI_HDEVICE hDevice, HRESULT hr,
                       const char *origin, UINT line)
 {
    if (FAILED(hr)) {
       AgxD3d10WindowsDiagnosticSetError(origin, line, hr);
+      hr = AgxCreateRefusal(origin, hr);
       Device *pDevice = CastDevice(hDevice);
       pDevice->UMCallbacks.pfnSetErrorCb(pDevice->hRTCoreLayer, hr);
    }
 }
 #define SetError(device, hr) \
    AgxSetErrorWithOrigin((device), (hr), __func__, __LINE__)
+
+/* A draw that D3D allows but that draws nothing: no topology, no stream-output
+ * target to take the count from. Skipped; an error here would remove the
+ * device. Kinds 8 to 10: no memory for the zero indices of a draw. */
+static inline void
+AgxD3d10SkippedDraw(Device *pDevice, UINT kind)
+{
+   static volatile LONG records;
+   if (InterlockedIncrement(&records) > 24) return;
+   UINT values[3] = {kind, (UINT)pDevice->primitive, pDevice->index_size};
+   AgxD3d10WindowsDiagnostic("measure-skipped-draw", S_OK, values, 3u);
+}
+
+/* D3D reads every index as 0 when no index buffer is bound or the draw starts
+ * at or past its end; the draw still has effects (points, tessellation, stream
+ * output, unordered access in the vertex stage). Binds one zero per index for
+ * one draw: AGX does not read 0 past the end of an index buffer (Mesa,
+ * libagx draws.cl, libagx_draw_robust_index). */
+#define AGX_D3D10_ZERO_INDICES_INDIRECT 65536u /* the count is in GPU memory */
+struct AgxD3d10ZeroIndices {
+   Device *device;
+   struct pipe_resource *buffer, *saved;
+   unsigned size, restart, offset;
+   AgxD3d10ZeroIndices(Device *d, unsigned count) : device(d), buffer(NULL), saved(d->index_buffer),
+      size(d->index_size), restart(d->restart_index), offset(d->ib_offset)
+   {
+      if (count > 1u << 24) return; /* 32 MiB of zeros for one draw: skipped */
+      const unsigned bytes = count < 32u ? 64u : (count * 2u + 3u) & ~3u;
+      uint8_t *zeros = (uint8_t *)calloc(1, bytes);
+      if (!zeros) return;
+      buffer = pipe_buffer_create(d->pipe->screen, PIPE_BIND_INDEX_BUFFER,
+                                  PIPE_USAGE_DEFAULT, bytes);
+      if (buffer) pipe_buffer_write(d->pipe, buffer, 0, bytes, zeros);
+      free(zeros);
+      if (!buffer) return;
+      d->index_buffer = buffer;
+      d->index_size = 2;
+      d->restart_index = 0xffff;
+      d->ib_offset = 0;
+   }
+   ~AgxD3d10ZeroIndices()
+   {
+      if (!buffer) return;
+      device->index_buffer = saved;
+      device->index_size = size;
+      device->restart_index = restart;
+      device->ib_offset = offset;
+      pipe_resource_reference(&buffer, NULL);
+   }
+   AgxD3d10ZeroIndices(const AgxD3d10ZeroIndices &) = delete;
+   AgxD3d10ZeroIndices &operator=(const AgxD3d10ZeroIndices &) = delete;
+};
+static inline bool
+AgxD3d10HasIndices(const Device *d, UINT start)
+{
+   return d->index_buffer && (d->index_size == 2 || d->index_size == 4) &&
+      (uint64_t)start * d->index_size + d->ib_offset < d->index_buffer->width0;
+}
 
 /* EXP1064 receipt-only: a draw reaching the pipe with neither a color nor a
  * depth target (EXP1063 kind-6 drops: text quads), with the last binding. */
@@ -1592,6 +2196,9 @@ struct Query
    bool shadow_stale;
    /* EXP1037: client-format CPU views of lowered textures (Resource.cpp). */
    void *client_maps;
+   /* The format the runtime knows a blt swap chain's window surface by, where
+    * Format is that of its 8-bit storage; UNKNOWN for every other resource. */
+   DXGI_FORMAT runtime_format;
    Device *owner_device;
    ULONGLONG owner_cookie;
    ULONG device_generation;
@@ -1605,6 +2212,9 @@ struct Query
     * structure stride (D3D11DDIARG_CREATERESOURCE::ByteStride). */
    UINT agx_misc_flags;
    UINT agx_structure_stride;
+   /* The planes of an NV12, P010 or P016 texture (agx_d3d11_planar.cpp),
+    * whose own `resource` is NULL; NULL for every other resource. */
+   void *agx_planar;
 };'''),
         ('''struct SamplerState
 {
@@ -1682,7 +2292,9 @@ AgxResolveSharedResource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *args)
    Device *device=args?CastDevice(args->hDevice):NULL;
    Resource *resource=args?CastResource(args->hResource):NULL;
    HRESULT result=E_INVALIDARG;
-   if(device && resource && resource->owner_device==device && resource->resource)
+   /* a shared planar texture is a presentation resource without a texture of its own */
+   if(device && resource && resource->owner_device==device &&
+      (resource->resource || resource->presentation))
       result=AgxD3d10WindowsFlushRetire(device->windows);
    if(FAILED(result)) {
       UINT values[3]={args?(UINT)(UINT_PTR)args->hResource:0,
@@ -1893,8 +2505,7 @@ void APIENTRY
        * runtime derives resolve support, ResolveSubresource blits. */
    } else if (Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
        Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
-      /* EXP1285: MULTISAMPLE_LOAD only where the frontend admits a sampled
-       * view (the BGRA8 family); these targets are not sampled here. */
+      /* MULTISAMPLE_LOAD comes with the 2x/4x policy below. */
       *pFormatCaps = D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET |
                      D3D10_DDI_FORMAT_SUPPORT_BLENDABLE |
                      D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
@@ -1956,7 +2567,14 @@ void APIENTRY
       *pFormatCaps &= ~(UINT)D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
       if (AgxD3d10WindowsMsaaRenderTarget(Format, probe))
          *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
-      if (probe)
+      /* A 2x/4x colour format is also a Texture2DMS source (ld2dms reaches
+       * native txf_ms for any sampled format), when the screen has the view. */
+      if (AgxD3d10WindowsMsaaLoad(Format, probe) && agx_screen &&
+          FormatTranslate(Format, false) != PIPE_FORMAT_NONE &&
+          agx_screen->is_format_supported(agx_screen, FormatTranslate(Format, false),
+                                          PIPE_TEXTURE_2D, 4, 4, PIPE_BIND_SAMPLER_VIEW))
+         *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
+      if (probe & AGX_D3D10_MSAA_TRACE)
          AgxD3d10WindowsMsaaReceipt(1u, (UINT)Format, 0u, *pFormatCaps);
    }'''),
         ('''   /* XXX: Disable MSAA */
@@ -1985,7 +2603,7 @@ void APIENTRY
        * (EXP1289 probe: the APPLE_AGX_D3D_MSAA_CAPS policy selects it). */
       AgxD3d10WindowsMsaaFormat(Format, AgxD3d10WindowsMsaaProbe()) &&
       (SampleCount == 2 || SampleCount == 4) ? 1 : 0;
-   if (AgxD3d10WindowsMsaaProbe())
+   if (AgxD3d10WindowsMsaaProbe() & AGX_D3D10_MSAA_TRACE)
       AgxD3d10WindowsMsaaReceipt(2u, (UINT)Format, SampleCount, *pNumQualityLevels);'''),
         # D3D-H2a: accept the D3D11 interface and fill its table
         ('''#include "Draw.h"
@@ -2058,6 +2676,11 @@ void APIENTRY
    if (FAILED(result)) SetError(hDevice, result);''')
     change('src/gallium/frontends/d3d10umd/Rasterizer.cpp',
         'ac147983d5e22231be020606d395278a07fd7f8222297102ba5fd5baf237cd0d',[
+        # The scissor descriptor has 16 bits for each edge: a left or top edge
+        # of 65536 became 0, so an empty rectangle showed the whole target.
+        *[(f'      states[i].{to} = pRect->{edge}< 0 ? 0 : pRect->{edge.strip()};',
+           f'      states[i].{to} = pRect->{edge}< 0 ? 0 : pRect->{edge.strip()} > 65535 ? 65535 : pRect->{edge.strip()};')
+          for to, edge in (('minx', 'left   '), ('miny', 'top    '), ('maxx', 'right  '), ('maxy', 'bottom '))],
         ('''   state.line_smooth = (pRasterizerDesc->AntialiasedLineEnable ? 1 : 0);''',
          '''   /* D3D10.1+/11: MultisampleEnable selects the line algorithm.
     * D3D10.0 keeps its legacy all-primitives switch. */
@@ -2185,21 +2808,37 @@ SetRenderTargets(D3D10DDI_HDEVICE hDevice,'''),
       view->buffer_first_element=first;view->buffer_num_elements=count;
       return;
    }
+   /* An opened swap chain buffer, viewed in the swap chain's format. */
+   const enum pipe_format windowsPresented=windowsResource &&
+      windowsResource->presentation &&
+      !(windowsResource->bind_flags&D3D10_DDI_BIND_PRESENT) ?
+      AgxD3d10PresentedStorageFormat(windowsResource->Format,
+         pCreateRenderTargetView->Format) : PIPE_FORMAT_NONE;
    if(!windowsDevice||!windowsResource||windowsResource->owner_device!=windowsDevice||
       (!windowsResource->presentation&&
        !(windowsResource->bind_flags&D3D10_DDI_BIND_RENDER_TARGET))||
-      !AgxD3d10FormatViewCompatible(windowsResource->Format,
+      (windowsPresented==PIPE_FORMAT_NONE && !AgxD3d10FormatViewCompatible(windowsResource->Format,
           pCreateRenderTargetView->Format,FALSE,
           windowsResource->presentation &&
-          (windowsResource->bind_flags & D3D10_DDI_BIND_PRESENT))) {
+          (windowsResource->bind_flags & D3D10_DDI_BIND_PRESENT)))) {
+      const UINT refused[4]={windowsResource?(UINT)windowsResource->Format:~0u,
+         (UINT)pCreateRenderTargetView->Format,
+         windowsResource?(UINT)(windowsResource->presentation!=NULL):~0u,
+         windowsResource?(UINT)windowsResource->bind_flags:~0u};
+      AgxD3d10WindowsDiagnostic("reject-d3d10-rtv",E_NOTIMPL,refused,4u);
       SetError(hDevice,E_NOTIMPL);return;
+   }
+   if(windowsPresented!=PIPE_FORMAT_NONE) {
+      const UINT accepted[2]={(UINT)windowsResource->Format,(UINT)pCreateRenderTargetView->Format};
+      AgxD3d10WindowsDiagnostic("measure-presented-target",S_OK,accepted,2u);
    }
    struct pipe_resource *resource = windowsResource->resource;'''),
         ('''   desc.format = FormatTranslate(pCreateRenderTargetView->Format, false);''',
          '''   desc.format = FormatTranslate(pCreateRenderTargetView->Format, false);
    enum pipe_format lowered=AgxD3d10LoweredTextureFormat(
       pCreateRenderTargetView->Format);
-   if(lowered!=PIPE_FORMAT_NONE) desc.format=lowered;'''),
+   if(lowered!=PIPE_FORMAT_NONE) desc.format=lowered;
+   if(windowsPresented!=PIPE_FORMAT_NONE) desc.format=windowsPresented;'''),
         ('''   pRTView->surface = desc;
 }''','''   pRTView->surface = desc;
    pRTView->owner_resource=NULL;
@@ -3010,6 +3649,7 @@ _Present('''),
    if (!RotateResourceIdentities || RotateResourceIdentities->Resources < 2 ||
        !RotateResourceIdentities->pResources)
       return E_INVALIDARG;
+   void AgxD3d11PresentationRotated(Device *device); /* agx_d3d11_ddi.cpp */
    Device *device = CastDevice(RotateResourceIdentities->hDevice);
    if (!device || !device->pipe || !device->windows)
       return E_INVALIDARG;
@@ -3019,17 +3659,17 @@ _Present('''),
    if (!records) return E_OUTOFMEMORY;
    HRESULT result = S_OK;
    UINT viewCount=0;
+   /* The runtime has already exchanged its side and does not undo it on a
+    * failure: with known resources the identities move in every case. */
+   bool known=true;
    for (UINT i = 0; i < count; ++i) {
       Resource *resource = CastResource(RotateResourceIdentities->pResources[i]);
       if (!resource || resource->owner_device != device ||
-          !resource->presentation || !resource->resource) {
-         result = E_INVALIDARG;
-         break;
-      }
+          !resource->presentation || !resource->resource) known=false;
       for(UINT j=0;j<i;++j)
          if(RotateResourceIdentities->pResources[j]==
-            RotateResourceIdentities->pResources[i]) result=E_INVALIDARG;
-      if(FAILED(result)) break;
+            RotateResourceIdentities->pResources[i]) known=false;
+      if(!known) { result=E_INVALIDARG;break; }
       records[i] = resource->presentation;
       for(RenderTargetView *view=resource->first_presentation_rtv;
           view;view=view->next_presentation)
@@ -3042,7 +3682,6 @@ _Present('''),
             viewCount==~0u) result=E_INVALIDARG;
          else ++viewCount;
       }
-      if(FAILED(result)) break;
    }
    struct PreparedView {
       ShaderResourceView *View;
@@ -3067,9 +3706,13 @@ _Present('''),
          prepared[preparedCount++]={view,view->handle,candidate};
       }
    }
-   if(SUCCEEDED(result)) result=AgxD3d10WindowsPresentationRotate(
-      device->windows,records,count);
-   if (SUCCEEDED(result)) {
+   BOOL moved=FALSE;
+   if(known) {
+      const HRESULT rotated=AgxD3d10WindowsPresentationRotate(
+         device->windows,records,count,&moved);
+      if(SUCCEEDED(result)) result=rotated;
+   }
+   if (moved) {
       bool framebufferChanged=false;
       for(UINT slot=0;slot<device->fb.nr_cbufs;++slot) {
          struct pipe_resource *old=device->fb.cbufs[slot].texture;
@@ -3094,6 +3737,7 @@ _Present('''),
       }
       if(framebufferChanged)
          device->pipe->set_framebuffer_state(device->pipe,&device->fb);
+      if(device->agx_uav_stages) AgxD3d11PresentationRotated(device);
       bool samplerChanged[MESA_SHADER_STAGES]={};
       for(UINT i=0;i<preparedCount;++i) {
          for(UINT stage=0;stage<MESA_SHADER_STAGES;++stage)
@@ -3120,11 +3764,15 @@ _Present('''),
    return result;'''),
         ('''_Blt(DXGI_DDI_ARG_BLT *Blt)
 {
-   LOG_UNSUPPORTED_ENTRYPOINT();''','''_Blt(DXGI_DDI_ARG_BLT *Blt)
+   LOG_UNSUPPORTED_ENTRYPOINT();''','''AgxDxgiBltRect(DXGI_DDI_ARG_BLT *Blt,
+               const AGX_D3D10_WINDOWS_BLT_RECT *SourceRect)
 {
+   /* FS-F1: BltDXGI (SourceRect NULL: the whole source subresource) and
+    * Blt1DXGI (SourceRect: the source rectangle). A presentation resource
+    * has exactly one subresource. The winsys checks both rectangles against
+    * the real size of the resource it blits. */
    if (!Blt || Blt->DstSubresource || Blt->SrcSubresource ||
-       Blt->DstLeft || Blt->DstTop || Blt->DstRight != 2560 ||
-       Blt->DstBottom != 1600 || (Blt->Flags.Value & ~0xfu))
+       (Blt->Flags.Value & ~0xfu))
       return E_INVALIDARG;
    Device *device = CastDevice(Blt->hDevice);
    Resource *destination = CastResource(Blt->hDstResource);
@@ -3133,11 +3781,28 @@ _Present('''),
        destination->owner_device != device || source->owner_device != device ||
        !destination->presentation || !source->presentation)
       return E_INVALIDARG;
-   if (Blt->Flags.Value != 0x8u ||
+   /* Resolve (0x1) comes with a multisampled presentable source, whose blit
+    * resolves. Flags 0 is a plain copy: leaving exclusive full screen, DXGI
+    * copies the old back buffer of a 4x swap chain into the new one so
+    * (EXP3302). The runtime passes no other rotation while CreateResource
+    * does not answer DXGI_DDI_ERR_UNSUPPORTED for a primary (it does not).
+    * Convert (0x2), Stretch (0x4) and Present (0x8) are one pipe blit
+    * between the two resources' own formats. */
+   if (((Blt->Flags.Value & 0x1u) &&
+        !AgxD3d10WindowsPresentationMultisampled(source->presentation)) ||
        Blt->Rotate != DXGI_DDI_MODE_ROTATION_IDENTITY)
       return E_NOTIMPL;
+   const AGX_D3D10_WINDOWS_BLT_RECT destinationRect = {
+      Blt->DstLeft, Blt->DstTop, Blt->DstRight, Blt->DstBottom};
    return AgxD3d10WindowsPresentationBlt(device->windows,
-      destination->presentation, source->presentation);''')])
+      destination->presentation, &destinationRect,
+      source->presentation, SourceRect);
+}
+
+HRESULT APIENTRY
+_Blt(DXGI_DDI_ARG_BLT *Blt)
+{
+   return AgxDxgiBltRect(Blt, NULL);''')])
     # Trace the existing DXGI boundary as one unit. Return values and argument
     # guards stay unchanged; the process-local diagnostic preserves last-error.
     dxgi_path = 'src/gallium/frontends/d3d10umd/DxgiFns.cpp'
@@ -3162,7 +3827,7 @@ UnsupportedDxgi''')
     dxgi_target.write_text(dxgi_text)
     for name in ('_Present', '_GetGammaCaps', '_SetDisplayMode',
                  '_SetResourcePriority', '_QueryResourceResidency',
-                 '_RotateResourceIdentities', '_Blt'):
+                 '_RotateResourceIdentities', 'AgxDxgiBltRect'):
         text = dxgi_target.read_text()
         marker = '\n' + name + '('
         if text.count(marker) != 1:
@@ -3196,7 +3861,7 @@ UnsupportedDxgi''')
    AgxD3d10WindowsPresentMeasure(AdmissionUmdMeasureNativePresentEntry,
       pPresentData?S_OK:E_INVALIDARG,presentMeasure,10u);
 '''
-        if name == '_Blt':
+        if name == 'AgxDxgiBltRect':
             entry += '''   UINT values[11] = {
       Blt ? Blt->DstSubresource : ~0u, Blt ? Blt->SrcSubresource : ~0u,
       Blt ? Blt->DstLeft : ~0u, Blt ? Blt->DstTop : ~0u,
@@ -3214,7 +3879,7 @@ UnsupportedDxgi''')
             entry += '''   UINT count = QueryResourceResidency ? QueryResourceResidency->Resources : ~0u;
    AgxD3d10WindowsDiagnostic("dxgi-residency-count", S_OK, &count, 1u);
 '''
-        if name == '_Blt':
+        if name == 'AgxDxgiBltRect':
             body = body.replace('AgxDxgiTraceReturn(__func__, (', 'rejectBlt(')
             body = body.replace('));', ');')
             entry = entry[entry.index('   UINT values[11]'):]
@@ -3613,10 +4278,37 @@ AGX_D3D11_STAGE_SETTERS(Ds, MESA_SHADER_TESS_EVAL)
       pCreateSRView->Format==DXGI_FORMAT_R10G10B10A2_UNORM &&
       (windowsResource->Format==DXGI_FORMAT_R8G8B8A8_UNORM ||
        windowsResource->Format==DXGI_FORMAT_B8G8R8A8_UNORM);
+   /* The same for an R16G16B16A16_FLOAT swapchain buffer, whose storage is
+    * sRGB-encoded: DWM expects linear values, so the view decodes. */
+   const bool windowsLinearStorage=windowsResource && windowsResource->presentation &&
+      pCreateSRView->ResourceDimension==D3D10DDIRESOURCE_TEXTURE2D &&
+      pCreateSRView->Format==DXGI_FORMAT_R16G16B16A16_FLOAT &&
+      (windowsResource->Format==DXGI_FORMAT_R8G8B8A8_UNORM ||
+       windowsResource->Format==DXGI_FORMAT_B8G8R8A8_UNORM);
+   /* EXP3280: an X8R8G8B8 FLIPEX swapchain buffer (B8G8R8X8, on D3D12) is
+    * presented from BGRA8 storage; DWM opens and views it as B8G8R8X8.
+    * Refused, the runtime removed DWM's device on every frame until DWM
+    * crashed. The view keeps its own format: the X8 view of the same bytes
+    * reads alpha as 1. */
+   const bool windowsX8Storage=windowsResource && windowsResource->presentation &&
+      pCreateSRView->ResourceDimension==D3D10DDIRESOURCE_TEXTURE2D &&
+      (pCreateSRView->Format==DXGI_FORMAT_B8G8R8X8_UNORM ||
+       pCreateSRView->Format==DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) &&
+      (windowsResource->Format==DXGI_FORMAT_B8G8R8A8_UNORM ||
+       windowsResource->Format==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) &&
+      AgxD3d10WindowsX8ViewEnabled();
+   /* An sRGB view of an opened window surface (UNORM storage). */
+   const bool windowsEncodedStorage=windowsResource && windowsResource->presentation &&
+      pCreateSRView->ResourceDimension==D3D10DDIRESOURCE_TEXTURE2D &&
+      ((pCreateSRView->Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB &&
+        windowsResource->Format==DXGI_FORMAT_R8G8B8A8_UNORM) ||
+       (pCreateSRView->Format==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB &&
+        windowsResource->Format==DXGI_FORMAT_B8G8R8A8_UNORM));
    if(!windowsDevice||!windowsResource||windowsResource->owner_device!=windowsDevice||
       (!windowsResource->presentation&&
        !(windowsResource->bind_flags&D3D10_DDI_BIND_SHADER_RESOURCE))||
       (pCreateSRView->ResourceDimension!=D3D10DDIRESOURCE_BUFFER && !windowsPresentedStorage &&
+       !windowsX8Storage && !windowsLinearStorage && !windowsEncodedStorage &&
        !AgxD3d10FormatViewCompatible(windowsResource->Format,
            pCreateSRView->Format,FALSE,
            windowsResource->presentation &&
@@ -3630,6 +4322,11 @@ AGX_D3D11_STAGE_SETTERS(Ds, MESA_SHADER_TESS_EVAL)
       AgxD3d10WindowsDiagnostic("reject-d3d10-srv",E_NOTIMPL,refused,6u);
       SetError(hDevice,E_NOTIMPL);return;
    }
+   if(windowsX8Storage) {
+      const UINT accepted[4]={(UINT)windowsResource->Format,(UINT)pCreateSRView->Format,
+         (UINT)windowsTexture->width0,(UINT)windowsTexture->height0};
+      AgxD3d10WindowsDiagnostic("measure-x8-presented-view",S_OK,accepted,4u);
+   }
    struct pipe_context *pipe = CastPipeContext(hDevice);
    ShaderResourceView *pSRView = CastShaderResourceView(hShaderResourceView);
    struct pipe_resource *resource;
@@ -3642,6 +4339,12 @@ AGX_D3D11_STAGE_SETTERS(Ds, MESA_SHADER_TESS_EVAL)
    enum pipe_format lowered=AgxD3d10LoweredTextureFormat(pCreateSRView->Format);
    if(lowered!=PIPE_FORMAT_NONE) format=lowered;
    if(windowsPresentedStorage) format=resource->format;
+   if(windowsLinearStorage) {
+      const UINT opened[2]={resource->width0,resource->height0};
+      AgxD3d10WindowsDiagnostic("measure-linear-presented-view",S_OK,opened,2u);
+      format=windowsResource->Format==DXGI_FORMAT_R8G8B8A8_UNORM?
+         PIPE_FORMAT_R8G8B8A8_SRGB:PIPE_FORMAT_B8G8R8A8_SRGB;
+   }
    u_sampler_view_default_template(&desc, resource, format);
    if(pCreateSRView->ResourceDimension==D3D10DDIRESOURCE_BUFFER) {
       UINT element=util_format_get_blocksize(format);
@@ -4064,8 +4767,11 @@ AgxD3d10CreateXfbState(struct pipe_context *pipe, Shader *shader,
          texture->nr_samples,texture->nr_storage_samples,
          PIPE_BIND_SAMPLER_VIEW|PIPE_BIND_RENDER_TARGET)) {
       const UINT refused[4]={(UINT)srv->format,(UINT)texture->target,first,last};
+      /* The runtime lets GenerateMips through on every view. On a format or a
+       * resource that cannot have it the call has no effect (Microsoft,
+       * GenerateMips); an error here would remove the device. */
       AgxD3d10WindowsDiagnostic("reject-d3d11-genmips",E_NOTIMPL,refused,4u);
-      SetError(hDevice,E_NOTIMPL);return;
+      return;
    }
    for(unsigned level=first+1;level<=last;++level) {
       /* The source texture_map below waits for the preceding mip writer;
@@ -4139,6 +4845,11 @@ BOOL AgxD3d10FormatViewCompatible(
 #ifdef __cplusplus
 extern "C"
 #endif
+enum pipe_format AgxD3d10PresentedStorageFormat(DXGI_FORMAT Storage, DXGI_FORMAT View);
+
+#ifdef __cplusplus
+extern "C"
+#endif
 enum pipe_format AgxD3d10LoweredTextureFormat(DXGI_FORMAT Format);''')])
     change('src/gallium/frontends/d3d10umd/Format.cpp',
         '26215278ae7e566dc5973fb932daaa9142b7b11bd5dcfff8c574f37991e8fdf0',[
@@ -4187,6 +4898,35 @@ extern "C" BOOL AgxD3d10FormatViewCompatible(
        AgxD3d10WindowsCastParent(view, NULL) == resource)
       return FormatTranslate(view, depth) != PIPE_FORMAT_NONE;
    return FALSE;
+}
+
+/* An opened swap chain buffer (DWM's) is 8-bit storage, while the runtime
+ * knows it in the swap chain's format. How storage is accessed in such a
+ * format: half float decodes and encodes sRGB (DWM's values are linear),
+ * 10-bit takes the 8-bit values, X8 is the same bytes. PIPE_FORMAT_NONE: the
+ * storage cannot stand for that format. */
+extern "C" enum pipe_format
+AgxD3d10PresentedStorageFormat(DXGI_FORMAT storage, DXGI_FORMAT view)
+{
+   const bool bgra = storage == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                     storage == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+   if (!bgra && storage != DXGI_FORMAT_R8G8B8A8_UNORM)
+      return PIPE_FORMAT_NONE;
+   switch (view) {
+   case DXGI_FORMAT_R16G16B16A16_FLOAT:
+      return bgra ? PIPE_FORMAT_B8G8R8A8_SRGB : PIPE_FORMAT_R8G8B8A8_SRGB;
+   case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+      return bgra ? PIPE_FORMAT_B8G8R8A8_SRGB : PIPE_FORMAT_NONE;
+   case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+      return bgra ? PIPE_FORMAT_NONE : PIPE_FORMAT_R8G8B8A8_SRGB;
+   case DXGI_FORMAT_R10G10B10A2_UNORM:
+      return bgra ? PIPE_FORMAT_B8G8R8A8_UNORM : PIPE_FORMAT_R8G8B8A8_UNORM;
+   case DXGI_FORMAT_B8G8R8X8_UNORM:
+   case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+      return bgra ? FormatTranslate(view, false) : PIPE_FORMAT_NONE;
+   default:
+      return PIPE_FORMAT_NONE;
+   }
 }
 
 extern "C" enum pipe_format
@@ -4279,8 +5019,9 @@ MesaD3d10FrontendFormatMappedForTest(DXGI_FORMAT format)
    LOG_ENTRYPOINT();''','''DrawAuto(D3D10DDI_HDEVICE hDevice)  // IN
 {
    Device *windows_device=CastDevice(hDevice);
-   if(!windows_device||!windows_device->draw_so_target) {
-      SetError(hDevice,E_NOTIMPL);return;
+   if(!windows_device) return;
+   if(!windows_device->draw_so_target) {
+      AgxD3d10SkippedDraw(windows_device,5u);return; /* no vertex count: nothing to draw */
    }
    LOG_ENTRYPOINT();''')])
     # EXP1065: Notepad and the atlas probe crashed at agx_update_vs reading a
@@ -4324,10 +5065,15 @@ MesaD3d10FrontendFormatMappedForTest(DXGI_FORMAT format)
     replace_function_body('src/gallium/frontends/d3d10umd/Draw.cpp','DrawIndexed','''   Device *pDevice = CastDevice(hDevice);
    /* EXP1064: DrawIndexed(0) is a D3D no-op, not an error. */
    if (pDevice && !IndexCount) return;
-   if (!pDevice || pDevice->primitive >= MESA_PRIM_COUNT ||
-       !pDevice->index_buffer ||
-       (pDevice->index_size != 2 && pDevice->index_size != 4)) {
-      SetError(hDevice, E_NOTIMPL);
+   if (!pDevice) return;
+   if (pDevice->primitive >= MESA_PRIM_COUNT) {
+      AgxD3d10SkippedDraw(pDevice, 2u);
+      return;
+   }
+   if (!AgxD3d10HasIndices(pDevice, StartIndexLocation)) {
+      AgxD3d10ZeroIndices zeros(pDevice, IndexCount);
+      if (zeros.buffer) DrawIndexed(hDevice, IndexCount, 0, BaseVertexLocation);
+      else AgxD3d10SkippedDraw(pDevice, 8u);
       return;
    }
    /* D3D-G10c: adjacency topologies are drawn natively; Asahi feeds them
@@ -4354,10 +5100,16 @@ MesaD3d10FrontendFormatMappedForTest(DXGI_FORMAT format)
    pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, NULL, &draw, 1);''')
     replace_function_body('src/gallium/frontends/d3d10umd/Draw.cpp','DrawIndexedInstanced','''   Device *pDevice=CastDevice(hDevice);
    if(pDevice && (!InstanceCount || !IndexCountPerInstance)) return;
-   if(!pDevice || !pDevice->index_buffer ||
-      (pDevice->index_size!=2 && pDevice->index_size!=4) ||
-      pDevice->primitive>=MESA_PRIM_COUNT) {
-      SetError(hDevice,E_NOTIMPL);return;
+   if(!pDevice) return;
+   if(pDevice->primitive>=MESA_PRIM_COUNT) {
+      AgxD3d10SkippedDraw(pDevice,3u);return;
+   }
+   if(!AgxD3d10HasIndices(pDevice,StartIndexLocation)) {
+      AgxD3d10ZeroIndices zeros(pDevice, IndexCountPerInstance);
+      if(zeros.buffer) DrawIndexedInstanced(hDevice,IndexCountPerInstance,InstanceCount,
+                                            0,BaseVertexLocation,StartInstanceLocation);
+      else AgxD3d10SkippedDraw(pDevice,9u);
+      return;
    }
    /* D3D-G10c: adjacency topologies are drawn natively; Asahi feeds them
     * to the bound geometry shader or a passthrough one (agx_state.c
@@ -4378,8 +5130,9 @@ MesaD3d10FrontendFormatMappedForTest(DXGI_FORMAT format)
    pDevice->pipe->draw_vbo(pDevice->pipe,&info,0,NULL,&draw,1);''')
     replace_function_body('src/gallium/frontends/d3d10umd/Draw.cpp','DrawInstanced','''   Device *pDevice=CastDevice(hDevice);
    if(pDevice && (!InstanceCount || !VertexCountPerInstance)) return;
-   if(!pDevice || pDevice->primitive>=MESA_PRIM_COUNT) {
-      SetError(hDevice,E_NOTIMPL);return;
+   if(!pDevice) return;
+   if(pDevice->primitive>=MESA_PRIM_COUNT) {
+      AgxD3d10SkippedDraw(pDevice,4u);return;
    }
    /* D3D-G10c: adjacency topologies are drawn natively; Asahi feeds them
     * to the bound geometry shader or a passthrough one (agx_state.c
@@ -4492,6 +5245,28 @@ AgxD3d10ClientFormat(const Resource *resource)
       return PIPE_FORMAT_NONE;
    enum pipe_format client = FormatTranslate(resource->Format, false);
    return client != resource->resource->format ? client : PIPE_FORMAT_NONE;
+}
+
+/* CPU data for a window surface arrives in the runtime's format, which has
+ * other bits than the 8-bit storage when it is half float or 10-bit. The other
+ * formats of such a surface (sRGB, X8) share the storage's bytes. */
+static bool
+AgxD3d10WindowSurfaceUpload(const Resource *resource, enum pipe_format *client,
+                            enum pipe_format *stored)
+{
+   switch (resource->presentation ? resource->runtime_format : DXGI_FORMAT_UNKNOWN) {
+   case DXGI_FORMAT_R16G16B16A16_FLOAT: *client = PIPE_FORMAT_R16G16B16A16_FLOAT; break;
+   case DXGI_FORMAT_R10G10B10A2_UNORM: *client = PIPE_FORMAT_R10G10B10A2_UNORM; break;
+   default: return false;
+   }
+   *stored = AgxD3d10PresentedStorageFormat(resource->Format, resource->runtime_format);
+   static volatile LONG receipts;
+   if (!receipts && InterlockedIncrement(&receipts) == 1) {
+      const UINT values[4] = {(UINT)resource->runtime_format, (UINT)resource->Format,
+         resource->resource->width0, resource->resource->height0};
+      AgxD3d10WindowsDiagnostic("measure-window-surface-upload", S_OK, values, 4u);
+   }
+   return true;
 }
 
 static HRESULT
@@ -4747,6 +5522,73 @@ AgxD3d10CopyRawFormat(const Resource *source, const Resource *destination,
    }
 }
 
+/* A copy between an opened swap chain buffer (8-bit storage, see
+ * AgxD3d10PresentedStorageFormat) and a resource of the swap chain's own
+ * format. The runtime admits only copies inside one cast family, so a pair
+ * that differs here is such a buffer. Copying the stored bits is impossible
+ * and refusing the copy costs the opener (DWM) its device: convert. */
+static bool
+AgxD3d10PresentedCopyFormats(const Resource *source, const Resource *destination,
+                             enum pipe_format *read, enum pipe_format *write)
+{
+   const bool sourceOpened = source->presentation &&
+      !(source->bind_flags & D3D10_DDI_BIND_PRESENT);
+   const bool destinationOpened = destination->presentation &&
+      !(destination->bind_flags & D3D10_DDI_BIND_PRESENT);
+   if (sourceOpened == destinationOpened) return false;
+   const Resource *other = sourceOpened ? destination : source;
+   enum pipe_format otherFormat;
+   DXGI_FORMAT view;
+   switch (AgxD3d10WindowsCastParent(other->Format, NULL)) {
+   case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+      view = DXGI_FORMAT_R16G16B16A16_FLOAT;
+      otherFormat = PIPE_FORMAT_R16G16B16A16_FLOAT; break;
+   case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+      view = DXGI_FORMAT_R10G10B10A2_UNORM;
+      otherFormat = PIPE_FORMAT_R10G10B10A2_UNORM; break;
+   case DXGI_FORMAT_B8G8R8X8_TYPELESS: /* the bytes, the X byte included */
+      view = DXGI_FORMAT_B8G8R8X8_UNORM;
+      otherFormat = PIPE_FORMAT_B8G8R8A8_UNORM; break;
+   default: return false;
+   }
+   enum pipe_format storage = AgxD3d10PresentedStorageFormat(
+      sourceOpened ? source->Format : destination->Format, view);
+   if (storage == PIPE_FORMAT_NONE) return false;
+   if (view == DXGI_FORMAT_B8G8R8X8_UNORM) storage = PIPE_FORMAT_B8G8R8A8_UNORM;
+   *read = sourceOpened ? storage : otherFormat;
+   *write = sourceOpened ? otherFormat : storage;
+   return true;
+}
+
+/* The first copies of a process only: DWM can copy on every frame. */
+static void
+AgxD3d10PresentedCopyReceipt(const Resource *source, const Resource *destination,
+                             UINT width, UINT height)
+{
+   static volatile LONG receipts;
+   if (receipts >= 16 || InterlockedIncrement(&receipts) > 16) return;
+   const UINT values[4] = {(UINT)source->Format, (UINT)destination->Format, width, height};
+   AgxD3d10WindowsDiagnostic("measure-presented-copy", S_OK, values, 4u);
+}
+
+/* One DXGI cast family whose two storage formats no blit can read and write as
+ * the same bits: a depth format on one side (R32_TYPELESS as depth and
+ * R32_FLOAT). AgxD3d10CopyBlocks moves the texels through maps, which have the
+ * API's layout on both sides. */
+static bool
+AgxD3d10CastCopy(const Resource *source, const Resource *destination,
+                 const struct pipe_resource *src, const struct pipe_resource *dst)
+{
+   DXGI_FORMAT parent = AgxD3d10WindowsCastParent(source->Format, NULL);
+   return parent != DXGI_FORMAT_UNKNOWN &&
+      parent == AgxD3d10WindowsCastParent(destination->Format, NULL) &&
+      src->format != dst->format && src->target != PIPE_BUFFER &&
+      (util_format_is_depth_or_stencil(src->format) ||
+       util_format_is_depth_or_stencil(dst->format)) &&
+      util_format_get_blockwidth(src->format) == 1 && util_format_get_blockheight(src->format) == 1 &&
+      util_format_get_blockwidth(dst->format) == 1 && util_format_get_blockheight(dst->format) == 1;
+}
+
 /* EXP1030: CPU Map/Unmap of a texture needs only a known texel layout.
  * EXP1029 text probe: Map of a dynamic A8 glyph texture returned
  * E_INVALIDARG, so Direct2D/DirectWrite text never reached the GPU.
@@ -4968,7 +5810,13 @@ AgxD3d10ResourceWithinRequiredLimits(
          SetError(hDevice, E_FAIL);
          return;
       }
-      pResource->Format = pCreateResource->Format;
+      /* A shared surface without PRESENT is viewed like an opened one, by its
+       * storage format (presentation_window_surface_format). */
+      pResource->Format = (pCreateResource->BindFlags & D3D10_DDI_BIND_PRESENT) ?
+         pCreateResource->Format : (DXGI_FORMAT)AgxD3d10WindowsPresentationFormat(
+            pResource->presentation);
+      if (!(pCreateResource->BindFlags & D3D10_DDI_BIND_PRESENT))
+         pResource->runtime_format = pCreateResource->Format;
       pResource->MipLevels = 1;
       pResource->NumSubResources = 1;
       return;
@@ -5222,9 +6070,36 @@ AgxD3d10ResourceWithinRequiredLimits(
    unsigned width = u_minify(dst->width0, dstLevel);
    unsigned height = u_minify(dst->height0, dstLevel);
    enum pipe_format format = FormatTranslate(ResolveFormat, FALSE);
+   /* A depth texture resolves as colour, its depth averaged; a stencil has no
+    * average and the blitter takes sample 0. Colour writes cannot reach a
+    * destination view in a depth format. */
+   const bool srcDepth = util_format_is_depth_or_stencil(src->format);
+   const bool dstDepth = util_format_is_depth_or_stencil(dst->format);
+   struct pipe_resource *dstStencil = NULL, *srcStencil = NULL;
+   if (srcDepth || dstDepth) {
+      format = (srcDepth ? src : dst)->format == PIPE_FORMAT_Z16_UNORM ?
+         PIPE_FORMAT_R16_UNORM : PIPE_FORMAT_R32_FLOAT;
+      if (srcDepth && dstDepth ? src->format != dst->format :
+          util_format_get_blocksize((srcDepth ? dst : src)->format) !=
+             util_format_get_blocksize(format)) {
+         SetError(hDevice, E_INVALIDARG); return;
+      }
+      if (srcDepth && dstDepth) {
+         dstStencil = AgxWin32AsahiStencilPlane(dst);
+         srcStencil = AgxWin32AsahiStencilPlane(src);
+      }
+   }
    if (width != src->width0 || height != src->height0 ||
        format == PIPE_FORMAT_NONE) {
       SetError(hDevice, E_INVALIDARG); return;
+   }
+   /* the blit traps on a format that the blitter cannot draw or sample */
+   struct pipe_screen *screen = device->pipe->screen;
+   if (!screen->is_format_supported(screen, format, dst->target, dst->nr_samples,
+                                    dst->nr_storage_samples, PIPE_BIND_RENDER_TARGET) ||
+       !screen->is_format_supported(screen, format, src->target, src->nr_samples,
+                                    src->nr_storage_samples, PIPE_BIND_SAMPLER_VIEW)) {
+      SetError(hDevice, E_NOTIMPL); return;
    }
    struct pipe_blit_info info;
    memset(&info, 0, sizeof(info));
@@ -5236,7 +6111,12 @@ AgxD3d10ResourceWithinRequiredLimits(
    info.dst.box.height = (int)height; info.dst.box.depth = 1;
    info.mask = PIPE_MASK_RGBA;
    info.filter = PIPE_TEX_FILTER_NEAREST;
-   device->pipe->blit(device->pipe, &info);''')
+   device->pipe->blit(device->pipe, &info);
+   if (srcStencil && dstStencil) {
+      info.src.resource = srcStencil; info.dst.resource = dstStencil;
+      info.src.format = info.dst.format = PIPE_FORMAT_R8_UINT;
+      device->pipe->blit(device->pipe, &info);
+   }''')
     replace_function_body('src/gallium/frontends/d3d10umd/Resource.cpp','ResourceCopy','''   Device *device = CastDevice(hDevice);
    if (device && !CheckPredicate(device)) return;
    Resource *destination = CastResource(hDstResource);
@@ -5272,12 +6152,16 @@ AgxD3d10ResourceWithinRequiredLimits(
     * and sample count; formats of one copy group. Copy every subresource. */
    enum pipe_format raw = dst && src ?
       AgxD3d10CopyRawFormat(source, destination, src, dst) : PIPE_FORMAT_NONE;
+   enum pipe_format readFormat = raw, writeFormat = raw;
+   bool convert = raw == PIPE_FORMAT_NONE && dst && src &&
+      AgxD3d10PresentedCopyFormats(source, destination, &readFormat, &writeFormat);
    bool compressed = dst && src && src->format == dst->format &&
       util_format_is_compressed(src->format);
    bool blockCopy = dst && src &&
-      AgxD3d10BlockCopyCompatible(source->Format, destination->Format) &&
+      (AgxD3d10BlockCopyCompatible(source->Format, destination->Format) ||
+       (raw == PIPE_FORMAT_NONE && !convert && AgxD3d10CastCopy(source, destination, src, dst))) &&
       util_format_get_blocksize(src->format) == util_format_get_blocksize(dst->format);
-   if (!dst || !src || (raw==PIPE_FORMAT_NONE && !compressed && !blockCopy) ||
+   if (!dst || !src || (raw==PIPE_FORMAT_NONE && !convert && !compressed && !blockCopy) ||
        dst->target!=src->target || dst->target==PIPE_BUFFER ||
        (blockCopy ? !AgxD3d10WholeBlockCopy(src, dst) :
         (dst->width0!=src->width0 || dst->height0!=src->height0)) ||
@@ -5296,9 +6180,11 @@ AgxD3d10ResourceWithinRequiredLimits(
       SetError(hDevice, E_NOTIMPL); return;
    }
    HRESULT result;
-   if (destination->presentation && source->presentation) {
+   if (convert) AgxD3d10PresentedCopyReceipt(source, destination, src->width0, src->height0);
+   if (destination->presentation && source->presentation && !convert) {
+      /* Whole subresource to whole subresource; the sizes are equal here. */
       result=AgxD3d10WindowsPresentationBlt(device->windows,
-         destination->presentation,source->presentation);
+         destination->presentation,NULL,source->presentation,NULL);
    } else {
       /* Copy stored bits independent of any bound view: linear (non-sRGB)
        * views avoid conversion; BGRA also preserves the X byte. */
@@ -5328,14 +6214,14 @@ AgxD3d10ResourceWithinRequiredLimits(
                continue;
             }
             struct pipe_blit_info info={};
-            info.src.resource=src;info.src.format=raw;info.src.level=level;
-            info.dst.resource=dst;info.dst.format=raw;info.dst.level=level;
+            info.src.resource=src;info.src.format=readFormat;info.src.level=level;
+            info.dst.resource=dst;info.dst.format=writeFormat;info.dst.level=level;
             info.src.box.z=info.dst.box.z=(int)layer;
             info.src.box.width=info.dst.box.width=u_minify(src->width0,level);
             info.src.box.height=info.dst.box.height=u_minify(src->height0,level);
             info.src.box.depth=info.dst.box.depth=
                dst->target==PIPE_TEXTURE_3D ? u_minify(src->depth0,level) : 1;
-            info.mask=util_format_get_mask(raw);info.filter=PIPE_TEX_FILTER_NEAREST;
+            info.mask=util_format_get_mask(writeFormat);info.filter=PIPE_TEX_FILTER_NEAREST;
             device->pipe->blit(device->pipe,&info);
          }
       }
@@ -5388,8 +6274,12 @@ AgxD3d10ResourceWithinRequiredLimits(
    unsigned dstLevel = DstSubResource % destination->MipLevels;
    unsigned dstLayer = DstSubResource / destination->MipLevels;
    enum pipe_format raw = AgxD3d10CopyRawFormat(source, destination, src, dst);
+   enum pipe_format readFormat = raw, writeFormat = raw;
+   bool convert = raw == PIPE_FORMAT_NONE &&
+      AgxD3d10PresentedCopyFormats(source, destination, &readFormat, &writeFormat);
    bool compressed = src->format == dst->format && util_format_is_compressed(src->format);
-   bool blockCopy = AgxD3d10BlockCopyCompatible(source->Format, destination->Format) &&
+   bool blockCopy = (AgxD3d10BlockCopyCompatible(source->Format, destination->Format) ||
+       (raw == PIPE_FORMAT_NONE && !convert && AgxD3d10CastCopy(source, destination, src, dst))) &&
       util_format_get_blocksize(src->format) == util_format_get_blocksize(dst->format);
    unsigned srcW = u_minify(src->width0, srcLevel), srcH = u_minify(src->height0, srcLevel);
    unsigned srcD = src->target == PIPE_TEXTURE_3D ? u_minify(src->depth0, srcLevel) : 1;
@@ -5412,10 +6302,14 @@ AgxD3d10ResourceWithinRequiredLimits(
       AgxD3d10CopyBlockAxis(srcH, dstH,
          util_format_get_blockheight(src->format), util_format_get_blockheight(dst->format),
          top, bottom, DstY, &copyH, &dstCopyH);
-   bool valid = (raw != PIPE_FORMAT_NONE || compressed || blockCopy) &&
+   bool valid = (raw != PIPE_FORMAT_NONE || convert || compressed || blockCopy) &&
       AgxD3d10CopyTargetFamily(src->target) &&
       AgxD3d10CopyTargetFamily(src->target) == AgxD3d10CopyTargetFamily(dst->target) &&
-      src->nr_samples <= 1 && dst->nr_samples <= 1 &&
+      /* a multisampled subresource is only copied whole, at its count */
+      MAX2(src->nr_samples, 1) == MAX2(dst->nr_samples, 1) &&
+      (src->nr_samples <= 1 ||
+       (!compressed && !blockCopy && !left && !top && !DstX && !DstY &&
+        right == srcW && bottom == srcH && srcW == dstW && srcH == dstH)) &&
       back <= srcD &&
       (blockCopy ? blockBox :
        (right <= srcWa && bottom <= srcHa &&
@@ -5451,8 +6345,9 @@ AgxD3d10ResourceWithinRequiredLimits(
          dst->target==PIPE_TEXTURE_3D ? DstZ : dstLayer,src,srcLevel,&box);
    } else {
    struct pipe_blit_info info={};
-   info.src.resource=src;info.src.format=raw;info.src.level=srcLevel;
-   info.dst.resource=dst;info.dst.format=raw;info.dst.level=dstLevel;
+   if (convert) AgxD3d10PresentedCopyReceipt(source, destination, right-left, bottom-top);
+   info.src.resource=src;info.src.format=readFormat;info.src.level=srcLevel;
+   info.dst.resource=dst;info.dst.format=writeFormat;info.dst.level=dstLevel;
    info.src.box.x=(int)left;info.src.box.y=(int)top;
    info.src.box.z=(int)(src->target==PIPE_TEXTURE_3D ? front : srcLayer);
    info.dst.box.x=(int)DstX;info.dst.box.y=(int)DstY;
@@ -5460,7 +6355,7 @@ AgxD3d10ResourceWithinRequiredLimits(
    info.src.box.width=info.dst.box.width=(int)(right-left);
    info.src.box.height=info.dst.box.height=(int)(bottom-top);
    info.src.box.depth=info.dst.box.depth=(int)(back-front);
-   info.mask=util_format_get_mask(raw);info.filter=PIPE_TEX_FILTER_NEAREST;
+   info.mask=util_format_get_mask(writeFormat);info.filter=PIPE_TEX_FILTER_NEAREST;
    device->pipe->blit(device->pipe,&info);
    }
    device->pipe->flush(device->pipe,NULL,0);
@@ -5599,6 +6494,8 @@ AgxD3d10ResourceWithinRequiredLimits(
       (Flags & D3D10_DDI_MAP_FLAG_DONOTWAIT) ?
        AgxD3d10WindowsTryFlushRetire(device->windows) :
        AgxD3d10WindowsFlushRetire(device->windows);
+   if (SUCCEEDED(status) && (Flags & D3D10_DDI_MAP_FLAG_DONOTWAIT))
+      status = AgxD3d10WindowsTryMapReady(device->windows, resource->resource);
    if (FAILED(status)) { SetError(hDevice, status); return; }
    struct pipe_box box;
    unsigned level = 0;
@@ -5632,8 +6529,14 @@ AgxD3d10ResourceWithinRequiredLimits(
       pMappedSubResource->DepthPitch=resource->logical_bytes;
       return;
    }
+   /* MAP_WRITE keeps the texels that the program does not write. A tiled
+    * texture (depth formats, mipmaps, volumes) and a translated format are
+    * mapped through a copy that starts from zero and is written back whole:
+    * they need PIPE_MAP_READ. A linear one is mapped in place; there it
+    * changes nothing. */
    unsigned usage = DDIMap == D3D10_DDI_MAP_READ ? PIPE_MAP_READ :
-      DDIMap == D3D10_DDI_MAP_WRITE ? PIPE_MAP_WRITE :
+      DDIMap == D3D10_DDI_MAP_WRITE ?
+       (resource->buffer ? PIPE_MAP_WRITE : PIPE_MAP_READ|PIPE_MAP_WRITE) :
       DDIMap == D3D10_DDI_MAP_READWRITE ? PIPE_MAP_READ|PIPE_MAP_WRITE :
       PIPE_MAP_WRITE | (DDIMap == D3D10_DDI_MAP_WRITE_DISCARD ?
        (resource->NumSubResources == 1 ? PIPE_MAP_DISCARD_WHOLE_RESOURCE :
@@ -5741,15 +6644,19 @@ AgxD3d10ResourceWithinRequiredLimits(
       if (pDstBox->right <= pDstBox->left || pDstBox->bottom <= pDstBox->top ||
           pDstBox->back <= pDstBox->front)
          return;
-      if (pDstBox->right > width || pDstBox->bottom > height || pDstBox->back > depth) {
+      /* As in ResourceCopyRegion (C72): the box of a block-compressed level
+       * covers whole blocks, 4x4 for a 2x2 or 1x1 level. */
+      if (pDstBox->right > AgxD3d10CopyExtent(width, util_format_get_blockwidth(dst->format)) ||
+          pDstBox->bottom > AgxD3d10CopyExtent(height, util_format_get_blockheight(dst->format)) ||
+          pDstBox->back > depth || pDstBox->left >= width || pDstBox->top >= height) {
          SetError(hDevice, E_INVALIDARG);
          return;
       }
       box.x = pDstBox->left;
       box.y = pDstBox->top;
       box.z = pDstBox->front + layer;
-      box.width = pDstBox->right - pDstBox->left;
-      box.height = pDstBox->bottom - pDstBox->top;
+      box.width = MIN2((unsigned)pDstBox->right, width) - pDstBox->left;
+      box.height = MIN2((unsigned)pDstBox->bottom, height) - pDstBox->top;
       box.depth = pDstBox->back - pDstBox->front;
    } else {
       box.x = 0;
@@ -5771,9 +6678,11 @@ AgxD3d10ResourceWithinRequiredLimits(
       SetError(hDevice, E_OUTOFMEMORY);
       return;
    }
-   enum pipe_format client = AgxD3d10ClientFormat(resource);
+   enum pipe_format client = AgxD3d10ClientFormat(resource), stored = dst->format;
+   if (client == PIPE_FORMAT_NONE)
+      AgxD3d10WindowSurfaceUpload(resource, &client, &stored);
    for (int z = 0; client != PIPE_FORMAT_NONE && z < box.depth; ++z) {
-      if (!util_format_translate(dst->format,
+      if (!util_format_translate(stored,
              (uint8_t *)map + z * transfer->layer_stride, transfer->stride, 0, 0,
              client, (const uint8_t *)pSysMemUP + z * DepthPitch, RowPitch, 0, 0,
              box.width, box.height))
@@ -5933,6 +6842,15 @@ AgxD3d10ResourceWithinRequiredLimits(
     replace_function_body('src/gallium/frontends/d3d10umd/InputAssembly.cpp','IaSetIndexBuffer','''   Device *pDevice = CastDevice(hDevice);
    Resource *resource = CastResource(hBuffer);
    if (!resource) {
+      pipe_resource_reference(&pDevice->index_buffer, NULL);
+      pDevice->index_size = 0;
+      pDevice->restart_index = 0;
+      pDevice->ib_offset = 0;
+      return;
+   }
+   if (Offset >= resource->logical_bytes) {
+      /* No index lies in the buffer, so every index reads 0, as with none
+       * bound (a ring buffer filled to its end is bound like this). */
       pipe_resource_reference(&pDevice->index_buffer, NULL);
       pDevice->index_size = 0;
       pDevice->restart_index = 0;
@@ -6246,6 +7164,8 @@ uint32_t AgxWin32NativeBuildPipelineTest(struct agx_batch *batch,
         state_target=out/'src/gallium/drivers/asahi/agx_state.c'
         state_text=state_target.read_text()
         state_text=project_3d_pbe_base_depth(state_text)
+        state_text=project_buffer_view_offset(state_text)
+        state_text=project_viewport_depth_range(state_text)
         shader_ir='''   nir_shader *nir = cso->type == PIPE_SHADER_IR_NIR
                         ? cso->ir.nir
                         : tgsi_to_nir(cso->tokens, pctx->screen, false);'''
@@ -6635,6 +7555,19 @@ agx_win32_pack_image_view(void *texture, void *pbe, const struct pipe_image_view
                 target.write_text(content)
                 overlays.setdefault(path, {})['after_shader_failure'] = (
                     hashlib.sha256(target.read_bytes()).hexdigest())
+            # EXP3199: process-lifetime in-memory variant store behind
+            # agx_disk_cache_store/retrieve (winsys/agx_win32_variant_cache.h)
+            cache_paths = (
+                'src/gallium/drivers/asahi/agx_state.c',
+                'src/gallium/drivers/asahi/agx_disk_cache.c',
+                'src/gallium/drivers/asahi/agx_disk_cache.h')
+            projected = project_variant_cache(*((out/path).read_text()
+                                                for path in cache_paths))
+            for path, content in zip(cache_paths, projected):
+                target = out/path
+                target.write_text(content)
+                overlays.setdefault(path, {})['after_variant_cache'] = (
+                    hashlib.sha256(target.read_bytes()).hexdigest())
             for kind, path in enumerate((
                     'src/gallium/drivers/asahi/agx_batch.c',
                     'src/gallium/drivers/asahi/agx_pipe.c',
@@ -6687,6 +7620,7 @@ agx_win32_pack_image_view(void *texture, void *pbe, const struct pipe_image_view
          return NULL;
       }
 """, 1)
+            pipe_text = project_depth_staging_tiled(pipe_text)
             pipe_target.write_text(pipe_text)
             overlays.setdefault('src/gallium/drivers/asahi/agx_pipe.c', {})[
                 'after_staging_failure'] = hashlib.sha256(
@@ -6853,6 +7787,11 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
                 query_ia_module = importlib.util.module_from_spec(query_ia_spec)
                 query_ia_spec.loader.exec_module(query_ia_module)
                 query_ia_module.project_sources(out, args.project, overlays)
+                level_tile_script = args.project/'drivers/apple-agx/mesa/scripts/native-asahi-level-tile.py'
+                level_tile_spec = importlib.util.spec_from_file_location('native_level_tile', level_tile_script)
+                level_tile_module = importlib.util.module_from_spec(level_tile_spec)
+                level_tile_spec.loader.exec_module(level_tile_module)
+                level_tile_module.project_sources(out, args.project, overlays)
                 query_group_script = args.project/'drivers/apple-agx/mesa/scripts/native-asahi-query-group.py'
                 query_group_spec = importlib.util.spec_from_file_location('native_query_group', query_group_script)
                 query_group_module = importlib.util.module_from_spec(query_group_spec)
@@ -6864,6 +7803,12 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
                 lean_module = importlib.util.module_from_spec(lean_spec)
                 lean_spec.loader.exec_module(lean_module)
                 lean_module.project_sources(out, args.project, overlays)
+                # TRI-MERGE (APPLE_AGX_D3D12_TRI_MERGE)
+                tri_merge_script = args.project/'drivers/apple-agx/mesa/scripts/native-asahi-tri-merge.py'
+                tri_merge_spec = importlib.util.spec_from_file_location('native_tri_merge', tri_merge_script)
+                tri_merge_module = importlib.util.module_from_spec(tri_merge_spec)
+                tri_merge_spec.loader.exec_module(tri_merge_module)
+                tri_merge_module.project_sources(out, args.project, overlays)
                 # rc103: whole-level texture uploads (APPLE_AGX_D3D12_LEVEL_UPLOAD)
                 level_script = args.project/'drivers/apple-agx/mesa/scripts/native-asahi-level-upload.py'
                 level_spec = importlib.util.spec_from_file_location('native_level_upload', level_script)
@@ -6876,6 +7821,12 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
                 order_module = importlib.util.module_from_spec(order_spec)
                 order_spec.loader.exec_module(order_module)
                 order_module.project_sources(out, args.project, overlays)
+                # EXP3286: small shader programs share a buffer (APPLE_AGX_SHADER_PACK)
+                pack_script = args.project/'drivers/apple-agx/mesa/scripts/native-asahi-shader-pack.py'
+                pack_spec = importlib.util.spec_from_file_location('native_shader_pack', pack_script)
+                pack_module = importlib.util.module_from_spec(pack_spec)
+                pack_spec.loader.exec_module(pack_module)
+                pack_module.project_sources(out, args.project, overlays)
 
             # The last source transform is authoritative for runtime compilation.
             for key, record in overlays.items():

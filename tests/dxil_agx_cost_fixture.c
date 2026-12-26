@@ -7,11 +7,32 @@
  * by stand-ins with the same shape (uniform loads for buffer bases, sizes
  * and texture handles), so instruction counts, GPRs, scratch and spills are
  * the backend's own; uniform numbering is not.
+ * --production (compute) replaces the stand-ins by the passes themselves
+ * (dxil_agx_cost_gallium.c: agx_nir_lower_bindings, the serialized NIR round
+ * trip between agx_shader_initialize and agx_compile_variant, then
+ * agx_nir_lower_sysvals with the D3D12 C47 projection and
+ * agx_nir_layout_uniforms, whose result is the key's reserved_preamble):
+ * the compile of the guest's D3D12 owner, comparable with its
+ * measure-d3d12-shader-stats row.  It needs the shader's own
+ * --root-views masks (its measure-d3d12-root-views receipt; 0,0 when the
+ * receipt says none were applied) and refuses --no-d3d-robust,
+ * --assume-in-bounds, --soft-fault and --fs-backend, which leave that shape;
+ * --soft-fault-loads stays a flag because it is the device's feature
+ * (measure-soft-faults).  The COST line ends in "shape production" or
+ * "shape stand-in": only the former may be compared with guest receipts.
  *
- * usage: dxil_agx_cost_fixture <dxil>|--synthetic-uav-reads=K|--synthetic-local-array=N|
+ * usage: dxil_agx_cost_fixture <dxil>|--synthetic-uav-reads=K|--synthetic-local-array=N[xK]|
  *        --synthetic-array-samples=N[,heap]|--synthetic-break-loops=N|--synthetic-shared-reads=K
  *        [--no-d3d-robust] [--assume-in-bounds] [--root-views=UAV,CBV]
  *        [--print-lowered] [--print-nir] [--print-selected] [--soft-fault|--soft-fault-loads]
+ *        [--crawl-bindful] [--srv-static-first] [--print-bindings] [--print-samples]
+ * --crawl-bindful / --srv-static-first: T5b steps A and B2 (the owner's
+ * APPLE_AGX_D3D12_CRAWL_BINDFUL / APPLE_AGX_D3D12_SRV_STATIC_FIRST); with
+ * either or --print-samples a second line follows COST:
+ *   SAMPLES reg <inner> <loop> <other> bindless <inner> <loop> <other> moved <n>
+ * (non-query tex instructions of the NIR handed to the backend, by form and
+ * place: innermost loop, other loop, outside loops; moved: step A's count);
+ * --print-bindings prints the frontend's map, one BINDING line per register
  * --root-views: hex masks of the UAV and constant-buffer slots that are
  * D3D12 root descriptors (RC75 dxbc_nir_mark_root_views: left unchecked) 
  * --soft-fault: Asahi's compiler key with soft faults (set_speculate: every
@@ -26,6 +47,7 @@
  *        code <n> preamble <n> nir-alu <n> nir-mem <n> nir-tex <n>
  *        nir-shared <n> barriers <n> atomics <n> root-marked <n>
  *        crawl-speculated <n> tex-speculated <n> binary-fnv <hex>
+ *        shape production|stand-in
  * (RC75 op classes of the final NIR handed to the backend: ALU, device
  * memory, texture/image, threadgroup memory, workgroup barriers, atomics;
  * RC78 crawl-speculated: texture descriptor loads that
@@ -36,6 +58,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "agx_dxil_to_nir.h"
 #include "dxbc_to_nir.h"
@@ -52,13 +75,29 @@
 #include "asahi/lib/agx_abi.h"
 #include "genxml/agx_pack.h"
 
+#include "agx_early_break_selftest.h"
+#include "agx_nest_if_selftest.h"
+#include "agx_planet_ps_selftest.h"
+
+/* --production: dxil_agx_cost_gallium.c */
+void agx_cost_production_bindings(nir_shader *nir);
+nir_shader *agx_cost_production_round_trip(nir_shader *nir);
+unsigned agx_cost_production_sysvals(nir_shader *nir);
+#include "agx_shared_narrow_selftest.h"
+#include "agx_shared_index_selftest.h"
+
 /* Gallium agx_state.c should_lower_robustness for a robust context, minus
- * UBO/SSBO accesses (agx_win32_should_lower_robustness_d3d) */
+ * UBO/SSBO accesses (agx_win32_should_lower_robustness_d3d); data: the
+ * context's robustness (false with --no-d3d-robust) */
 static bool
 gl_part_of_d3d_robustness(const nir_intrinsic_instr *intr, const void *data)
 {
-   (void)data;
    switch (intr->intrinsic) {
+   /* agx_win32_should_lower_robustness_d3d excludes load_ubo, load_ssbo and
+    * store_ssbo only: the atomics keep should_lower_robustness's *gl_robust */
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+      return *(const bool *)data;
    case nir_intrinsic_image_load:
    case nir_intrinsic_image_store:
       return nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF;
@@ -380,6 +419,58 @@ count_tex_speculated(nir_shader *nir)
    return speculated;
 }
 
+/* T5b: the shader's samples (tex instructions that are not queries) by
+ * form -- bindless (a texture_handle source) or texture state register --
+ * and place: inside an innermost loop, inside another loop, outside loops */
+struct sample_forms {
+   unsigned reg[3], bindless[3]; /* [0] innermost loop, [1] other loop, [2] no loop */
+};
+
+static bool
+cf_has_loop(struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_loop)
+         return true;
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (cf_has_loop(&nif->then_list) || cf_has_loop(&nif->else_list))
+            return true;
+      }
+   }
+   return false;
+}
+
+static void
+count_sample_forms(struct exec_list *list, int place, struct sample_forms *f)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_block:
+         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+            if (instr->type != nir_instr_type_tex || nir_tex_instr_is_query(nir_instr_as_tex(instr)))
+               continue;
+            const bool handle = nir_tex_instr_src_index(nir_instr_as_tex(instr), nir_tex_src_texture_handle) >= 0;
+            (handle ? f->bindless : f->reg)[place]++;
+         }
+         break;
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         count_sample_forms(&nif->then_list, place, f);
+         count_sample_forms(&nif->else_list, place, f);
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         count_sample_forms(&loop->body, cf_has_loop(&loop->body) ? 1 : 0, f);
+         break;
+      }
+      default:
+         break;
+      }
+   }
+}
+
 static void
 count_cf(struct exec_list *list, unsigned depth, struct counts *c)
 {
@@ -621,6 +712,183 @@ selftest_const_licm(void)
       printf("LICMCONST %u shared-in-loop %u const-in-loop %u\n", c,
              count_in_loops(body, false, nir_intrinsic_load_shared),
              count_in_loops(body, false, nir_intrinsic_load_global_constant));
+      ralloc_free(b.shader);
+   }
+   return 0;
+}
+
+/* KNOWN-SELECT (tests/test_known_select.py): the pass alone on ten small
+ * shaders. Prints "KNOWNSEL <case> <name> removed|kept" per case. */
+__attribute__((weak)) bool
+agx_win32_known_select(nir_shader *nir)
+{
+   return false;
+}
+
+static unsigned
+count_selects(nir_shader *nir)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block)
+            n += instr->type == nir_instr_type_alu && nir_instr_as_alu(instr)->op == nir_op_bcsel;
+      }
+   }
+   return n;
+}
+
+static int
+selftest_known_select(void)
+{
+   static const char *const names[] = {"same", "same-inverted", "store-between", "barrier-between", "other-address",
+                                       "other-way-round", "other-guard", "coherent", "other-value", "store-in-loop"};
+   enum { SAME, INVERTED, STORE, BARRIER, ADDRESS, REVERSED, GUARD, COHERENT, VALUE, LOOP, CASES };
+   for (unsigned c = 0; c < CASES; ++c) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options, "known-select");
+      nir_def *x = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *base = nir_imm_int64(&b, 0x100000), *out = nir_imm_int64(&b, 0x200000), *zero = nir_imm_int(&b, 0);
+      const enum gl_access_qualifier access = c == COHERENT ? ACCESS_COHERENT : 0;
+      nir_def *local = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x300000), .align_mul = 4);
+      nir_def *local2 = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x300004), .align_mul = 4);
+      nir_def *guard = nir_ieq_imm(&b, nir_iand_imm(&b, x, 3), 2);
+      nir_def *guard2 = c == GUARD ? nir_ieq_imm(&b, nir_iand_imm(&b, x, 7), 2) : guard;
+      nir_loop *loop = c == LOOP ? nir_push_loop(&b) : NULL;
+
+      nir_push_if(&b, guard);
+      nir_def *first = nir_load_global(&b, 1, 32, nir_iadd(&b, base, nir_u2u64(&b, nir_amul_imm(&b, x, 4))),
+                                       .align_mul = 4, .access = access);
+      nir_pop_if(&b, NULL);
+      nir_def *flag = nir_if_phi(&b, first, zero);
+      nir_push_if(&b, nir_ieq_imm(&b, flag, 0));
+      nir_def *product = nir_fmul_imm(&b, local, 3.0);
+      nir_push_else(&b, NULL);
+      nir_def *copy = nir_mov(&b, c == VALUE ? local2 : local);
+      nir_pop_if(&b, NULL);
+      nir_def *matrix = nir_if_phi(&b, product, copy);
+
+      if (c == LOOP)
+         nir_push_loop(&b);
+      if (c == STORE)
+         nir_store_global(&b, x, base, .write_mask = 1, .align_mul = 4);
+      if (c == BARRIER)
+         nir_barrier(&b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL, nir_var_mem_global);
+      nir_push_if(&b, guard2);
+      nir_def *offset = nir_u2u64(&b, nir_amul_imm(&b, x, 4));
+      nir_def *again = nir_load_global(&b, 1, 32, nir_iadd(&b, c == ADDRESS ? out : base, offset),
+                                       .align_mul = 4, .access = access);
+      nir_def *pick = c == INVERTED   ? nir_bcsel(&b, nir_ieq_imm(&b, again, 0), matrix, local)
+                      : c == REVERSED ? nir_bcsel(&b, nir_ine_imm(&b, again, 0), matrix, local)
+                                      : nir_bcsel(&b, nir_ine_imm(&b, again, 0), local, matrix);
+      nir_pop_if(&b, NULL);
+      nir_def *result = nir_if_phi(&b, pick, matrix);
+      nir_store_global(&b, result, nir_iadd(&b, out, nir_u2u64(&b, nir_amul_imm(&b, x, 4))),
+                       .write_mask = 1, .align_mul = 4);
+      if (c == LOOP) {
+         nir_store_global(&b, x, base, .write_mask = 1, .align_mul = 4);
+         nir_break_if(&b, nir_ieq_imm(&b, nir_load_global(&b, 1, 32, base, .align_mul = 4), 9));
+         nir_pop_loop(&b, NULL);
+         nir_jump(&b, nir_jump_break);
+         nir_pop_loop(&b, loop);
+      }
+      nir_validate_shader(b.shader, "known-select before");
+      const unsigned before = count_selects(b.shader);
+      agx_win32_known_select(b.shader);
+      nir_validate_shader(b.shader, "known-select after");
+      const unsigned after = count_selects(b.shader);
+      printf("KNOWNSEL %u %s %s\n", c, names[c], before == 1 && after == 0 ? "removed" : after == before ? "kept" : "?");
+      ralloc_free(b.shader);
+   }
+   return 0;
+}
+
+/* REPEAT-BARRIER (tests/test_repeat_barrier.py): the pass alone. Prints
+ * "REPEATBAR <case> <name> <barriers left of 2>". */
+__attribute__((weak)) bool
+agx_win32_repeat_barrier(nir_shader *nir)
+{
+   return false;
+}
+
+static int
+selftest_repeat_barrier(void)
+{
+   static const char *const names[] = {"arithmetic", "store", "load", "wider-modes", "memory-only", "other-block"};
+   enum { ARITHMETIC, STORE, LOAD, MODES, MEMORY_ONLY, BLOCK, CASES };
+   for (unsigned c = 0; c < CASES; ++c) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options, "repeat-barrier");
+      b.shader->info.shared_size = 64;
+      nir_def *x = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_barrier(&b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL, nir_var_mem_shared);
+      nir_def *offset = nir_iand_imm(&b, nir_ishl_imm(&b, x, 2), 63);
+      if (c == STORE)
+         nir_store_shared(&b, x, offset, .align_mul = 4);
+      if (c == LOAD)
+         offset = nir_iand_imm(&b, nir_load_shared(&b, 1, 32, offset, .align_mul = 4), 60);
+      if (c == BLOCK) {
+         nir_push_if(&b, nir_ieq_imm(&b, x, 1));
+         nir_store_shared(&b, x, offset, .align_mul = 4);
+         nir_pop_if(&b, NULL);
+      }
+      nir_barrier(&b, c == MEMORY_ONLY ? SCOPE_NONE : SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+                  nir_var_mem_shared | (c == MODES ? nir_var_mem_global : 0));
+      nir_store_shared(&b, x, offset, .align_mul = 4);
+      agx_win32_repeat_barrier(b.shader);
+      nir_validate_shader(b.shader, "repeat-barrier");
+      unsigned left = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block)
+            left += instr->type == nir_instr_type_intrinsic &&
+                    nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_barrier;
+      }
+      printf("REPEATBAR %u %s %u\n", c, names[c], left);
+      ralloc_free(b.shader);
+   }
+   return 0;
+}
+
+/* FLUSH-ONCE (tests/test_known_select.py): the pass alone. A chain of three
+ * fmax_agx, each followed by fadd -0.0. Prints "FLUSHONCE <case> <name>
+ * <flushes left of 3>". */
+__attribute__((weak)) bool
+agx_win32_flush_once(nir_shader *nir)
+{
+   return false;
+}
+
+static int
+selftest_flush_once(void)
+{
+   static const char *const names[] = {"stored", "ffma", "select", "compare", "middle-stored", "plain-max-stored"};
+   enum { STORED, FFMA, SELECT, COMPARE, MIDDLE, PLAIN, CASES };
+   for (unsigned c = 0; c < CASES; ++c) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options, "flush-once");
+      b.fp_math_ctrl = nir_fp_no_fast_math;
+      nir_def *in = nir_load_global(&b, 4, 32, nir_imm_int64(&b, 0x100000), .align_mul = 16);
+      nir_def *acc = nir_channel(&b, in, 0);
+      for (unsigned i = 1; i < 4; ++i) {
+         acc = nir_fadd(&b, nir_fmax_agx(&b, acc, nir_channel(&b, in, i)), nir_imm_float(&b, -0.0));
+         if (c == MIDDLE && i == 2)
+            nir_store_global(&b, acc, nir_imm_int64(&b, 0x200010), .write_mask = 1, .align_mul = 4);
+      }
+      nir_def *out = acc;
+      if (c == FFMA)
+         out = nir_ffma(&b, acc, nir_channel(&b, in, 0), nir_channel(&b, in, 1));
+      if (c == SELECT)
+         out = nir_bcsel(&b, nir_ieq_imm(&b, nir_channel(&b, in, 0), 0), acc, nir_channel(&b, in, 1));
+      if (c == COMPARE)
+         out = nir_b2i32(&b, nir_flt(&b, nir_channel(&b, in, 0), acc));
+      if (c == PLAIN)
+         out = nir_fmax_agx(&b, acc, nir_imm_float(&b, 1.0));
+      nir_store_global(&b, out, nir_imm_int64(&b, 0x200000), .write_mask = 1, .align_mul = 4);
+      agx_win32_flush_once(b.shader);
+      nir_validate_shader(b.shader, "flush-once");
+      unsigned left = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block)
+            left += instr->type == nir_instr_type_alu && nir_instr_as_alu(instr)->op == nir_op_fadd;
+      }
+      printf("FLUSHONCE %u %s %u\n", c, names[c], left);
       ralloc_free(b.shader);
    }
    return 0;
@@ -996,6 +1264,368 @@ synthetic_shared_stores(unsigned mode)
    return b.shader;
 }
 
+/* I1: one store_shared / load_shared pair per mode, the load's value observed
+ * by a store_shared at byte 256 (FWD_STORE 256 prints it when it became a
+ * constant, i.e. forwarded; outside every slot the modes test).
+ * Workgroup 64x1x1 unless noted; "lane 0" = if (local_invocation_id.x == 0).
+ *  0 lane 0: store 0x41 @0, load @0                          -> forwarded
+ *  1 lane 0: store, memory-only barrier, load                -> kept (rule 2)
+ *  2 lane 0: store, load; every lane stores @0 later in the same segment -> kept (rule 4)
+ *  3 as 2, but the other lanes' store is after a top-level barrier -> forwarded
+ *  4 no guard: every lane stores and loads @0                -> kept (rule 4)
+ *  5 lane 0 store/load; every lane stores at lid*4 in the segment -> kept (unknown overlap)
+ *  6 as 0 plus an execution barrier nested in an if          -> kept (shader refused)
+ *  7 lane 0: store 0x41, store 0x42, load                    -> forwarded 0x42 (latest)
+ *  8 lane 0: if/else store 0x41 / 0x42, load after           -> kept (no dominating store)
+ *  9 lane 0: store vec2 (0x41, 0x42) @0, load @4             -> forwarded 0x42
+ * 10 lane 0: store 16-bit @0, load 32-bit @0                 -> kept (bit size)
+ * 11 lane 0: store @0, loop { load @0; store @0 } (L's loop lacks S) -> kept (rule 3)
+ * 12 workgroup 64x2x1 with lid.x == 0                        -> kept (not one invocation)
+ * 13 workgroup 8x8x1 with local_invocation_index == 0        -> forwarded
+ * 14 lane 0: store @0, shared atomic @64, load @0            -> kept (atomic address unknown to the rule) */
+static nir_shader *
+synthetic_shared_forward(unsigned mode)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options, "i1-shared-forward");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = mode == 13 ? 8 : 64;
+   b.shader->info.workgroup_size[1] = mode == 12 ? 2 : mode == 13 ? 8 : 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shared_size = 512;
+   nir_def *lid = nir_load_local_invocation_id(&b);
+   nir_def *lane0 = mode == 13 ? nir_ieq_imm(&b, nir_load_local_invocation_index(&b), 0)
+                               : nir_ieq_imm(&b, nir_channel(&b, lid, 0), 0);
+   const unsigned bits = mode == 10 ? 16 : 32;
+#define I1_BARRIER(exec) nir_barrier(&b, .execution_scope = (exec), .memory_scope = SCOPE_WORKGROUP, \
+                                     .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared)
+#define I1_OBSERVE(v) nir_store_shared(&b, (v), nir_imm_int(&b, 256), .write_mask = 1, .align_mul = 4)
+   if (mode == 6) {
+      nir_push_if(&b, nir_ieq_imm(&b, nir_channel(&b, nir_load_workgroup_id(&b), 0), 0));
+      I1_BARRIER(SCOPE_WORKGROUP);
+      nir_pop_if(&b, NULL);
+   }
+   if (mode == 4) {
+      nir_store_shared(&b, nir_channel(&b, lid, 0), nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
+      I1_OBSERVE(nir_load_shared(&b, 1, 32, nir_imm_int(&b, 0), .align_mul = 4));
+   } else {
+      nir_push_if(&b, lane0);
+      if (mode == 8) {
+         nir_push_if(&b, nir_ieq_imm(&b, nir_channel(&b, nir_load_workgroup_id(&b), 0), 0));
+         nir_store_shared(&b, nir_imm_int(&b, 0x41), nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
+         nir_push_else(&b, NULL);
+         nir_store_shared(&b, nir_imm_int(&b, 0x42), nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
+         nir_pop_if(&b, NULL);
+      } else if (mode == 9) {
+         nir_store_shared(&b, nir_imm_ivec2(&b, 0x41, 0x42), nir_imm_int(&b, 0), .write_mask = 3, .align_mul = 8);
+      } else {
+         nir_store_shared(&b, nir_imm_intN_t(&b, 0x41, bits), nir_imm_int(&b, 0), .write_mask = 1, .align_mul = bits / 8);
+      }
+      if (mode == 1)
+         I1_BARRIER(SCOPE_NONE);
+      if (mode == 7)
+         nir_store_shared(&b, nir_imm_int(&b, 0x42), nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
+      if (mode == 14)
+         nir_shared_atomic(&b, 32, nir_imm_int(&b, 64), nir_imm_int(&b, 1), .atomic_op = nir_atomic_op_iadd);
+      if (mode == 11) {
+         nir_loop *loop = nir_push_loop(&b);
+         nir_def *v = nir_load_shared(&b, 1, 32, nir_imm_int(&b, 0), .align_mul = 4);
+         I1_OBSERVE(v);
+         nir_store_shared(&b, nir_iadd_imm(&b, v, 1), nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
+         nir_break_if(&b, nir_uge_imm(&b, v, 0x48));
+         nir_pop_loop(&b, loop);
+      } else {
+         nir_def *v = nir_load_shared(&b, 1, 32, nir_imm_int(&b, mode == 9 ? 4 : 0), .align_mul = 4);
+         I1_OBSERVE(v);
+      }
+      nir_pop_if(&b, NULL);
+   }
+   if (mode == 3)
+      I1_BARRIER(SCOPE_WORKGROUP);
+   if (mode == 2 || mode == 3)
+      nir_store_shared(&b, nir_channel(&b, lid, 0), nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
+   if (mode == 5)
+      nir_store_shared(&b, nir_channel(&b, lid, 0), nir_imul_imm(&b, nir_channel(&b, lid, 0), 4),
+                       .write_mask = 1, .align_mul = 4);
+   I1_BARRIER(SCOPE_WORKGROUP);
+#undef I1_BARRIER
+#undef I1_OBSERVE
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+/* L1: every lane reads one workgroup slot twice after a publishing barrier (lane 0 stores 0x41 @0, barrier); the
+ * oracle prints one FWD_LOAD per load_shared left, so 1 = the re-read took the first load's value, 2 = kept. The loads'
+ * values reach a store at byte 256 (outside every slot tested). "between" = between the first and the second load.
+ * The two loads sit in different blocks (an if that stores the first value to a device buffer follows the first
+ * load), as GravityMark's re-reads do: inside one block the default shared-load vectorizer (K2) already merges them.
+ *  0 nothing between                                        -> CSE
+ *  1 a store @0 between                                     -> kept (overlapping write)
+ *  2 a store at lid*4 between                               -> kept (unknown address)
+ *  3 a shared atomic @64 between                            -> kept (any workgroup-memory atomic)
+ *  4 a workgroup execution barrier between                  -> kept (barrier)
+ *  5 a memory-only barrier between                          -> kept (barrier of any kind)
+ *  6 second load in a loop whose body later stores @0       -> kept (the back edge brings the store before it)
+ *  7 first load inside an if, second after it               -> kept (not dominated)
+ *  8 a store @64 between                                    -> CSE (disjoint bytes)
+ *  9 first load vec2 @0, second scalar @0                   -> CSE (prefix component)
+ * 10 first @0, second @4                                    -> kept (other bytes)
+ * 11 both at the same SSA offset lid*4                      -> CSE
+ * 12 both at offset lid*4, a store @64 between              -> kept (unknown bytes: every write kills)
+ * 13 second load in a loop without workgroup writes         -> CSE
+ * 14 first 16-bit @0, second 32-bit @0                      -> kept (bit size)
+ * 15 as 6 inside an outer loop: the inner loop's body stores @0 after the second load -> kept (nested back edge)
+ * 16 second load in an inner loop; the OUTER loop stores @0 after the inner loop -> kept (outer back edge)
+ * With the switch off every mode must leave exactly 2 loads (the fixture exits 4 otherwise: a mode the default
+ * pipeline already merges tests nothing). */
+static nir_shader *
+synthetic_shared_cse(unsigned mode)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options, "l1-shared-load-cse");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shared_size = 512;
+   b.shader->info.num_ssbos = 1;
+   nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+#define L1_BARRIER(exec) nir_barrier(&b, .execution_scope = (exec), .memory_scope = SCOPE_WORKGROUP, \
+                                     .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared)
+#define L1_OBSERVE(v) nir_store_shared(&b, (v), nir_imm_int(&b, 256), .write_mask = 1, .align_mul = 4)
+   nir_push_if(&b, nir_ieq_imm(&b, lid, 0));
+   nir_store_shared(&b, nir_imm_int(&b, 0x41), nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
+   nir_pop_if(&b, NULL);
+   L1_BARRIER(SCOPE_WORKGROUP);
+   nir_def *off = mode == 11 || mode == 12 ? nir_imul_imm(&b, lid, 4) : nir_imm_int(&b, 0);
+   nir_def *v1;
+   if (mode == 7) {
+      nir_push_if(&b, nir_ieq_imm(&b, nir_channel(&b, nir_load_workgroup_id(&b), 0), 0));
+      L1_OBSERVE(nir_load_shared(&b, 1, 32, off, .align_mul = 4));
+      nir_pop_if(&b, NULL);
+      v1 = nir_imm_int(&b, 0);
+   } else if (mode == 9) {
+      nir_def *v = nir_load_shared(&b, 2, 32, off, .align_mul = 8);
+      v1 = nir_iadd(&b, nir_channel(&b, v, 0), nir_channel(&b, v, 1));
+   } else if (mode == 14) {
+      v1 = nir_u2u32(&b, nir_load_shared(&b, 1, 16, off, .align_mul = 2));
+   } else {
+      v1 = nir_load_shared(&b, 1, 32, off, .align_mul = 4);
+   }
+   nir_push_if(&b, nir_ieq_imm(&b, lid, 5));
+   nir_store_ssbo(&b, v1, nir_imm_int(&b, 0), nir_imul_imm(&b, lid, 4), .write_mask = 1, .access = ACCESS_NON_READABLE,
+                  .align_mul = 4);
+   nir_pop_if(&b, NULL);
+   if (mode == 1)
+      nir_store_shared(&b, nir_imm_int(&b, 0x42), nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
+   if (mode == 2)
+      nir_store_shared(&b, lid, nir_imul_imm(&b, lid, 4), .write_mask = 1, .align_mul = 4);
+   if (mode == 3)
+      nir_shared_atomic(&b, 32, nir_imm_int(&b, 64), nir_imm_int(&b, 1), .atomic_op = nir_atomic_op_iadd);
+   if (mode == 4)
+      L1_BARRIER(SCOPE_WORKGROUP);
+   if (mode == 5)
+      L1_BARRIER(SCOPE_NONE);
+   if (mode == 8 || mode == 12)
+      nir_store_shared(&b, lid, nir_imm_int(&b, 64), .write_mask = 1, .align_mul = 4);
+   nir_def *o2 = mode == 10 ? nir_imm_int(&b, 4) : off;
+   if (mode == 6 || mode == 13 || mode == 15 || mode == 16) {
+      nir_loop *outer = mode >= 15 ? nir_push_loop(&b) : NULL;
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *v2 = nir_load_shared(&b, 1, 32, o2, .align_mul = 4);
+      L1_OBSERVE(nir_iadd(&b, v1, v2));
+      if (mode == 6 || mode == 15)
+         nir_store_shared(&b, nir_iadd_imm(&b, v2, 1), nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
+      nir_break_if(&b, nir_uge_imm(&b, nir_iadd(&b, v2, lid), 0x48));
+      nir_pop_loop(&b, loop);
+      if (outer) {
+         if (mode == 16)
+            nir_store_shared(&b, nir_iadd_imm(&b, lid, 1), nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
+         nir_break_if(&b, nir_uge_imm(&b, nir_load_shared(&b, 1, 32, nir_imm_int(&b, 128), .align_mul = 4), 3));
+         nir_pop_loop(&b, outer);
+      }
+   } else {
+      L1_OBSERVE(nir_iadd(&b, v1, nir_load_shared(&b, 1, 32, o2, .align_mul = 4)));
+   }
+   L1_BARRIER(SCOPE_WORKGROUP);
+#undef L1_BARRIER
+#undef L1_OBSERVE
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+/* MC1 (APPLE_AGX_SPLIT_MEM_CHAINS): device load A (u0) is stored to threadgroup memory, then device load B (u0,
+ * independent index) is stored to u1. Mode = what sits between "store A to threadgroup memory" and "load B":
+ *  0 nothing: with split chains B may be scheduled above A's threadgroup store
+ *  1 a device store to u1: B never crosses it
+ *  2 a workgroup barrier: B never crosses it
+ *  3 a device atomic on u1: B never crosses it
+ *  4 the traversal entry shape: three loads, each stored to threadgroup memory before the next
+ *  5 the entry shape, a workgroup barrier, then three more loads (stored to u1): no load crosses the barrier */
+static nir_shader *
+synthetic_mem_chains(unsigned mode)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options, "mc1-mem-chains");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shared_size = 64;
+   b.shader->info.num_ssbos = 2;
+   nir_def *e = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   const unsigned loads = mode == 4 || mode == 5 ? 3 : 1;
+   for (unsigned k = 0; k < loads; ++k) {
+      nir_def *a = nir_load_ssbo(&b, 2, 32, nir_imm_int(&b, 0), nir_amul_imm(&b, nir_iadd_imm(&b, e, 1000 * k), 8),
+                                 .access = ACCESS_NON_WRITEABLE, .align_mul = 8);
+      nir_store_shared(&b, a, nir_imm_int(&b, 8 * k), .write_mask = 3, .align_mul = 8);
+   }
+   if (mode == 1)
+      nir_store_ssbo(&b, e, nir_imm_int(&b, 1), nir_amul_imm(&b, e, 4), .write_mask = 1, .access = ACCESS_NON_READABLE,
+                     .align_mul = 4);
+   if (mode == 2 || mode == 5)
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+   if (mode == 3)
+      nir_ssbo_atomic(&b, 32, nir_imm_int(&b, 1), nir_imm_int(&b, 0), nir_imm_int(&b, 1), .atomic_op = nir_atomic_op_iadd);
+   for (unsigned k = 0; mode == 5 && k < 2; ++k) {
+      nir_def *w = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), nir_amul_imm(&b, nir_iadd_imm(&b, e, 5000 + 1000 * k), 4),
+                                 .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
+      nir_store_ssbo(&b, w, nir_imm_int(&b, 1), nir_iadd_imm(&b, nir_amul_imm(&b, e, 4), 8192 * (k + 2)), .write_mask = 1,
+                     .access = ACCESS_NON_READABLE, .align_mul = 4);
+   }
+   nir_def *v = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), nir_amul_imm(&b, nir_iadd_imm(&b, e, 77777), 4),
+                              .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
+   nir_store_ssbo(&b, v, nir_imm_int(&b, 1), nir_iadd_imm(&b, nir_amul_imm(&b, e, 4), 4096), .write_mask = 1,
+                  .access = ACCESS_NON_READABLE, .align_mul = 4);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+/* SPEC1 (APPLE_AGX_SPEC_GUARDED): a = load u0[e]; if (a.x != 0) { <arm>; store u1[e] = b }.
+ * The arm's load b reads u0 at an index independent of a unless noted. Loads get
+ * ACCESS_CAN_SPECULATE only from the UMD's soft-fault pass (--soft-fault-loads), as in production.
+ *  0 b = load u0[e + 4096]   -> hoisted with --soft-fault-loads, kept without (no CAN_SPECULATE)
+ *  2 a device store to u1 before b in the arm       -> kept (rule 3)
+ *  3 c = load u0[e + 8192]; b = load u0[c]          -> both hoisted (c leaves first, then b's source is outside)
+ *  (VOLATILE / COHERENT refusal is covered on real captures: the synthetic lowering drops those flags)
+ *  5 the whole thing inside a loop                  -> hoisted above the if, still inside the loop */
+static nir_shader *
+synthetic_spec(unsigned mode)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options, "spec1-guarded");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.num_ssbos = 2;
+   const enum gl_access_qualifier ro = ACCESS_NON_WRITEABLE;
+   nir_def *e = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_loop *loop = mode == 5 ? nir_push_loop(&b) : NULL;
+   nir_def *a = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), nir_amul_imm(&b, e, 4),
+                              .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_SPECULATE, .align_mul = 4);
+   nir_push_if(&b, nir_ine_imm(&b, a, 0));
+   if (mode == 2)
+      nir_store_ssbo(&b, a, nir_imm_int(&b, 1), nir_amul_imm(&b, e, 4), .write_mask = 1, .access = ACCESS_NON_READABLE,
+                     .align_mul = 4);
+   nir_def *idx = nir_iadd_imm(&b, e, 4096);
+   if (mode == 3) {
+      nir_def *c = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), nir_amul_imm(&b, nir_iadd_imm(&b, e, 8192), 4),
+                                 .access = ro, .align_mul = 4);
+      idx = nir_iand_imm(&b, c, 0xffff);
+   }
+   nir_def *v = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), nir_amul_imm(&b, idx, 4), .access = ro, .align_mul = 4);
+   nir_store_ssbo(&b, v, nir_imm_int(&b, 1), nir_iadd_imm(&b, nir_amul_imm(&b, e, 4), 1 << 20), .write_mask = 1,
+                  .access = ACCESS_NON_READABLE, .align_mul = 4);
+   nir_pop_if(&b, NULL);
+   if (loop) {
+      nir_break_if(&b, nir_ieq_imm(&b, a, 7));
+      nir_pop_loop(&b, loop);
+   }
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+/* SPEC1: loads the projected compiler moved onto untaken paths (weak: the pinned compiler has none) */
+__attribute__((weak)) unsigned agx_win32_spec_hoisted = 0;
+/* L1 r2 (SHARED-LOAD-CSE-L1-R2.md): the projected compiler's kernel tag and keep receipt (weak defaults: the pinned
+ * compiler has neither, so a pinned fixture prints no L1KEEP line) */
+__attribute__((weak)) void
+agx_win32_l1_begin(uint32_t tag)
+{
+   (void)tag;
+}
+
+__attribute__((weak)) int
+agx_win32_l1_end(uint32_t out[9])
+{
+   (void)out;
+   return 0;
+}
+
+/* C-ORDER keep receipt (weak default: the pinned compiler has none, so a pinned fixture prints no ORDERKEEP line) */
+__attribute__((weak)) int
+agx_win32_order_end(uint32_t out[8])
+{
+   (void)out;
+   return 0;
+}
+
+/* STORE-DIRECT receipt and self-test (weak defaults: the pinned compiler has none) */
+__attribute__((weak)) uint32_t
+agx_win32_store_direct_end(void)
+{
+   return 0;
+}
+
+__attribute__((weak)) int
+selftest_store_direct(int argc, char **argv)
+{
+   return 3;
+}
+
+/* NEST-IF receipt (weak default: the pinned compiler has none) */
+__attribute__((weak)) uint32_t
+agx_win32_nest_end(void)
+{
+   return 0;
+}
+
+/* SHARED-INDEX receipt (weak default: the pinned compiler has none) */
+__attribute__((weak)) uint32_t
+agx_win32_index_end(void)
+{
+   return 0;
+}
+
+/* SHARED-NARROW receipt (weak default: the pinned compiler has none) */
+__attribute__((weak)) uint32_t
+agx_win32_narrow_end(uint32_t *code)
+{
+   (void)code;
+   return 0;
+}
+
+static void
+print_forward_oracle(nir_shader *nir)
+{
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_shared) {
+            puts("FWD_LOAD");
+         } else if (intr->intrinsic == nir_intrinsic_store_shared) {
+            nir_scalar a = nir_scalar_resolved(intr->src[1].ssa, 0);
+            nir_scalar v = nir_scalar_resolved(intr->src[0].ssa, 0);
+            if (nir_scalar_is_const(a))
+               printf("FWD_STORE %u", (unsigned)nir_scalar_as_uint(a));
+            else
+               printf("FWD_STORE ?");
+            if (nir_scalar_is_const(v))
+               printf(" 0x%x\n", (unsigned)nir_scalar_as_uint(v));
+            else
+               puts(" ?");
+         }
+      }
+   }
+}
+
 /* Emit the actual optimized NIR's shared-memory operations, including values
  * and masks, for a byte-addressed Python oracle. Fail rather than invent a
  * value when a fixture stops being constant. Backend code shape is checked
@@ -1039,30 +1669,33 @@ print_shared_oracle(nir_shader *nir)
    }
 }
 
-/* --synthetic-local-array=N: an indexable temp of N dwords (DXBC x#, a
+/* --synthetic-local-array=N[xK]: K (1) indexable temps of N dwords each (DXBC x#, a
  * DXIL alloca) filled from u0 and read at a per-thread index, through the
  * frontend tail (dxbc_nir_finalize) as every translated shader */
 static nir_shader *
-synthetic_local_array(unsigned elements)
+synthetic_local_array(unsigned elements, unsigned arrays)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options, "rc74-local-array");
    b.shader->info.internal = false; /* an application shader (agx_compile treats internal scratch specially) */
    b.shader->info.workgroup_size[0] = 64;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    b.shader->info.num_ssbos = 2;
+   nir_def *thread = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0), *sum = NULL;
+   for (unsigned a = 0; a < arrays; ++a) {
    nir_variable *array = nir_local_variable_create(b.impl, glsl_array_type(glsl_uint_type(), elements, 4), "x0");
-   nir_def *thread = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
    nir_deref_instr *base = nir_build_deref_var(&b, array);
    for (unsigned i = 0; i < elements; ++i)
       nir_store_deref(&b, nir_build_deref_array_imm(&b, base, i),
-                      nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, (int)(4 * i)),
+                      nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, (int)(4 * (a * elements + i))),
                                     .access = ACCESS_NON_WRITEABLE, .align_mul = 4, .align_offset = 0),
                       1);
    nir_def *index = nir_umod_imm(&b, thread, elements);
    nir_def *value = nir_load_deref(&b, nir_build_deref_array(&b, base, index));
    nir_store_deref(&b, nir_build_deref_array(&b, base, nir_iadd_imm(&b, index, 1)), thread, 1);
    value = nir_iadd(&b, value, nir_load_deref(&b, nir_build_deref_array(&b, base, nir_umod_imm(&b, nir_iadd_imm(&b, thread, 7), elements))));
-   nir_store_ssbo(&b, value, nir_imm_int(&b, 1), nir_amul_imm(&b, thread, 4), .write_mask = 1,
+   sum = sum ? nir_iadd(&b, sum, value) : value;
+   }
+   nir_store_ssbo(&b, sum, nir_imm_int(&b, 1), nir_amul_imm(&b, thread, 4), .write_mask = 1,
                   .access = ACCESS_NON_READABLE, .align_mul = 4, .align_offset = 0);
    dxbc_nir_finalize(b.shader);
    return b.shader;
@@ -1229,21 +1862,75 @@ binary_fnv(const void *data, unsigned size)
    return h;
 }
 
+/* --qsort-selftest (tests/test_promote_constants_order.py): sorts {3, 1a, 1b, 1c, 2} by key only (a comparator with ties)
+ * through the qsort the compiler links and prints the order, so a test can see which tie order the fixture's qsort gives
+ * (tests/agx_test_qsort.c: AGX_TEST_QSORT=stable -> 1a 1b 1c, reverse -> 1c 1b 1a). */
+struct agx_qsort_item {
+   int key;
+   char tag;
+};
+
+static int
+agx_qsort_selftest_cmp(const void *a, const void *b)
+{
+   return ((const struct agx_qsort_item *)a)->key - ((const struct agx_qsort_item *)b)->key;
+}
+
+static int
+agx_qsort_selftest(void)
+{
+   struct agx_qsort_item v[] = {{3, 'd'}, {1, 'a'}, {1, 'b'}, {1, 'c'}, {2, 'e'}};
+   qsort(v, 5, sizeof(v[0]), agx_qsort_selftest_cmp);
+   printf("QSORT_SELFTEST");
+   for (unsigned i = 0; i < 5; ++i)
+      printf(" %d%c", v[i].key, v[i].tag);
+   printf("\n");
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
+   if (argc == 2 && !strcmp(argv[1], "--qsort-selftest"))
+      return agx_qsort_selftest();
+   bool production = false, root_views = false;
    bool d3d_robust = true, print_nir = false, print_lowered = false, in_bounds = false;
-   bool soft_fault = false, soft_fault_loads = false, fs_backend = false, print_selected = false;
+   bool soft_fault = false, soft_fault_loads = false, fs_backend = false, print_selected = false, hex_main = false;
+   bool print_part = false, print_tri_merge = false;
+   const char *emit_part = NULL;
    bool shared_store_oracle = false;
+   bool shared_forward_oracle = false;
+   bool shared_cse_check = false; /* L1 modes: off must leave exactly 2 loads of the tested slot */
+   bool crawl_bindful = false, srv_static_first = false, print_bindings = false, print_samples = false;
+   bool srv_ssbo = false;
    unsigned root_uavs = 0, root_cbvs = 0;
+   unsigned l1_tag = 0;
+   bool compile_time = false; /* --compile-time: COMPILE_US line (L1 r2 cost; off by default so outputs stay comparable) */
+   bool l1_tagged = false; /* --tag=<hex>: the kernel's low-half shader hash (cs_tag), as the owner passes it */
    for (int a = 2; a < argc; ++a) {
+      unsigned uav, cbv;
+      if (sscanf(argv[a], "--tag=%x", &l1_tag) == 1)
+         l1_tagged = true;
+      compile_time |= !strcmp(argv[a], "--compile-time");
+      production |= !strcmp(argv[a], "--production");
+      root_views |= sscanf(argv[a], "--root-views=%x,%x", &uav, &cbv) == 2;
       if (sscanf(argv[a], "--root-views=%x,%x", &root_uavs, &root_cbvs) == 2)
          continue;
       d3d_robust &= strcmp(argv[a], "--no-d3d-robust") != 0;
       print_nir |= !strcmp(argv[a], "--print-nir");
       print_selected |= !strcmp(argv[a], "--print-selected");
+      hex_main |= !strcmp(argv[a], "--hex-main"); /* N6: the main function's bytes */
+      print_part |= !strcmp(argv[a], "--print-part"); /* M1/Q3: the part layout the replace path rewrites */
+      if (!strncmp(argv[a], "--emit-part=", 12))
+         emit_part = argv[a] + 12; /* ours-as-AGXR: the compiled part's binary bytes */
       fs_backend |= !strcmp(argv[a], "--fs-backend"); /* rc123: FS through the backend */
+      print_tri_merge |= !strcmp(argv[a], "--print-tri-merge"); /* TRI-MERGE (agx_win32_tri_merge.h) */
       print_lowered |= !strcmp(argv[a], "--print-lowered"); /* after the D3D lowering */
+      crawl_bindful |= !strcmp(argv[a], "--crawl-bindful"); /* T5b step A */
+      srv_static_first |= !strcmp(argv[a], "--srv-static-first"); /* T5b step B2 */
+      srv_ssbo |= !strcmp(argv[a], "--srv-ssbo"); /* SRV-1: APPLE_AGX_D3D12_SRV_SSBO (DXBC) */
+      print_bindings |= !strcmp(argv[a], "--print-bindings"); /* T5b: the frontend's slot map */
+      print_samples |= !strcmp(argv[a], "--print-samples"); /* T5b: the SAMPLES line */
       in_bounds |= !strcmp(argv[a], "--assume-in-bounds");
       soft_fault |= !strcmp(argv[a], "--soft-fault");
       soft_fault_loads |= !strcmp(argv[a], "--soft-fault-loads");
@@ -1251,13 +1938,39 @@ main(int argc, char **argv)
    glsl_type_singleton_init_or_ref();
    if (argc > 1 && !strcmp(argv[1], "--selftest-const-licm"))
       return selftest_const_licm();
+   if (argc > 1 && !strcmp(argv[1], "--selftest-known-select"))
+      return selftest_known_select();
+   if (argc > 1 && !strcmp(argv[1], "--selftest-early-break"))
+      return selftest_early_break();
+   if (argc > 1 && !strcmp(argv[1], "--selftest-partial-unroll"))
+      return selftest_partial_unroll();
+   if (argc > 1 && !strcmp(argv[1], "--selftest-neg-product"))
+      return selftest_neg_product();
+   if (argc > 1 && !strcmp(argv[1], "--selftest-repeat-barrier"))
+      return selftest_repeat_barrier();
+   if (argc > 1 && !strcmp(argv[1], "--selftest-flush-once"))
+      return selftest_flush_once();
+   if (argc > 1 && !strcmp(argv[1], "--selftest-shared-narrow"))
+      return selftest_shared_narrow(argc > 2);
+   if (argc > 1 && !strcmp(argv[1], "--selftest-store-direct"))
+      return selftest_store_direct(argc - 2, argv + 2);
+   if (argc > 1 && !strcmp(argv[1], "--selftest-nest-if"))
+      return selftest_nest_if();
+   if (argc > 1 && !strcmp(argv[1], "--selftest-shared-index"))
+      return selftest_shared_index(argc > 2);
    if (argc > 1 && !strcmp(argv[1], "--selftest-index-masks"))
       return selftest_index_masks();
    if (argc > 1 && !strcmp(argv[1], "--selftest-max-layer"))
       return selftest_max_layer();
+   if (production && (!root_views || !d3d_robust || in_bounds || soft_fault || fs_backend)) {
+      fprintf(stderr, "--production: %s\n",
+              !root_views ? "--root-views=UAV,CBV is required (the shader's measure-d3d12-root-views masks, 0,0 for none)"
+                          : "--no-d3d-robust, --assume-in-bounds, --soft-fault and --fs-backend are not the production shape");
+      return 2;
+   }
    nir_shader *nir = NULL;
    void *bytes = NULL;
-   unsigned reads = 0;
+   unsigned reads = 0, arrays = 1;
    if (argc > 1 && sscanf(argv[1], "--synthetic-uav-reads=%u", &reads) == 1 && reads && reads <= 64) {
       nir = synthetic_uav_reads(reads);
    } else if (argc > 1 && sscanf(argv[1], "--synthetic-shared-reads=%u", &reads) == 1 && reads && reads <= 32) {
@@ -1267,8 +1980,20 @@ main(int argc, char **argv)
    } else if (argc > 1 && sscanf(argv[1], "--synthetic-shared-stores=%u", &reads) == 1 && reads <= 8) {
       nir = synthetic_shared_stores(reads);
       shared_store_oracle = true;
-   } else if (argc > 1 && sscanf(argv[1], "--synthetic-local-array=%u", &reads) == 1 && reads && reads <= 256) {
-      nir = synthetic_local_array(reads);
+   } else if (argc > 1 && sscanf(argv[1], "--synthetic-spec=%u", &reads) == 1 && reads <= 5 && reads != 1 && reads != 4) {
+      nir = synthetic_spec(reads);
+   } else if (argc > 1 && sscanf(argv[1], "--synthetic-mem-chains=%u", &reads) == 1 && reads <= 5) {
+      nir = synthetic_mem_chains(reads);
+   } else if (argc > 1 && sscanf(argv[1], "--synthetic-shared-forward=%u", &reads) == 1 && reads <= 14) {
+      nir = synthetic_shared_forward(reads);
+      shared_forward_oracle = true;
+   } else if (argc > 1 && sscanf(argv[1], "--synthetic-shared-cse=%u", &reads) == 1 && reads <= 16) {
+      nir = synthetic_shared_cse(reads);
+      shared_forward_oracle = true;
+      shared_cse_check = true;
+   } else if (argc > 1 && sscanf(argv[1], "--synthetic-local-array=%ux%u", &reads, &arrays) >= 1 && reads && reads <= 256 &&
+              arrays && arrays <= 80) {
+      nir = synthetic_local_array(reads, arrays);
    } else if (argc > 1 && sscanf(argv[1], "--synthetic-array-samples=%u", &reads) == 1 && reads && reads <= 16) {
       nir = synthetic_array_samples(reads, strstr(argv[1], ",heap") != NULL);
    } else if (argc > 1 && sscanf(argv[1], "--synthetic-loop-samples=%u", &reads) == 1 && reads && reads <= 8) {
@@ -1287,17 +2012,55 @@ main(int argc, char **argv)
          return 2;
       fclose(f);
       /* the owner's capacities (agx_d3d12_windows.cpp owner_binding_limits) */
-      static const uint32_t limits[DXBC_BINDING_KIND_COUNT] = {14, 128 | DXBC_BINDING_HEAP_RANGES,
-                                                              8 | DXBC_BINDING_HEAP_RANGES,
-                                                              16 | DXBC_BINDING_HEAP_RANGES};
+      uint32_t limits[DXBC_BINDING_KIND_COUNT] = {14, 128 | DXBC_BINDING_HEAP_RANGES, 8 | DXBC_BINDING_HEAP_RANGES,
+                                                  16 | DXBC_BINDING_HEAP_RANGES};
+      /* T5b step B2: the owner's APPLE_AGX_D3D12_SRV_STATIC_FIRST */
+      if (srv_static_first)
+         limits[DXBC_BINDING_SRV] |= DXBC_BINDING_SRV_STATIC_FIRST;
+      /* SRV-1: APPLE_AGX_D3D12_SRV_SSBO reaches both frontends as this flag */
+      if (srv_ssbo)
+         limits[DXBC_BINDING_SRV] |= DXBC_BINDING_SRV_SSBO;
+      /* SRV-1: a DXBC container or token stream takes the owner's DXBC
+       * entry (dxbc_translate_tokens_bindings); everything else is DXIL */
+      const void *shex = NULL;
+      uint32_t shex_bytes = 0;
+      /* a DXIL program also comes in a DXBC container (DXIL chunk, no SHEX/SHDR) */
+      const bool container = size >= 4 && !memcmp(bytes, "DXBC", 4) &&
+         (dxbc_container_find_chunk(bytes, (size_t)size, DXBC_FOURCC('S', 'H', 'E', 'X'), &shex, &shex_bytes) ||
+          dxbc_container_find_chunk(bytes, (size_t)size, DXBC_FOURCC('S', 'H', 'D', 'R'), &shex, &shex_bytes));
+      const uint32_t *words = container ? (const uint32_t *)shex : (const uint32_t *)bytes;
+      /* a raw DXIL program part has the same version/size header, then "DXIL" */
+      const bool tokens = container || (size >= 12 && (words[0] >> 16) <= 5u && ((words[0] >> 4) & 0xfu) >= 4u &&
+                                        ((words[0] >> 4) & 0xfu) <= 5u && (size_t)words[1] * 4u == (size_t)size &&
+                                        memcmp((const char *)bytes + 8, "DXIL", 4) != 0);
+      if (tokens) {
+         struct dxbc_binding_map map;
+         struct dxbc_nir_error err;
+         nir = dxbc_translate_tokens_bindings(words, &agx_nir_options, limits, &map, &err);
+         if (!nir) {
+            printf("REFUSED %s\n", err.message);
+            return 0;
+         }
+         goto translated;
+      }
       struct agx_dxil_nir_result r;
       if (agx_dxil_to_nir(bytes, (size_t)size, limits, &agx_nir_options, &r) != AGX_DXIL_NIR_OK) {
          printf("REFUSED %s\n", r.error);
          return 0;
       }
+      if (print_bindings)
+         for (unsigned i = 0; i < r.bindings.count; ++i)
+            printf("BINDING kind %u space %u reg %u slot %u flags %u\n", dxbc_binding_at(&r.bindings, i)->kind,
+                   dxbc_binding_at(&r.bindings, i)->space, dxbc_binding_at(&r.bindings, i)->reg, dxbc_binding_at(&r.bindings, i)->slot,
+                   dxbc_binding_at(&r.bindings, i)->flags);
       nir = r.nir;
    }
-   const bool fragment = fs_backend && nir->info.stage == MESA_SHADER_FRAGMENT;
+translated:
+   if (production && nir->info.stage != MESA_SHADER_COMPUTE && nir->info.stage != MESA_SHADER_FRAGMENT) {
+      fprintf(stderr, "--production: compute and fragment shaders only (stage %s)\n", mesa_shader_stage_name(nir->info.stage));
+      return 2;
+   }
+   const bool fragment = (fs_backend || production) && nir->info.stage == MESA_SHADER_FRAGMENT;
    if (nir->info.stage != MESA_SHADER_COMPUTE && !fragment) {
       /* other stages: the D3D lowering's in-bounds path only (no backend
        * compile: their I/O lowering is Gallium's) */
@@ -1320,7 +2083,7 @@ main(int argc, char **argv)
    const unsigned shared = nir->info.shared_size;
 
    /* RC75: the owner marks root-descriptor slots after translation */
-   dxbc_nir_mark_root_views(nir, root_cbvs, root_uavs);
+   dxbc_nir_mark_root_views(nir, root_cbvs, root_uavs, NULL);
    const unsigned marked = count_marked(nir);
    /* agx_shader_initialize (native projection, D3D context) */
    if (d3d_robust)
@@ -1341,7 +2104,7 @@ main(int argc, char **argv)
       nir_print_shader(nir, stdout);
    struct hot hot = {0};
    count_hot(&nir_shader_get_entrypoint(nir)->body, &hot);
-   NIR_PASS(_, nir, nir_lower_robust_access, gl_part_of_d3d_robustness, NULL);
+   NIR_PASS(_, nir, nir_lower_robust_access, gl_part_of_d3d_robustness, &d3d_robust);
    NIR_PASS(_, nir, agx_nir_lower_texture_early, true);
    if (fragment) {
       /* agx_shader_initialize: I/O lowering (fp16 varyings: see rc123) */
@@ -1352,11 +2115,18 @@ main(int argc, char **argv)
       NIR_PASS(_, nir, nir_lower_mediump_io, nir_var_shader_in | nir_var_shader_out,
                ~(flat | agx_gather_texcoords(nir)), false);
    }
+   if (production) {
+      /* agx_shader_initialize: agx_nir_lower_bindings (its own nir_lower_tex
+       * and constant folding included) */
+      agx_cost_production_bindings(nir);
+   } else {
    NIR_PASS(_, nir, nir_lower_tex, &(nir_lower_tex_options){.lower_index_to_offset = true});
    NIR_PASS(_, nir, nir_opt_constant_folding);
    NIR_PASS(_, nir, nir_shader_instructions_pass, bind_resources, nir_metadata_control_flow, NULL);
+   }
    /* agx_shader_initialize: so->info.nr_bindful_textures / _images */
    const unsigned descriptors = BITSET_LAST_BIT(nir->info.textures_used) + 2 * BITSET_LAST_BIT(nir->info.images_used);
+   const unsigned bindful_textures = BITSET_LAST_BIT(nir->info.textures_used);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
@@ -1378,6 +2148,10 @@ main(int argc, char **argv)
    if (d3d_robust)
       NIR_PASS(_, nir, agx_win32_lower_d3d_layer_clamp);
    NIR_PASS(_, nir, agx_nir_lower_texture);
+   /* T5b step A (native projection: project_crawl_bindful) */
+   unsigned bindful_moved = 0;
+   if (crawl_bindful)
+      NIR_PASS(_, nir, agx_win32_d3d_crawl_bindful, bindful_textures, &bindful_moved);
    /* RC78: the D3D context's crawl placement (native projection) */
    if (d3d_robust)
       NIR_PASS(_, nir, agx_win32_speculate_texture_crawls, descriptors);
@@ -1398,6 +2172,11 @@ main(int argc, char **argv)
    }
 
    /* agx_compile_nir */
+   unsigned reserved_preamble = 0;
+   if (production) {
+      nir = agx_cost_production_round_trip(nir);
+      reserved_preamble = agx_cost_production_sysvals(nir);
+   } else
    NIR_PASS(_, nir, nir_shader_instructions_pass, lower_sysvals, nir_metadata_control_flow, NULL);
    if (print_nir)
       nir_print_shader(nir, stdout);
@@ -1408,27 +2187,124 @@ main(int argc, char **argv)
    if (soft_fault_loads)
       NIR_PASS(_, nir, agx_win32_speculate_soft_fault_loads);
    const unsigned tex_speculated = count_tex_speculated(nir);
+   struct sample_forms forms = {{0}};
+   count_sample_forms(&nir_shader_get_entrypoint(nir)->body, 2, &forms);
    struct agx_shader_key key = {.dev = {.needs_g13x_coherency = U_TRISTATE_NO, .soft_fault = soft_fault},
                                 .has_scratch = true, .promote_constants = true, .reserved_preamble = 240};
    struct agx_shader_part part = {0};
+   if (production)
+      key.reserved_preamble = reserved_preamble; /* agx_nir_layout_uniforms */
+   agx_win32_spec_hoisted = 0;
+   if (l1_tagged)
+      agx_win32_l1_begin(l1_tag);
+   struct timespec compile_t0, compile_t1;
+   clock_gettime(CLOCK_MONOTONIC, &compile_t0);
    agx_compile_shader_nir(nir, &key, &part);
+   clock_gettime(CLOCK_MONOTONIC, &compile_t1);
+   /* L1 r2 cost: the backend compile alone (both compiles when the keep rule recompiles) */
+   if (compile_time)
+      printf("COMPILE_US %lld\n", (long long)(compile_t1.tv_sec - compile_t0.tv_sec) * 1000000LL +
+                                  (compile_t1.tv_nsec - compile_t0.tv_nsec) / 1000);
+   {
+      uint32_t l1[9] = {0};
+      if (agx_win32_l1_end(l1) && l1_tagged) /* the receipt only with --tag, so untagged outputs stay comparable */
+         printf("L1KEEP level %u replaced %u kept %u threads %u->%u waits %u->%u nest %u\n", l1[1], l1[2], l1[3], l1[4],
+                l1[5], l1[6], l1[7], l1[8]);
+   }
+   {
+      uint32_t order[8] = {0};
+      if (agx_win32_order_end(order) && l1_tagged) /* only with --tag, like L1KEEP */
+         printf("ORDERKEEP kept %u waits %u->%u threads %u->%u instrs %u->%u\n", order[1], order[2], order[3], order[4],
+                order[5], order[6], order[7]);
+      /* C-ROW skip: receipt[0] = 2 when the C-ROW compile was not run (byte-identical by construction) */
+      if (order[0] == 2 && l1_tagged)
+         printf("ROWSKIP 1\n");
+   }
+   {
+      uint32_t code = 0;
+      const uint32_t narrowed = agx_win32_narrow_end(&code); /* 0 unless APPLE_AGX_SHARED_NARROW=1 changed the kernel */
+      const uint32_t indexed = agx_win32_index_end(); /* 0 unless APPLE_AGX_SHARED_INDEX=1 changed the kernel */
+      if (indexed)
+         printf("INDEXED %u\n", indexed);
+      const uint32_t nested = agx_win32_nest_end(); /* 0 unless APPLE_AGX_NEST_IF=1 changed the kernel */
+      if (nested)
+         printf("NESTED %u\n", nested);
+      const uint32_t direct = agx_win32_store_direct_end(); /* 0 unless APPLE_AGX_STORE_DIRECT=1 changed the kernel */
+      if (direct)
+         printf("DIRECT %u\n", direct);
+      if (narrowed)
+         printf("NARROWED %u code %08x\n", narrowed, code);
+   }
+   if (print_tri_merge)
+      printf("TRIMERGE bit %u auto-lod-only %u sample-mask %u\n", part.info.disable_tri_merging,
+             part.info.workgroup_size[0] == 0x4c4f, part.info.writes_sample_mask);
+   if (print_part)
+      printf("SPEC hoisted %u\n", agx_win32_spec_hoisted);
+   if (emit_part) {
+      FILE *f = fopen(emit_part, "wb");
+      if (!f || fwrite(part.binary, 1, part.info.binary_size, f) != part.info.binary_size) {
+         fprintf(stderr, "cannot write %s\n", emit_part);
+         return 4;
+      }
+      fclose(f);
+   }
    if (shared_store_oracle)
       print_shared_oracle(nir);
+   if (shared_forward_oracle)
+      print_forward_oracle(nir);
+   if (shared_cse_check) {
+      const char *cse = getenv("APPLE_AGX_SHARED_LOAD_CSE");
+      const bool on = cse && (cse[0] == '1' || cse[0] == '2') && !cse[1]; /* L1 r2: level 1 or 2 */
+      unsigned n = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_shared &&
+                !(nir_src_is_const(nir_instr_as_intrinsic(instr)->src[0]) &&
+                  nir_src_as_uint(nir_instr_as_intrinsic(instr)->src[0]) == 128))
+               ++n;
+         }
+      }
+      printf("CSE_LOADS %u\n", n);
+      if ((!on && n != 2) || (on && n != 1 && n != 2)) {
+         fprintf(stderr, "L1_FIXTURE_REJECT mode leaves %u tested loads with the switch %s\n", n, on ? "on" : "off");
+         return 4;
+      }
+   }
    if (print_selected) {
       puts("SELECTED MAIN BEGIN");
       agx2_disassemble((uint8_t *)part.binary + part.info.main_offset, part.info.main_size, stdout);
       puts("SELECTED MAIN END");
    }
+   if (print_part)
+      printf("PART binary %u preamble_offset %u main_offset %u main_size %u has_preamble %u nr_gprs %u nr_preamble_gprs %u "
+             "push_count %u rodata_offset %u rodata_base %u rodata_size_16 %u scratch %u preamble_scratch %u texture_states %u sampler_states %u\n",
+             part.info.binary_size, part.info.preamble_offset, part.info.main_offset, part.info.main_size,
+             (unsigned)part.info.has_preamble, part.info.nr_gprs, part.info.nr_preamble_gprs, part.info.push_count,
+             part.info.rodata.offset, part.info.rodata.base_uniform, part.info.rodata.size_16, part.info.scratch_size, part.info.preamble_scratch_size,
+             part.info.texture_state_count, part.info.sampler_state_count);
+   if (hex_main) {
+      printf("MAIN HEX ");
+      for (unsigned i = 0; i < part.info.main_size; ++i)
+         printf("%02x", ((const uint8_t *)part.binary)[part.info.main_offset + i]);
+      putchar('\n');
+   }
    const struct agx2_stats *s = &part.info.stats;
    printf("COST stage %s block %ux%ux%u shared %u nir-ifs %u guarded-loads %u loads %u stores %u txf %u mem-blocks %u hot-mem-blocks %u hot-nir %u hot-branches %u "
           "instrs %u alu %u fscib %u ic %u gprs %u threads %u scratch %u spills %u fills %u loops %u code %u "
           "preamble %u nir-alu %u nir-mem %u nir-tex %u nir-shared %u barriers %u atomics %u root-marked %u "
-          "crawl-speculated %u tex-speculated %u binary-fnv %08x\n",
+          "crawl-speculated %u tex-speculated %u binary-fnv %08x shape %s\n",
           mesa_shader_stage_name(fragment ? MESA_SHADER_FRAGMENT : MESA_SHADER_COMPUTE), block[0], block[1], block[2], shared, counts.ifs,
           counts.guarded_loads, counts.loads, counts.stores, counts.txf, mem_blocks, hot.memory_blocks, hot.instrs, hot.branches, s->instrs, s->alu, s->fscib, s->ic,
           s->gprs, s->threads, s->scratch, s->spills, s->fills, s->loops, s->code_size, s->preamble_inst,
           classes.alu, classes.mem, classes.tex, classes.shared, classes.barriers, classes.atomics, marked,
-          speculated, tex_speculated, binary_fnv(part.binary, part.info.binary_size));
+          speculated, tex_speculated, binary_fnv(part.binary, part.info.binary_size),
+          production ? "production" : "stand-in");
+   /* T5b: samples by form (register / bindless) in innermost loops, other
+    * loops, outside loops; step A's moved count */
+   if (print_samples || crawl_bindful || srv_static_first)
+      printf("SAMPLES reg %u %u %u bindless %u %u %u moved %u\n", forms.reg[0], forms.reg[1], forms.reg[2],
+          forms.bindless[0], forms.bindless[1], forms.bindless[2], bindful_moved);
    free(part.binary);
    ralloc_free(nir);
    glsl_type_singleton_decref();

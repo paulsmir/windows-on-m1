@@ -3,7 +3,7 @@ ROOT=pathlib.Path(__file__).resolve().parents[1]
 SHARED=ROOT/'drivers/apple-agx/shared'
 class NativeInitdataDefaults(unittest.TestCase):
     def test_real_graph_native_defaults(self):
-        modules='initdata_memory initdata firmware_status channel_info channel_memory regionb regionb_memory render_shared_memory render_template.generated regionc uat_memory uat_table uat memory'.split()
+        modules='initdata_memory initdata firmware_status channel_info channel_memory regionb regionb_memory render_shared_memory relocation g13_compute_work render_template.generated regionc uat_memory uat_table uat memory'.split()
         with tempfile.TemporaryDirectory() as d:
             exe=pathlib.Path(d)/'test'
             subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I'+str(SHARED/'include'),str(ROOT/'tests/agx_initdata_defaults_test.c'),*[str(SHARED/'src'/('apple_agx_'+m+'.c')) for m in modules],'-o',str(exe)],check=True)

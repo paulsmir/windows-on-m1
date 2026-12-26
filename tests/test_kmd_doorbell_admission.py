@@ -41,8 +41,23 @@ class KmdDoorbellAdmission(unittest.TestCase):
     def test_pipe_doorbells_follow_asahi_encoding(self):
         values = dict(re.findall(r"#define APPLE_AGX_PLATFORM_(\w+)_DOORBELL (\d+)u", HEADER.read_text()))
         # Asahi: MSG_TX_DOORBELL | pipe_type | (priority << 2); vertex 0,
-        # fragment 1, compute 2; this driver's channels are priority 1.
-        self.assertEqual({"TA": 4, "D3": 5, "COMPUTE": 6}, {k: int(v) for k, v in values.items()})
+        # fragment 1, compute 2. PIPE-PRIO2 (2026-11-27): the channels are
+        # priority 2, Asahi's default (Mesa DRM_ASAHI_PRIORITY_MEDIUM ->
+        # REALTIME - MEDIUM = 2, file.rs queue_create) and macOS 15.7.8's
+        # GravityMark doorbells 0x08/0x09/0x0a (PATHB2-EXP2915).
+        self.assertEqual({"TA": 8, "D3": 9, "COMPUTE": 10}, {k: int(v) for k, v in values.items()})
+
+    def test_channel_index_matches_doorbell_priority(self):
+        text = HEADER.read_text()
+        index = {k: int(v) for k, v in re.findall(r"#define APPLE_AGX_PLATFORM_(\w+)_CHANNEL_INDEX (\d+)u", text)}
+        bell = {k: int(v) for k, v in re.findall(r"#define APPLE_AGX_PLATFORM_(\w+)_DOORBELL (\d+)u", text)}
+        pipe = {"TA": 0, "D3": 1, "COMPUTE": 2}
+        # Asahi m1n1 ChannelInfo order: TA_n, 3D_n, CL_n at 3n, 3n+1, 3n+2;
+        # the doorbell is pipe | n << 2, so channel index and doorbell name the same ring.
+        for k, p in pipe.items():
+            n = (index[k] - p) // 3
+            self.assertEqual(index[k], 3 * n + p, k)
+            self.assertEqual(bell[k], p | (n << 2), k)
 
 
 if __name__ == "__main__":

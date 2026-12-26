@@ -25,8 +25,19 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiNotifyAcpiEvent(
   return STATUS_NOT_SUPPORTED;
 }
 
-FAIL2(AdmissionDdiQueryInterface, PVOID, MiniportDeviceContext,
-      PQUERY_INTERFACE, QueryInterface)
+/* C1: DXGK_BRIGHTNESS_INTERFACE v1/v2 when the broker advertises
+ * CAP_BRIGHTNESS on a started device (brightness_windows.c); every other
+ * interface is refused.  Each request (GUID, Size, Version, DeviceUid) and
+ * its answer is recorded in Wom1QueryInterface.  PASSIVE_LEVEL
+ * (dispmprt.h). */
+_Use_decl_annotations_ NTSTATUS AdmissionDdiQueryInterface(
+    PVOID MiniportDeviceContext, PQUERY_INTERFACE QueryInterface) {
+  ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)MiniportDeviceContext;
+  NTSTATUS status = AdmissionBrightnessQueryInterface(context, QueryInterface);
+
+  AdmissionRecordQueryInterface(context, QueryInterface, status);
+  return status;
+}
 
 _Use_decl_annotations_ VOID AdmissionDdiControlEtwLogging(
     BOOLEAN Enable, ULONG Flags, UCHAR Level) {
@@ -41,35 +52,50 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateDevice(
   ADMISSION_DEVICE *device;
   ULONG flags;
 
+/* Each refusal is named in Wom1DeviceGate: the runtimes hide it (OpenGL falls
+ * back to software, D3D12 throws before the UMD sees a device). */
+#define CREATE_DEVICE_REFUSE(Reason, Status) do { \
+    AdmissionRecordDeviceGate(adapter, Args, (Reason), (Status)); \
+    return (Status); } while (0)
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   AdmissionRecordGpuvaG3DeviceInput(
       adapter == NULL ? NULL : adapter->PhysicalDeviceObject, Args,
       KeGetCurrentIrql());
 #endif
-  if (adapter == NULL || !adapter->Started || Args == NULL)
-    return STATUS_INVALID_PARAMETER;
+  if (adapter == NULL || Args == NULL)
+    CREATE_DEVICE_REFUSE(ADMISSION_DEVICE_GATE_ARGUMENTS,
+                         STATUS_INVALID_PARAMETER);
+  if (!adapter->Started)
+    CREATE_DEVICE_REFUSE(ADMISSION_DEVICE_GATE_NOT_STARTED,
+                         STATUS_INVALID_PARAMETER);
 #if !defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   if (Args->Pasid != 0 || Args->hKmdProcess != NULL)
-    return STATUS_INVALID_PARAMETER;
+    CREATE_DEVICE_REFUSE(ADMISSION_DEVICE_GATE_ARGUMENTS,
+                         STATUS_INVALID_PARAMETER);
 #else
   /* PASID is OS-owned process metadata, not an SVM requirement on this GPU. */
 #endif
   flags = Args->Flags.Value;
   if ((flags & ~ADMISSION_DEVICE_VALID_FLAGS) != 0u)
-    return STATUS_NOT_SUPPORTED;
+    CREATE_DEVICE_REFUSE(ADMISSION_DEVICE_GATE_FLAGS, STATUS_NOT_SUPPORTED);
   /* VidSch supplies no runtime device handle for its SystemDevice. The
    * returned driver-owned object still has the normal lifetime/ownership. */
   if (Args->hDevice == NULL && (flags & ADMISSION_DEVICE_SYSTEM) == 0u)
-    return STATUS_INVALID_PARAMETER;
+    CREATE_DEVICE_REFUSE(ADMISSION_DEVICE_GATE_RUNTIME_HANDLE,
+                         STATUS_INVALID_PARAMETER);
   device = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*device),
                            ADMISSION_POOL_TAG);
   if (device == NULL)
-    return STATUS_INSUFFICIENT_RESOURCES;
+    CREATE_DEVICE_REFUSE(ADMISSION_DEVICE_GATE_POOL,
+                         STATUS_INSUFFICIENT_RESOURCES);
   RtlZeroMemory(device, sizeof(*device));
   if (!AdmissionObjectsCreateDevice(&adapter->ObjectAdapter, Args->hDevice,
                                     flags, &device->Object)) {
+    /* Every argument was checked above, so this is the count (or an adapter
+     * that is stopping): never reported as a bad argument. */
     ExFreePoolWithTag(device, ADMISSION_POOL_TAG);
-    return STATUS_INVALID_PARAMETER;
+    CREATE_DEVICE_REFUSE(ADMISSION_DEVICE_GATE_OBJECTS,
+                         STATUS_INSUFFICIENT_RESOURCES);
   }
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   {
@@ -78,11 +104,18 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateDevice(
     if (!NT_SUCCESS(status)) {
       (void)AdmissionObjectsDestroyDevice(&device->Object);
       ExFreePoolWithTag(device, ADMISSION_POOL_TAG);
-      return status;
+      CREATE_DEVICE_REFUSE(ADMISSION_DEVICE_GATE_PROCESS, status);
     }
   }
 #endif
   Args->hDevice = device;
+  /* KMD-D1: a user-mode (non-system) device exists only after dxgkrnl finished
+   * starting this adapter, i.e. after VidMm budgeted it: confirm once. */
+  if ((flags & ADMISSION_DEVICE_SYSTEM) == 0u)
+    AdmissionMemoryPoolRestartConfirm(adapter);
+  AdmissionRecordDeviceGate(adapter, Args, ADMISSION_DEVICE_GATE_ADMITTED,
+                            STATUS_SUCCESS);
+#undef CREATE_DEVICE_REFUSE
   return STATUS_SUCCESS;
 }
 
@@ -185,7 +218,13 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiPresent(
     AdmissionFlushPresentTransfer(adapter);
   if (adapter != NULL)
     AdmissionFlushGdiReceipt(adapter);
-  if (device != NULL && Present != NULL && Present->Flags.Value == 1u) {
+  /* MPO-REG-1: DxgkDdiPresent runs on DWM's present thread for every flip;
+   * the periodic MPO receipt is written by the publish work item, never
+   * here (it wrote 10 KB of registry here once a second). */
+  if (adapter != NULL)
+    AdmissionQueueMpoPublish(adapter);
+  if (device != NULL && Present != NULL &&
+      AdmissionPresentBltFlags(Present->Flags.Value)) {
     status = AdmissionPresentBlt(device, Context, Present);
     if (!NT_SUCCESS(status))
       AdmissionRecordPresent(device, Present, 4u, status);
@@ -221,8 +260,15 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiPresent(
 
   /* EXP956: dxgkrnl issues the FlipOnVSyncMmIo present with no allocation
    * list; there is no DMA to build and SetVidPnSourceAddress flips later. */
+  /* PF-1 (EXP2355/2356): for an MPO present dxgkrnl first calls this DDI
+   * with Flip | FlipWithNoWait | FlipWithMultiPlaneOverlay (0x100c) and
+   * nothing else; the Set3 that follows performs the flip.  Refusing it made
+   * the runtime mark DWM's device in error (ETW 467 reason 6) every cycle.
+   * FlipWithMultiPlaneOverlay only while MPO is reported (DRIVERCAPS). */
   if (device != NULL && Present != NULL && Present->pDmaBuffer == NULL &&
-      (Present->Flags.Value & ~0x8u) == 0x4u &&
+      AdmissionMpoNoDmaFlipAccepted(
+          Present->Flags.Value,
+          adapter != NULL && AdmissionScanoutMpoEffective(adapter) ? 1u : 0u) &&
       Present->NumSrcAllocations == 0u && Present->NumDstAllocations == 0u &&
       Present->pPrivateDriverData == NULL &&
       Present->PrivateDriverDataSize == 0u) {
@@ -354,6 +400,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiEscape(
       return AdmissionGpuvaG3CopyEscape((ADMISSION_CONTEXT *)Adapter, Args);
     if (private_magic == ADMISSION_TDR_DRILL_MAGIC)
       return AdmissionPlatformTdrDrillEscape((ADMISSION_CONTEXT *)Adapter, Args);
+    if (private_magic == ADMISSION_FW_RESTART_DRILL_MAGIC)
+      return AdmissionPlatformFwRestartDrillEscape((ADMISSION_CONTEXT *)Adapter, Args);
     if (private_magic == ADMISSION_GPU_FAULT_DRILL_MAGIC)
       return AdmissionGpuvaG3FaultDrillEscape((ADMISSION_CONTEXT *)Adapter, Args);
     if (private_magic == ADMISSION_GPU_TIMESTAMP_QUERY_MAGIC)
@@ -452,6 +500,13 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateContext(
   flags = Args->Flags.Value;
   if ((flags & ~ADMISSION_CONTEXT_VALID_FLAGS) != 0u)
     return STATUS_NOT_SUPPORTED;
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  /* B23 (D1a): a user context without VirtualAddressing would get a
+   * patch-list context outside its process graph. Refused (fail closed);
+   * the input receipt above records the flags. */
+  if (!AdmissionObjectsG3ContextAllowed(flags))
+    return STATUS_NOT_SUPPORTED;
+#endif
   systemOrGdi = ((flags & ADMISSION_CONTEXT_SYSTEM) != 0u ||
                  Args->Flags.GdiContext || Args->Flags.TestContext)
                     ? APPLE_AGX_TRUE
@@ -541,6 +596,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateContext(
      * arena is made here, before this context submits anything. */
     if (Args->Flags.VirtualAddressing && !systemOrGdi)
       (void)AdmissionGpuvaG3EnsurePresentArena(context);
+    if (Args->Flags.VirtualAddressing && Args->Flags.GdiContext &&
+        adapter->GdiAccel != 0u)
+      (void)AdmissionGpuvaG3EnsureGdiArena(context);
   }
 #endif
 
@@ -584,6 +642,10 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiDestroyContext(HANDLE Context) {
       AdmissionPrepatchedActive(&context->PrepatchedRender))
     return STATUS_DEVICE_BUSY;
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  if (AdmissionGdiCpuHoldsContext(
+          CONTAINING_RECORD(context->Object.Device->Adapter,
+                            ADMISSION_CONTEXT, ObjectAdapter), context))
+    return STATUS_DEVICE_BUSY;
   if (!AdmissionGpuvaG3PrivateRetireContext(context)) return STATUS_DEVICE_BUSY;
 #endif
   adapter = CONTAINING_RECORD(context->Object.Device->Adapter,

@@ -11,12 +11,14 @@ _Use_decl_annotations_ NTSTATUS AdmissionCpuQueueSubmit(
   ADMISSION_RENDER_CONTEXT *presentContext = NULL;
   ADMISSION_PRESENT_BLT_COMMAND presentCommand;
   KIRQL oldIrql;
-  BOOLEAN queued, preempted, paging;
+  BOOLEAN queued, preempted, paging, gdi;
   if (Context == NULL || Args == NULL ||
       (Kind == ADMISSION_CPU_PACKET_NOP ? (Data != NULL || Bytes != 0u)
-                                        : (Data == NULL || Bytes == 0u)) ||
+       : Kind == ADMISSION_CPU_PACKET_GDI
+           ? Bytes != (Data != NULL ? sizeof(ADMISSION_GDI_SUBMISSION) : 0u)
+           : (Data == NULL || Bytes == 0u)) ||
       (Kind != ADMISSION_CPU_PACKET_PAGING && Kind != ADMISSION_CPU_PACKET_PRESENT &&
-       Kind != ADMISSION_CPU_PACKET_NOP) ||
+       Kind != ADMISSION_CPU_PACKET_NOP && Kind != ADMISSION_CPU_PACKET_GDI) ||
       (Kind == ADMISSION_CPU_PACKET_PRESENT && Bytes > ADMISSION_PRESENT_BLT_DMA_MAX) ||
       (Kind == ADMISSION_CPU_PACKET_PAGING && Bytes % sizeof(ADMISSION_PAGING_RECORD) != 0u) ||
       Bytes > sizeof(Context->CpuQueue[0].Data) || Context->PagingWorkItem == NULL)
@@ -42,6 +44,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionCpuQueueSubmit(
   KeAcquireSpinLockAtDpcLevel(&Context->SchedulerLock);
   queued = preempted = FALSE;
   paging = Kind == ADMISSION_CPU_PACKET_PAGING ? TRUE : FALSE;
+  gdi = Kind == ADMISSION_CPU_PACKET_GDI ? TRUE : FALSE;
   /* RC59 (EXP1969/1976/1978/1980 dumps): dxgmms2 submits system paging
    * packets with allow-failure clear, so any refusal here becomes 0x119/2
    * (VidSchiSubmitPagingCommand -> VidSchiSendToExecutionQueue). A frozen
@@ -49,9 +52,10 @@ _Use_decl_annotations_ NTSTATUS AdmissionCpuQueueSubmit(
    * packet: it is held, never dispatched (AdmissionDispatchQueuedWork stops
    * while faulted), and the engine reset that dxgkrnl's TDR issues for the
    * unfinished fence retires the queue and keeps the fence resubmittable.
+   * A GDI submission has the same rule (render_gdi_job.h).
    * Present/NOP refusals stay fallible device errors. */
   if (InterlockedCompareExchange(&Context->PagingStopping, 0, 0) == 0 &&
-      (paging ||
+      (paging || gdi ||
        InterlockedCompareExchange(&Context->SchedulerFaulted, 0, 0) == 0) &&
       (presentContext == NULL || presentContext->Object.FenceOutstanding == 0u) &&
       *count < APPLE_AGX_SCHEDULER_QUEUE_CAPACITY) {
@@ -67,6 +71,27 @@ _Use_decl_annotations_ NTSTATUS AdmissionCpuQueueSubmit(
       preempted = AppleAgxSchedulerAdmitPagingFenceAsPreempted(
           scheduler, 0u, 0u, Args->SubmissionFenceId,
           Args->Flags.Resubmission ? TRUE : FALSE);
+    /* Windows repeats a render under a new fence: always a new entry. */
+    if (!queued && gdi)
+      preempted = AppleAgxSchedulerAdmitPagingFenceAsPreempted(
+          scheduler, 0u, 0u, Args->SubmissionFenceId, FALSE);
+  }
+  if (gdi && preempted)
+    InterlockedIncrement(&Context->GdiJobs[AdmissionGdiJobDeferred]);
+  if (gdi && !queued && !preempted) {
+    /* The last resort, not expected: the fence ends with the one before it,
+     * or at once. Windows took it for submitted and waits for its own
+     * completion interrupt: AdmissionSchedulerEndLostFence sends it. */
+    if (AppleAgxSchedulerRejectFence(scheduler, 0u, 0u,
+                                     Args->SubmissionFenceId))
+      Context->GdiLostFence = Args->SubmissionFenceId;
+    InterlockedIncrement(&Context->GdiJobs[AdmissionGdiJobLost]);
+    InterlockedExchange(&Context->GdiJobs[AdmissionGdiJobLostWhy],
+                        ADMISSION_GDI_LOST_QUEUE);
+    KeReleaseSpinLockFromDpcLevel(&Context->SchedulerLock);
+    KeReleaseSpinLock(&Context->PagingLock, oldIrql);
+    AdmissionSchedulerEndLostFence(Context);
+    return STATUS_SUCCESS;
   }
   if (preempted) {
     /* No packet is stored: its records stay unsubmitted (R161 quiescence)
@@ -92,8 +117,14 @@ _Use_decl_annotations_ NTSTATUS AdmissionCpuQueueSubmit(
   if (Bytes != 0u) RtlCopyMemory(&packet->Data, Data, Bytes);
   ++*count;
   if (Kind == ADMISSION_CPU_PACKET_PAGING) {
-    LONG records = (LONG)(Bytes / sizeof(ADMISSION_PAGING_RECORD));
+    LONG records = 0;
     LONG before, after;
+    UINT i;
+    /* A record an adapter reset already wrote off is not counted again. */
+    for (i = 0u; i < Bytes / sizeof(ADMISSION_PAGING_RECORD); ++i) {
+      ULONGLONG seq = packet->Data.Paging[i].Seq;
+      if (seq == 0ULL || seq > Context->PagingDiscardedSeq) ++records;
+    }
     do {
       before = Context->PagingRecordsUnsubmitted;
       after = before > records ? before - records : 0;
@@ -157,6 +188,7 @@ Retry:
           : ADMISSION_PREEMPT_DISPATCH_HEAD;
 #endif
   if (fence != 0u && *dispatched == 0u &&
+      (node != 0u || Context->GdiLostReporting == 0) &&
       (InterlockedCompareExchange(&Context->PagingPending, 0, 0) == 0 ||
        Context->PagingActiveNode != node) &&
       AppleAgxSchedulerActiveFence(scheduler, 0u, 0u) == 0u &&
@@ -170,6 +202,7 @@ Retry:
       Context->PagingRecordCount = 0u;
       Context->PresentCopyBytes = 0u;
       Context->PresentCopyContext = NULL;
+      Context->GdiCpuBytes = 0u;
       if (packet->Kind == ADMISSION_CPU_PACKET_PRESENT) {
         RtlCopyMemory(Context->PresentCopyCommand, packet->Data.Present, packet->Bytes);
         Context->PresentCopyBytes = packet->Bytes;
@@ -177,6 +210,9 @@ Retry:
       } else if (packet->Kind == ADMISSION_CPU_PACKET_PAGING) {
         RtlCopyMemory(Context->PagingRecords, packet->Data.Paging, packet->Bytes);
         Context->PagingRecordCount = packet->Bytes / sizeof(ADMISSION_PAGING_RECORD);
+      } else if (packet->Kind == ADMISSION_CPU_PACKET_GDI && packet->Bytes != 0u) {
+        Context->GdiCpuJob = packet->Data.Gdi;
+        Context->GdiCpuBytes = packet->Bytes;
       }
       Context->PagingDispatchQpc = KeQueryPerformanceCounter(NULL).QuadPart;
       if (packet->Kind == ADMISSION_CPU_PACKET_PAGING)
@@ -233,6 +269,24 @@ Retry:
   }
 }
 
+_Use_decl_annotations_ BOOLEAN AdmissionGdiCpuHoldsContext(
+    ADMISSION_CONTEXT *Context, const VOID *RenderContext) {
+  const ULONGLONG token = (ULONGLONG)(ULONG_PTR)RenderContext;
+  BOOLEAN held;
+  KIRQL oldIrql;
+  ULONG i;
+  KeAcquireSpinLock(&Context->SchedulerLock, &oldIrql);
+  held = Context->GdiCpuBytes != 0u && Context->GdiCpuJob.ContextToken == token;
+  for (i = 0u; !held && i < Context->CpuQueueCount; ++i) {
+    const ADMISSION_CPU_PACKET *packet = &Context->CpuQueue[
+        (Context->CpuQueueHead + i) % APPLE_AGX_SCHEDULER_QUEUE_CAPACITY];
+    held = packet->Kind == ADMISSION_CPU_PACKET_GDI && packet->Bytes != 0u &&
+        packet->Data.Gdi.ContextToken == token;
+  }
+  KeReleaseSpinLock(&Context->SchedulerLock, oldIrql);
+  return held;
+}
+
 _Use_decl_annotations_ void AdmissionPagingNoteEncoded(ADMISSION_CONTEXT *Context,
                                                        UINT Records) {
   if (Context != NULL && Records != 0u)
@@ -253,4 +307,38 @@ _Use_decl_annotations_ BOOLEAN AdmissionPagingQuiescent(ADMISSION_CONTEXT *Conte
       InterlockedCompareExchange(&Context->PagingWorkersActive, 0, 0) == 0;
   KeReleaseSpinLock(&Context->PagingLock, oldIrql);
   return quiescent;
+}
+
+/* An adapter-wide reset (TDR) loses the paging work built before it, and
+ * Windows builds evictions in the cleanup before DxgkDdiRestartFromTimeout
+ * whose content is already lost; it need not submit either. EXP3273: 909 such
+ * records stayed counted, so AdmissionPagingQuiescent was FALSE for the rest
+ * of the boot and every CPU copy waited 3 s and was refused (predicate 62).
+ * Called at the end of the reset, when Windows runs no other driver call and
+ * no paging worker is active (the reset refuses otherwise), and at the
+ * restart, when Windows has ended its cleanup. The records are only not
+ * waited for: nothing is freed or unmapped here, and the CPU, not the GPU,
+ * runs them. If Windows submits one after all, it still runs; a CPU copy
+ * waits for it from its submission on, not before. */
+_Use_decl_annotations_ void AdmissionPagingDiscardUnsubmitted(
+    ADMISSION_CONTEXT *Context, BOOLEAN Restart) {
+  ADMISSION_PAGING_DISCARD_RECEIPT *receipt = &Context->PagingDiscard;
+  ULONG dropped;
+  KIRQL oldIrql;
+  KeAcquireSpinLock(&Context->PagingLock, &oldIrql);
+  dropped = (ULONG)InterlockedExchange(&Context->PagingRecordsUnsubmitted, 0);
+  Context->PagingDiscardedSeq = (ULONGLONG)Context->PagingRecordSeq;
+  receipt->Version = 1u;
+  receipt->Bytes = sizeof(*receipt);
+  if (Restart) {
+    ++receipt->Restarts;
+    receipt->LastAtRestart = dropped;
+  } else {
+    ++receipt->Resets;
+    receipt->LastAtReset = dropped;
+  }
+  receipt->Total += dropped;
+  receipt->Seq = Context->PagingDiscardedSeq;
+  receipt->Qpc = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+  KeReleaseSpinLock(&Context->PagingLock, oldIrql);
 }

@@ -1,8 +1,10 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "apple_agx_g4_submit.h"
+#include "render_submit_path.h"
 #include "apple_agx_g4_preflight.h"
 #include <stddef.h>
 #include "apple_agx_scheduler.h"
@@ -13,6 +15,9 @@
 #include "apple_agx_g13_compute_work.h"
 #include "apple_agx_present_job.h"
 #include "render_job_ahead.h"
+#include "render_gdi_job.h"
+#include "render_g4_refusal.h"
+#include "apple_agx_g4_render_rules.h"
 /* render_backend_image.h: a KMD present blt compute job (G2 HW2b). */
 typedef struct _ADMISSION_PRESENT_COMPUTE {
   APPLE_AGX_PRESENT_ARENA Arena;
@@ -20,6 +25,7 @@ typedef struct _ADMISSION_PRESENT_COMPUTE {
   APPLE_AGX_PRESENT_RECT SourceRect, DestinationRect;
   APPLE_AGX_PRESENT_RECT Rects[APPLE_AGX_PRESENT_MAX_RECTS];
   unsigned RectCount, Fill, Colour;
+  APPLE_AGX_GDI_JOB *Gdi;
 } ADMISSION_PRESENT_COMPUTE;
 
 typedef int NTSTATUS;
@@ -82,6 +88,7 @@ typedef struct {
   ULONGLONG LeaseToken;
   unsigned Slot;
   void *SlotTable;
+  unsigned JobInFlight; /* C1: read for a cross-process successor only */
 } APPLE_AGX_GPUVA_G3_GRAPH;
 #define ADMISSION_G3_ALLOC_TRACK_COUNT 1024u
 /* EXP982: last valid leaf mapping per VidMm allocation handle. */
@@ -96,7 +103,9 @@ typedef struct _ADMISSION_G3_ALLOC_TRACK {
 } ADMISSION_G3_ALLOC_TRACK;
 
 typedef struct _ADMISSION_G3_STATE {
+  struct REPLAY_ADAPTER *Adapter;
   struct _ADMISSION_G3_PROCESS *Process;
+  APPLE_AGX_G3_PRIVATE_POOL PrivatePool;
   ADMISSION_G3_ALLOC_TRACK AllocTrack[ADMISSION_G3_ALLOC_TRACK_COUNT];
   int Lock;
   struct _ADMISSION_G3_PROCESS *ActiveProcess;
@@ -105,6 +114,7 @@ typedef struct _ADMISSION_G3_STATE {
   /* rc102: the depth-2 successor (never set in this replay) */
   void *SuccessorContext;
   unsigned SuccessorFence;
+  struct _ADMISSION_G3_PROCESS *SuccessorProcess; /* C1 */
   struct {
     APPLE_AGX_G4_PRIVATE_HEADER_V5 Header;
     unsigned char Command[APPLE_AGX_G4_NATIVE_MAX_BYTES];
@@ -127,7 +137,7 @@ typedef struct _ADMISSION_G3_PROCESS {
   ADMISSION_RENDER_CONTEXT *Contexts;
   ULONGLONG PrivateVa;
   ULONGLONG TvbVa; /* rc80: 0, no TVB window in this replay */
-  APPLE_AGX_G3_PRIVATE_EXTENT PresentArena;
+  APPLE_AGX_G3_PRIVATE_EXTENT PresentArena, GdiArena;
   APPLE_AGX_G3_PRIVATE_MANAGER PrivateManager;
   APPLE_AGX_RENDER_MANAGER_STATE FirmwareManager;
   ADMISSION_G3_PRIVATE_SCENE *PrivateScenes;
@@ -193,6 +203,7 @@ typedef struct {
   APPLE_AGX_G4_COMPUTE_ENVELOPE ComputeEnvelope;
   BOOLEAN Present;
   ADMISSION_PRESENT_COMPUTE PresentJob;
+  APPLE_AGX_GDI_JOB GdiJob;
 } ADMISSION_G4_PENDING;
 typedef struct {
   APPLE_AGX_G4_PRIVATE_HEADER_V2 G4Header;
@@ -216,10 +227,15 @@ typedef struct {
   PVOID CpuAddress;
   ULONGLONG GuestIpaAddress, HostPhysicalAddress, Bytes;
 } ADMISSION_SCANOUT_MEMORY_VIEW;
-typedef struct {
+typedef ADMISSION_SCANOUT_MEMORY_VIEW ADMISSION_BACKEND_MEMORY_VIEW;
+typedef struct REPLAY_ADAPTER {
   void *GpuvaG3State;
   int Started;
   int ObjectAdapter;
+  struct _ADMISSION_G4_REFUSAL_SLOT {
+    volatile LONG Claim, Count, Written;
+    ADMISSION_G4_REFUSAL First;
+  } G4PreflightRefusal, G4BeginRefusal;
   volatile int G4SubmitFailureClaim;
   volatile int G4SubmitFailureCount;
   struct _ADMISSION_G4_SUBMIT_FAILURE {
@@ -250,12 +266,22 @@ typedef struct {
   int SchedulerLock, SchedulerFaulted, SchedulerInitialized, RuntimeReady, RuntimeQueueable;
   APPLE_AGX_SCHEDULER Scheduler, PagingScheduler;
   ULONG LiveAdditivePaging;
+  ULONG G3CrossProcessPairs; /* C1: Wom1CrossProcessPairs, off here */
+  ULONG G3CrossProcessRenderPairs; /* K1: off here */
   ADMISSION_RENDER_PACKET RenderPacket;
   ADMISSION_G4_PENDING G4Pending[ADMISSION_G4_PENDING_CAPACITY];
+  ULONG GdiAccel;
+  APPLE_AGX_GDI_JOB GdiBoundJob;
+  volatile LONG GdiJobs[AdmissionGdiJobCounters];
   ULONG G4PendingHead, G4PendingCount, DispatchedFence;
   ULONG G4PrebindFence; /* rc90 */
   volatile int PagingPending;
-  struct { volatile int Immediate, Deferred, Binds; } SubmitPath;
+  struct { volatile int Immediate, Deferred, Binds;
+           /* v2 (render_submit_path.h) */
+           volatile int NotAdmissible[ADMISSION_SUBMIT_NOT_REASONS], ContextLimitReported, Requeued;
+  } SubmitPath;
+  volatile int SubmitReportedFence; /* reported to dxgkrnl, retire pending */
+  ULONG SubmitRequeue; /* F-A2: Wom1SubmitRequeue */
   ADMISSION_BACKEND_IMAGE BackendImage;
   ADMISSION_BACKEND_IMAGE_SNAPSHOT BackendSnapshot;
 } ADMISSION_CONTEXT;
@@ -319,10 +345,25 @@ static NTSTATUS AdmissionPresentSubmitVirtual(
 static int AppleAgxDmaShadowOpen(APPLE_AGX_DMA_SHADOW *s,
     const void *p, unsigned n) { (void)s;(void)p;(void)n;return 0; }
 #define ADMISSION_CPU_PACKET_NOP 3u
+#define ADMISSION_CPU_PACKET_GDI 4u
 static unsigned replay_touch_queued;
+static DXGKARG_SUBMITCOMMAND replay_nop;
+/* GDI jobs and bare fences handed to the CPU queue; the queue itself runs in
+ * test_apple_agx_render_work_queue.py. */
+static unsigned gdi_cpu_jobs, gdi_cpu_fences;
+static int gdi_cpu_deferred; /* the queue joins them to a preemption */
+static ADMISSION_GDI_SUBMISSION gdi_cpu_job;
 static NTSTATUS AdmissionCpuQueueSubmit(ADMISSION_CONTEXT *a,
     const DXGKARG_SUBMITCOMMAND *args, ULONG kind, const void *data, UINT bytes) {
-  (void)a; (void)args; assert(kind == ADMISSION_CPU_PACKET_NOP && !data && !bytes);
+  replay_nop = *args;
+  if (kind == ADMISSION_CPU_PACKET_GDI) {
+    assert(bytes == (data ? sizeof(gdi_cpu_job) : 0u));
+    if (data) { memcpy(&gdi_cpu_job, data, bytes); ++gdi_cpu_jobs; }
+    else ++gdi_cpu_fences;
+    if (gdi_cpu_deferred) ++a->GdiJobs[AdmissionGdiJobDeferred];
+    return STATUS_SUCCESS;
+  }
+  assert(kind == ADMISSION_CPU_PACKET_NOP && !data && !bytes);
   ++replay_touch_queued; return STATUS_SUCCESS;
 }
 static NTSTATUS AdmissionDdiSubmitRender(ADMISSION_CONTEXT *a,
@@ -347,6 +388,9 @@ static void AdmissionJobTimingNoteWindows(ADMISSION_CONTEXT *a, unsigned fence,
 static int replay_irql, dispatches, bind_ok=1, compute_preempt_mapped=1;
 static unsigned v5_dma_bytes;
 static int graph_begin_calls;
+#define GDI_REPLAY_VA 0x70000000ULL
+#define GDI_REPLAY_READONLY_VA 0x70800000ULL
+static ULONGLONG gdi_mapped_bytes;
 static int output_mapped=1;
 static ULONGLONG output_va_only; static unsigned output_va_only_bytes;
 static ULONGLONG output_ipa=0x90001000ULL;
@@ -395,6 +439,39 @@ static int AdmissionPlatformRuntimeAwaitWork(ADMISSION_CONTEXT *adapter,
   (void)timeout_ms;
   if (reason) *reason = adapter->RuntimeReady ? 0u : 4u;
   return AdmissionPlatformRuntimeReady(adapter);
+}
+/* F-A2: the wait with an admissibility predicate. A model of the real loop
+ * (tests/test_g4_envelope_backpressure.py runs that one): each pass tests
+ * the predicate, then "ready"; between passes await_hook stands for what
+ * the worker does before it sets SlotEvent. */
+typedef BOOLEAN (*ADMISSION_AWAIT_ADMISSIBLE)(ADMISSION_CONTEXT *, void *);
+static void (*await_hook)(void);
+static int await_predicate_calls, await_passes;
+static int AdmissionPlatformRuntimeAwaitWorkEx(ADMISSION_CONTEXT *adapter,
+    ULONG timeout_ms, ULONG *reason, ADMISSION_AWAIT_ADMISSIBLE admissible,
+    void *argument, BOOLEAN *admitted) {
+  unsigned pass;
+  (void)timeout_ms;
+  if (admitted) *admitted = FALSE;
+  for (pass = 0; pass < 4u; ++pass) {
+    ++await_passes;
+    if (admissible) {
+      ++await_predicate_calls;
+      if (admissible(adapter, argument)) {
+        if (admitted) *admitted = TRUE;
+        if (reason) *reason = 0u;
+        return 1;
+      }
+    }
+    if (AdmissionPlatformRuntimeReady(adapter)) {
+      if (reason) *reason = 0u;
+      return 1;
+    }
+    if (!await_hook) break;
+    await_hook();
+  }
+  if (reason) *reason = 4u;
+  return 0;
 }
 static NTSTATUS AdmissionMemoryRuntimeScanoutView(
     ADMISSION_CONTEXT *adapter, ADMISSION_SCANOUT_MEMORY_VIEW *view) {
@@ -494,6 +571,11 @@ static int AppleAgxGpuvaG3GraphBeginJob(APPLE_AGX_GPUVA_G3_GRAPH *graph,
 static int graph_nested_calls;
 static int AppleAgxGpuvaG3GraphBeginNestedJob(APPLE_AGX_GPUVA_G3_GRAPH *graph) {
   (void)graph; ++graph_nested_calls; return 1; }
+/* C1: a cross-process successor begins on its own held lease. */
+static int graph_leased_calls;
+static int AppleAgxGpuvaG3GraphBeginLeasedJob(APPLE_AGX_GPUVA_G3_GRAPH *graph) {
+  if (!graph->SlotTable || !graph->LeaseToken || graph->JobInFlight) return 0;
+  graph->JobInFlight = 1u; ++graph_leased_calls; return 1; }
 static int AdmissionBackendImageReleaseSubmission(
     ADMISSION_BACKEND_IMAGE *image, unsigned fence) {
   (void)fence;image->G4Native=0;image->G4Compute=0;image->BoundFence=0;return 1;
@@ -535,10 +617,18 @@ static int AdmissionBackendImageBindPresentCompute(ADMISSION_BACKEND_IMAGE *imag
 static void AdmissionDispatchQueuedWork(ADMISSION_CONTEXT *adapter) {
   (void)adapter;++dispatches;
 }
+/* Arrival wake (render_job_ahead.h): the platform hook is a no-op here. */
+static void AdmissionPlatformRuntimeArrival(ADMISSION_CONTEXT *adapter, unsigned long fence) {
+  (void)adapter; (void)fence;
+}
 static int AppleAgxGpuvaG3GraphContainsRangeAccess(
     APPLE_AGX_GPUVA_G3_GRAPH *graph, ULONGLONG va, unsigned bytes,
     int write) {
   if (!graph || !bytes) return 0;
+  /* the GDI cases' surfaces; the last ones are read-only */
+  if (gdi_mapped_bytes && va >= GDI_REPLAY_VA)
+    return va - GDI_REPLAY_VA + bytes <= gdi_mapped_bytes &&
+        (!write || va < GDI_REPLAY_READONLY_VA);
   if (va == 0x20000 && !write && bytes == 280) return 1;
   /* D3D-G1: a v5 DMA buffer (compute prelude + the same render). */
   if (va == 0x20000 && !write && v5_dma_bytes && bytes == v5_dma_bytes) return 1;
@@ -566,6 +656,56 @@ static ADMISSION_G3_PROCESS *AdmissionGpuvaG3FindProcess(ADMISSION_G3_STATE *s,H
  assert(s->Lock);return h==s->Process ? s->Process : NULL;
 }
 static BOOLEAN AdmissionG3PrivateReap(ADMISSION_G3_PROCESS *p) {(void)p;return TRUE;}
+static NTSTATUS AdmissionMemoryRuntimePrivateView(ADMISSION_CONTEXT *adapter,
+    ADMISSION_BACKEND_MEMORY_VIEW *view) {
+  static unsigned char memory[APPLE_AGX_GDI_ARENA_BYTES];
+  (void)adapter; memset(view, 0, sizeof(*view));
+  view->CpuAddress = memory; view->Bytes = sizeof(memory);
+  return STATUS_SUCCESS;
+}
+static int gdi_arena_ok, gdi_arena_calls;
+static NTSTATUS AdmissionG3GdiArenaEnsureLocked(ADMISSION_G3_PROCESS *process) {
+  assert(process->State->Lock);
+  ++gdi_arena_calls;
+  if (!gdi_arena_ok) return STATUS_INVALID_DEVICE_STATE;
+  process->GdiArena.Generation = 1u;
+  return STATUS_SUCCESS;
+}
+/* gpuva_g3_paging_windows.c; the real one runs in test_gdi_cpu_draw.py. */
+static unsigned gdi_drawn_here;
+static int gdi_draw_refused, gdi_draw_poisons;
+static BOOLEAN AdmissionG3DrawGdiLocked(ADMISSION_G3_STATE *state,
+    ADMISSION_RENDER_CONTEXT *context, APPLE_AGX_GDI_JOB *job) {
+  unsigned i;
+  assert(state->Lock && state->ActiveProcess == NULL && context->GpuvaG3Process);
+  if (gdi_draw_refused) return FALSE;
+  for (i = 0u; i < job->OpCount; ++i) {
+    assert(!job->Ops[i].Skip);
+    job->Ops[i].Skip = 1u;
+  }
+  ++gdi_drawn_here;
+  /* The lock was given up on the way: an update may have been refused. */
+  if (gdi_draw_poisons)
+    ((ADMISSION_G3_PROCESS *)context->GpuvaG3Process)->Poisoned = TRUE;
+  return TRUE;
+}
+static int gdi_receipts;
+static void AdmissionRecordGdiJobs(ADMISSION_CONTEXT *adapter) {
+  (void)adapter; ++gdi_receipts;
+}
+/* render_backend_image.c */
+static int AdmissionPresentComputeValid(const ADMISSION_PRESENT_COMPUTE *present) {
+#ifdef REPLAY_GDI
+  APPLE_AGX_GDI_ARENA arena = {present->Arena.Cpu, present->Arena.Va,
+                               present->Arena.Bytes, present->Arena.UscBase};
+  assert(present->Gdi);
+  return AppleAgxGdiJobValidate(&arena, present->Gdi);
+#else
+  (void)present; return 1;
+#endif
+}
+#define ADMISSION_PRESENT_CPU(why) \
+  do { *reason = (why); return STATUS_NOT_SUPPORTED; } while (0)
 /* The Python driver inserts the unmodified production KMD functions here. */
 /* R162 upload re-hash is evidence-only and compiled out in production. */
 #if ADMISSION_G3_VERIFY_UPLOADS_ON_BEGIN_JOB
@@ -597,6 +737,90 @@ static void drop_while_binding(void) {
   KeReleaseSpinLock(&hook_adapter->SchedulerLock, irql);
 }
 
+/* A render no scene can be built for, submitted while another context's job
+ * holds the slot. WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? The submit
+ * parser accepted these words and only the builder refused them: the job was
+ * already queued, the worker's bind failed, and AdmissionG4PendingBindHead's
+ * FALSE faulted the scheduler for every process. Each must be refused by the
+ * submission itself, with nothing queued and no fence kept. */
+static void deferred_bad_word_cases(ADMISSION_CONTEXT *adapter,
+    ADMISSION_RENDER_CONTEXT *b, const DXGKARG_SUBMITCOMMANDVIRTUAL *args) {
+  static const struct { const char *Name; unsigned Rule; } cases[] = {
+    {"colour with a zero-byte sample", 3u}, {"two layers", 5u},
+    {"a 12-byte sample", 7u}, {"vertex clustering", 8u},
+    {"vertex scratch without its helper", 10u}, {"no scissor array", 11u},
+    {"no depth-bias array", 11u}, {"a ZLS control without a buffer", 12u},
+    {"a colour target too small for two samples", 15u},
+    /* the parser's own rules */
+    {"a misaligned scissor array", 17u}, {"a misaligned depth-bias array", 18u},
+    {"a sampler count without a heap", 21u}, {"a sampler heap without a count", 21u},
+    {"too many samplers", 20u}, {"bits above ISP_ZLS_PIXELS", 19u},
+    {"a depth width of 16385", 19u}, {"a depth height of 16385", 19u},
+    {"a fragment helper without its argument", 22u},
+    {"a fragment helper argument without its helper", 22u},
+    {"a version 1 envelope", 0u},
+  };
+  struct { APPLE_AGX_G4_PRIVATE_HEADER Header; unsigned char Native[280]; } v1;
+  DXGKARG_SUBMITCOMMANDVIRTUAL bad = *args;
+  const int before = dispatches;
+  adapter->RenderPacket.State = AdmissionRenderPacketQueued;
+  for (unsigned i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    PACKET p;
+    APPLE_AGX_G4_NATIVE_RENDER *r = &p.Render;
+    int unsupported = 0;
+    memcpy(&p, args->pDmaBufferPrivateData, sizeof(p));
+    bad.pDmaBufferPrivateData = &p;
+    bad.SubmissionFenceId = 100u + i;
+    switch (i) {
+    case 0: r->SampleSizeBytes = 0u; break;
+    case 1: r->Layers = 2u; break;
+    case 2: r->SampleSizeBytes = 12u; break;
+    case 3: r->Flags = 0u; break;
+    case 4: r->Flags |= 1u; break;
+    case 5: r->IspScissorBase = 0u; break;
+    case 6: r->IspDbiasBase = 0u; break;
+    case 7: r->ZlsCtrl = 1u; break;
+    case 8: r->Samples = 2u; break;
+    case 9: r->IspScissorBase += 32u; break;
+    case 10: r->IspDbiasBase += 32u; break;
+    case 11: r->SamplerCount = 1u; break;
+    case 12: r->SamplerHeap = 0x30000ULL; break;
+    case 13: r->SamplerHeap = 0x30000ULL; r->SamplerCount = 1025u; break;
+    case 14: r->IspZlsPixels = 1u << 30; break;
+    case 15: r->IspZlsPixels = 16384u; break;
+    case 16: r->IspZlsPixels = 16384u << 15; break;
+    case 17: r->FragmentHelper.Binary = 0x40u; break;
+    case 18: r->FragmentHelper.Data = 0x30000ULL; break;
+    default:
+      memset(&v1, 0, sizeof(v1));
+      v1.Header = p.Header.Base;
+      v1.Header.Version = APPLE_AGX_G4_PRIVATE_VERSION;
+      v1.Header.HeaderBytes = sizeof(v1.Header);
+      v1.Header.Reserved = 0u;
+      memcpy(v1.Native, &p.AttachCommand, sizeof(v1.Native));
+      bad.pDmaBufferPrivateData = &v1;
+      bad.DmaBufferPrivateDataSize = bad.DmaBufferUmdPrivateDataSize = sizeof(v1);
+      unsupported = 1;
+    }
+    adapter->G4SubmitFailureClaim = 0;
+    adapter->G4SubmitFailureCount = 0;
+    memset(&adapter->G4SubmitFailure, 0, sizeof(adapter->G4SubmitFailure));
+    if (AdmissionG4SubmitVirtualEnvelope(adapter, b, &bad) != STATUS_INVALID_PARAMETER) {
+      printf("deferred bad word accepted: %s\n", cases[i].Name);
+      abort();
+    }
+    assert(adapter->G4SubmitFailure.Branch == AdmissionG4RejectParse);
+    assert(adapter->G4SubmitFailure.DownstreamStatus == (unsigned)
+           (unsupported ? AppleAgxG4ParseUnsupported : AppleAgxG4ParseInvalid));
+    assert(adapter->G4SubmitFailure.Ordinal == cases[i].Rule &&
+           adapter->G4SubmitFailure.Subsite ==
+               (cases[i].Rule ? (unsigned)AppleAgxG4FailureRule : 0u));
+    assert(adapter->G4PendingCount == 0u && b->Object.FenceOutstanding == 0u &&
+           !adapter->SchedulerFaulted && dispatches == before);
+  }
+  puts("deferred malformed renders refused at submit: PASS");
+}
+
 /* Phase 5a: with the render slot owned by context A's job (fence 7), a
  * valid submission of context B queues instead of waiting on VidSch's
  * thread, binds in order once the slot empties, and preemption drops it. */
@@ -612,10 +836,23 @@ static void phase5a_cases(ADMISSION_CONTEXT *adapter,
   b.GpuvaG3DmaBufferVa = 0ULL;
   b.GpuvaG3DmaBufferBytes = 0u;
   other.hContext = &b;
+  /* SubmitPath v2 (receipt-only): every refused decision counts its first
+   * failing predicate in code order, and nothing else. WHAT REAL BUG OR
+   * INVARIANT WILL THIS TEST CATCH? A receipt that blames the wrong
+   * predicate for a blocked submit thread (R9 A.6 decides the F-A2 fix on
+   * it), or one that counts admissible submissions. */
+  memset((void *)adapter->SubmitPath.NotAdmissible, 0, sizeof(adapter->SubmitPath.NotAdmissible));
+  adapter->SubmitPath.ContextLimitReported = 0;
   /* Not queueable (runtime stopping/failed): today's path, slot busy -> refused. */
   other.SubmissionFenceId = 8u;
   assert(AdmissionG4SubmitVirtualEnvelope(adapter, &b, &other) != STATUS_SUCCESS);
   assert(adapter->G4PendingCount == 0u && b.Object.FenceOutstanding == 0u);
+  assert(adapter->SubmitPath.NotAdmissible[ADMISSION_SUBMIT_NOT_QUEUEABLE - 1u] == 1);
+  replay_irql = 2; /* above PASSIVE: the first predicate in code order */
+  assert(AdmissionG4SubmitVirtualEnvelope(adapter, &b, &other) != STATUS_SUCCESS);
+  replay_irql = 0;
+  assert(adapter->SubmitPath.NotAdmissible[ADMISSION_SUBMIT_NOT_IRQL - 1u] == 1 &&
+         adapter->SubmitPath.NotAdmissible[ADMISSION_SUBMIT_NOT_QUEUEABLE - 1u] == 1);
   adapter->RuntimeQueueable = 1;
   assert(AdmissionG4SubmitVirtualEnvelope(adapter, &b, &other) == STATUS_SUCCESS);
   assert(adapter->G4PendingCount == 1u && dispatches == before + 1);
@@ -631,7 +868,35 @@ static void phase5a_cases(ADMISSION_CONTEXT *adapter,
   assert(adapter->G4PendingCount == 2u && b.Object.FenceOutstanding == 8u &&
          b.GpuvaG3SecondFence == 9u);
   other.SubmissionFenceId = 10u;
+  /* two admissible decisions counted nothing */
+  assert(adapter->SubmitPath.NotAdmissible[ADMISSION_SUBMIT_NOT_CONTEXT_LIMIT - 1u] == 0 &&
+         adapter->SubmitPath.NotAdmissible[ADMISSION_SUBMIT_NOT_CAPACITY - 1u] == 0);
   assert(AdmissionG4SubmitVirtualEnvelope(adapter, &b, &other) != STATUS_SUCCESS);
+  assert(adapter->G4PendingCount == 2u && b.GpuvaG3SecondFence == 9u);
+  /* the context limit comes before the (also full) pending queue */
+  assert(adapter->SubmitPath.NotAdmissible[ADMISSION_SUBMIT_NOT_CONTEXT_LIMIT - 1u] == 1 &&
+         adapter->SubmitPath.NotAdmissible[ADMISSION_SUBMIT_NOT_CAPACITY - 1u] == 0 &&
+         adapter->SubmitPath.ContextLimitReported == 0);
+  /* the same refusal while the context's oldest fence (8) is reported to
+   * dxgkrnl and not yet retired: the R9 class; another fence is not */
+  adapter->SubmitReportedFence = 9;
+  assert(AdmissionG4SubmitVirtualEnvelope(adapter, &b, &other) != STATUS_SUCCESS);
+  assert(adapter->SubmitPath.ContextLimitReported == 0);
+  adapter->SubmitReportedFence = 8;
+  assert(AdmissionG4SubmitVirtualEnvelope(adapter, &b, &other) != STATUS_SUCCESS);
+  adapter->SubmitReportedFence = 0;
+  assert(adapter->SubmitPath.NotAdmissible[ADMISSION_SUBMIT_NOT_CONTEXT_LIMIT - 1u] == 3 &&
+         adapter->SubmitPath.ContextLimitReported == 1);
+  /* a full queue for a context with room: capacity */
+  {
+    static ADMISSION_RENDER_CONTEXT c;
+    DXGKARG_SUBMITCOMMANDVIRTUAL third = other;
+    c = b; c.Object.FenceOutstanding = 0u; c.GpuvaG3SecondFence = 0u;
+    third.hContext = &c;
+    assert(AdmissionG4SubmitVirtualEnvelope(adapter, &c, &third) != STATUS_SUCCESS);
+    assert(adapter->SubmitPath.NotAdmissible[ADMISSION_SUBMIT_NOT_CAPACITY - 1u] == 1 &&
+           c.Object.FenceOutstanding == 0u);
+  }
   assert(adapter->G4PendingCount == 2u && b.GpuvaG3SecondFence == 9u);
   /* Nothing binds while A's job still owns the slot. */
   assert(AdmissionG4PendingBindHead(adapter));
@@ -723,6 +988,7 @@ static void phase5a_cases(ADMISSION_CONTEXT *adapter,
   adapter->BackendImage.G4Native = 0u;
   adapter->BackendImage.BoundFence = 0u;
   b.Object.FenceOutstanding = 0u;
+  deferred_bad_word_cases(adapter, &b, &other);
   /* A bind failure of an accepted job is reported to the caller. The
    * scheduler moved fence 11 to its preempted queue in the real driver. */
   AppleAgxSchedulerInitialize(&adapter->Scheduler);
@@ -744,6 +1010,128 @@ static void phase5a_cases(ADMISSION_CONTEXT *adapter,
   a->Object.FenceOutstanding = 7u;
   a->GpuvaG3DmaBufferVa = args->DmaBufferVirtualAddress;
   puts("phase 5a pending submissions: PASS");
+}
+
+/* F-A2 (Wom1SubmitRequeue). dxgkrnl was told fence N of context C completed
+ * and submits S at once; the worker has not retired N from C yet, and C's
+ * second fence P runs. WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * The submit thread sleeping until P completed and nothing is pending (a
+ * whole job, 1.7-2.3 ms) and S missing prebind and kick; with the fix S
+ * must be in G4Pending while P still owns the slot, later submissions must
+ * stay behind it, and with the switch off nothing may change. */
+static ADMISSION_RENDER_CONTEXT *requeue_context;
+static unsigned requeue_retire;
+static void requeue_worker_retires(void) {
+  /* AdmissionBackendComplete: retire under SchedulerLock, then SlotEvent */
+  AdmissionContextRetireFence(requeue_context, requeue_retire);
+}
+static void requeue_cases(ADMISSION_CONTEXT *adapter,
+    ADMISSION_RENDER_CONTEXT *a, DXGKARG_SUBMITCOMMANDVIRTUAL *args) {
+  static ADMISSION_RENDER_CONTEXT c, d;
+  DXGKARG_SUBMITCOMMANDVIRTUAL s = *args, t = *args;
+  const int deferred = adapter->SubmitPath.Deferred, immediate = adapter->SubmitPath.Immediate;
+  const int binds = adapter->SubmitPath.Binds;
+  const int before = dispatches;
+  enum { N = 40, P = 41, S = 42, T = 43 };
+  c = *a; d = *a;
+  c.GpuvaG3DmaBufferVa = d.GpuvaG3DmaBufferVa = 0ULL;
+  c.GpuvaG3DmaBufferBytes = d.GpuvaG3DmaBufferBytes = 0u;
+  d.Object.FenceOutstanding = 0u; d.GpuvaG3SecondFence = 0u;
+  /* C: N reported and not yet retired, P bound and running in the slot. */
+  a->Object.FenceOutstanding = 0u;
+  c.Object.FenceOutstanding = N; c.GpuvaG3SecondFence = P;
+  AppleAgxSchedulerInitialize(&adapter->Scheduler);
+  assert(AppleAgxSchedulerQueueFence(&adapter->Scheduler, 0u, 0u, P));
+  adapter->RenderPacket.State = AdmissionRenderPacketQueued;
+  adapter->RenderPacket.Description.Fence = P;
+  adapter->RuntimeQueueable = 1; adapter->RuntimeReady = 0;
+  adapter->SubmitReportedFence = N;
+  worker_busy = 1;
+  s.hContext = &c; s.SubmissionFenceId = S;
+  t.hContext = &d; t.SubmissionFenceId = T;
+  requeue_context = &c; requeue_retire = N;
+  memset((void *)adapter->SubmitPath.NotAdmissible, 0, sizeof(adapter->SubmitPath.NotAdmissible));
+  adapter->SubmitPath.ContextLimitReported = adapter->SubmitPath.Requeued = 0;
+  /* Switch off: today's wait, which never looks at admissibility again. It
+   * ends only on "ready and empty", which P's run does not give. */
+  adapter->SubmitRequeue = 0u;
+  await_hook = requeue_worker_retires;
+  await_predicate_calls = await_passes = 0;
+  assert(AdmissionG4SubmitVirtualEnvelope(adapter, &c, &s) != STATUS_SUCCESS);
+  assert(await_predicate_calls == 0 && await_passes == 0 && adapter->G4PendingCount == 0u);
+  assert(c.Object.FenceOutstanding == N && c.GpuvaG3SecondFence == P);
+  assert(adapter->SubmitPath.Requeued == 0 && adapter->SubmitPath.Deferred == deferred);
+  assert(adapter->SubmitPath.NotAdmissible[ADMISSION_SUBMIT_NOT_CONTEXT_LIMIT - 1u] == 1 &&
+         adapter->SubmitPath.ContextLimitReported == 1);
+  /* Switch on: the wait re-evaluates admissibility. The first pass still
+   * refuses (N outstanding); the worker retires N and signals; the second
+   * pass admits S on the deferred path, while P still owns the slot. */
+  adapter->SubmitRequeue = 1u;
+  assert(AdmissionG4SubmitVirtualEnvelope(adapter, &c, &s) == STATUS_SUCCESS);
+  assert(await_predicate_calls == 2 && await_passes == 2);
+  assert(adapter->G4PendingCount == 1u && dispatches == before + 1);
+  assert(adapter->G4Pending[adapter->G4PendingHead].State == AdmissionG4PendingQueued &&
+         adapter->G4Pending[adapter->G4PendingHead].Fence == S &&
+         adapter->G4Pending[adapter->G4PendingHead].Context == &c);
+  assert(c.Object.FenceOutstanding == P && c.GpuvaG3SecondFence == S);
+  assert(adapter->RenderPacket.State == AdmissionRenderPacketQueued &&
+         adapter->RenderPacket.Description.Fence == P);
+  assert(adapter->Scheduler.LastSubmittedFence == S);
+  assert(adapter->SubmitPath.Requeued == 1 && adapter->SubmitPath.Deferred == deferred + 1 &&
+         adapter->SubmitPath.Immediate == immediate);
+  /* the refusal was counted once, at the decision, not per wait pass */
+  assert(adapter->SubmitPath.NotAdmissible[ADMISSION_SUBMIT_NOT_CONTEXT_LIMIT - 1u] == 2 &&
+         adapter->SubmitPath.ContextLimitReported == 2);
+  adapter->SubmitReportedFence = 0;
+  /* A later submission T (another context) is admissible at once and
+   * queues behind S, never ahead of it. */
+  await_predicate_calls = 0;
+  assert(AdmissionG4SubmitVirtualEnvelope(adapter, &d, &t) == STATUS_SUCCESS);
+  assert(await_predicate_calls == 0 && adapter->G4PendingCount == 2u);
+  assert(adapter->G4Pending[adapter->G4PendingHead].Fence == S &&
+         adapter->G4Pending[(adapter->G4PendingHead + 1u) % ADMISSION_G4_PENDING_CAPACITY].Fence == T);
+  /* Nothing binds while P runs; then S, then T, in submit order. */
+  assert(AdmissionG4PendingBindHead(adapter));
+  assert(adapter->G4PendingCount == 2u && adapter->RenderPacket.Description.Fence == P);
+  adapter->RenderPacket.State = AdmissionRenderPacketEmpty;
+  adapter->BackendImage.G4Native = 0u; adapter->BackendImage.BoundFence = 0u;
+  assert(AppleAgxSchedulerActivateFence(&adapter->Scheduler, 0u, 0u, P));
+  assert(AppleAgxSchedulerCompleteActiveFence(&adapter->Scheduler, 0u, 0u, P));
+  AdmissionContextRetireFence(&c, P);
+  assert(AdmissionG4PendingBindHead(adapter));
+  assert(adapter->G4PendingCount == 1u && adapter->RenderPacket.Description.Fence == S &&
+         adapter->SubmitPath.Binds == binds + 1);
+  adapter->RenderPacket.State = AdmissionRenderPacketEmpty;
+  adapter->BackendImage.G4Native = 0u; adapter->BackendImage.BoundFence = 0u;
+  assert(AppleAgxSchedulerActivateFence(&adapter->Scheduler, 0u, 0u, S));
+  assert(AppleAgxSchedulerCompleteActiveFence(&adapter->Scheduler, 0u, 0u, S));
+  AdmissionContextRetireFence(&c, S);
+  assert(AdmissionG4PendingBindHead(adapter));
+  assert(adapter->G4PendingCount == 0u && adapter->RenderPacket.Description.Fence == T);
+  /* Switch on, but the wait ends on a refusal that is not transient (the
+   * runtime stops): refused as today, nothing queued. */
+  adapter->RenderPacket.State = AdmissionRenderPacketQueued; /* T runs */
+  c.Object.FenceOutstanding = N; c.GpuvaG3SecondFence = P;
+  await_hook = NULL; await_predicate_calls = 0;
+  s.SubmissionFenceId = 44u;
+  assert(AdmissionG4SubmitVirtualEnvelope(adapter, &c, &s) != STATUS_SUCCESS);
+  assert(await_predicate_calls == 1 && adapter->G4PendingCount == 0u &&
+         c.GpuvaG3SecondFence == P && adapter->SubmitPath.Requeued == 1);
+  /* Switch on and the slot drains before the context does ("ready and
+   * empty" first): the immediate path, as today. */
+  /* (the immediate bind itself is covered by main(); here only the choice) */
+  /* Restore the caller's state: A's fence 7 queued in the slot. */
+  adapter->SubmitRequeue = 0u;
+  worker_busy = 0;
+  adapter->RuntimeQueueable = 0; adapter->RuntimeReady = 1;
+  adapter->BackendImage.G4Native = 0u; adapter->BackendImage.BoundFence = 0u;
+  AppleAgxSchedulerInitialize(&adapter->Scheduler);
+  assert(AppleAgxSchedulerQueueFence(&adapter->Scheduler, 0u, 0u, 7u));
+  adapter->RenderPacket.State = AdmissionRenderPacketQueued;
+  adapter->RenderPacket.Description.Fence = 7u;
+  a->Object.FenceOutstanding = 7u;
+  a->GpuvaG3DmaBufferVa = args->DmaBufferVirtualAddress;
+  puts("F-A2 submit requeue: PASS");
 }
 
 #ifdef REPLAY_JOB_AHEAD
@@ -1065,6 +1453,32 @@ static void render_compute_cases(ADMISSION_CONTEXT *adapter,
     PREFLIGHT_INIT(); ((APPLE_AGX_G4_NATIVE_COMPUTE *)(q.Private+sizeof(v5.Header)+sizeof(v5.ComputeCommand)))->Flags=1;
     assert(AdmissionGpuvaG4PreflightEscape(adapter,&e)==STATUS_SUCCESS && !q.Ready);
     assert(q.ParseResult==AppleAgxG4ParseInvalid);
+    /* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? A bad D3D or OpenGL
+     * job stops here, before SubmitCommandCb: without the count the bench
+     * reads zero refusals while a game loses its device. The one refusal the
+     * UMD answers with a touch must stay out, or every game counts it. */
+    assert(adapter->G4PreflightRefusal.Count==2 && adapter->G4PreflightRefusal.Claim==2);
+    {
+      const ADMISSION_G4_REFUSAL *r=&adapter->G4PreflightRefusal.First;
+      assert(r->Version==1u && r->Bytes==64u && r->Pid==4321u && r->Envelope==5u && !r->Fence && !r->Refusal);
+      assert(r->ParseResult==AppleAgxG4ParseUnmapped && r->Subsite==AppleAgxG4FailureAccess &&
+             r->Kind==AppleAgxG4AccessComputePreemption);
+      memset(&adapter->G4PreflightRefusal,0,sizeof(adapter->G4PreflightRefusal));
+      PREFLIGHT_INIT();
+      ((APPLE_AGX_G4_NATIVE_RENDER *)(void *)(q.Private+sizeof(v5)-sizeof(APPLE_AGX_G4_NATIVE_RENDER)))->IspDbiasBase+=32u;
+      assert(AdmissionGpuvaG4PreflightEscape(adapter,&e)==STATUS_SUCCESS && !q.Ready);
+      assert(adapter->G4PreflightRefusal.Count==1 && r->ParseResult==AppleAgxG4ParseInvalid &&
+             r->Subsite==AppleAgxG4FailureRule && r->Kind==AppleAgxG4AccessRender &&
+             r->Ordinal==AppleAgxG4RuleDbiasAlign && q.Failure.Ordinal==AppleAgxG4RuleDbiasAlign);
+      APPLE_AGX_GPUVA_G3_LOGICAL_PTE *pte=&((ADMISSION_G3_PROCESS *)
+          context->GpuvaG3Process)->TableShadows->LogicalPtes[dma_va>>12];
+      const APPLE_AGX_GPUVA_G3_LOGICAL_PTE written=*pte;
+      PREFLIGHT_INIT(); memset(pte,0,sizeof(*pte)); /* the command buffer has no entries yet */
+      assert(AdmissionGpuvaG4PreflightEscape(adapter,&e)==STATUS_SUCCESS && !q.Ready);
+      assert(q.ParseResult==AppleAgxG4ParseUnmapped && q.Failure.Kind==AppleAgxG4AccessCpuEnvelope);
+      *pte=written;
+      assert(adapter->G4PreflightRefusal.Count==1);
+    }
     PREFLIGHT_INIT(); q.PrivateBytes=sizeof(q.Private)+1;
     assert(AdmissionGpuvaG4PreflightEscape(adapter,&e)==STATUS_INVALID_PARAMETER);
     PREFLIGHT_INIT(); e.hContext=NULL;
@@ -1077,6 +1491,7 @@ static void render_compute_cases(ADMISSION_CONTEXT *adapter,
     assert(AdmissionGpuvaG4PreflightEscape(adapter,&e)==STATUS_SUCCESS && !q.Ready);adapter->SchedulerFaulted=0;
     PREFLIGHT_INIT(); ++scene->Geometry.WidthPx;
     assert(AdmissionGpuvaG4PreflightEscape(adapter,&e)==STATUS_SUCCESS && !q.Ready);--scene->Geometry.WidthPx;
+    assert(adapter->G4PreflightRefusal.Count==1); /* the parser refused none of these */
     assert(dispatches==before_dispatch && !scene->Queued && !scene->Submitting && !scene->Fence &&
            !context->Object.FenceOutstanding && !adapter->Scheduler.QueueCount);
     context->GpuvaG3RootIpa=saved_root;
@@ -1174,11 +1589,23 @@ static void compute_cases(ADMISSION_CONTEXT *adapter, ADMISSION_G3_STATE *state,
   /* BeginJob re-proves the bound envelope against the current graph. */
   begin_before = graph_begin_calls;
   compute_preempt_mapped = 0;
+  memset(&adapter->G4BeginRefusal, 0, sizeof(adapter->G4BeginRefusal));
   assert(AdmissionGpuvaG3BeginJob(adapter, context, 40u) != STATUS_SUCCESS);
   assert(graph_begin_calls == begin_before);
   compute_preempt_mapped = 1;
   assert(AdmissionGpuvaG3BeginJob(adapter, context, 41u) != STATUS_SUCCESS);
   assert(AdmissionGpuvaG3BeginJob(adapter, context, 40u) == STATUS_SUCCESS);
+  {
+    /* The depth-one refusal stops the scheduler: the receipt must say which
+     * check, which fence and what the parser missed. The first one is kept. */
+    const ADMISSION_G4_REFUSAL *r = &adapter->G4BeginRefusal.First;
+    assert(adapter->G4BeginRefusal.Count == 2 && r->Refusal == 4u &&
+           r->Fence == 40u && r->Pid == 4321u && r->Envelope == 4u &&
+           r->ParseResult == AppleAgxG4ParseUnmapped &&
+           r->Subsite == AppleAgxG4FailureAccess &&
+           r->Kind == AppleAgxG4AccessComputePreemption &&
+           r->Va == 0x60000ULL && r->Write);
+  }
   assert(graph_begin_calls == begin_before + 1 &&
          graph_begin_slot == ADMISSION_GPUVA_G3_JOB_VM_SLOT);
   /* V1: without a retained slot table the builders keep the baseline slot. */
@@ -1242,6 +1669,9 @@ static void compute_cases(ADMISSION_CONTEXT *adapter, ADMISSION_G3_STATE *state,
   puts("g2 compute envelope admission: PASS");
 }
 
+#ifdef REPLAY_GDI
+#include "gdi_submit_cases.inc"
+#endif
 int main(void) {
   PACKET packet = {0};
   phase5b_private_slots();
@@ -1326,6 +1756,8 @@ int main(void) {
   packet.Command.Type = APPLE_AGX_G4_RENDER;
   packet.Command.Size = sizeof(packet.Render);
   packet.Render.VdmCtrlStreamBase = 0x30000;
+  packet.Render.IspScissorBase = 0x30000;
+  packet.Render.IspDbiasBase = 0x30000;
   packet.Render.WidthPx = 32;
   packet.Render.HeightPx = 32;
   packet.Render.Layers = 1;
@@ -1355,6 +1787,7 @@ int main(void) {
   assert(context.Object.FenceOutstanding==7u &&
          context.GpuvaG3DmaBufferVa==args.DmaBufferVirtualAddress);
   phase5a_cases(&adapter, &context, &args);
+  requeue_cases(&adapter, &context, &args);
 #ifdef REPLAY_JOB_AHEAD
   build_ahead_cases(&adapter, &context, &args);
 #endif
@@ -1746,6 +2179,9 @@ int main(void) {
   render_compute_cases(&adapter, &state, &context, &scene, &packet, &lease,
                        args.DmaBufferVirtualAddress);
   compute_cases(&adapter, &state, &context);
+#ifdef REPLAY_GDI
+  gdi_cases(&adapter, &state, &context);
+#endif
   puts("g4_submit_virtual_replay: PASS");
   return 0;
 }

@@ -1,12 +1,27 @@
 #!/bin/bash
 # Exact-package rollback through GPU-visible, service-disabled Windows.
 set -euo pipefail
+# Machine-specific values (bench root, proxy serial ports, guest account): scripts/lib/bench-env.sh.
+. "$(dirname "${BASH_SOURCE[0]}")/lib/bench-env.sh"
 N=${1:?experiment directory}; X=${2:?experiment number}
 [[ "$X" =~ ^[0-9]+$ && "$(basename "$N")" == EXP"$X"-* ]] || exit 2
 W=/Volumes/pwdev/public_windows/.worktrees/integration-ad04-windows-compiler
-T=/Users/pavel/public_windows/.local/tandem
+T="$AGX_TANDEM"
 R="$N/evidence/rec${X}h"
-NORMAL=/Users/pavel/public_windows/.local/experiments/EXP950-dwm-output-trace/launch-normal2.sh
+# 2026-11-08: normal recovery boots the native SSD (AppleAns ANS-DIRECT, RECANS001). The bridge launcher
+# EXP950 launch-normal2.sh stays the emergency fallback: AGX_RECOVERY_STORAGE=bridge.
+case "${AGX_RECOVERY_STORAGE:-ans}" in
+  ans)
+    NORMAL="$AGX_BENCH_ROOT"/.local/experiments/RECANS001-normal-ans/launch-normal-ans.sh
+    NORMAL_LOG="$AGX_BENCH_ROOT"/.local/experiments/RECANS001-normal-ans/normal-full.log
+    NORMAL_CONTRACT="$AGX_BENCH_ROOT"/.local/experiments/RECANS001-normal-ans/normal-contract.bin ;;
+  bridge)
+    NORMAL="$AGX_BENCH_ROOT"/.local/experiments/EXP950-dwm-output-trace/launch-normal2.sh
+    NORMAL_LOG="$AGX_BENCH_ROOT"/.local/experiments/EXP950-dwm-output-trace/normal2-full.log
+    NORMAL_CONTRACT="$AGX_BENCH_ROOT"/.local/experiments/EXP950-dwm-output-trace/normal2-contract.bin ;;
+  *) echo "AGX_RECOVERY_STORAGE must be ans or bridge"; exit 2 ;;
+esac
+echo "RECOVERY_STORAGE ${AGX_RECOVERY_STORAGE:-ans}"
 mkdir -p "$R" /tmp/agx-lld-dir
 [ -x /tmp/agx-lld-dir/ld.lld ] || cp /Volumes/pwdev/public_windows/.local/toolchain22/ld.lld /tmp/agx-lld-dir/ld.lld
 ssh_long() { perl -e 'alarm 120; exec @ARGV' "$T/airssh" -o ConnectTimeout=6 "$@"; }
@@ -51,7 +66,7 @@ select_recovery_owner() {
   return 3
 }
 proxy_endpoints_present() {
-  [ -e /dev/cu.usbmodemC02HDNCCQ6L41 ] && [ -e /dev/cu.usbmodemC02HDNCCQ6L43 ]
+  [ -e "$AGX_PROXY_PORT_A" ] && [ -e "$AGX_PROXY_PORT_B" ]
 }
 wait_cycle() {
   local owner=$1 end=$(( $(date +%s) + 180 ))
@@ -69,18 +84,18 @@ wait_cycle() {
     done
   fi
   end=$(( $(date +%s) + 60 ))
-  until [ -e /dev/cu.usbmodemC02HDNCCQ6L41 ] && [ -e /dev/cu.usbmodemC02HDNCCQ6L43 ]; do
+  until [ -e "$AGX_PROXY_PORT_A" ] && [ -e "$AGX_PROXY_PORT_B" ]; do
     [ "$(date +%s)" -lt "$end" ] || { echo USB_ENDPOINTS_MISSING; return 1; }
     sleep 3
   done
   sleep 5
   (cd "$W" && bash scripts/agx-recovery-proxy-ready.sh \
-    /dev/cu.usbmodemC02HDNCCQ6L41 /dev/cu.usbmodemC02HDNCCQ6L43 "$R/proxy-ready.log" \
-    perl -e 'alarm 30; exec @ARGV' /Users/pavel/public_windows/proxyenv/bin/python \
-    scripts/air-serial-guard.py --port /dev/cu.usbmodemC02HDNCCQ6L41 \
-    --port /dev/cu.usbmodemC02HDNCCQ6L43 -- \
-    /Users/pavel/public_windows/proxyenv/bin/python \
-    /Users/pavel/public_windows/.local/experiments/EXP909-render-local-view/proxy-nop.py)
+    "$AGX_PROXY_PORT_A" "$AGX_PROXY_PORT_B" "$R/proxy-ready.log" \
+    perl -e 'alarm 30; exec @ARGV' "$AGX_PROXY_PYTHON" \
+    scripts/air-serial-guard.py --port "$AGX_PROXY_PORT_A" \
+    --port "$AGX_PROXY_PORT_B" -- \
+    "$AGX_PROXY_PYTHON" \
+    "$AGX_BENCH_ROOT"/.local/experiments/EXP909-render-local-view/proxy-nop.py)
 }
 launch_normal() {
   bash "$NORMAL" > "$R/normal-$1-launch.log" 2>&1 &
@@ -91,8 +106,8 @@ launch_normal() {
     [ "$(date +%s)" -lt "$end" ] || { echo NORMAL_SSH_NOT_UP; return 1; }
     sleep 5
   done
-  cp /Users/pavel/public_windows/.local/experiments/EXP950-dwm-output-trace/normal2-full.log "$R/normal-$1-full.log"
-  cp /Users/pavel/public_windows/.local/experiments/EXP950-dwm-output-trace/normal2-contract.bin "$R/normal-$1-contract.bin"
+  cp "$NORMAL_LOG" "$R/normal-$1-full.log"
+  cp "$NORMAL_CONTRACT" "$R/normal-$1-contract.bin"
 }
 # Select only this experiment's contract owner. Never terminate other launchers.
 owners=$(select_recovery_owner) || { echo EXACT_OWNER_NOT_FOUND; exit 3; }
@@ -133,7 +148,7 @@ PY
 ssh_bounded 'powershell -NoProfile -Command "$k=Get-Item \"HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0002\0\Device Parameters\" -EA 0; if($k){ $k.GetValueNames() | % { $v=$k.GetValue($_); if($v -is [byte[]]){ \"$_ \" + ((($v) | % { $_.ToString(\"x2\") }) -join \"\") } else { \"$_ = $v\" } } }"' 2>/dev/null | tr -d '\r' > "$R/kmd-receipts-pre-disable.txt" || true
 echo "PRE_DISABLE_RECEIPTS $(wc -l < "$R/kmd-receipts-pre-disable.txt" | tr -d ' ') values"
 for f in "$W/scripts/agx-recovery-disable-service.ps1" "$R/disable-visible.ps1" "$R/cleanup-visible.ps1"; do
-  perl -e 'alarm 60; exec @ARGV' "$T/airscp" "$f" "pavel@192.168.1.37:C:/Users/pavel/EXP$X/cleanup$X/" >/dev/null || { echo VISIBLE_COPY_FAILED "$f"; exit 3; }
+  perl -e 'alarm 60; exec @ARGV' "$T/airscp" "$f" "$AGX_GUEST_SSH:$AGX_GUEST_HOME/EXP$X/cleanup$X/" >/dev/null || { echo VISIBLE_COPY_FAILED "$f"; exit 3; }
 done
 # EXP2185: a recovery whose normal-absent guest then hung was rerun AT_PROXY;
 # the experiment profile booted without the package (removed by the first
@@ -150,6 +165,10 @@ if [ "$absent" = RESUME_PACKAGE_ABSENT ] && [ "$owners" != NO_HOST_OWNER ]; then
   grep -Eq '"Verdict": *"PASS"' "$R/visible-preflight.txt"
   ssh_bounded 'powershell -NoProfile -Command "$ErrorActionPreference=\"Stop\"; $d=@(Get-PnpDevice -PresentOnly | Where-Object InstanceId -like \"*APPL0002*\"); if($d.Count -ne 1 -or [int]$d[0].Problem -ne 28 -or (Test-Path HKLM:\SYSTEM\CurrentControlSet\Services\AppleAgxAdmission)){throw \"normal-inert gate\"}; $p=(Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors; if($p -ne 8){throw \"CPU count\"}; \"VISIBLE_INERT_PACKAGE_ABSENT_8CPU\""' | tee "$R/visible-inert-gate.txt"
   grep -q VISIBLE_INERT_PACKAGE_ABSENT_8CPU "$R/visible-inert-gate.txt"
+if [ "${AGX_RECOVERY_STORAGE:-ans}" = ans ]; then
+  ssh_bounded 'powershell -NoProfile -Command "$ErrorActionPreference=\"Stop\"; $a=@(Get-PnpDevice -PresentOnly | Where-Object InstanceId -like \"*APPL0003*\"); $s=Get-Service AppleAns; if($a.Count -ne 1 -or $a[0].Status -ne \"OK\" -or $s.Status -ne \"Running\"){throw \"ans storage gate\"}; \"RECOVERY_STORAGE_APPLEANS_OK\""' | tee "$R/storage-gate.txt"
+  grep -q RECOVERY_STORAGE_APPLEANS_OK "$R/storage-gate.txt"
+fi
   echo RECOVERY_DONE
   exit 0
 fi
@@ -172,7 +191,7 @@ fi
 # rc1: a guest hang/bugcheck during the workload left no app logs (EXP1939 had no gm1939a UMD log, so the
 # faulting resource could not be identified). They are still on the guest disk here; copy them before cleanup.
 mkdir -p "$R/app-logs"
-perl -e 'alarm 120; exec @ARGV' "$T/airscp" "pavel@192.168.1.37:C:/Users/pavel/gravitymark/runs/gm${X}*" "$R/app-logs/" >/dev/null 2>&1 || echo "VISIBLE_COPY_FAILED app-logs (best effort; recovery continues)"
+perl -e 'alarm 120; exec @ARGV' "$T/airscp" "$AGX_GUEST_SSH:$AGX_GUEST_HOME/gravitymark/runs/gm${X}*" "$R/app-logs/" >/dev/null 2>&1 || echo "VISIBLE_COPY_FAILED app-logs (best effort; recovery continues)"
 # Keep only what the probe did not already save: byte-identical copies of evidence/EXP$X files only cost Mac disk.
 for f in "$R"/app-logs/*; do s="$N/evidence/EXP$X/${f##*/}"; [ -f "$f" ] && [ -f "$s" ] && cmp -s "$f" "$s" && rm -f "$f"; done
 echo "APP_LOGS_COLLECTED $(ls "$R/app-logs" | wc -l | tr -d ' ')"
@@ -189,4 +208,8 @@ ssh_long "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\Users\\pavel\\
 grep -Eq '"Verdict": *"PASS"' "$R/visible-preflight.txt"
 ssh_bounded 'powershell -NoProfile -Command "$ErrorActionPreference=\"Stop\"; $d=@(Get-PnpDevice -PresentOnly | Where-Object InstanceId -like \"*APPL0002*\"); if($d.Count -ne 1 -or [int]$d[0].Problem -ne 28 -or (Test-Path HKLM:\SYSTEM\CurrentControlSet\Services\AppleAgxAdmission)){throw \"normal-inert gate\"}; $p=(Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors; if($p -ne 8){throw \"CPU count\"}; \"VISIBLE_INERT_PACKAGE_ABSENT_8CPU\""' | tee "$R/visible-inert-gate.txt"
 grep -q VISIBLE_INERT_PACKAGE_ABSENT_8CPU "$R/visible-inert-gate.txt"
+if [ "${AGX_RECOVERY_STORAGE:-ans}" = ans ]; then
+  ssh_bounded 'powershell -NoProfile -Command "$ErrorActionPreference=\"Stop\"; $a=@(Get-PnpDevice -PresentOnly | Where-Object InstanceId -like \"*APPL0003*\"); $s=Get-Service AppleAns; if($a.Count -ne 1 -or $a[0].Status -ne \"OK\" -or $s.Status -ne \"Running\"){throw \"ans storage gate\"}; \"RECOVERY_STORAGE_APPLEANS_OK\""' | tee "$R/storage-gate.txt"
+  grep -q RECOVERY_STORAGE_APPLEANS_OK "$R/storage-gate.txt"
+fi
 echo RECOVERY_DONE

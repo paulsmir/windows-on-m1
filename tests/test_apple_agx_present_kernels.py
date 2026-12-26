@@ -33,7 +33,7 @@ def fnv1a64(data):
 
 def kernels(text):
     result = {}
-    for title in ("Copy", "Fill"):
+    for title in ("Copy", "Fill", "Convert"):
         blob = re.search(r"AppleAgxPresent%sBinary\[(\d+)\] = \{(.*?)\};" % title, text, re.S)
         record = re.search(r"AppleAgxPresent%s = \{(.*?)\};" % title, text, re.S)
         data = bytes(int(x, 16) for x in re.findall(r"0x([0-9a-f]{2})", blob.group(2)))

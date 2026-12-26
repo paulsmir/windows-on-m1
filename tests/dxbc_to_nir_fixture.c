@@ -60,7 +60,7 @@ main(int argc, char **argv)
    struct dxbc_error perr;
    struct dxbc_nir_error terr;
    nir_shader *nir;
-   bool print = false, print_final = false, d3d12 = false, heap = false, uav64 = false, minmax = false;
+   bool print = false, print_final = false, d3d12 = false, heap = false, uav64 = false, minmax = false, srv_ssbo = false, move_cb = false, tier3 = false;
    unsigned tir = 0, tir_pass = 0;
    const char *tir_gs = NULL;
    bool tir_wrap = false, tir_wrap_heap = false;
@@ -68,9 +68,12 @@ main(int argc, char **argv)
       print |= !strcmp(argv[a], "--print");
       print_final |= !strcmp(argv[a], "--print-final");
       d3d12 |= !strcmp(argv[a], "--d3d12");
-      heap |= !strcmp(argv[a], "--d3d12-heap");
+      heap |= !strcmp(argv[a], "--d3d12-heap") || !strcmp(argv[a], "--d3d12-tier3");
+      tier3 |= !strcmp(argv[a], "--d3d12-tier3"); /* CBV ranges in the heap too */
       minmax |= !strcmp(argv[a], "--d3d12-minmax"); /* C65: with --d3d12-heap */
+      srv_ssbo |= !strcmp(argv[a], "--d3d12-srv-ssbo"); /* SRV-1: with --d3d12 */
       uav64 |= !strcmp(argv[a], "--d3d11-uav64");
+      move_cb |= !strcmp(argv[a], "--move-cb0-to-15");
       if (!strcmp(argv[a], "--tir") && a + 1 < argc)
          tir = (unsigned)atoi(argv[a + 1]);
       if (!strcmp(argv[a], "--tir-pass") && a + 1 < argc)
@@ -90,6 +93,7 @@ main(int argc, char **argv)
    static const uint32_t d3d12_limits[DXBC_BINDING_KIND_COUNT] = {14, 128, 8, 16};
    /* C47: Tier 2 heap ranges for SRVs, UAVs and samplers */
    static const uint32_t heap_limits[DXBC_BINDING_KIND_COUNT] = {14, 128 | DXBC_BINDING_HEAP_RANGES, 8 | DXBC_BINDING_HEAP_RANGES, 16 | DXBC_BINDING_HEAP_RANGES};
+   static const uint32_t tier3_limits[DXBC_BINDING_KIND_COUNT] = {14 | DXBC_BINDING_HEAP_RANGES, 128 | DXBC_BINDING_HEAP_RANGES, 8 | DXBC_BINDING_HEAP_RANGES, 16 | DXBC_BINDING_HEAP_RANGES};
    static const uint32_t minmax_limits[DXBC_BINDING_KIND_COUNT] = {14, 128 | DXBC_BINDING_HEAP_RANGES, 8 | DXBC_BINDING_HEAP_RANGES, 16 | DXBC_BINDING_HEAP_RANGES | DXBC_BINDING_MINMAX};
    struct dxbc_binding_map d3d12_map;
 
@@ -244,12 +248,22 @@ main(int argc, char **argv)
       uint32_t regs = 0, positions = 0;
       if (program.type == DXBC_PROGRAM_HULL)
          hull_passthrough(bytes, (size_t)size, &regs, &positions);
-      nir = dxbc_translate_tokens_bindings_hs(chunk, &agx_nir_options, heap ? (minmax ? minmax_limits : heap_limits) : d3d12_limits,
+      uint32_t limits[DXBC_BINDING_KIND_COUNT];
+      memcpy(limits, heap ? (tier3 ? tier3_limits : minmax ? minmax_limits : heap_limits) : d3d12_limits, sizeof(limits));
+      if (srv_ssbo)
+         limits[DXBC_BINDING_SRV] |= DXBC_BINDING_SRV_SSBO;
+      nir = dxbc_translate_tokens_bindings_hs(chunk, &agx_nir_options, limits,
                                               &d3d12_map, regs, positions, &terr);
+      /* the owner's checks right after translation (AgxD3d12OwnerCreateComputeFlags) */
+      if (nir && (print || print_final) && nir->info.stage == MESA_SHADER_COMPUTE) {
+         uint8_t srv_dims[DXBC_RESOURCE_SLOTS], uav_dims[DXBC_UAV_DIMENSION_SLOTS];
+         printf("OWNER_DIMENSIONS srv %d uav %d\n", dxbc_nir_srv_dimensions(nir, srv_dims) ? 1 : 0,
+                dxbc_nir_uav_dimensions(nir, uav_dims) ? 1 : 0);
+      }
       for (uint32_t i = 0; nir && heap && i < d3d12_map.count; ++i)
-         printf("BINDING kind %u id %u space %u reg %u slot %u flags %u\n", d3d12_map.bindings[i].kind,
-                d3d12_map.bindings[i].id, d3d12_map.bindings[i].space, d3d12_map.bindings[i].reg,
-                d3d12_map.bindings[i].slot, d3d12_map.bindings[i].flags);
+         printf("BINDING kind %u id %u space %u reg %u slot %u flags %u\n", dxbc_binding_at(&d3d12_map, i)->kind,
+                dxbc_binding_at(&d3d12_map, i)->id, dxbc_binding_at(&d3d12_map, i)->space, dxbc_binding_at(&d3d12_map, i)->reg,
+                dxbc_binding_at(&d3d12_map, i)->slot, dxbc_binding_at(&d3d12_map, i)->flags);
    } else if (program.type == DXBC_PROGRAM_HULL) {
       /* the output signature (OSGN: count, 8, then 24-byte entries with
        * the system value at +8 and the register at +16) names the control
@@ -268,6 +282,10 @@ main(int argc, char **argv)
       return 0;
    }
    nir_validate_shader(nir, "dxbc_to_nir");
+   if (move_cb) {
+      printf("MOVED %d\n", dxbc_nir_move_constant_buffer(nir, 0, 15));
+      nir_validate_shader(nir, "move constant buffer");
+   }
    /* the binding ranges the frontend sizes its set_shader_buffers /
     * set_shader_images calls from */
    unsigned ssbos = nir->info.num_ssbos, images = nir->info.num_images;

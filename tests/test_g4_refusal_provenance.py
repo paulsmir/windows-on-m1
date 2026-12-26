@@ -83,6 +83,77 @@ int main(void) {
             result = subprocess.run([str(binary)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_preflight_and_begin_refusals_reach_the_registry(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+        The bench compares both values with a copy from before the game: a
+        half-written record must stay out, each value must carry its own slot
+        and the current total, a run without a new refusal must not write, and
+        a failed open must be tried again.
+        """
+        include = ROOT / 'drivers/apple-agx/render-admission/include'
+        header = (include / 'render_admission.h').read_text()
+        slots = header[header.index('  struct _ADMISSION_G4_REFUSAL_SLOT {'):
+                       header.index('G4BeginRefusal;') + len('G4BeginRefusal;')]
+        writer = body((ROOT / 'drivers/apple-agx/render-admission/src/receipts.c').read_text(),
+                      'AdmissionRecordG4Refusals')
+        program = r'''
+#include <assert.h>
+#include <stddef.h>
+#include <string.h>
+#include <wchar.h>
+#include "render_g4_refusal.h"
+typedef unsigned ULONG; typedef int LONG; typedef void *HANDLE;
+#define _Use_decl_annotations_
+#define PASSIVE_LEVEL 0
+#define PLUGPLAY_REGKEY_DEVICE 1
+#define KEY_SET_VALUE 2
+#define NT_SUCCESS(x) ((x)>=0)
+typedef struct { HANDLE PhysicalDeviceObject;
+''' + slots + r'''
+} ADMISSION_CONTEXT;
+static unsigned preflights, begins, flushes, closes; static int refuse_open;
+static ADMISSION_G4_REFUSAL saved;
+static int KeGetCurrentIrql(void) { return 0; }
+static unsigned long long KeQueryInterruptTime(void) { return 70000ull; }
+static int InterlockedCompareExchange(volatile int *p,int a,int b) { (void)a;(void)b;return *p; }
+static int IoOpenDeviceRegistryKey(HANDLE p,unsigned a,unsigned b,HANDLE *key) {
+  (void)a;(void)b;if(refuse_open)return -1;*key=p;return 0;
+}
+static void WriteBinary(HANDLE key,const wchar_t *name,const void *data,unsigned bytes) {
+  assert(key && bytes==64u); memcpy(&saved,data,bytes);
+  if(!wcscmp(name,L"Wom1G4PreflightRefusal")) ++preflights;
+  else { assert(!wcscmp(name,L"Wom1G4BeginRefusal")); ++begins; }
+}
+static int ZwFlushKey(HANDLE key) { assert(key);++flushes;return 0; }
+static void ZwClose(HANDLE key) { assert(key);++closes; }
+''' + writer + r'''
+int main(void) {
+  ADMISSION_CONTEXT ctx={0}; ctx.PhysicalDeviceObject=&ctx;
+  AdmissionRecordG4Refusals(&ctx); assert(!preflights && !begins);
+  ctx.G4PreflightRefusal.Count=1; ctx.G4PreflightRefusal.Claim=1;
+  AdmissionRecordG4Refusals(&ctx); assert(!preflights);
+  ctx.G4PreflightRefusal.Claim=2; ctx.G4PreflightRefusal.Count=3;
+  ctx.G4PreflightRefusal.First.Ordinal=18u;
+  refuse_open=1; AdmissionRecordG4Refusals(&ctx); assert(!preflights);
+  refuse_open=0; AdmissionRecordG4Refusals(&ctx);
+  assert(preflights==1 && !begins && saved.Total==3u && saved.Ordinal==18u && saved.WrittenMs==7u);
+  AdmissionRecordG4Refusals(&ctx); assert(preflights==1);
+  ctx.G4BeginRefusal.Claim=2; ctx.G4BeginRefusal.Count=1; ctx.G4BeginRefusal.First.Fence=40u;
+  AdmissionRecordG4Refusals(&ctx);
+  assert(preflights==1 && begins==1 && saved.Fence==40u && saved.Total==1u);
+  ++ctx.G4PreflightRefusal.Count; AdmissionRecordG4Refusals(&ctx);
+  assert(preflights==2 && begins==1 && saved.Total==4u && flushes==3 && closes==3);
+  assert(offsetof(ADMISSION_G4_REFUSAL,Refusal)==16 && offsetof(ADMISSION_G4_REFUSAL,Va)==48);
+}
+'''
+        with tempfile.TemporaryDirectory(prefix='g4-refusals-') as tmp:
+            path = Path(tmp) / 'replay.c'; binary = Path(tmp) / 'replay'
+            path.write_text(program)
+            subprocess.run(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                '-fsanitize=address,undefined', '-I', str(include),
+                str(path), '-o', str(binary)], check=True)
+            subprocess.run([str(binary)], check=True, timeout=30)
+
     def test_paging_copies_metadata_before_handle_lifetime_ends(self):
         """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
         A later G4 refusal must identify class and last paging outcome from

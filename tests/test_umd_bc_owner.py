@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import unittest
 from test_dxbc_to_nir import ROOT, local_tree, host_flags
-from test_d3d12_view_mapping import block
+from test_d3d12_view_mapping import block, plane_copies
 
 class BcOwner(unittest.TestCase):
     def test_cached_upload_download(self):
@@ -25,6 +25,7 @@ class BcOwner(unittest.TestCase):
             'static bool level_stage_read_enabled(', 'static HRESULT level_upload(',
             'static HRESULT staged_upload(', 'static HRESULT staged_download(',
             'extern "C" HRESULT AgxD3d12OwnerCopyTexture('))
+        funcs=funcs.replace('static HRESULT staged_upload(',plane_copies(owner)+'static HRESULT staged_upload(',1)
         header=(ROOT/'drivers/apple-agx/mesa/winsys/agx_d3d12_windows.h').read_text()
         end=header.index('} AGX_D3D12_TEXTURE_COPY;')+len('} AGX_D3D12_TEXTURE_COPY;')
         record=header[header.rfind('typedef struct {',0,end):end]

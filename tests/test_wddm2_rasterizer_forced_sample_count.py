@@ -33,23 +33,23 @@ struct D3D10_DDI_RASTERIZER_DESC { int FillMode, CullMode; BOOL FrontCounterCloc
   FLOAT DepthBiasClamp, SlopeScaledDepthBias; BOOL DepthClipEnable, ScissorEnable, MultisampleEnable,
   AntialiasedLineEnable; };
 static unsigned refusals;
-static void refuse(D3D10DDI_HDEVICE, const char *, HRESULT, UINT) { ++refusals; }
+static void refuse_create(const char *create, D3D10DDI_HDEVICE, const char *, HRESULT, UINT) { refusals += create != nullptr; }
 @@FUNCTION@@
 int main() {
   D3D10DDI_HDEVICE dev = {0};
   D3DWDDM2_0DDI_RASTERIZER_DESC in = {3, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0, D3DWDDM2_0DDI_CONSERVATIVE_RASTERIZATION_OFF};
   D3D10_DDI_RASTERIZER_DESC out = {};
-  assert(rasterizer10(dev, &in, &out) && out.FillMode == 3 && out.DepthClipEnable == 1);
+  assert(rasterizer10("CreateRasterizerState", dev, &in, &out) && out.FillMode == 3 && out.DepthClipEnable == 1);
   in.ForcedSampleCount = 1;  /* the desktop's FL 11_0 state */
-  assert(rasterizer10(dev, &in, &out) && refusals == 0);
+  assert(rasterizer10("CreateRasterizerState", dev, &in, &out) && refusals == 0);
   /* FL 11_1: 4, 8 and 16 run the TIR variants; other counts are invalid */
   const UINT counts[3] = {4u, 8u, 16u};
-  for (UINT n : counts) { in.ForcedSampleCount = n; assert(rasterizer10(dev, &in, &out) && refusals == 0); }
+  for (UINT n : counts) { in.ForcedSampleCount = n; assert(rasterizer10("CreateRasterizerState", dev, &in, &out) && refusals == 0); }
   in.ForcedSampleCount = 2;
-  assert(!rasterizer10(dev, &in, &out) && refusals == 1);
+  assert(!rasterizer10("CreateRasterizerState", dev, &in, &out) && refusals == 1);
   in.ForcedSampleCount = 0; in.ConservativeRasterizationMode = D3DWDDM2_0DDI_CONSERVATIVE_RASTERIZATION_ON;
-  assert(!rasterizer10(dev, &in, &out) && refusals == 2);
-  assert(!rasterizer10(dev, nullptr, &out));
+  assert(!rasterizer10("CreateRasterizerState", dev, &in, &out) && refusals == 2);
+  assert(!rasterizer10("CreateRasterizerState", dev, nullptr, &out));
   return 0;
 }
 '''

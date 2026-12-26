@@ -32,7 +32,7 @@ BO = WINSYS / 'agx_win32_asahi_bo.c'
 BO_H = WINSYS / 'agx_win32_asahi_bo.h'
 BATCH = WINSYS / 'agx_win32_gpuva_batch.c'
 GENERATOR = ROOT / 'drivers/apple-agx/mesa/scripts/native-asahi-batch-lifecycle.py'
-MESA = Path('/Users/pavel/public_windows/.local/reference/mesa')
+MESA = Path('~/public_windows/.local/reference/mesa').expanduser()
 
 
 def function(text, name):
@@ -76,9 +76,12 @@ typedef struct { int Failed; struct { void *Screen; } Buffers; int Gpuva;
   void *Owner; struct { int (*CpuStorage)(void *,const void *,uint64_t,AGX_WIN32_ASAHI_CPU_STORAGE *); } Ops;
 } AGX_WIN32_ASAHI_BACKEND;
 typedef struct { void *CpuAddress; uint64_t ConstructionSerial; } AGX_WIN32_NATIVE_BO;
-struct windows_bo { struct agx_bo Base; AGX_WIN32_NATIVE_BO Backing; AGX_WIN32_ASAHI_BACKEND *Backend;
+struct windows_bo { struct agx_bo Base; AGX_WIN32_NATIVE_BO Backing; AGX_WIN32_ASAHI_BACKEND *Backend; int Spare;
   struct { uint64_t Allocation; } Gpuva; void *Shadow; int Virtual; /* C53 B1 */ };
 #define AGX_WIN32_ASAHI_FAIL(b, site) ((b)->Failed = (int)(site))
+static int pressure_retry(AGX_WIN32_ASAHI_BACKEND *b,unsigned a,int64_t t) {(void)b;(void)a;(void)t;return 0;}
+static int64_t os_time_get_nano(void) {return 0;}
+#define AgxWin32PerfNote(text) ((void)0)
 static unsigned char device_view[4][0x4000];
 static unsigned maps;
 static uint64_t AgxWin32GpuvaHoldingFence(int *space, uint64_t allocation) { (void)space; (void)allocation; return 0; }
@@ -196,7 +199,7 @@ class ShadowPools(unittest.TestCase):
     def test_shadow_map_and_publish(self):
         text = BO.read_text()
         funcs = '\n'.join(function(text, n) for n in
-                          ('shadow_alloc', 'shadow_free', 'AgxWin32AsahiShadowPublish', 'native_map'))
+                          ('shadow_alloc', 'shadow_free', 'AgxWin32AsahiShadowPublish', 'map_native', 'native_map'))
         for name in ('shadow_alloc', 'AgxWin32AsahiShadowPublish', 'native_map'):
             self.assertIn(name + '(', funcs, name + ' missing')
         flag = re.search(r'(?m)^#define AGX_WIN32_BO_SHADOW .*$', BO_H.read_text())
@@ -208,7 +211,7 @@ class ShadowPools(unittest.TestCase):
         """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? T13 command pools must reuse their authenticated cached map rather than commit a second BO-sized shadow; unproven mappings retain the WC fallback."""
         text = BO.read_text()
         funcs = '\n'.join(function(text, n) for n in
-                          ('shadow_alloc', 'shadow_free', 'AgxWin32AsahiShadowPublish', 'native_map'))
+                          ('shadow_alloc', 'shadow_free', 'AgxWin32AsahiShadowPublish', 'map_native', 'native_map'))
         flag = re.search(r'(?m)^#define AGX_WIN32_BO_SHADOW .*$', BO_H.read_text())
         main = r'''
 static unsigned queries;

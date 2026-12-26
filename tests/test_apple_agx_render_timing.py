@@ -12,19 +12,27 @@ ROOT = Path(__file__).resolve().parents[1]
 class PanelTimingTests(unittest.TestCase):
     def test_target_initialization_preserves_allocator_minimum_refresh_sentinel(self):
         source = (ROOT / 'drivers/apple-agx/render-admission/src/display.c').read_text()
-        helper = re.search(r'static VOID AdmissionFillPanelSignalInfo\(.*?^}',
-                           source, re.S | re.M)
-        init = re.search(
-            r'status = targetSetInterface->pfnCreateNewModeInfo\(targetSet,\s*'
-            r'&targetMode\);(.*?)status = targetSetInterface->pfnAddMode',
-            source, re.S)
-        self.assertIsNotNone(helper)
-        self.assertIsNotNone(init)
+        # 0b4ee48db: one helper adds every target mode, native or scaled.
+        helpers = [re.search(pattern + r'\(.*?^}', source, re.S | re.M) for pattern in (
+            'static VOID AdmissionFillPanelSignalInfo',
+            'static VOID AdmissionFillScaledSignalInfo',
+            'static BOOLEAN AdmissionDisplayTargetIsNative',
+            'static NTSTATUS AdmissionDisplayAddTargetMode')]
+        for helper in helpers:
+            self.assertIsNotNone(helper)
         shim = r'''
 #include <stdint.h>
 #include <string.h>
 #include <assert.h>
 #define VOID void
+#define CONST const
+#define TRUE 1
+#define FALSE 0
+#define APPLE_AGX_SCANOUT_J313_WIDTH 2560u
+#define APPLE_AGX_SCANOUT_J313_HEIGHT 1600u
+#define D3DKMDT_MP_NOTPREFERRED 2u
+typedef uint32_t ULONG,UINT;typedef unsigned long long ULONGLONG;typedef int NTSTATUS,BOOLEAN;
+typedef void *D3DKMDT_HVIDPNTARGETMODESET;
 #define RtlZeroMemory(p,n) memset((p),0,(n))
 #define NT_SUCCESS(s) ((s)>=0)
 #define D3DKMDT_VSS_OTHER 255u
@@ -37,16 +45,24 @@ typedef struct {uint32_t VideoStandard; SIZE2 TotalSize,ActiveSize;
  D3DKMDT_VIDEO_SIGNAL_INFO;
 typedef struct {uint32_t Id; D3DKMDT_VIDEO_SIGNAL_INFO VideoSignalInfo;
  uint32_t Preference; RATIONAL MinimumVSyncFreq;} D3DKMDT_VIDPN_TARGET_MODE;
+typedef struct {
+ NTSTATUS (*pfnCreateNewModeInfo)(void *,D3DKMDT_VIDPN_TARGET_MODE **);
+ NTSTATUS (*pfnAddMode)(void *,D3DKMDT_VIDPN_TARGET_MODE *);
+ NTSTATUS (*pfnReleaseModeInfo)(void *,D3DKMDT_VIDPN_TARGET_MODE *);
+} DXGK_VIDPNTARGETMODESET_INTERFACE;
 '''
-        body = ('\nstatic void initialize(D3DKMDT_VIDPN_TARGET_MODE *targetMode) {'
-                '\nint status=0;\n' + init.group(1) + '\nExit:;\n}\n')
         cases = r'''
+static D3DKMDT_VIDPN_TARGET_MODE mode;
+static unsigned added;
+static NTSTATUS create(void *set,D3DKMDT_VIDPN_TARGET_MODE **out) {(void)set;*out=&mode;return 0;}
+static NTSTATUS add(void *set,D3DKMDT_VIDPN_TARGET_MODE *m) {(void)set;assert(m==&mode);++added;return 0;}
+static NTSTATUS release(void *set,D3DKMDT_VIDPN_TARGET_MODE *m) {(void)set;(void)m;assert(0);return 0;}
 int main(void) {
- D3DKMDT_VIDPN_TARGET_MODE mode = {0};
+ const DXGK_VIDPNTARGETMODESET_INTERFACE sets={create,add,release};
  mode.Id=37;
  mode.MinimumVSyncFreq.Numerator=UINT32_MAX;
  mode.MinimumVSyncFreq.Denominator=UINT32_MAX;
- initialize(&mode);
+ assert(AdmissionDisplayAddTargetMode(&sets,&mode,2560u,1600u)==0 && added==1);
  assert(mode.MinimumVSyncFreq.Numerator==UINT32_MAX);
  assert(mode.MinimumVSyncFreq.Denominator==UINT32_MAX);
  assert(mode.Id==37);
@@ -58,7 +74,7 @@ int main(void) {
 '''
         with tempfile.TemporaryDirectory() as tmp:
             program = Path(tmp) / 'target.c'
-            program.write_text(shim + helper.group(0) + body + cases)
+            program.write_text(shim + '\n'.join(h.group(0) for h in helpers) + cases)
             binary = Path(tmp) / 'target'
             subprocess.run([os.environ.get('CC','clang'),'-std=c11','-Wall','-Wextra',
                             '-Werror','-fsanitize=address,undefined',str(program),

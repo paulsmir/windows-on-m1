@@ -59,7 +59,22 @@ typedef struct AGX_WGL_ADAPTER {
   AGX_WIN32_ASAHI_OWNER_OPS OwnerOperations;
   struct pipe_screen *Screen;
   HRESULT Failure;
+  UINT Step;           /* AGX_WGL_STEP_*: the step that failed */
+  NTSTATUS StepStatus; /* what the kernel answered to a step of our own */
 } AGX_WGL_ADAPTER;
+
+/* OBS-GAMES 2026-12-24: a refused screen makes opengl32 render with
+ * Microsoft's software OpenGL 1.1, and the line carried no reason. */
+enum {
+  AGX_WGL_STEP_THUNKS = 1,     /* a gdi32 D3DKMT export is missing */
+  AGX_WGL_STEP_OPEN_ADAPTER,   /* D3DKMTOpenAdapterFromHdc */
+  AGX_WGL_STEP_CREATE_DEVICE,  /* D3DKMTCreateDevice: see Wom1DeviceGate */
+  AGX_WGL_STEP_BRIDGE,         /* bridge handles */
+  AGX_WGL_STEP_RUNTIME_ADAPTER, /* device info size, version or content */
+  AGX_WGL_STEP_RUNTIME_DEVICE, /* context, paging queue, fence */
+  AGX_WGL_STEP_SCREEN,         /* the Mesa screen */
+  AGX_WGL_STEP_RESOURCE_CREATE
+};
 
 static AGX_WGL_ADAPTER *AgxWgl;
 
@@ -74,6 +89,8 @@ extern void (*AgxWin32FirstFaultHook)(unsigned site, uintptr_t context,
 extern void (*AgxWin32VdmTraceHook)(uint64_t va, const uint32_t *words,
                                     unsigned count, unsigned draws);
 extern void (*AgxWin32PerfHook)(const char *message);
+extern void (*AgxWin32PassStoreHook)(const uint32_t *values, unsigned count);
+void agx_win32_pass_store_last(void);
 }
 
 static void wgl_batch_refusal(unsigned kind, unsigned site, unsigned d0, unsigned d1) {
@@ -191,9 +208,55 @@ static BOOL wgl_deep_diagnostics(void) {
   return enabled > 0;
 }
 
+/* OpenGL 3.0 requires 4x multisampling, and Mesa then derives every later
+ * version from it: without it the ICD stays at OpenGL 2.1 however much the
+ * GPU can do (Mesa main/version.c compute_version). The KMD encodes 2x and 4x
+ * renders for D3D (D3D-G5), so the ICD advertises them too; a renderer that
+ * asks for a 4x framebuffer (EXP1162) now gets one. APPLE_AGX_GL_MSAA=0 in a
+ * process's environment returns it to single-sampled OpenGL 2.1. */
+static int wgl_multisample(void) {
+  char value[4];
+  return !(GetEnvironmentVariableA("APPLE_AGX_GL_MSAA", value, sizeof(value)) == 1u &&
+           value[0] == '0');
+}
+
 static void wgl_note(const char *stage, HRESULT status) {
   UINT values[1] = {AgxWgl ? AgxWgl->Bridge.Receipt.LastFailedOp : 0u};
   AdmissionUmdDiagnostic(stage, status, values, 1u);
+}
+
+/* reject-wgl-screen-create: failed bridge op (AGX_KMT_GPUVA_OP), step, NTSTATUS
+ * of our own D3DKMT call, NTSTATUS of the failed bridge op, device info
+ * version and size this DLL was built with, adapter LUID low. */
+static void wgl_screen_refusal(const AGX_WGL_ADAPTER *a, HRESULT status) {
+  UINT values[7] = {(UINT)a->Bridge.Receipt.LastFailedOp, a->Step,
+                    (UINT)a->StepStatus,
+                    (UINT)a->Bridge.Receipt.LastFailedStatus,
+                    AGX_WIN32_DEVICE_INFO_VERSION,
+                    (UINT)sizeof(a->Runtime.DeviceInfo), a->Luid.LowPart};
+  AdmissionUmdDiagnostic("reject-wgl-screen-create", status, values, 7u);
+}
+
+/* One line per kernel call of open_adapter, once per process. Open: NTSTATUS,
+ * GetObjectType of the DC (3 display, 10 memory), its window and whether that is
+ * visible, DC width and height, adapter handle, LUID, VidPn source. */
+static void wgl_open_note(const AGX_WGL_ADAPTER *a, HDC hdc, NTSTATUS status) {
+  HWND window = WindowFromDC(hdc);
+  UINT values[10] = {(UINT)status, GetObjectType(hdc), (UINT)(UINT_PTR)window,
+                     window ? (UINT)IsWindowVisible(window) : 0u,
+                     (UINT)GetDeviceCaps(hdc, HORZRES),
+                     (UINT)GetDeviceCaps(hdc, VERTRES), a->AdapterHandle,
+                     a->Luid.LowPart, (UINT)a->Luid.HighPart, a->VidPnSourceId};
+  AdmissionUmdDiagnostic(status < 0 ? "reject-wgl-open-adapter" : "wgl-open-adapter",
+                         AgxKmtGpuvaResult(status), values, 10u);
+}
+
+/* Create: NTSTATUS, adapter handle, device handle. The KMD's own answer and
+ * the live device count are in Wom1DeviceGate. */
+static void wgl_device_note(const AGX_WGL_ADAPTER *a, NTSTATUS status) {
+  UINT values[3] = {(UINT)status, a->AdapterHandle, a->DeviceHandle};
+  AdmissionUmdDiagnostic(status < 0 ? "reject-wgl-create-device" : "wgl-create-device",
+                         AgxKmtGpuvaResult(status), values, 3u);
 }
 
 static HRESULT open_adapter(AGX_WGL_ADAPTER *a, HDC hdc) {
@@ -201,22 +264,29 @@ static HRESULT open_adapter(AGX_WGL_ADAPTER *a, HDC hdc) {
   D3DKMT_OPENADAPTERFROMHDC open;
   D3DKMT_CREATEDEVICE create;
   NTSTATUS status;
+  a->Step = AGX_WGL_STEP_THUNKS;
   if (!gdi || !AgxKmtThunksLoad(&a->Kmt)) return E_NOINTERFACE;
   *(FARPROC *)&a->OpenAdapterFromHdc = GetProcAddress(gdi, "D3DKMTOpenAdapterFromHdc");
   *(FARPROC *)&a->CreateDevice = GetProcAddress(gdi, "D3DKMTCreateDevice");
   if (!a->OpenAdapterFromHdc || !a->CreateDevice) return E_NOINTERFACE;
   ZeroMemory(&open, sizeof(open));
   open.hDc = hdc;
-  status = a->OpenAdapterFromHdc(&open);
+  a->Step = AGX_WGL_STEP_OPEN_ADAPTER;
+  status = a->StepStatus = a->OpenAdapterFromHdc(&open);
+  if (status >= 0) {
+    a->AdapterHandle = open.hAdapter;
+    a->Luid = open.AdapterLuid;
+    a->VidPnSourceId = open.VidPnSourceId;
+  }
+  wgl_open_note(a, hdc, status);
   if (status < 0) return AgxKmtGpuvaResult(status);
-  a->AdapterHandle = open.hAdapter;
-  a->Luid = open.AdapterLuid;
-  a->VidPnSourceId = open.VidPnSourceId;
   ZeroMemory(&create, sizeof(create));
   create.hAdapter = open.hAdapter;
-  status = a->CreateDevice(&create);
+  a->Step = AGX_WGL_STEP_CREATE_DEVICE;
+  status = a->StepStatus = a->CreateDevice(&create);
+  if (status >= 0) a->DeviceHandle = create.hDevice;
+  wgl_device_note(a, status);
   if (status < 0) return AgxKmtGpuvaResult(status);
-  a->DeviceHandle = create.hDevice;
   return S_OK;
 }
 
@@ -225,8 +295,10 @@ static HRESULT open_adapter(AGX_WGL_ADAPTER *a, HDC hdc) {
 static HRESULT open_runtime(AGX_WGL_ADAPTER *a) {
   D3D10DDIARG_OPENADAPTER open;
   D3D10DDIARG_CREATEDEVICE create;
-  HRESULT result = AgxKmtGpuvaBridgeInitialize(&a->Bridge, &a->Kmt,
-                                               a->AdapterHandle, a->DeviceHandle);
+  HRESULT result;
+  a->Step = AGX_WGL_STEP_BRIDGE;
+  result = AgxKmtGpuvaBridgeInitialize(&a->Bridge, &a->Kmt,
+                                       a->AdapterHandle, a->DeviceHandle);
   if (FAILED(result)) return result;
   a->Bridge.Receipt.ScanWaits = wgl_deep_diagnostics();
   ZeroMemory(&open, sizeof(open));
@@ -234,6 +306,7 @@ static HRESULT open_runtime(AGX_WGL_ADAPTER *a) {
   open.Interface = D3DWDDM1_3_DDI_INTERFACE_VERSION;
   open.Version = D3DWDDM1_3_DDI_BUILD_VERSION;
   open.pAdapterCallbacks = &a->Bridge.AdapterCallbacks;
+  a->Step = AGX_WGL_STEP_RUNTIME_ADAPTER;
   result = AdmissionUmdRuntimeAdapterInitialize(&a->Runtime, &open);
   if (FAILED(result)) return result;
   ZeroMemory(&create, sizeof(create));
@@ -244,6 +317,7 @@ static HRESULT open_runtime(AGX_WGL_ADAPTER *a) {
   create.pKTCallbacks = &a->Bridge.DeviceCallbacks;
   create.p11UMCallbacks = &a->Bridge.CoreCallbacks;
   create.DXGIBaseDDI.pDXGIBaseCallbacks = &a->Bridge.DxgiCallbacks;
+  a->Step = AGX_WGL_STEP_RUNTIME_DEVICE;
   return AdmissionUmdRuntimeDeviceInitialize(&a->Device, &a->Runtime, &create);
 }
 
@@ -258,6 +332,7 @@ static struct pipe_screen *wgl_screen_create(HDC hdc) {
   AgxWin32BackendFailHook = wgl_backend_fail;
   AgxWin32FirstFaultHook = wgl_first_fault;
   AgxWin32VdmTraceHook = wgl_vdm_trace;
+  AgxWin32PassStoreHook = AdmissionUmdPassStoreReceipt;
   /* EXP1206: a perf hook makes the winsys format every perf note. */
   AgxWin32PerfHook = wgl_deep_diagnostics() ? wgl_perf_note : NULL;
   AgxWin32AsahiDrawPhasesOn = wgl_deep_diagnostics();
@@ -265,18 +340,21 @@ static struct pipe_screen *wgl_screen_create(HDC hdc) {
   result = open_adapter(a, hdc);
   if (SUCCEEDED(result)) result = open_runtime(a);
   if (SUCCEEDED(result)) {
+    a->Step = AGX_WGL_STEP_SCREEN;
     a->Owner.Device = &a->Device;
     a->Owner.Backend = &a->Backend;
     /* Every Mesa WGL pixel format has depth: GL windows submit ZLS. */
     a->Backend.ZlsAttachments = 1;
+    a->Backend.Multisample = wgl_multisample();
     AdmissionUmdAsahiOwnerOperations(&a->OwnerOperations);
     a->Screen = AgxWin32AsahiScreenCreateForWindows(&a->Backend, &a->Device.Screen,
         &a->OwnerOperations, &a->Owner, AdmissionUmdAsahiBatchOperations());
     if (!a->Screen)
       result = FAILED(a->Device.LastScreenError) ? a->Device.LastScreenError : E_FAIL;
-    else if (!a->Screen->resource_create)
+    else if (!a->Screen->resource_create) {
+      a->Step = AGX_WGL_STEP_RESOURCE_CREATE;
       result = E_NOINTERFACE;
-    else {
+    } else {
       AgxWglResourceCreate = a->Screen->resource_create;
       a->Screen->resource_create = wgl_resource_create;
       /* EXP1183: merge GL multi-draws before Asahi splits them per draw. */
@@ -285,7 +363,8 @@ static struct pipe_screen *wgl_screen_create(HDC hdc) {
     }
   }
   a->Failure = result;
-  wgl_note(SUCCEEDED(result) ? "wgl-screen-create" : "reject-wgl-screen-create", result);
+  if (SUCCEEDED(result)) wgl_note("wgl-screen-create", result);
+  else wgl_screen_refusal(a, result);
   /* G2 HW3 receipt-only: which present callbacks opengl32 handed the ICD
    * (DrvSetCallbackProcs, before the first context): PresentBuffers,
    * GetAdapterLuid, CheckFullscreenSupport, PresentToRedirectionSurface,
@@ -649,6 +728,9 @@ static DWORD WINAPI wgl_sampler_main(LPVOID parameter) {
       wgl_sample_add((ULONG_PTR)context.Eip);
       wgl_sample_callers((ULONG_PTR)context.Eip, stack, got / sizeof(DWORD));
     }
+#elif defined(_M_X64)
+    ResumeThread(game);
+    if (ok) wgl_sample_add((ULONG_PTR)context.Rip);
 #else
     ResumeThread(game);
     if (ok) wgl_sample_add((ULONG_PTR)context.Pc);
@@ -847,6 +929,12 @@ static BOOL wgl_kmt_create(AGX_WGL_KMT_SOURCE *s, HWND window, unsigned width,
     return FALSE;
   }
   description.Size = (description.Size + 127ULL) & ~127ULL;
+  /* PITCH-2: the size rule every open path applies (render_allocation.h) */
+  if (AdmissionPresentationSizeCheck(description.Width, description.Height, description.Size,
+          AdmissionUmdPresentationClassMaximumBytes(&AgxWgl->Device)) != ADMISSION_PRESENTATION_SIZE_OK) {
+    wgl_note("reject-wgl-kmt-size", E_INVALIDARG);
+    return FALSE;
+  }
   ZeroMemory(&info, sizeof(info));
   ZeroMemory(&allocate, sizeof(allocate));
   info.pPrivateDriverData = &description;
@@ -872,7 +960,7 @@ static BOOL wgl_kmt_create(AGX_WGL_KMT_SOURCE *s, HWND window, unsigned width,
   }
   s->Image = AgxWin32AsahiImportLinearColor32(AgxWgl->Screen, &s->Buffer,
       description.Width, description.Height, description.Pitch, description.Size,
-      AgxWin32AsahiLinearFormatBgra8Unorm);
+      AgxWin32AsahiLinearFormatBgra8Unorm, 0); /* every present writes it whole */
   if (!s->Image) {
     wgl_note("reject-wgl-kmt-import", E_FAIL);
     (void)AgxWin32ScreenDestroyBuffer(&AgxWgl->Device.Screen, &s->Buffer);
@@ -914,8 +1002,10 @@ static AGX_WGL_KMT_SOURCE *wgl_kmt_get(HWND window, unsigned width, unsigned hei
   return free_source;
 }
 
-#if WINVER >= 0xA00 && defined(_M_IX86)
-/* The x86 layout opengl32 reads (EXP1227, SysWOW64\opengl32.dll). */
+#if WINVER >= 0xA00
+/* The layout opengl32 reads (EXP1227, SysWOW64\opengl32.dll). The structure of
+ * gldrv.h (10.0.26100 and the pinned 10.0.28000 WDK) has these offsets for x86
+ * and for 64-bit processes: its two pointers stand on 8-byte bounds. */
 static_assert(offsetof(PRESENTTOREDIRECTIONSURFACECB, hContext) == 0x4, "opengl32 ABI");
 static_assert(offsetof(PRESENTTOREDIRECTIONSURFACECB, hSource) == 0x8, "opengl32 ABI");
 static_assert(offsetof(PRESENTTOREDIRECTIONSURFACECB, hDestination) == 0xc, "opengl32 ABI");
@@ -926,6 +1016,12 @@ static_assert(offsetof(PRESENTTOREDIRECTIONSURFACECB, broadcastContextCount) == 
 static_assert(offsetof(PRESENTTOREDIRECTIONSURFACECB, broadcastSrcAllocation) == 0x134, "opengl32 ABI");
 static_assert(offsetof(PRESENTTOREDIRECTIONSURFACECB, cbPrivateDriverDataSize) == 0x334, "opengl32 ABI");
 static_assert(offsetof(PRESENTTOREDIRECTIONSURFACECB, pPrivateDriverData) == 0x338, "opengl32 ABI");
+static_assert(sizeof(PRESENTTOREDIRECTIONSURFACECB) == 0x340, "opengl32 ABI");
+static_assert(offsetof(PRESENTTOREDIRECTIONSURFACECB, broadcastDstAllocation) == 0x234, "opengl32 ABI");
+/* PRESENTBUFFERSCB differs: a pointer stands before the rectangle. */
+static_assert(offsetof(PRESENTBUFFERSCB, pPrivData) == 0x10, "opengl32 ABI");
+static_assert(offsetof(PRESENTBUFFERSCB, updateRect) == 0x10 + sizeof(void *), "opengl32 ABI");
+static_assert(sizeof(PRESENTBUFFERSCB) == 0x20 + sizeof(void *), "opengl32 ABI");
 #endif
 
 /* G2 HW3b: open the window's redirection surface (opengl32's hSurface) on
@@ -953,7 +1049,10 @@ static UINT wgl_redirect_open(AGX_WGL_KMT_SOURCE *s, HANDLE shared, LONG *status
   memcpy(&d, s->Surface.AllocationPrivate, sizeof(d));
   if (s->Surface.AllocationPrivateBytes != sizeof(d) || !AdmissionAllocationDescriptionValid(&d) ||
       d.BytesPerPixel != 4u ||
-      (d.Format != (UINT)D3DDDIFMT_A8R8G8B8 && d.Format != (UINT)D3DDDIFMT_A8B8G8R8)) {
+      (d.Format != (UINT)D3DDDIFMT_A8R8G8B8 && d.Format != (UINT)D3DDDIFMT_A8B8G8R8) ||
+      /* PITCH-2: the create path's size rule */
+      AdmissionPresentationSizeCheck(d.Width, d.Height, d.Size,
+          AdmissionUmdPresentationClassMaximumBytes(&AgxWgl->Device)) != ADMISSION_PRESENTATION_SIZE_OK) {
     *status = (LONG)d.Format;
     return AGX_WGL_REDIRECT_DESCRIPTION;
   }
@@ -974,7 +1073,7 @@ static UINT wgl_redirect_open(AGX_WGL_KMT_SOURCE *s, HANDLE shared, LONG *status
   format = d.Format == (UINT)D3DDDIFMT_A8R8G8B8 ? AgxWin32AsahiLinearFormatBgra8Unorm
                                                : AgxWin32AsahiLinearFormatRgba8Unorm;
   s->DestinationImage = AgxWin32AsahiImportLinearColor32(AgxWgl->Screen, &s->DestinationBuffer,
-      d.Width, d.Height, d.Pitch, d.Size, format);
+      d.Width, d.Height, d.Pitch, d.Size, format, 1); /* the window surface: its frame is not ours */
   if (!s->DestinationImage) {
     *status = (LONG)E_FAIL;
     (void)AgxWin32ScreenDestroyBuffer(&AgxWgl->Device.Screen, &s->DestinationBuffer);
@@ -1700,6 +1799,10 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved
     stw_cleanup_thread();
     break;
   case DLL_PROCESS_DETACH:
+    /* The screen lives as long as the process: this is its last row. Neither
+     * call waits for a lock (a terminated thread may own it). */
+    agx_win32_pass_store_last();
+    AdmissionUmdDiagnosticFlush();
     if (reserved == NULL) {
       /* FreeLibrary. */
       stw_cleanup_thread();

@@ -11,6 +11,7 @@
 #include "apple_agx_render_template_rebase.h"
 #include "apple_agx_g4_builder.h"
 #include "apple_agx_render_manager.h"
+#include "apple_agx_gdi_job.h"
 #include "apple_agx_present_job.h"
 
 /* G2 HW2b: a present blt the KMD runs as a compute job in the presenting
@@ -22,7 +23,20 @@ typedef struct _ADMISSION_PRESENT_COMPUTE {
   APPLE_AGX_PRESENT_RECT SourceRect, DestinationRect;
   APPLE_AGX_PRESENT_RECT Rects[APPLE_AGX_PRESENT_MAX_RECTS];
   APPLE_AGX_U32 RectCount, Fill, Colour;
+  /* Not null: a GDI job (DxgkDdiRenderGdi) instead of a blt. Arena is then
+   * the process's GDI arena and every other member above is unused. */
+  APPLE_AGX_GDI_JOB *Gdi;
 } ADMISSION_PRESENT_COMPUTE;
+
+static __inline APPLE_AGX_GDI_ARENA AdmissionPresentGdiArena(
+    const ADMISSION_PRESENT_COMPUTE *Present) {
+  APPLE_AGX_GDI_ARENA arena;
+  arena.Cpu = Present->Arena.Cpu;
+  arena.Va = Present->Arena.Va;
+  arena.Bytes = Present->Arena.Bytes;
+  arena.UscBase = Present->Arena.UscBase;
+  return arena;
+}
 
 typedef struct _ADMISSION_BACKEND_IMAGE {
   APPLE_AGX_RENDER_TEMPLATE_ROOTS Roots;
@@ -164,6 +178,9 @@ APPLE_AGX_BOOL AdmissionBackendImageBindG4Submission(
 APPLE_AGX_BOOL AdmissionBackendImageBindG4Compute(
     ADMISSION_BACKEND_IMAGE *Image, APPLE_AGX_U32 Fence,
     const APPLE_AGX_G4_COMPUTE_ENVELOPE *Envelope);
+/* What the bind and the worker's build demand of a present or GDI job. */
+APPLE_AGX_BOOL AdmissionPresentComputeValid(
+    const ADMISSION_PRESENT_COMPUTE *Present);
 APPLE_AGX_BOOL AdmissionBackendImageBindPresentCompute(
     ADMISSION_BACKEND_IMAGE *Image, APPLE_AGX_U32 Fence,
     const ADMISSION_PRESENT_COMPUTE *Present);

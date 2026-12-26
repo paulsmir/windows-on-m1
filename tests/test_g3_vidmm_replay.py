@@ -94,6 +94,13 @@ class G3VidMmReplayTests(unittest.TestCase):
                          G3_REPLAY_PROFILE=profile), text=True, capture_output=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
+    def test_heap_growth_is_counted_once(self):
+        # Receipt-only: one growth of the TVB heap is one HEAP_GROW count.
+        r = subprocess.run([sys.executable, str(REPLAY)], cwd=ROOT,
+            env=dict(os.environ, G3_REPLAY_R137="1", G3_REPLAY_R137_COMBINED="1",
+                     G3_REPLAY_R137_HEAP_GROW_COUNT="1"), text=True, capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_r137_production_escape_ownership_and_quota(self):
         for profile in ("16", "64"):
             r = subprocess.run([sys.executable, str(REPLAY)], cwd=ROOT,

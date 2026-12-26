@@ -131,7 +131,7 @@ class BufferMapFailure(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         owner = (root/'drivers/apple-agx/mesa/winsys/agx_d3d12_windows.cpp').read_text()
         start = owner.index('extern "C" HRESULT AgxD3d12OwnerReadBuffer(')
-        end = owner.index('\nextern "C"', start+1)
+        end = owner.index('\n}\n', start)+3
         harness = r'''
 #include <cassert>
 #include <cstring>

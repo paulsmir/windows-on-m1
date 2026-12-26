@@ -80,7 +80,7 @@ struct agx_context { struct { struct pipe_screen *screen; } base; int any_faults
 struct agx_batch {
   struct agx_context *ctx; void *windows_batch; int compute;
   struct agx_encoder vdm, cdm;
-  struct { unsigned bit_count; uint32_t handles[8]; unsigned count; } bo_list;
+  struct { unsigned bit_count; uint32_t handles[2048]; unsigned count; } bo_list;
   struct agx_pool pool, pipeline_pool;
   struct { struct agx_bo *bo; } sampler_heap;
 };
@@ -103,7 +103,7 @@ static void *agx_bo_map(struct agx_bo *bo) { return bo->_map; }
 #define AGX_BATCH_FOREACH_BO_HANDLE(batch, handle) \
   for (unsigned _i = 0; _i < (batch)->bo_list.count && ((handle) = (int)(batch)->bo_list.handles[_i], 1); ++_i)
 /* BO registry: every created or registered BO has a GPUVA view. */
-static struct agx_bo *bos[32]; static unsigned nbos; static uint64_t next_va = 0x2000000ULL;
+static struct agx_bo *bos[2048]; static unsigned nbos; static uint64_t next_va = 0x2000000ULL;
 static struct agx_bo *make_bo(size_t size) {
   struct agx_bo *bo = calloc(1, sizeof(*bo)); struct agx_va *va = calloc(1, sizeof(*va));
   bo->size = (size + 0xffffu) & ~(size_t)0xffffu; bo->_map = calloc(1, bo->size);
@@ -130,9 +130,9 @@ static struct agx_bo *AgxWin32AsahiLookupBo(struct agx_device *d, int handle) {
   (void)d; for (unsigned i = 0; i < nbos; ++i) if ((int)bos[i]->handle == handle) return bos[i];
   return NULL;
 }
-static struct agx_batch *writer_of[256];
+static struct agx_batch *writer_of[4096];
 static struct agx_batch *agx_writer_get(struct agx_context *ctx, unsigned handle) {
-  (void)ctx; return handle < 256u ? writer_of[handle] : NULL;
+  (void)ctx; return handle < 4096u ? writer_of[handle] : NULL;
 }
 static int AgxWin32AsahiShadowPublish(struct agx_bo *bo, size_t bytes) { (void)bo; (void)bytes; return 1; }
 static int retire_held(struct agx_batch *batch, AGX_WIN32_ASAHI_BACKEND *b) { (void)batch; (void)b; return 1; }
@@ -140,7 +140,7 @@ void (*AgxWin32BatchRefusalHook)(unsigned, unsigned, unsigned, unsigned);
 /* The submission the KMD would receive. */
 static struct {
   unsigned calls, count, written_count;
-  AGX_WIN32_GPUVA_BO refs[32], written[16], command;
+  AGX_WIN32_GPUVA_BO refs[2048], written[2048], command;
   uint32_t command_bytes, private_bytes;
   unsigned char private_data[256];
 } sub;
@@ -148,7 +148,7 @@ int AgxWin32GpuvaSubmit(AGX_WIN32_GPUVA_SPACE *s, const AGX_WIN32_GPUVA_BO *cons
     unsigned count, const AGX_WIN32_GPUVA_BO *command, uint32_t command_bytes,
     const AGX_WIN32_GPUVA_BO *const *written, unsigned written_count,
     const void *private_data, uint32_t private_bytes, uint64_t *fence) {
-  (void)s; ++sub.calls; assert(count <= 32u && written_count <= 16u && private_bytes <= 256u);
+  (void)s; ++sub.calls; assert(count <= 2048u && written_count <= count && private_bytes <= 256u);
   sub.count = count; sub.written_count = written_count; sub.command = *command;
   sub.command_bytes = command_bytes; sub.private_bytes = private_bytes;
   for (unsigned i = 0; i < count; ++i) sub.refs[i] = *refs[i];
@@ -276,6 +276,21 @@ int main(void) {
   /* The rejected capsule is released like a retired one. */
   assert(AgxWin32AsahiBatchRelease(&batch) && !batch.windows_batch);
   assert(timestamp_bo->refs == 0);
+  /* A dispatch over a large descriptor table writes 1500 buffers: all of them
+   * are submitted as written (the list was a stack array of 1024). */
+  AGX_G4_BATCH *m = calloc(1, sizeof(*m)); batch.windows_batch = m;
+  refuse_create_at = 0; b.Failed = 0; m->Timestamp = make_bo(sizeof(uint64_t));
+  batch.bo_list.count = 0;
+  for (unsigned i = 0; i < 1500u; ++i) {
+    struct agx_bo *out = make_bo(0x100);
+    writer_of[out->handle] = &batch; batch.bo_list.handles[batch.bo_list.count++] = out->handle;
+  }
+  batch.bo_list.bit_count = batch.bo_list.count;
+  assert(AgxWin32AsahiBatchFinishCompute(&batch, &command) && !b.Failed && sub.calls == 2u);
+  assert(sub.written_count == 1501u && sub.count > 1501u);
+  for (unsigned i = 0; i < 1500u; ++i) {
+    assert(sub.written[i + 1u].Allocation == AgxWin32AsahiLookupBo(b.Native, (int)batch.bo_list.handles[i])->view.Allocation);
+  }
   puts("g2 winsys compute envelope: PASS");
   return 0;
 }
@@ -293,9 +308,7 @@ class WinsysComputeEnvelope(unittest.TestCase):
             "AgxWin32AsahiBatchComputeEnter",
             "AgxWin32AsahiBatchComputeLeave", "AgxWin32AsahiBatchComputeFinalize",
             "AgxWin32AsahiBatchFinishCompute", "release_lease", "AgxWin32AsahiBatchRelease"))
-        written_limit = next(line for line in source.splitlines()
-                             if line.startswith("#define AGX_G4_WRITTEN_LIMIT"))
-        program = PROGRAM.replace("@@FUNCTIONS@@", written_limit + "\n" + functions)
+        program = PROGRAM.replace("@@FUNCTIONS@@", functions)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "compute.c"
             exe = Path(directory) / "compute"

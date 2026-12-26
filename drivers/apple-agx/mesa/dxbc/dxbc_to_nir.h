@@ -23,6 +23,14 @@ extern "C" {
 
 struct nir_shader;
 struct nir_shader_compiler_options;
+struct nir_builder;
+struct nir_def;
+
+/* binding tier 3: the four dwords at register 'row' of the constant buffer at
+ * index 'heap' of the descriptor heap, through the texture descriptor of its
+ * heap form (a texel per 16-byte register; a read past the view returns 0,
+ * as D3D12 wants of a CBV descriptor) */
+struct nir_def *dxbc_nir_heap_cbv_row(struct nir_builder *b, struct nir_def *heap, struct nir_def *row);
 
 /* Binding conventions for shader model 5 resources (the frontend binds to
  * match): a typed UAV u# is image slot #, a raw or structured UAV u# is
@@ -35,6 +43,11 @@ struct nir_shader_compiler_options;
  * 32.  The 64 slots of the D3D11.1 DDI use dxbc_translate_tokens_uav64. */
 #define DXBC_NIR_MAX_UAVS 8
 #define DXBC_NIR_UAV_COUNTER_SLOT DXBC_NIR_MAX_UAVS
+/* SRV-1 (DXBC_BINDING_SRV_SSBO): raw/structured SRV slot t < 16 is also
+ * shader-buffer slot DXBC_NIR_SRV_SSBO_SLOT + t (read-only), after the UAV
+ * buffers and counters; the texel-buffer view stays bound for resinfo */
+#define DXBC_NIR_SRV_SSBO_SLOT (2 * DXBC_NIR_MAX_UAVS)
+#define DXBC_NIR_MAX_SRV_SSBOS 16
 
 /* D3D11.1 (feature level 11_1): UAV registers u0..u63
  * (D3D11_1_UAV_SLOT_COUNT). Typed views move to consecutive images in
@@ -80,6 +93,11 @@ dxbc_to_nir_hs(const struct dxbc_program *program,
 /* RC74: a compute shader's run-time indexed temp arrays larger than this go
  * to the AGX stack (dxbc_nir_finalize) */
 #define DXBC_NIR_SCRATCH_ARRAY_BYTES 64
+/* agx_preprocess_nir's own limit for one array, in any stage */
+#define DXBC_NIR_ASAHI_SCRATCH_ARRAY_BYTES 256
+/* In any stage, arrays too small for the stack one by one go there when
+ * together they hold more than the register file (128 dwords). */
+#define DXBC_NIR_SCRATCH_SUM_BYTES 512
 
 /* The finalization tgsi_to_nir applies before handing NIR to a driver
  * without screen->finalize_nir (Asahi): lower returns and continue
@@ -96,8 +114,15 @@ void dxbc_nir_finalize(struct nir_shader *nir);
  * uav_slots (constant slot indices only) ACCESS_IN_BOUNDS, which the D3D
  * buffer-robustness lowering (winsys/agx_win32_d3d_robustness.h) leaves
  * unchecked and whole (vector). Descriptor-table views keep their checks.
- * Returns whether anything was marked. */
-bool dxbc_nir_mark_root_views(struct nir_shader *nir, uint32_t cbv_slots, uint32_t uav_slots);
+ * used (or NULL) receives the slots that now have an unchecked access, [0]
+ * constant buffers and [1] shader buffers: such a slot must never run
+ * unbound. Returns whether anything was marked. */
+bool dxbc_nir_mark_root_views(struct nir_shader *nir, uint32_t cbv_slots, uint32_t uav_slots, uint32_t used[2]);
+
+/* A driver-internal shader beside an application's bindings: constant buffer
+ * `from` is read from slot `to`. False, with the shader unchanged, when a
+ * load names its slot at run time. */
+bool dxbc_nir_move_constant_buffer(struct nir_shader *nir, unsigned from, unsigned to);
 
 /* Asahi's integer pixel-coordinate lowering requires frontend fragment-center
  * normalization. Call exactly once on a fresh fragment shader, before handing
@@ -209,6 +234,24 @@ bool dxbc_nir_srv_dimensions(const struct nir_shader *nir,
  * False for dynamic/ambiguous/unhandled image bindings; output is cleared. */
 bool dxbc_nir_uav_dimensions(const struct nir_shader *nir,
                             uint8_t dimensions[DXBC_UAV_DIMENSION_SLOTS]);
+
+/* OV6c (job-tracker ranges only): how the translated shader reaches
+ * UAV-class memory. 2 it writes globally visible memory (a UAV store or
+ * atomic, an SSBO/global store or atomic: nir_intrinsic_writes_external_memory);
+ * 1 it only reads such memory (any image, SSBO, global or atomic intrinsic,
+ * by name, or a deref access to SSBO/global variables); 0 none. A NULL shader
+ * counts as 2. Read-only; gather before native consumes NIR. */
+#define DXBC_NIR_MEMORY_NONE 0u
+#define DXBC_NIR_MEMORY_READ 1u
+#define DXBC_NIR_MEMORY_WRITE 2u
+unsigned dxbc_nir_memory_access(const struct nir_shader *nir);
+
+/* R5 overlap (agx_d3d12_ta_proof.h): the UAV slots the translated shader stores
+ * nothing to, bit i for u-slot i (its hidden counter included), and in
+ * DXBC_NIR_NO_TABLE_STORE that it stores through no descriptor-heap view. A
+ * store the pass cannot attribute to one slot clears everything, as does a
+ * NULL shader: 0 always means "may write". Gather before native consumes NIR. */
+uint32_t dxbc_nir_uav_no_store(const struct nir_shader *nir);
 
 /* The thread-group size (dcl_thread_group) and groupshared bytes of a
  * translated compute shader: the block the frontend's Dispatch launches and

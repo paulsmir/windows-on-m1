@@ -702,16 +702,87 @@ static_index(const struct dxbc_index *index)
           !index->relative && index->imm <= UINT32_MAX;
 }
 
+/* the bindings of the program being prepared, in declaration order */
+struct binding_list {
+   struct dxbc_binding *at;
+   uint32_t count, capacity;
+};
+
+static bool
+binding_add(struct binding_list *list, struct dxbc_binding binding)
+{
+   if (list->count == list->capacity) {
+      const uint32_t grown = list->capacity ? 2 * list->capacity : 64;
+      struct dxbc_binding *at = realloc(list->at, grown * sizeof(*at));
+      if (!at)
+         return false;
+      list->at = at;
+      list->capacity = grown;
+   }
+   list->at[list->count++] = binding;
+   return true;
+}
+
+/* What maps of more than DXBC_BINDING_MAP_MAX bindings share, one copy per
+ * content for the life of the process: a shader translated again adds none. */
+struct binding_tail {
+   struct binding_tail *next;
+   uint32_t count;
+   struct dxbc_binding at[];
+};
+static struct binding_tail *binding_tails;
+
 static const struct dxbc_binding *
-binding_id(const struct dxbc_binding_map *map, unsigned kind, uint32_t id)
+binding_tail(const struct dxbc_binding *bindings, uint32_t count)
+{
+   const size_t bytes = count * sizeof(*bindings);
+   struct binding_tail *head = __atomic_load_n(&binding_tails, __ATOMIC_ACQUIRE);
+   struct binding_tail *searched = NULL, *tail = NULL;
+   for (;;) {
+      /* after a lost exchange: what other threads added meanwhile, which may
+       * be this content (maps are compared by the pointer) */
+      for (struct binding_tail *t = head; t != searched; t = t->next)
+         if (t->count == count && !memcmp(t->at, bindings, bytes)) {
+            free(tail);
+            return t->at;
+         }
+      if (!tail) {
+         if (!(tail = malloc(sizeof(*tail) + bytes)))
+            return NULL;
+         tail->count = count;
+         memcpy(tail->at, bindings, bytes);
+      }
+      tail->next = searched = head;
+      if (__atomic_compare_exchange_n(&binding_tails, &head, tail, true, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
+         return tail->at;
+   }
+}
+
+int
+dxbc_binding_map_fill(struct dxbc_binding_map *map, const struct dxbc_binding *bindings, uint32_t count)
+{
+   memset(map, 0, sizeof(*map));
+   const uint32_t own = count < DXBC_BINDING_MAP_MAX ? count : DXBC_BINDING_MAP_MAX;
+   if (count > own && !(map->more = binding_tail(bindings + own, count - own)))
+      return 0;
+   if (own)
+      memcpy(map->bindings, bindings, own * sizeof(*bindings));
+   map->count = count;
+   map->active = 1;
+   return 1;
+}
+
+static const struct dxbc_binding *
+binding_id(const struct binding_list *map, unsigned kind, uint32_t id)
 {
    for (unsigned i = 0; i < map->count; ++i)
-      if (map->bindings[i].kind == kind && map->bindings[i].id == id)
-         return &map->bindings[i];
+      if (map->at[i].kind == kind && map->at[i].id == id)
+         return &map->at[i];
    return NULL;
 }
 
-/* C34: whether a range may be indexed by a register */
+/* C34: whether a range may be indexed by a register in one-dimensional slots
+ * (a constant buffer keeps its vector index beside the slot) */
 static bool
 binding_dynamic_kind(int kind)
 {
@@ -720,16 +791,16 @@ binding_dynamic_kind(int kind)
 
 /* the binding of register 'reg' of range 'id' (ranges flatten in order) */
 static const struct dxbc_binding *
-binding_register(const struct dxbc_binding_map *map, unsigned kind, uint32_t id, uint64_t reg)
+binding_register(const struct binding_list *map, unsigned kind, uint32_t id, uint64_t reg)
 {
    for (unsigned i = 0; i < map->count; ++i)
-      if (map->bindings[i].kind == kind && map->bindings[i].id == id && map->bindings[i].reg == reg)
-         return &map->bindings[i];
+      if (map->at[i].kind == kind && map->at[i].id == id && map->at[i].reg == reg)
+         return &map->at[i];
    return NULL;
 }
 
 static bool
-binding_operand_valid(const struct dxbc_binding_map *map, const struct dxbc_operand *o)
+binding_operand_valid(const struct binding_list *map, const struct dxbc_operand *o)
 {
    int kind = binding_kind(o->type);
    if (kind < 0)
@@ -739,34 +810,33 @@ binding_operand_valid(const struct dxbc_binding_map *map, const struct dxbc_oper
    const struct dxbc_binding *binding = binding_id(map, kind, (uint32_t)o->index[0].imm);
    if (!binding)
       return false;
-   if (binding->flags & DXBC_BINDING_HEAP)
-      /* C47: any register at or above the range's first one */
-      return o->index[1].imm <= UINT32_MAX && o->index[1].imm >= binding->reg &&
-             (!o->index[1].relative || o->index[1].representation == DXBC_INDEX_RELATIVE ||
-              o->index[1].representation == DXBC_INDEX_IMM32_PLUS_RELATIVE);
-   if (o->index[1].relative) {
-      /* C34: base slot + (immediate - lower register) + register, never
-       * below the range's first slot by construction of the immediate */
-      return binding_dynamic_kind(kind) && o->index[1].imm <= UINT32_MAX &&
-             (o->index[1].representation == DXBC_INDEX_RELATIVE ||
-              o->index[1].representation == DXBC_INDEX_IMM32_PLUS_RELATIVE) &&
-             (int64_t)binding->slot + (int64_t)o->index[1].imm - (int64_t)binding->reg >= 0;
-   }
-   if (o->nonuniform || !static_index(&o->index[1]) ||
-       !binding_register(map, (unsigned)kind, (uint32_t)o->index[0].imm, o->index[1].imm))
-      return false;
-   /* Only the vector offset inside the CB may be relative. */
+   /* Only the vector offset inside a CB of one register may be relative. */
    if (kind == DXBC_BINDING_CBV &&
        (o->index[2].imm > UINT32_MAX ||
         (o->index[2].representation != DXBC_INDEX_IMM32 &&
          o->index[2].representation != DXBC_INDEX_RELATIVE &&
          o->index[2].representation != DXBC_INDEX_IMM32_PLUS_RELATIVE)))
       return false;
+   if (binding->flags & DXBC_BINDING_HEAP)
+      /* C47: any register at or above the range's first one; with a run-time
+       * part the immediate alone may lie anywhere */
+      return o->index[1].imm <= UINT32_MAX && (o->index[1].relative || o->index[1].imm >= binding->reg) &&
+             (!o->index[1].relative || o->index[1].representation == DXBC_INDEX_RELATIVE ||
+              o->index[1].representation == DXBC_INDEX_IMM32_PLUS_RELATIVE);
+   if (o->index[1].relative) {
+      /* C34: base slot + (immediate - lower register) + register */
+      return (binding_dynamic_kind(kind) || kind == DXBC_BINDING_CBV) && o->index[1].imm <= UINT32_MAX &&
+             (o->index[1].representation == DXBC_INDEX_RELATIVE ||
+              o->index[1].representation == DXBC_INDEX_IMM32_PLUS_RELATIVE);
+   }
+   if (o->nonuniform || !static_index(&o->index[1]) ||
+       !binding_register(map, (unsigned)kind, (uint32_t)o->index[0].imm, o->index[1].imm))
+      return false;
    return true;
 }
 
 static void
-normalize_binding_operand(const struct dxbc_binding_map *map, struct dxbc_operand *o)
+normalize_binding_operand(const struct binding_list *map, struct dxbc_operand *o)
 {
    int kind = binding_kind(o->type);
    if (kind < 0)
@@ -774,22 +844,34 @@ normalize_binding_operand(const struct dxbc_binding_map *map, struct dxbc_operan
    const struct dxbc_binding *binding = binding_id(map, kind, (uint32_t)o->index[0].imm);
    if (binding->flags & DXBC_BINDING_HEAP) {
       /* C47: two dimensions mark a heap range: [range][offset from its first
-       * register (+ the register)] */
+       * register (+ the register)]; a constant buffer has three, the vector
+       * last */
       o->index[0].imm = binding->slot;
       o->index[0].representation = DXBC_INDEX_IMM32;
       o->index[0].relative = NULL;
-      o->index[1].imm -= binding->reg;
+      o->index[1].imm = (uint32_t)(o->index[1].imm - binding->reg);
+      if (o->index[1].relative)
+         o->index[1].representation = DXBC_INDEX_IMM32_PLUS_RELATIVE;
+      if (kind == DXBC_BINDING_CBV)
+         return;
       memset(&o->index[2], 0, sizeof(o->index[2]));
       o->index_dimension = 2;
       return;
    }
    if (o->index[1].relative) {
       /* C34: the slot is base + immediate - lower register + the register */
+      o->range_offset = (uint32_t)(o->index[1].imm - binding->reg);
+      o->range_last = 0;
+      for (unsigned i = 0; i < map->count; ++i)
+         if (map->at[i].kind == (uint32_t)kind && map->at[i].id == binding->id &&
+             map->at[i].slot - binding->slot > o->range_last)
+            o->range_last = map->at[i].slot - binding->slot;
       o->index[0] = o->index[1];
-      o->index[0].imm = binding->slot + o->index[1].imm - binding->reg;
+      o->index[0].imm = binding->slot;
       o->index[0].representation = DXBC_INDEX_IMM32_PLUS_RELATIVE;
-      memset(&o->index[1], 0, sizeof(o->index[1]));
-      o->index_dimension = 1;
+      o->index[1] = o->index[2]; /* a constant buffer's vector */
+      memset(&o->index[2], 0, sizeof(o->index[2]));
+      o->index_dimension = kind == DXBC_BINDING_CBV ? 2 : 1;
       return;
    }
    o->index[0].imm = binding_register(map, (unsigned)kind, binding->id, o->index[1].imm)->slot;
@@ -805,7 +887,7 @@ dxbc_prepare_static_bindings(struct dxbc_program *program,
    const uint32_t limits[DXBC_BINDING_KIND_COUNT], struct dxbc_binding_map *map,
    struct dxbc_error *error)
 {
-   struct dxbc_binding_map pending = {0};
+   struct binding_list pending = {0};
    uint32_t counts[DXBC_BINDING_KIND_COUNT] = {0};
    /* C34: registers of bounded ranges and the number of unbounded ones,
     * which share what the bounded ones leave of each kind's slots */
@@ -814,7 +896,7 @@ dxbc_prepare_static_bindings(struct dxbc_program *program,
    /* C47: the slot capacities without the heap-range flag, and the heap
     * ranges placed so far */
    uint32_t lim[DXBC_BINDING_KIND_COUNT] = {0}, heap_ranges = 0;
-   bool heap = false, heap_uav = false, heap_sampler = false;
+   bool heap = false, heap_uav = false, heap_sampler = false, heap_cbv = false;
    enum dxbc_status status = DXBC_ERROR_OPERAND;
    const struct dxbc_instruction *bad = NULL;
    if (error)
@@ -825,6 +907,7 @@ dxbc_prepare_static_bindings(struct dxbc_program *program,
    if (!program || !limits)
       goto fail;
    program->minmax = (limits[DXBC_BINDING_SAMPLER] & DXBC_BINDING_MINMAX) != 0;
+   program->srv_ssbo = (limits[DXBC_BINDING_SRV] & DXBC_BINDING_SRV_SSBO) != 0;
    if (program->major != 5 || program->minor != 1)
       return DXBC_OK;
    for (unsigned k = 0; k < DXBC_BINDING_KIND_COUNT; ++k)
@@ -832,8 +915,8 @@ dxbc_prepare_static_bindings(struct dxbc_program *program,
    heap = (limits[DXBC_BINDING_SRV] & DXBC_BINDING_HEAP_RANGES) != 0;
    heap_uav = (limits[DXBC_BINDING_UAV] & DXBC_BINDING_HEAP_RANGES) != 0;
    heap_sampler = (limits[DXBC_BINDING_SAMPLER] & DXBC_BINDING_HEAP_RANGES) != 0;
+   heap_cbv = (limits[DXBC_BINDING_CBV] & DXBC_BINDING_HEAP_RANGES) != 0;
    limits = lim;
-   pending.active = 1;
    for (unsigned pass = 0; pass < 2; ++pass) {
       for (unsigned i = 0; i < program->num_instructions; ++i) {
          const struct dxbc_instruction *in = bad = &program->instructions[i];
@@ -846,14 +929,16 @@ dxbc_prepare_static_bindings(struct dxbc_program *program,
              o->index_dimension != 3 || in->num_payload != payload || !in->payload ||
              !static_index(&o->index[0]) || !static_index(&o->index[1]) ||
              !static_index(&o->index[2]) || o->index[2].imm < o->index[1].imm ||
-             (!binding_dynamic_kind(kind) && !(heap_uav && kind == DXBC_BINDING_UAV) &&
-              o->index[1].imm != o->index[2].imm))
+             (kind == DXBC_BINDING_UAV && !heap_uav && o->index[1].imm != o->index[2].imm) ||
+             /* an unbounded CBV range needs binding tier 3 */
+             (kind == DXBC_BINDING_CBV && !heap_cbv && o->index[2].imm == UINT32_MAX))
             goto fail;
          uint32_t id = (uint32_t)o->index[0].imm, reg = (uint32_t)o->index[1].imm;
          const bool open = o->index[2].imm == UINT32_MAX;
          /* C47: typed SRV ranges and UAVs may live in the heap */
          const bool heap_kind = (heap && kind == DXBC_BINDING_SRV) ||
                                 (heap_uav && kind == DXBC_BINDING_UAV) ||
+                                (heap_cbv && kind == DXBC_BINDING_CBV) ||
                                 (heap_sampler && kind == DXBC_BINDING_SAMPLER);
          /* C47: a UAV range (several registers, indexed dynamically) reads
           * the heap too -- shader-buffer and image slots take no dynamic index */
@@ -870,27 +955,29 @@ dxbc_prepare_static_bindings(struct dxbc_program *program,
          uint32_t space = in->payload[payload - 1];
          if (heap_kind && (open || uav_range || o->index[2].imm - reg + 1 > limits[kind] - counts[kind])) {
             if (binding_id(&pending, kind, id) || heap_ranges == DXBC_HEAP_RANGE_MAX ||
-                pending.count == DXBC_BINDING_MAP_MAX) {
+                !binding_add(&pending, (struct dxbc_binding){(uint32_t)kind, id, space, reg, heap_ranges++, DXBC_BINDING_HEAP})) {
                status = DXBC_ERROR_LIMIT;
                goto fail;
             }
-            pending.bindings[pending.count++] = (struct dxbc_binding){
-               (uint32_t)kind, id, space, reg, heap_ranges++, DXBC_BINDING_HEAP};
             continue;
          }
          const uint32_t count = open ? share[kind] : (uint32_t)(o->index[2].imm - reg + 1);
          if (binding_id(&pending, kind, id) || !count || reg > UINT32_MAX - count + 1)
             goto fail;
          for (uint32_t k = 0; k < count; ++k)
-            if (dxbc_binding_find(&pending, kind, space, reg + k))
-               goto fail;
-         if (count > DXBC_BINDING_MAP_MAX - pending.count || count > limits[kind] - counts[kind]) {
+            for (uint32_t i = 0; i < pending.count; ++i)
+               if (pending.at[i].kind == (uint32_t)kind && pending.at[i].space == space && pending.at[i].reg == reg + k)
+                  goto fail;
+         if (count > limits[kind] - counts[kind]) {
             status = DXBC_ERROR_LIMIT;
             goto fail;
          }
          for (uint32_t k = 0; k < count; ++k)
-            pending.bindings[pending.count++] = (struct dxbc_binding){
-               (uint32_t)kind, id, space, reg + k, counts[kind]++, open && k ? DXBC_BINDING_OPTIONAL : 0u};
+            if (!binding_add(&pending, (struct dxbc_binding){(uint32_t)kind, id, space, reg + k, counts[kind]++,
+                                                            open && k ? DXBC_BINDING_OPTIONAL : 0u})) {
+               status = DXBC_ERROR_LIMIT;
+               goto fail;
+            }
       }
       if (pass == 0) {
          /* each unbounded range gets an equal share of its kind's free
@@ -918,6 +1005,10 @@ dxbc_prepare_static_bindings(struct dxbc_program *program,
    for (unsigned i = 0; i < program->num_relative; ++i)
       if (!binding_operand_valid(&pending, &program->relative[i]))
          goto fail;
+   if (!dxbc_binding_map_fill(map, pending.at, pending.count)) {
+      status = DXBC_ERROR_LIMIT;
+      goto fail;
+   }
    for (unsigned i = 0; i < program->num_instructions; ++i) {
       struct dxbc_instruction *in = &program->instructions[i];
       unsigned payload;
@@ -930,13 +1021,20 @@ dxbc_prepare_static_bindings(struct dxbc_program *program,
             o->index[1].imm = o->index[2].imm == UINT32_MAX ? UINT32_MAX : o->index[2].imm - first->reg + 1;
             o->index[0].imm = first->slot;
             memset(&o->index[2], 0, sizeof(o->index[2]));
+            if (kind == DXBC_BINDING_CBV) {
+               /* three dimensions, as its operands; the size is not needed:
+                * the view bounds the read */
+               o->index[2].representation = DXBC_INDEX_IMM32;
+               in->num_payload = 0;
+               continue;
+            }
             o->index_dimension = 2;
             --in->num_payload;
             continue;
          }
          uint32_t count = 0;
          for (unsigned b = 0; b < pending.count; ++b)
-            count += pending.bindings[b].kind == (uint32_t)kind && pending.bindings[b].id == first->id;
+            count += pending.at[b].kind == (uint32_t)kind && pending.at[b].id == first->id;
          o->index[0].imm = first->slot;
          memset(&o->index[1], 0, 2 * sizeof(o->index[1]));
          o->index_dimension = kind == DXBC_BINDING_CBV ? 2 : 1;
@@ -944,6 +1042,7 @@ dxbc_prepare_static_bindings(struct dxbc_program *program,
             o->index[1].imm = count; /* C34: the slots the declaration covers */
          if (kind == DXBC_BINDING_CBV) {
             o->index[1].imm = in->payload[0];
+            o->index[2].imm = count; /* the slots of an SM5.1 range */
             in->num_payload = 0;
          } else {
             --in->num_payload;
@@ -956,9 +1055,10 @@ dxbc_prepare_static_bindings(struct dxbc_program *program,
    for (unsigned i = 0; i < program->num_relative; ++i)
       normalize_binding_operand(&pending, &program->relative[i]);
    program->heap_ranges = heap_ranges;
-   *map = pending;
+   free(pending.at);
    return DXBC_OK;
 fail:
+   free(pending.at);
    if (error) {
       error->status = status;
       error->offset = bad ? bad->offset : 0;

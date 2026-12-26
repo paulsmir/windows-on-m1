@@ -145,12 +145,29 @@ def decode(text):
     return result
 
 
+KIND = re.compile(r'^measure-bo-kinds hr=0x[0-9a-fA-F]{8} pid=(\d+) .*?qpc=\d+((?: [0-9a-fA-F]{8}){16})$', re.M)
+KINDS = ('retired_cache', 'stream', 'upload_ring', 'descriptor_heaps', 'shader_code',
+         'application_buffers', 'application_textures', 'other_driver')
+
+
+def kinds(text):
+    """KiB per kind at each refused creation (agx_win32_asahi_bo.h AgxWin32Kind*); idle: no
+    submission in flight names it. Idle stream buffers are the spares."""
+    found = []
+    for match in KIND.finditer(text):
+        words = [int(x, 16) for x in match[2].split()]
+        found.append(dict(pid=int(match[1]), kinds={
+            name: dict(kib=words[2 * i], idle_kib=words[2 * i + 1]) for i, name in enumerate(KINDS)}))
+    return found
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('trace', type=Path)
     args = parser.parse_args()
     try:
-        records = decode(args.trace.read_text(encoding='utf-8-sig'))
+        text = args.trace.read_text(encoding='utf-8-sig')
+        records = dict(refusals=decode(text), kinds=kinds(text))
     except (OSError, UnicodeError, ValueError) as error:
         parser.error(str(error))
     print(json.dumps(records, indent=2))

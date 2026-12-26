@@ -19,6 +19,9 @@ static HRESULT residency_request(ADMISSION_UMD_DEVICE *,D3DDDI_MAKERESIDENT *r,D
  ++made;r->NumAllocations=n;r->PagingFenceValue=missing?0:7;return E_PENDING;
 }
 static int wait_paging_at(ADMISSION_UMD_DEVICE *,uint64_t f,UINT,uint64_t){assert(f==7);++waits;return !fail_wait;}
+/* DEFER-MAP off: the settle says yes, so only the terminal state may stop the retry. */
+enum { ADMISSION_UMD_SETTLE_RESTORE = 8 };
+static int AdmissionUmdGpuvaSettlePaging(ADMISSION_UMD_DEVICE *,UINT){return 1;}
 '''+function(SRC.read_text(),'find_slot')+'\n'+function(SRC.read_text(),'restore_residency')+r'''
 int main(){
  for(missing=0;missing<2;++missing){

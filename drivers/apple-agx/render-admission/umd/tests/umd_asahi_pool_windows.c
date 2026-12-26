@@ -3,10 +3,11 @@
 static ADMISSION_UMD_DEVICE PoolDevice;
 static ADMISSION_UMD_ADAPTER PoolAdapter;
 static D3DDDI_DEVICECALLBACKS PoolCallbacks;
-static void *PoolMemory[ADMISSION_UMD_SCREEN_BUFFER_LIMIT];
-static D3DKMT_HANDLE PoolHandles[ADMISSION_UMD_SCREEN_BUFFER_LIMIT];
+enum { POOL_SLOTS = 4096 }; /* this fixture's own allocations */
+static void *PoolMemory[POOL_SLOTS];
+static D3DKMT_HANDLE PoolHandles[POOL_SLOTS];
 static unsigned PoolNextHandle;
-static HANDLE PoolSharedResources[ADMISSION_UMD_SCREEN_BUFFER_LIMIT];
+static HANDLE PoolSharedResources[POOL_SLOTS];
 static ADMISSION_ALLOCATION_DESCRIPTION PoolSharedPrivate;
 static D3DKMT_HANDLE PoolSharedAllocation;
 static unsigned PoolSharedCloses;
@@ -28,8 +29,8 @@ static HRESULT APIENTRY PoolAllocate(HANDLE h,D3DDDICB_ALLOCATE *a) {
        present->Size>AGX_RR_SHARED_ARENA_BYTES)
       return E_INVALIDARG;
     unsigned slot;
-    for(slot=0;slot<ADMISSION_UMD_SCREEN_BUFFER_LIMIT && PoolMemory[slot];++slot) {}
-    if(slot==ADMISSION_UMD_SCREEN_BUFFER_LIMIT) return E_OUTOFMEMORY;
+    for(slot=0;slot<POOL_SLOTS && PoolMemory[slot];++slot) {}
+    if(slot==POOL_SLOTS) return E_OUTOFMEMORY;
     PoolMemory[slot]=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,
                               (SIZE_T)present->Size);
     if(!PoolMemory[slot]) return E_OUTOFMEMORY;
@@ -51,8 +52,8 @@ static HRESULT APIENTRY PoolAllocate(HANDLE h,D3DDDICB_ALLOCATE *a) {
      (desc->Allocation.Size&0x3fff) || desc->ClassId<AgxWin32BufferClassGeneral ||
      desc->ClassId>AgxWin32BufferClassEncoder) return E_INVALIDARG;
   unsigned slot;
-  for(slot=0;slot<ADMISSION_UMD_SCREEN_BUFFER_LIMIT && PoolMemory[slot];++slot) {}
-  if(slot==ADMISSION_UMD_SCREEN_BUFFER_LIMIT) return E_OUTOFMEMORY;
+  for(slot=0;slot<POOL_SLOTS && PoolMemory[slot];++slot) {}
+  if(slot==POOL_SLOTS) return E_OUTOFMEMORY;
   PoolMemory[slot]=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,(SIZE_T)desc->Allocation.Size);
   if(!PoolMemory[slot]) return E_OUTOFMEMORY;
   ++PoolCreates;
@@ -67,7 +68,7 @@ static HRESULT APIENTRY PoolAllocate(HANDLE h,D3DDDICB_ALLOCATE *a) {
 static HRESULT APIENTRY PoolLock(HANDLE h,D3DDDICB_LOCK *a) {
   (void)h;
   if(PoolFailMap) return E_OUTOFMEMORY;
-  for(unsigned slot=0;slot<ADMISSION_UMD_SCREEN_BUFFER_LIMIT;++slot) if(PoolMemory[slot] && a->hAllocation==PoolHandles[slot]) {
+  for(unsigned slot=0;slot<POOL_SLOTS;++slot) if(PoolMemory[slot] && a->hAllocation==PoolHandles[slot]) {
     a->pData=PoolMemory[slot]; ++PoolMaps; return S_OK;
   }
   return E_INVALIDARG;
@@ -103,7 +104,7 @@ static HRESULT APIENTRY PoolDeallocate(HANDLE h,const D3DDDICB_DEALLOCATE *a) {
     if(a->hResource==(HANDLE)(UINT_PTR)0x777u ||
        a->hResource==(HANDLE)(UINT_PTR)0x778u) {
       D3DKMT_HANDLE expected=a->hResource==(HANDLE)(UINT_PTR)0x778u ? 0x778u : 0x775u;
-      for(unsigned slot=0;slot<ADMISSION_UMD_SCREEN_BUFFER_LIMIT;++slot)
+      for(unsigned slot=0;slot<POOL_SLOTS;++slot)
         if(PoolMemory[slot] && PoolHandles[slot]==expected) {
           HeapFree(GetProcessHeap(),0,PoolMemory[slot]);
           PoolMemory[slot]=NULL;PoolHandles[slot]=0;break;
@@ -113,8 +114,8 @@ static HRESULT APIENTRY PoolDeallocate(HANDLE h,const D3DDDICB_DEALLOCATE *a) {
   }
   if(a->NumAllocations!=1) return E_INVALIDARG;
   unsigned slot;
-  for(slot=0;slot<ADMISSION_UMD_SCREEN_BUFFER_LIMIT;++slot) if(PoolMemory[slot] && a->HandleList[0]==PoolHandles[slot]) break;
-  if(slot==ADMISSION_UMD_SCREEN_BUFFER_LIMIT) return E_INVALIDARG;
+  for(slot=0;slot<POOL_SLOTS;++slot) if(PoolMemory[slot] && a->HandleList[0]==PoolHandles[slot]) break;
+  if(slot==POOL_SLOTS) return E_INVALIDARG;
   if(PoolFailDeallocation) { --PoolFailDeallocation; return E_FAIL; }
   HeapFree(GetProcessHeap(),0,PoolMemory[slot]); PoolMemory[slot]=NULL; ++PoolDeletes; return S_OK;
 }
@@ -124,8 +125,8 @@ static void PoolHolds(void *context,int active) {
   if(active==3) { PoolFailAllocation=0; return; }
   if(active==4) { PoolFailDeallocation=1; return; }
   AcquireSRWLockExclusive(&c->Device->ScreenBufferLock);
-  for(unsigned i=0;i<ADMISSION_UMD_SCREEN_BUFFER_LIMIT;++i) {
-    ADMISSION_UMD_SCREEN_BUFFER *b=&c->Device->ScreenBuffers[i];
+  for(unsigned i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(c->Device);++i) {
+    ADMISSION_UMD_SCREEN_BUFFER *b=ADMISSION_UMD_SLOT_AT(&c->Device->ScreenBuffers,i);
     if(b->Active && b->NativeBackend==c->Backend) b->SubmissionHolds=active?1:0;
   }
   ReleaseSRWLockExclusive(&c->Device->ScreenBufferLock);
@@ -201,9 +202,9 @@ void AdmissionUmdRuntimeIgnoreNextExpectedVersion(void) {
 #define RUNTIME_REQUIRE(x) do { if(!(x)) {++PoolErrors;fprintf(stderr,"RUNTIME_OWNER line=%u %s\n",(unsigned)__LINE__,#x);} } while(0)
 static ADMISSION_UMD_SCREEN_BUFFER *RuntimeBuffer(ADMISSION_UMD_DEVICE *device,APPLE_AGX_U64 token) {
   if(!device) return NULL;
-  for(unsigned i=0;i<ADMISSION_UMD_SCREEN_BUFFER_LIMIT;++i)
-    if(device->ScreenBuffers[i].Active && device->ScreenBuffers[i].KernelAllocation==token)
-      return &device->ScreenBuffers[i];
+  for(unsigned i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(device);++i)
+    if(ADMISSION_UMD_SLOT_AT(&device->ScreenBuffers,i)->Active && ADMISSION_UMD_SLOT_AT(&device->ScreenBuffers,i)->KernelAllocation==token)
+      return ADMISSION_UMD_SLOT_AT(&device->ScreenBuffers,i);
   return NULL;
 }
 static int RuntimeLookup(void *context,APPLE_AGX_U32 index,ADMISSION_WIN32_ALLOCATION_FACT *fact) {
@@ -279,11 +280,11 @@ static HRESULT APIENTRY RuntimeRender(HANDLE h,D3DDDICB_RENDER *r) {
       device->DrawSubmission->ResidencyHeld);
   if(device) for(unsigned allocation=0;allocation<r->NumAllocations;++allocation) {
     ADMISSION_UMD_SCREEN_BUFFER *buffer=NULL;
-    for(unsigned slot=0;slot<ADMISSION_UMD_SCREEN_BUFFER_LIMIT;++slot)
-      if(device->ScreenBuffers[slot].Active &&
-         device->ScreenBuffers[slot].KernelAllocation==
+    for(unsigned slot=0;slot<ADMISSION_UMD_SCREEN_BUFFER_SCAN(device);++slot)
+      if(ADMISSION_UMD_SLOT_AT(&device->ScreenBuffers,slot)->Active &&
+         ADMISSION_UMD_SLOT_AT(&device->ScreenBuffers,slot)->KernelAllocation==
              device->AllocationList[allocation].hAllocation) {
-        buffer=&device->ScreenBuffers[slot];break;
+        buffer=ADMISSION_UMD_SLOT_AT(&device->ScreenBuffers,slot);break;
       }
     RUNTIME_REQUIRE(buffer && (!buffer->NativeBo || !buffer->Mapped));
   }
@@ -654,7 +655,7 @@ static void RuntimeCheckpoint(void *context,unsigned phase) {
         RuntimeConsumerGates==2 && RuntimeMarker);
     RUNTIME_REQUIRE(owner->Device->NativeBatchTransaction && owner->Device->DrawSubmission);
     unsigned holds=0;
-    for(unsigned i=0;i<ADMISSION_UMD_SCREEN_BUFFER_LIMIT;++i) holds+=owner->Device->ScreenBuffers[i].SubmissionHolds;
+    for(unsigned i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(owner->Device);++i) holds+=ADMISSION_UMD_SLOT_AT(&owner->Device->ScreenBuffers,i)->SubmissionHolds;
     RUNTIME_REQUIRE(holds>0 && AdmissionUmdScreenBeginClose(owner->Device)==HRESULT_FROM_WIN32(ERROR_BUSY));
     RUNTIME_REQUIRE(owner->Device->DrawSubmission && owner->Device->DrawSubmission->Fence==RuntimeConsumerFence);
     RuntimeCompleteConsumers(0);
@@ -682,8 +683,8 @@ static void RuntimeCheckpoint(void *context,unsigned phase) {
     RUNTIME_REQUIRE(!owner->Device->NativeBatchTransaction && !owner->Device->DrawSubmission &&
         owner->Device->NativeBackendCount==1 && owner->Backend->Native && owner->Backend->LiveBos==1);
     unsigned found=0;
-    for(unsigned i=0;i<ADMISSION_UMD_SCREEN_BUFFER_LIMIT;++i) {
-      ADMISSION_UMD_SCREEN_BUFFER *b=&owner->Device->ScreenBuffers[i];
+    for(unsigned i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(owner->Device);++i) {
+      ADMISSION_UMD_SCREEN_BUFFER *b=ADMISSION_UMD_SLOT_AT(&owner->Device->ScreenBuffers,i);
       if(b->Active && b->NativeBackend==owner->Backend) {
         ++found;RuntimeTeardownBo=b->NativeBo;
         RUNTIME_REQUIRE(b->NativeBo && b->Mapped && !b->SubmissionHolds);
@@ -700,8 +701,8 @@ static void RuntimeCheckpoint(void *context,unsigned phase) {
     RUNTIME_REQUIRE(PoolFailDeallocation==0 && PoolDeletes==RuntimeTeardownDeletes &&
         PoolUnlocks==RuntimeTeardownUnlocks+1);
     unsigned found=0;
-    for(unsigned i=0;i<ADMISSION_UMD_SCREEN_BUFFER_LIMIT;++i) {
-      ADMISSION_UMD_SCREEN_BUFFER *b=&owner->Device->ScreenBuffers[i];
+    for(unsigned i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(owner->Device);++i) {
+      ADMISSION_UMD_SCREEN_BUFFER *b=ADMISSION_UMD_SLOT_AT(&owner->Device->ScreenBuffers,i);
       if(b->Active && b->NativeBackend==owner->Backend) {
         ++found;
         RUNTIME_REQUIRE(b->NativeBo==RuntimeTeardownBo && !b->Mapped && !b->SubmissionHolds);
@@ -801,7 +802,7 @@ static unsigned TestAsahiNativePoolOwner(void) {
   if(PoolCreates!=expectedCreates || PoolMaps!=expectedCreates ||
      PoolUnlocks!=expectedCreates || PoolDeletes!=expectedCreates || PoolDevice.NativeBackendCount)
     ++PoolErrors;
-  for(unsigned i=0;i<ADMISSION_UMD_SCREEN_BUFFER_LIMIT;++i) if(PoolMemory[i]) ++PoolErrors;
+  for(unsigned i=0;i<POOL_SLOTS;++i) if(PoolMemory[i]) ++PoolErrors;
 #endif
   return PoolErrors;
 }

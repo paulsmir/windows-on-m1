@@ -44,7 +44,11 @@ OS_GALLIUM_UNITS = {'agx_fence.c'}
 BRIDGES = ('agx_win32_asahi_bo.c', 'agx_win32_asahi_capture.c',
            'agx_win32_asahi_pipeline.c', 'agx_win32_asahi_batch.c',
            'agx_win32_asahi_scene.c',
-           'agx_win32_asahi_runtime_test.c')
+           'agx_win32_asahi_runtime_test.c',
+           # EXP3199: in-memory shader variant store (agx_disk_cache.c projection)
+           'agx_win32_variant_cache.c',
+           # EXP3286: finished shaders in the D3D12 runtime's cache
+           'agx_win32_disk_cache.c')
 GPUVA_BRIDGES = tuple(name for name in BRIDGES if name not in (
     'agx_win32_asahi_batch.c', 'agx_win32_asahi_runtime_test.c')) + (
     'agx_win32_gpuva.c', 'agx_win32_gpuva_batch.c',
@@ -55,7 +59,8 @@ FRONTEND_CPP = ('Adapter.cpp','Debug.cpp','Device.cpp','Draw.cpp','DxgiFns.cpp',
 FRONTEND_C = ('ShaderParse.c','ShaderTGSI.c')
 # D3D-H3: the DXBC parser and DXBC -> NIR translator (drivers/apple-agx/mesa/dxbc)
 # the frontend uses behind APPLE_AGX_D3D_SHADER_NIR.
-DXBC_C = ('dxbc_parse.c','dxbc_to_nir.c','dxbc_tir_gs.c','dxbc_minmax.c')  # C65: min/max filtering
+DXBC_C = ('dxbc_parse.c','dxbc_to_nir.c','dxbc_tir_gs.c','dxbc_minmax.c',  # C65: min/max filtering
+          'dxbc_translation_cache.c')  # EXP3286: repeated translations of one shader
 # D3D12 C44: the DXIL frontend (drivers/apple-agx/mesa/dxil) of the 64-bit D3D12
 # UMDs, Mesa's spirv_to_nir (libvtn of the --mesa-build that provides libnir) and
 # the dxil-spirv C library (8434b063, D3D12-C15-dxil-license-review.md; built
@@ -73,7 +78,8 @@ DXIL_SPIRV_LIBRARIES = ('dxil-spirv-c-static.lib', 'dxil-converter.lib', 'spirv-
                         'bc/llvm-bc.lib', 'third_party/bc-decoder.lib', 'third_party/dxbc-spirv.lib',
                         'third_party/glslang-spirv-builder.lib', 'dxil-utils.lib', 'dxil-debug.lib')
 # D3D-H2a: the D3D11 DDI table over the D3D10 frontend (drivers/apple-agx/mesa/d3d11).
-D3D11_CPP = ('agx_d3d11_ddi.cpp', 'agx_wddm2_ddi.cpp')
+D3D11_CPP = ('agx_d3d11_ddi.cpp', 'agx_wddm2_ddi.cpp',
+             'agx_d3d11_planar.cpp', 'agx_d3d11_video.cpp')
 # Actual Gallium helpers required by native context/resource/state construction.
 # Further additions must follow real compile/link diagnostics, not dummy symbols.
 AUX_UNITS = ('util/u_framebuffer.c', 'util/u_helpers.c', 'util/u_prim.c',
@@ -105,6 +111,9 @@ def compiler_flags(entry, architecture):
              if not a.startswith(('-I', '/I', '/Fo', '/Fd'))
              and a not in ('/c', '/showIncludes', '/Zi', entry['file'])]
     flags += ['/DHAVE_FUNC_ATTRIBUTE_PACKED=1', '/Gy']
+    # long and an enumerator have 32 bits here: stop where 1ul << 58 or an enumerator with bit 32 loses its value
+    flags += ['-Werror=shift-count-overflow', '-Werror=microsoft-enum-value',
+              '/clang:--warning-suppression-mappings=' + str(Path(__file__).with_name('enum-value-suppressions.txt'))]
     target = {'arm64': 'aarch64-pc-windows-msvc', 'x86': 'i686-pc-windows-msvc'}.get(architecture)
     if target and not any(a.startswith('--target=') for a in flags):
         flags.append('--target=' + target)
@@ -172,6 +181,9 @@ def prepare_opcode_flags_source(table, out):
                            newline + defines + text[match.end():]).encode())
     unit = destination / table.name
     shutil.copy2(table, unit)
+    # clang-cl looks for a quoted include in the directory of the includer first: agx_builder.h brought its own
+    # agx_opcodes.h, with the enum, into every unit that includes it
+    shutil.copy2(table.parent / 'agx_builder.h', destination)
     provenance = {'baseline_header': str(header), 'header_before_sha256': sha256(header),
                   'header_after_sha256': sha256(projected), 'table': str(table),
                   'table_sha256': sha256(unit), 'flags': len(flags)}
@@ -276,6 +288,38 @@ def prepare_unsigned_bitfield_header(units, out):
     return relocated, destination, provenance
 
 
+def refuse_signed_enum_bitfields(project, native, evidence, mesa, generated):
+    """No enum bit-field that reaches this build may lose a value under the
+    MSVC ABI: of the compiler sources beside the projected header, the prepared
+    native tree, the Mesa headers and sources of the pinned libraries, and the
+    project's own code. A repair is an unsigned bit-field of the same width
+    (SIGNED_ENUM_BITFIELDS, build-native-asahi-state.py for agx_linker.h,
+    project-shader-info-abi.py). An enumerator that cannot be evaluated refuses."""
+    script = Path(__file__).with_name('enum_bitfield_scan.py')
+    spec = importlib.util.spec_from_file_location('enum_bitfield_scan', script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    def superseded(path):
+        # the evidence directory replaces the compiler; Vulkan is not in this
+        # build; windows-overlay holds inputs and probes of older compilers
+        name = path.as_posix()
+        return (evidence not in path.parents and '/asahi/compiler/' in name) or '/asahi/vulkan/' in name or \
+            '/windows-overlay/' in name
+    roots = [evidence, native / 'src', project / 'drivers/apple-agx/mesa', project / 'drivers/apple-agx/shared',
+             project / 'drivers/apple-agx/d3d12', *generated]
+    roots += [mesa / 'src' / name for name in ('compiler', 'util', 'poly', 'mesa', 'gallium/include',
+                                               'gallium/auxiliary', 'gallium/frontends/wgl')]
+    found = module.scan([root for root in roots if root.exists()], superseded)
+    bad = [entry for entry in found if module.overflows(entry)]
+    if bad:
+        raise RuntimeError('Signed enum bit-fields lose values under the MSVC ABI: ' +
+                           '; '.join('%s: %s %s:%s (largest %s)' % entry for entry in bad))
+    if not found:
+        raise RuntimeError('Enum bit-field scan found nothing at all')
+    return {'script_sha256': sha256(script), 'checked': len(found)}
+
+
 def prepare_latency_schedule(units, include):
     """RC96: project agx_compiler.h, agx_pressure_schedule.c and agx_compile.c
     in the compiler-evidence directory (APPLE_AGX_LATENCY_SCHED=0 restores the
@@ -286,12 +330,25 @@ def prepare_latency_schedule(units, include):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     names = {p.name: p for p in units}
-    for name in ('agx_pressure_schedule.c', 'agx_compile.c', 'agx_register_allocate.c', 'agx_insert_waits.c'):
+    for name in ('agx_pressure_schedule.c', 'agx_compile.c', 'agx_register_allocate.c', 'agx_insert_waits.c',
+                 'agx_opt_promote_constants.c', 'agx_opt_jmp_none.c', 'agx_spill.c', 'agx_nir_lower_texture.c',
+                 'agx_validate.c', 'agx_pack.c'):
         if names.get(name) != include / name:
             raise RuntimeError('RC96 latency schedule: ' + name + ' is not compiled beside the projected header')
     hashes = module.project_directory(include)
     return {'script': str(script), 'script_sha256': sha256(script),
             'files': {name: {'before_sha256': b, 'after_sha256': a} for name, (b, a) in hashes.items()}}
+
+
+def prepare_nir_order(mesa, out):
+    """TO1: two NIR passes with a total order. Their objects go into native_runtime.lib, which the link searches before
+    libnir; only the asahi compiler calls them, so libnir's own members are never pulled in."""
+    script = Path(__file__).with_name('native-asahi-latency-schedule.py')
+    spec = importlib.util.spec_from_file_location('native_latency_schedule_nir', script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    hashes = module.project_nir_files(mesa, out / 'nir-order')
+    return list(hashes), {p.name: {'before_sha256': b, 'after_sha256': a} for p, (b, a) in hashes.items()}
 
 
 def compile_command(compiler, flags, includes, source, obj):
@@ -499,6 +556,9 @@ def main():
         # side by side (native-asahi-latency-schedule.py)
         manifest['compiler_latency_schedule_transform'] = prepare_latency_schedule(
             compiler_units, bitfield_include)
+        manifest['enum_bitfields'] = refuse_signed_enum_bitfields(
+            args.project, native, bitfield_include, MESA,
+            [build / 'src/util/format', GENERATED / 'src/asahi/compiler', OWNER_GENERATED / 'src'])
         libraries = []
         for relative in LIBRARIES:
             library = build / relative
@@ -533,6 +593,11 @@ def main():
         if args.gpuva:
             c_flags.append('/DAPPLE_AGX_GPUVA_WINSYS=1')
             cpp_flags.append('/DAPPLE_AGX_GPUVA_WINSYS=1')
+        # K48 transplant (agx_win32_shader_replace.h): diagnostic builds only,
+        # never set by the standing recipe (tools/agx_diag_absent.py)
+        if os.environ.get('AppleAgxDiagShaderReplace') == 'true':
+            c_flags.append('/DAPPLE_AGX_D3D12_SHADER_REPLACE_BUILD=1')
+            cpp_flags.append('/DAPPLE_AGX_D3D12_SHADER_REPLACE_BUILD=1')
         toolchain = Path(r'C:\VS2022Community\VC\Tools\MSVC\14.44.35207')
         sdk = Path(r'C:\Program Files (x86)\Windows Kits\10')
         env = os.environ.copy()
@@ -654,6 +719,11 @@ def main():
             query_ia_module = importlib.util.module_from_spec(query_ia_spec)
             query_ia_spec.loader.exec_module(query_ia_module)
             projected_c.write_text(query_ia_module.project_library_c(projected_c.read_text(), args.project))
+            level_tile_script = args.project / 'drivers/apple-agx/mesa/scripts/native-asahi-level-tile.py'
+            level_tile_spec = importlib.util.spec_from_file_location('native_level_tile', level_tile_script)
+            level_tile_module = importlib.util.module_from_spec(level_tile_spec)
+            level_tile_spec.loader.exec_module(level_tile_module)
+            projected_c.write_text(level_tile_module.project_library_c(projected_c.read_text(), args.project))
         runtime.append(projected_c)
         runtime += [MESA / 'src/gallium/auxiliary' / name for name in AUX_UNITS]
         # Actual executable link, run native-lifecycle-20260913g, names these
@@ -678,6 +748,8 @@ def main():
                          'tgsi/tgsi_dump.c','tgsi/tgsi_text.c','tgsi/tgsi_strings.c',
                          'tgsi/tgsi_iterate.c','tgsi/tgsi_sanity.c','util/u_bitmask.c','cso_cache/cso_hash.c','cso_cache/cso_cache.c'):
             runtime.append(MESA / 'src/gallium/auxiliary' / relative)
+        nir_units, manifest['nir_order_transform'] = prepare_nir_order(MESA, out)
+        runtime += nir_units
         runtime.append(OWNER_GENERATED / 'src/poly/cl/libpoly.cpp')
         # The real prior agx_state link names poly_nir_lower_{gs,tcs,tes,vs}
         # and poly_tcs_* from these actual primary implementation units.

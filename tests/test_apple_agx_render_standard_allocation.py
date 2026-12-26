@@ -1,9 +1,12 @@
 """Execute the production standard-allocation callback, not a second translator."""
 import os
+import re
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+
+from test_present_staging_surface import DESCRIBE_SHIM
 
 ROOT = Path(__file__).resolve().parents[1]
 RENDER = ROOT / 'drivers/apple-agx/render-admission'
@@ -12,15 +15,23 @@ RENDER = ROOT / 'drivers/apple-agx/render-admission'
 class StandardAllocationTests(unittest.TestCase):
     def test_single_allocation_resource_uses_existing_object_owner(self):
         source = (RENDER / 'src/allocation_windows.c').read_text()
-        callback = source[source.index('_Use_decl_annotations_ NTSTATUS AdmissionDdiCreateAllocation'):
-                          source.index('_Use_decl_annotations_ NTSTATUS AdmissionDdiDestroyAllocation')]
+        callback = '\n'.join(
+            re.search(pattern + r'\(.*?^}', source, re.S | re.M).group(0) for pattern in (
+                'static NTSTATUS AdmissionCreateAllocationImpl',
+                '_Use_decl_annotations_ NTSTATUS AdmissionDdiCreateAllocation'))
         shim = r'''
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
 #include "render_allocation.h"
+#include "render_win32_transport.h"
+#include "render_present.h"
 #define _Use_decl_annotations_
+#define ADMISSION_GPUVA_G1B_PAGE_PROFILE 0
+#define ADMISSION_GPUVA_G1B_ALLOCATION_HINT 0
+#define NT_SUCCESS(s) ((s)>=0)
+#define D3DKMDT_GDISURFACE_TEXTURE 1
 #define STATUS_SUCCESS 0
 #define STATUS_INVALID_PARAMETER ((int32_t)0xc000000d)
 #define STATUS_NOT_SUPPORTED ((int32_t)0xc00000bb)
@@ -44,7 +55,12 @@ typedef unsigned long long ULONGLONG;
 typedef size_t SIZE_T;
 typedef struct {int Memory;} ADMISSION_CONTEXT;
 static int AdmissionMemoryReady(const int *m) {return *m;}
-typedef struct {ADMISSION_ALLOCATION_OBJECT Object;} ADMISSION_ALLOCATION_HANDLE;
+typedef unsigned int D3DDDIFORMAT;
+typedef struct {ADMISSION_ALLOCATION_OBJECT Object;
+ UINT Win32ClassId,Win32Flags,WrittenPrimary,Presentation,SrgbEncoded,ScanoutCapable,NativeLayout;
+ UINT PrimaryRefreshNumerator,PrimaryRefreshDenominator;} ADMISSION_ALLOCATION_HANDLE;
+static int AdmissionScanoutFormatSupported(ADMISSION_CONTEXT *c,D3DDDIFORMAT f) {(void)c;return f==21||f==22;}
+static ULONGLONG AdmissionGeneralMaximumBytes(ADMISSION_CONTEXT *c) {(void)c;return ADMISSION_WIN32_ALLOCATION_LEGACY_MAX_BYTES;}
 typedef struct {const void *pPrivateDriverData;UINT PrivateDriverDataSize;
  UINT Alignment;SIZE_T Size,PitchAlignedSize;struct {UINT Value;} HintedBank;
  union {UINT Value;struct {UINT SegmentId0:5;UINT Direction0:1;
@@ -59,6 +75,9 @@ typedef struct {const void *pPrivateDriverData;UINT PrivateDriverDataSize;
 typedef struct {const void *pPrivateDriverData;UINT PrivateDriverDataSize;
  UINT NumAllocations;DXGK_ALLOCATIONINFO *pAllocationInfo;HANDLE hResource;
  struct {UINT Resource;} Flags;} DXGKARG_CREATEALLOCATION;
+static const int r105Enabled=0; /* the driver declares it in the G3 profile only */
+static unsigned created; /* EXP1123 receipt: one entry for each admitted allocation */
+#define AdmissionAllocationLifeCreate(c,a) ((void)(c),(void)(a),++created)
 '''
         cases = r'''
 int main(void) {
@@ -74,6 +93,7 @@ int main(void) {
  ADMISSION_ALLOCATION_HANDLE *h=info.hAllocation;
  assert(AdmissionAllocationDescriptionValid(&h->Object.Description));
  assert(info.Size==16384000 && info.Alignment==65536);
+ assert(h->ScanoutCapable==1 && h->Presentation==0 && h->Win32ClassId==0 && h->NativeLayout==0);
  assert(info.PreferredSegment.Value==2);
  assert(info.SupportedReadSegmentSet==2 && info.SupportedWriteSegmentSet==2);
  assert(info.FlagsWddm2.Value==0x8000);
@@ -86,7 +106,7 @@ int main(void) {
  assert(info.PreferredSegment.Value==2);
  assert(info.SupportedReadSegmentSet==3 && info.SupportedWriteSegmentSet==3);
  assert(info.FlagsWddm2.Value==0x8001);
- h=info.hAllocation;
+ h=info.hAllocation;assert(h->ScanoutCapable==0);
  assert(AdmissionAllocationDestroy(&h->Object));free(h);info.hAllocation=NULL;
  assert(AdmissionAllocationDescribe(2560,1600,4,3,21,1,&d));
  d.CpuVisible=2;
@@ -96,7 +116,7 @@ int main(void) {
  assert(AdmissionDdiCreateAllocation(&ctx,&a)==STATUS_INVALID_PARAMETER);
  assert(info.hAllocation==NULL);a.hResource=NULL;a.NumAllocations=2;
  assert(AdmissionDdiCreateAllocation(&ctx,&a)==STATUS_INVALID_PARAMETER);
- assert(info.hAllocation==NULL);
+ assert(info.hAllocation==NULL && created==2);
  return 0;
 }
 '''
@@ -106,7 +126,10 @@ int main(void) {
             binary = Path(tmp) / 'owner'
             subprocess.run([os.environ.get('CC', 'clang'), '-std=c11', '-Wall',
                             '-Wextra', '-Werror', '-fsanitize=address,undefined',
-                            '-I', str(RENDER / 'include'), str(program),
+                            '-I', str(RENDER / 'include'),
+                            '-I', str(ROOT / 'drivers/apple-agx/shared/include'), str(program),
+                            str(RENDER / 'src/render_win32_transport.c'), str(RENDER / 'src/render_present.c'),
+                            str(ROOT / 'drivers/apple-agx/shared/src/apple_agx_win32_abi.c'),
                             str(RENDER / 'src/render_allocation.c'), '-o', str(binary)],
                            check=True)
             subprocess.run([str(binary)], check=True)
@@ -114,55 +137,12 @@ int main(void) {
     def test_size_phase_and_primary_shadow_translation(self):
         source = (RENDER / 'src/allocation_windows.c').read_text()
         callback = source[source.index('static BOOLEAN AdmissionFormatBytesPerPixel'):
-                          source.index('_Use_decl_annotations_ NTSTATUS AdmissionDdiCreateAllocation')]
-        shim = r'''
-#include <stdint.h>
-#include <string.h>
-#include <assert.h>
-#include "render_allocation.h"
-#define _Use_decl_annotations_
-#define TRUE 1
-#define FALSE 0
-#define STATUS_SUCCESS 0
-#define STATUS_INVALID_PARAMETER ((int32_t)0xc000000d)
-#define STATUS_BUFFER_TOO_SMALL ((int32_t)0xc0000023)
-#define RtlCopyMemory memcpy
-#define APPLE_AGX_SCANOUT_J313_WIDTH 2560u
-#define APPLE_AGX_SCANOUT_J313_HEIGHT 1600u
-typedef void *HANDLE;
-typedef int32_t NTSTATUS;
-typedef unsigned int UINT, ULONG, *PULONG;
-typedef unsigned char BOOLEAN, *PBOOLEAN;
-typedef unsigned int D3DDDIFORMAT, D3DKMDT_GDISURFACETYPE;
-enum {D3DDDIFMT_A8R8G8B8=21,D3DDDIFMT_X8R8G8B8=22,D3DDDIFMT_A8=28,
- D3DDDIFMT_A8B8G8R8=32,D3DDDIFMT_X8B8G8R8=33};
-enum {D3DKMDT_GDISURFACE_TEXTURE=1,D3DKMDT_GDISURFACE_STAGING=2,
- D3DKMDT_GDISURFACE_STAGING_CPUVISIBLE=3,D3DKMDT_GDISURFACE_LOOKUPTABLE=4,
- D3DKMDT_GDISURFACE_EXISTINGSYSMEM=5};
-enum {D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE=1,
- D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE=2,
- D3DKMDT_STANDARDALLOCATION_GDISURFACE=4};
-typedef struct {UINT Width,Height;D3DDDIFORMAT Format;
- struct {UINT Numerator,Denominator;} RefreshRate;UINT VidPnSourceId;
-} D3DKMDT_SHAREDPRIMARYSURFACEDATA;
-typedef struct {UINT Width,Height;D3DDDIFORMAT Format;UINT Pitch;
-} D3DKMDT_SHADOWSURFACEDATA;
-typedef struct {UINT Width,Height;D3DDDIFORMAT Format;
- D3DKMDT_GDISURFACETYPE Type;struct {UINT Value;} Flags;UINT Pitch;
-} D3DKMDT_GDISURFACEDATA;
-typedef struct {UINT StandardAllocationType;union {
- D3DKMDT_SHAREDPRIMARYSURFACEDATA *pCreateSharedPrimarySurfaceData;
- D3DKMDT_SHADOWSURFACEDATA *pCreateShadowSurfaceData;
- D3DKMDT_GDISURFACEDATA *pCreateGdiSurfaceData;};
- void *pAllocationPrivateDriverData;UINT AllocationPrivateDriverDataSize;
- void *pResourcePrivateDriverData;UINT ResourcePrivateDriverDataSize;
- UINT PhysicalAdapterIndex;
-} DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA;
-'''
+                          source.index('/* EXP1123 receipt-only')]
+        shim = DESCRIBE_SHIM
         cases = r'''
 int main(void) {
- int adapter=1;
- D3DKMDT_SHAREDPRIMARYSURFACEDATA primary={2560,1600,21,{60,1},0};
+ ADMISSION_CONTEXT adapter={0};
+ D3DKMDT_SHAREDPRIMARYSURFACEDATA primary={2560,1600,21,0};
  D3DKMDT_SHAREDPRIMARYSURFACEDATA before=primary;
  ADMISSION_ALLOCATION_DESCRIPTION desc, sentinel;
  DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA a={0};
@@ -209,7 +189,7 @@ int main(void) {
  assert(shadow.Pitch==10240 && desc.Pitch==10240);
  assert(desc.Width==2560 && desc.Height==1600 && desc.Size==16384000ULL);
  assert(desc.BytesPerPixel==4 && desc.Format==21);
- assert(desc.Type==3 && desc.CpuVisible==1);
+ assert(desc.Type==D3DKMDT_GDISURFACE_STAGING_CPUVISIBLE && desc.CpuVisible==1);
  assert(AdmissionAllocationDescriptionValid(&desc));
  shadow=shadowBefore;shadow.Format=28;sentinel=desc;
  assert(AdmissionDdiGetStandardAllocationDriverData(&adapter,&a)==STATUS_INVALID_PARAMETER);
@@ -226,7 +206,8 @@ int main(void) {
  assert(memcmp(&gdi,&gdiBefore,sizeof(gdi))==0);
  a.pAllocationPrivateDriverData=&desc;
  assert(AdmissionDdiGetStandardAllocationDriverData(&adapter,&a)==0);
- assert(gdi.Pitch==80 && desc.Pitch==80 && desc.Size==160);
+ /* PITCH-1: a GPU-only 32-bpp GDI texture is display class: 64-byte pitch */
+ assert(gdi.Pitch==128 && desc.Pitch==128 && desc.Size==256);
  gdi.Flags.Value=1;sentinel=desc;
  assert(AdmissionDdiGetStandardAllocationDriverData(&adapter,&a)==STATUS_INVALID_PARAMETER);
  assert(memcmp(&desc,&sentinel,sizeof(desc))==0);

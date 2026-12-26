@@ -139,6 +139,7 @@ class TdrResetQuiesce(unittest.TestCase):
                                 'apple_agx_rtkit', 'apple_agx_asc_transport',
                                 'apple_agx_gfx_handoff')],
                             str(SHARED / 'src/apple_agx_scheduler.c'),
+                            str(RENDER / 'src/render_gpu_fault.c'),
                             str(RENDER / 'src/render_submission.c'), '-o', str(binary)],
                            check=True)
             subprocess.run([str(binary)], check=True, timeout=20,
@@ -155,6 +156,7 @@ SHIM = r'''
 #include "render_gpu_fault.h"
 #include "render_paging.h"
 #include "render_present.h"
+#include "render_gdi_job.h"
 #include "apple_agx_g4_submit.h"
 #include "apple_agx_g13_queue_provider.h"
 #include "apple_agx_rtkit_session.h"
@@ -191,6 +193,7 @@ SHIM = r'''
 #define ADMISSION_CPU_PACKET_PAGING 1u
 #define ADMISSION_CPU_PACKET_PRESENT 2u
 #define ADMISSION_CPU_PACKET_NOP 3u
+#define ADMISSION_CPU_PACKET_GDI 4u
 typedef void VOID;
 typedef void *PVOID, *HANDLE;
 typedef int32_t LONG, NTSTATUS;
@@ -252,15 +255,23 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
   ADMISSION_GPU_POST_RESUME_RECEIPT PostResume;
   ULONG Depth2KickedFence; /* rc102: the successor kicked behind the job */
 } ADMISSION_PLATFORM_RUNTIME;
+/* Wom1GpuHangStream: test_gpu_hang_stream.py runs it. */
+#define ADMISSION_GPU_HANG_SOURCE_RESET 2u
+static void AdmissionHangStreamCapture(ADMISSION_PLATFORM_RUNTIME *r, ULONG fence, ULONG source,
+                                       ULONG kind) {
+  (void)r; (void)fence; (void)source; (void)kind;
+}
 struct _ADMISSION_CONTEXT {
   int SchedulerLock, PagingLock, BackendImage;
   volatile LONG SchedulerInitialized, SchedulerFaulted, RenderDpcFence;
   volatile LONG PagingPending, PagingWorkersActive, PagingDpcsActive;
   volatile LONG PagingStopping, PagingRecordsUnsubmitted;
+  ULONGLONG PagingDiscardedSeq;
   PVOID PagingWorkItem;
   KEVENT PagingIdle;
   ULONG CpuQueueHead, CpuQueueCount, DispatchedFence;
   ADMISSION_CPU_PACKET CpuQueue[APPLE_AGX_SCHEDULER_QUEUE_CAPACITY];
+  ULONG GdiLostFence;volatile LONG GdiLostReporting;ULONG GdiCpuBytes;ADMISSION_GDI_SUBMISSION GdiCpuJob;volatile LONG GdiJobs[AdmissionGdiJobCounters];
   APPLE_AGX_SCHEDULER Scheduler, PagingScheduler;
   ULONG LiveAdditivePaging, PagingActiveNode, PagingNodeHead, PagingNodeCount, PagingNodeDispatchedFence;
   LONG PagingAdapterResetting;
@@ -271,6 +282,8 @@ struct _ADMISSION_CONTEXT {
   PVOID PlatformRuntime;
   ADMISSION_GPU_RESET_RECEIPT GpuReset;
 };
+/* Only what follows a refused fence. */
+static void AdmissionSchedulerEndLostFence(ADMISSION_CONTEXT *c) { (void)c; }
 typedef struct { UINT NodeOrdinal, EngineOrdinal, LastAbortedFenceId; } DXGKARG_RESETENGINE;
 typedef struct {
   HANDLE hContext; UINT SubmissionFenceId; UINT NodeOrdinal;
@@ -301,10 +314,15 @@ static void AdmissionGpuRecoverySnapshot(const APPLE_AGX_G13_QUEUE_RUNTIME *r,
 
 static LONG InterlockedCompareExchange(volatile LONG *p, LONG v, LONG e) {
   LONG o = *p; if (o == e) *p = v; return o; }
+#define InterlockedIncrement(p) (++*(p))
 static LONG InterlockedExchange(volatile LONG *p, LONG v) { LONG o = *p; *p = v; return o; }
 static void KeClearEvent(KEVENT *e) { e->Signaled = 0; }
 static LARGE_INTEGER KeQueryPerformanceCounter(PVOID f) {
   LARGE_INTEGER t; (void)f; t.QuadPart = (LONGLONG)now_ms; return t; }
+/* Runs for real in test_paging_reset_discard.py. */
+static void AdmissionPagingDiscardUnsubmitted(ADMISSION_CONTEXT *c, BOOLEAN restart) {
+  (void)restart; assert(!lock_depth); c->PagingRecordsUnsubmitted = 0; }
+static void AdmissionRecordPagingDiscard(ADMISSION_CONTEXT *c) { (void)c; assert(!lock_depth); }
 static int dispatches;
 static void AdmissionDispatchQueuedWork(ADMISSION_CONTEXT *c) { (void)c; assert(!lock_depth); ++dispatches; }
 static void KeAcquireSpinLock(int *l, KIRQL *i) { (void)l; *i = 2; ++lock_depth; }
@@ -470,11 +488,24 @@ static void AdmissionCapturePostResume(ADMISSION_PLATFORM_RUNTIME *r, ULONG fenc
 }
 static void AdmissionPublishPostResume(ADMISSION_PLATFORM_RUNTIME *r) {
   assert(!lock_depth); ++post_resume_published; last_post_resume = r->PostResume; }
+/* Wom1GpuReset v5 class capture: covered by test_render_fw_restart. */
+static void AdmissionGpuResetCaptureClass(ADMISSION_PLATFORM_RUNTIME *r, ULONG outcome,
+    ADMISSION_GPU_RESET_RECEIPT *receipt) { (void)r; (void)outcome; (void)receipt; }
 static void AdmissionPlatformRuntimeResetState(ADMISSION_CONTEXT *c, ADMISSION_GPU_RESET_RECEIPT *r) {
   ADMISSION_PLATFORM_RUNTIME *p = c->PlatformRuntime;
   r->BackendPhase = (ULONG)p->Backend.Phase; r->WorkerBusy = p->WorkScheduled ? 1u : 0u;
   r->Halted = 0u; r->FirmwareRecoveries = (ULONG)p->FirmwareRecoveries;
   r->EntryMs = (ULONG)now_ms; r->JobAgeMs = 2100u; r->PollAgeMs = 7u; }
+/* TDR-H0 halt observation: the switch is off in this replay. */
+static void AdmissionPlatformRuntimeTdrHaltObserve(ADMISSION_CONTEXT *c,
+    ADMISSION_GPU_TDR_HALT_OBSERVE *o) { (void)c; (void)o; }
+/* TDR-3H-R1 quiescence sample: nothing is armed with the switch off. */
+static void AdmissionTdrRecoverQuiesceSample(ADMISSION_PLATFORM_RUNTIME *r,
+    ADMISSION_GPU_RESET_RECEIPT *g, ULONG d, BOOLEAN f) {
+  (void)r; (void)g; (void)d; (void)f; }
+/* A late host halt: test_render_tdr_halt_recover.py runs it. */
+static void AdmissionTdrRecoverQuiesceLate(ADMISSION_PLATFORM_RUNTIME *r,
+    ADMISSION_GPU_RESET_RECEIPT *g) { (void)r; (void)g; }
 static void AdmissionRecordGpuReset(ADMISSION_CONTEXT *c) {
   assert(!lock_depth); ++recorded; last_recorded = c->GpuReset; }
 '''
@@ -760,7 +791,7 @@ int main(void) {
          last_recorded.BackendPhase == AppleAgxBackendRuntimeSubmitted &&
          last_recorded.FirmwareRecoveries == 1u);
   /* Version 2: the timed history entry mirrors the attempt. */
-  assert(last_recorded.Version == 4u && last_recorded.HistoryCount == 1u &&
+  assert(last_recorded.Version == ADMISSION_GPU_RESET_RECEIPT_VERSION && last_recorded.HistoryCount == 1u &&
          last_recorded.EntryMs == 1000u && last_recorded.JobAgeMs == 2100u &&
          last_recorded.PollAgeMs == 7u);
   assert(last_recorded.History[0].EntryMs == 1000u &&

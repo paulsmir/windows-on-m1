@@ -25,9 +25,15 @@ class DescriptorShadow(unittest.TestCase):
         for head in ('static void FillHeapForm(D3D12DDI_HDEVICE handle',
                      'static VOID APIENTRY CopyDescriptorsSimple(D3D12DDI_HDEVICE handle',
                      'static VOID APIENTRY CopyDescriptors(D3D12DDI_HDEVICE handle'):
-            self.assertIn('MirrorHeapForms(MirroredHeapAt(', function(text, head), head)
-        walk = function(text, 'static HRESULT SetStageHeapWalk(AGX_D3D12_OWNER *owner, unsigned stage, const AgxD3d12Dispatch *b, AgxD3d12HeapScratch **scratch,\n                                bool *minmax) {')
-        self.assertRegex(walk, r'PackHeapForm\(owner, view\);\s*MirrorHeapForms\(b->descriptors, view, 1u\);')
+            body = function(text, head)
+            self.assertIn('MirroredHeapAt(', body, head)
+            # tier 3: a write the kept heap walk does not hear of leaves the
+            # new descriptor's resource out of the batch's residency list
+            self.assertEqual(body.count('MirrorHeapForms('), body.count('DescriptorsWritten(') +
+                             ('static void FillHeapForm' in head), head)
+            self.assertGreater(body.count('DescriptorsWritten('), 0, head)
+        visit = function(text, 'static HRESULT VisitHeapSlot(')  # test_d3d12_heap_slot_repack
+        self.assertRegex(visit, r'PackHeapForm\(owner, view\);\s*MirrorHeapForms\(heap, view, 1u\);')
         # the view creators reach the heap through FillHeapForm only
         for name in ('CreateShaderResourceViewInHeap', 'CreateConstantBufferViewInHeap',
                      'CreateUnorderedAccessViewInHeap'):
@@ -37,7 +43,7 @@ class DescriptorShadow(unittest.TestCase):
         create = function(DDI.read_text(), 'static HRESULT APIENTRY CreateDescriptorHeap(')
         self.assertIn('heap->memory.mirror = static_cast<unsigned char *>(heap->cpu);', create)
         self.assertIn('heap->memory.cpu = heap->cpu = shadow;', create)
-        self.assertIn('memcpy(heap->memory.mirror, heap->cpu, static_cast<SIZE_T>(heap->memory.bytes));', create)
+        self.assertIn('NullHeapForms(heap->memory.mirror, heap->descriptors);', create)
 
 
 if __name__ == '__main__':

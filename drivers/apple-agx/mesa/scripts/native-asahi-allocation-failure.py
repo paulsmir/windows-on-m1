@@ -132,14 +132,22 @@ def project_sources(out, project, overlays):
    return &target->base;''')
     save(path,s)
     path=base+'agx_pipe.c';s=(out/path).read_text()
-    s=once(s,'''      memcpy(agx_bo_map(new_), agx_bo_map(old), size);''','''      void *dst = agx_bo_map(new_);
-      void *src = agx_bo_map(old);
-      if (!dst || !src) {
+    s=once(s,'''      memcpy(agx_bo_map(new_), agx_bo_map(old), size);''','''      void *src = agx_bo_map(old);
+      if (!src) {
          agx_bo_unreference(dev, new_);
          AgxWin32AsahiMarkContextFault(ctx, (5u << 16) | __LINE__);
          return false;
       }
-      memcpy(dst, src, size);''')
+      memcpy(agx_bo_map(new_), src, size);''')
+    # Low memory: the CPU maps the new storage next, in either mode. When that
+    # is refused, keep the old storage and synchronize, as for a refused BO.
+    s=edit(s,'agx_shadow','''   if (new_ == NULL)
+      return false;''','''   if (new_ == NULL)
+      return false;
+   if (!AgxWin32AsahiTryMap(dev, new_)) {
+      agx_bo_unreference(dev, new_);
+      return false;
+   }''')
     s=edit(s,'agx_transfer_map','''   agx_prepare_for_map(ctx, rsrc, level, usage, box, staging_blit);''','''   *out_transfer = NULL;
    agx_prepare_for_map(ctx, rsrc, level, usage, box, staging_blit);
    if (ctx->any_faults) return NULL;''')

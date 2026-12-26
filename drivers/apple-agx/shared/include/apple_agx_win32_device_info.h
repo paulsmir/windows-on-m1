@@ -55,9 +55,41 @@ typedef enum _AGX_WIN32_BUFFER_FLAGS {
  * head of the render's 3D ring entry (the 3D still waits). Published only
  * behind its own KMD switch; the parser refuses the flag without it. */
 #define AGX_WIN32_DEVICE_FEATURE_RENDER_TA_INDEPENDENT 0x4u
+/* C2a (investigation/analysis/DWM-COMPOSITION-LEVER.md): a compute envelope
+ * may carry APPLE_AGX_G4_COMPUTE_PRIVATE_ONLY in its header when every
+ * allocation the job references is a BO this device allocated itself (no
+ * runtime resource, never opened): no other process can reach its memory,
+ * so the KMD may waive the depth-two lead Barrier's wait on another
+ * process's render. Set only with REG_DWORD Wom1CrossProcessPrivateLead = 1
+ * on top of Wom1CrossProcessPairs and Q2c; the KMD parser refuses the flag
+ * without it. */
+#define AGX_WIN32_DEVICE_FEATURE_PRIVATE_ONLY_COMPUTE 0x8u
+/* N4c-v2 (investigation/analysis/OV1-render-compute-overlap.md): the OV2
+ * envelope and KMD waiver, published alone. The D3D12 UMD then proves a
+ * compute batch independent only of the render the previous
+ * ExecuteCommandLists left running (cross-execution shadow / apply, with
+ * the ranges of the copies recorded before the batch); it neither defers
+ * resolves, splits compute, nor uses the same-execution verdict. Set only
+ * with REG_DWORD Wom1Ov2CrossLead = 1 and Q2c. */
+#define AGX_WIN32_DEVICE_FEATURE_OV2_CROSS_LEAD 0x10u
+/* S2 (second display plane, OV-ARCHITECT-HANDOFF specification v1): the
+ * KMD drives two display planes. Set only while REG_DWORD
+ * Wom1MpoTwoPlanes (absent = on, 0 = off) is effective: the scanout broker advertised
+ * capability bit 9 (two layers) and the V3 negotiation was read back at
+ * StartDevice (AdmissionScanoutMpoEffective). The D3D11 UMD then answers
+ * the DXGI multiplane-overlay entries for two RGB planes on VidPnSource 0
+ * (agx_dxgi_mpo.h); without it every answer is the one-plane answer. */
+#define AGX_WIN32_DEVICE_FEATURE_MPO_TWO_PLANES 0x20u
+/* STRETCH-1: with MPO_TWO_PLANES, the display planes scale (the scanout
+ * broker advertised CAP_SCALED_SOURCE, bit 8; AdmissionScanoutMpoScaledSource).
+ * The D3D11 UMD then reports the kernel's factors in the DXGI group caps:
+ * MaxStretchFactor 2.0, MaxShrinkFactor 0.5 (agx_dxgi_mpo.h). */
+#define AGX_WIN32_DEVICE_FEATURE_MPO_STRETCH 0x40u
 #define AGX_WIN32_DEVICE_FEATURES_KNOWN \
   (AGX_WIN32_DEVICE_FEATURE_SOFT_FAULTS | AGX_WIN32_DEVICE_FEATURE_INDEPENDENT_SUBQUEUE | \
-   AGX_WIN32_DEVICE_FEATURE_RENDER_TA_INDEPENDENT)
+   AGX_WIN32_DEVICE_FEATURE_RENDER_TA_INDEPENDENT | \
+   AGX_WIN32_DEVICE_FEATURE_PRIVATE_ONLY_COMPUTE | AGX_WIN32_DEVICE_FEATURE_OV2_CROSS_LEAD | \
+   AGX_WIN32_DEVICE_FEATURE_MPO_TWO_PLANES | AGX_WIN32_DEVICE_FEATURE_MPO_STRETCH)
 
 typedef struct _AGX_WIN32_BUFFER_CLASS_INFO {
   APPLE_AGX_U32 ClassId;

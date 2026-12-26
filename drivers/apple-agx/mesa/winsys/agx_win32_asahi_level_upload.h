@@ -58,6 +58,19 @@ int AgxWin32AsahiTileLevel(const struct pipe_resource *texture, unsigned level,
 int AgxWin32AsahiCopyToLevel(struct pipe_context *pctx,
    struct pipe_resource *texture, unsigned level, unsigned layer,
    struct pipe_resource *src, uint64_t src_offset, uint64_t bytes);
+
+/* LVL-GPU: record on the context's compute batch one generated dispatch
+ * (agx_win32_level_tile.cl, libagx_win32_tile_level_u8..u128) that writes the
+ * whole level `level`, layer `layer` of texture in its GPU layout from the
+ * linear block rows of buffer src at src_offset, src_pitch_B apart, and
+ * zeroes the level's padding (byte-identical to zero + ail_tile). Same
+ * eligibility as AgxWin32AsahiLevelUploadBytes; plus the element size
+ * 1/2/4/8/16, pitch and offset multiples of it and the rows inside src.
+ * agx_batch_reads src, agx_batch_writes texture/level. Returns 1 when
+ * recorded, 0 when nothing was recorded. */
+int AgxWin32AsahiTileToLevel(struct pipe_context *pctx,
+   struct pipe_resource *texture, unsigned level, unsigned layer,
+   struct pipe_resource *src, uint64_t src_offset, unsigned src_pitch_B);
 #ifdef __cplusplus
 }
 #endif

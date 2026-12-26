@@ -15,6 +15,9 @@
 extern "C" {
 #endif
 
+/* The largest side of a presentation allocation (ADMISSION_PRESENTATION_MAX_EXTENT). */
+#define AGX_D3D12_PRESENTATION_MAX_EXTENT 8192u
+
 typedef struct AGX_D3D12_OWNER AGX_D3D12_OWNER;
 #if defined(APPLE_AGX_D3D12_PREPARED_NIR_OWNER) && APPLE_AGX_D3D12_PREPARED_NIR_OWNER
 struct AgxOwnedNir;
@@ -72,13 +75,62 @@ void AgxD3d12OwnerJobDrawRange(const void *Heap, unsigned long long Lo, unsigned
 void AgxD3d12OwnerJobBarrierRange(unsigned Type, unsigned Id, const void *Heap, unsigned long long Lo,
                                   unsigned long long Hi);
 void AgxD3d12OwnerJobResolveRange(const void *Heap, unsigned long long Lo, unsigned long long Hi);
-/* OV5 receipt: the active dispatch accesses [Lo, Hi) of Heap (Flags bit 0: may write) */
+/* N4c-v2 copy rule (only with AGX_WIN32_DEVICE_FEATURE_OV2_CROSS_LEAD): the
+ * active buffer copy writes Dst[DstLo, DstHi) and reads Src[SrcLo, SrcHi);
+ * call before its owner work (AgxD3d12JobCrossCopy) */
+void AgxD3d12OwnerJobCopyRange(const void *DstHeap, unsigned long long DstLo, unsigned long long DstHi,
+                               const void *SrcHeap, unsigned long long SrcLo, unsigned long long SrcHi);
+/* N4c-v3 (only with AGX_WIN32_DEVICE_FEATURE_OV2_CROSS_LEAD): TablePlacement
+ * says whether the replay feeds descriptor-table accesses (the heap walk's
+ * reads and writes, Flags as the range sinks) to DrawTableRange /
+ * DispatchTableRange instead of reporting the stage with JobUnplaced;
+ * ResolveHeap names the tracker identity of the next
+ * AgxD3d12OwnerResolveQueries destination (its native copy is placed,
+ * AgxD3d12JobCrossPlace); HeapBytes gives the receipt the byte size of a
+ * tracker heap identity. */
+BOOL AgxD3d12OwnerJobTablePlacement(void);
+BOOL AgxD3d12OwnerJobTableFeed(void);
+BOOL AgxD3d12OwnerJobTableSink(void);
+void AgxD3d12OwnerJobDrawTableRange(const void *Heap, unsigned long long Lo, unsigned long long Hi, unsigned Flags);
+void AgxD3d12OwnerJobDispatchTableRange(const void *Heap, unsigned long long Lo, unsigned long long Hi,
+                                        unsigned Flags);
+void AgxD3d12OwnerJobResolveHeap(const void *Heap);
+void AgxD3d12OwnerJobHeapBytes(unsigned long long (*Bytes)(const void *Heap));
+/* N4c-v4 (receipts, only with AGX_WIN32_DEVICE_FEATURE_OV2_CROSS_LEAD):
+ * HeapResource gives the receipt the pipe resource of a tracker heap
+ * identity (measure-d3d12-ov2-heap-bo); VbDraw: the active draw left Skipped
+ * bound vertex-buffer slots its input layout does not name out of its
+ * accesses, the first of them Slot of Heap, the draw has Elements input
+ * elements, Below: that slot is below its Gallium vertex-buffer count
+ * (AgxD3d12JobCrossVbDraw; once per draw). */
+void AgxD3d12OwnerJobHeapResource(void *(*Resource)(const void *Heap));
+/* R5 overlap (agx_d3d12_ta_proof.h), only for the proof: HeapAlias says
+ * whether other heaps may map a heap's memory (AGX_D3D12_TA_HEAP_*); TaRange
+ * is an access of the active draw (Dispatch 0) or dispatch (1) that the job
+ * tracker does not record (a UAV's counter); TaTableReads: the active
+ * dispatch stores through no descriptor table; ResolveWrite: the active
+ * query resolve writes exactly [Lo, Hi) of Heap. */
+void AgxD3d12OwnerJobHeapAlias(unsigned (*Alias)(const void *Heap));
+void AgxD3d12OwnerJobTaRange(unsigned Dispatch, const void *Heap, unsigned long long Lo, unsigned long long Hi,
+                             unsigned Flags);
+void AgxD3d12OwnerJobTaTableReads(void);
+void AgxD3d12OwnerJobResolveWrite(const void *Heap, unsigned long long Lo, unsigned long long Hi);
+void AgxD3d12OwnerJobVbDraw(unsigned Skipped, const void *Heap, unsigned Slot, unsigned Elements, unsigned Below);
+/* OV5 receipt:the active dispatch accesses [Lo, Hi) of Heap (Flags bit 0: may write) */
 void AgxD3d12OwnerJobDispatchRange(const void *Heap, unsigned long long Lo, unsigned long long Hi, unsigned Flags);
 /* OV4 (opt-in APPLE_AGX_D3D12_OV4=1 with the OV2 feature): after a barrier
  * is fed between commands, submit the open compute batch when that barrier
  * is the first to order the last render's accesses (AgxD3d12JobSplitHere) */
 void AgxD3d12OwnerJobSplit(AGX_D3D12_OWNER *Owner);
 void AgxD3d12OwnerJobExecution(unsigned Known);
+/* OV2 cross-execution (receipt; agx_d3d12_job_barriers.h AgxD3d12JobCross*):
+ * the replay of an ExecuteCommandLists of Queue begins (right after
+ * AgxD3d12OwnerJobExecution) and ends (after its submission; Ok 0 = it
+ * failed); the active draw (Dispatch 0) or dispatch (1) binds a
+ * descriptor-heap table, whose accesses the range sinks do not see */
+void AgxD3d12OwnerJobCrossBegin(AGX_D3D12_OWNER *Owner, const void *Queue);
+void AgxD3d12OwnerJobCrossEnd(AGX_D3D12_OWNER *Owner, const void *Queue, unsigned Ok);
+void AgxD3d12OwnerJobUnplaced(unsigned Dispatch);
 /* OV3 (with the OV2 device feature): a pipeline-statistics ResolveQueryData
  * submits the query writers and keeps its copies until the next draw, which
  * puts them in its render batch's compute prelude, so the compute batch after
@@ -100,6 +152,7 @@ HRESULT AgxD3d12OwnerCreateBuffer(AGX_D3D12_OWNER *Owner, unsigned long long Byt
                                   AGX_D3D12_BUFFER *Buffer);
 /* rc99: mark the BOs created next as READBACK-heap storage (native
  * readback reserve). Hold AgxD3d12OwnerLock from TRUE to FALSE. */
+void AgxD3d12OwnerLabelDescriptorHeap(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Buffer);
 void AgxD3d12OwnerSetReadbackIntent(AGX_D3D12_OWNER *Owner, BOOL Readback);
 /* Receipt-only persistent pointer and API MapHeap/UnmapHeap observations. */
 void AgxD3d12OwnerRecordHeapMap(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Buffer, BOOL Map);
@@ -126,15 +179,40 @@ UINT AgxD3d12OwnerBufferAllocation(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFE
 HRESULT AgxD3d12OwnerCopy(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Dst,
                           unsigned long long DstOffset, const AGX_D3D12_BUFFER *Src,
                           unsigned long long SrcOffset, unsigned long long Bytes);
+/* K48G (class D diagnostic, APPLE_AGX_D3D12_DIAG_INDIRECT_ARGS): call right
+ * after a dispatch whose argument heap has no CPU mapping. Reads the 12-byte
+ * record copied SLOTS - 1 calls ago (Values = x, y, z, lag; returns 4) or
+ * returns 0 with Values = ~0, ~0, ~0, reason; then records a 12-byte GPU copy
+ * of Args + Offset into this call's slot in the open compute batch. Never
+ * waits, never flushes: a slot a batch still holds is skipped. */
+#define AGX_D3D12_DIAG_ARGS_SLOTS 8u
+#define AGX_D3D12_DIAG_ARGS_WARMUP 1u      /* slot not written (first SLOTS - 1 calls, or a skipped copy) */
+#define AGX_D3D12_DIAG_ARGS_BUSY 2u        /* the slot's batch is not complete: skipped, no wait */
+#define AGX_D3D12_DIAG_ARGS_UNAVAILABLE 3u /* no ring (creation failed or private staging) or a bad range */
+unsigned AgxD3d12OwnerDiagIndirectArgs(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Args,
+                                       unsigned long long Offset, unsigned Values[4]);
 /* C5 (investigation/analysis/D3D12-C5-compute.md): a compute shader
  * compiled from its D3D tokenized program (DXBC -> NIR -> Asahi), with the
  * thread-group size the program declares. */
+/* The slots a compiled stage accesses without bounds checks (root
+ * descriptors, dxbc_nir_mark_root_views): constant buffers b#, shader
+ * buffers u# and DXBC_NIR_SRV_SSBO_SLOT + t#. Unbound, such an access would
+ * leave Asahi's 16-byte sink: a call with an unbound Buffers slot must not
+ * run; an unbound Cbvs slot reads 64 KiB of zeros. */
+typedef struct {
+  uint32_t Cbvs, Buffers;
+} AGX_D3D12_UNCHECKED;
 typedef struct {
   void *State;          /* the context's compute state object */
   unsigned Block[3];
   struct dxbc_binding_map Bindings; /* C17: immutable SM5.1 semantic-to-slot map */
   uint8_t UavDimensions[DXBC_UAV_DIMENSION_SLOTS];
   uint8_t SrvDimensions[DXBC_RESOURCE_SLOTS]; /* C19: owned direct-slot requirements */
+  /* R5 overlap (job-tracker ranges only, never the command stream): the u#
+   * slots this program stores nothing to and DXBC_NIR_NO_TABLE_STORE
+   * (dxbc_nir_uav_no_store). 0, as in a zeroed struct: may write. */
+  uint32_t UavNoStore;
+  AGX_D3D12_UNCHECKED Unchecked;
 } AGX_D3D12_COMPUTE;
 HRESULT AgxD3d12OwnerCreateCompute(AGX_D3D12_OWNER *Owner, const UINT *Tokens, AGX_D3D12_COMPUTE *Compute);
 /* C65V: AGX_D3D12_SHADER_MINMAX translates heap samples with the min/max
@@ -229,6 +307,10 @@ typedef struct {
 #define AGX_D3D12_HEAP_TEXTURE_BYTES 24u
 HRESULT AgxD3d12OwnerSrvDescriptor(AGX_D3D12_OWNER *Owner, const AGX_D3D12_SRV *Srv, uint8_t Dimension, void *Out,
                                    unsigned long long *Key);
+/* Process-wide, before the first shader: DXIL constant buffer ranges beyond
+ * the slots, unbounded or indexed in the heap itself (SM 6.6) read the
+ * descriptor heap, through the texture-buffer form the caller packs. */
+void AgxD3d12OwnerDirectHeaps(BOOL on);
 unsigned long long AgxD3d12OwnerLayoutKey(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Buffer);
 /* Asahi's null texture descriptor (reads 0): unpopulated heap entries */
 void AgxD3d12NullTextureDescriptor(void *Out);
@@ -312,9 +394,16 @@ HRESULT AgxD3d12OwnerMapReservedTextureTile(AGX_D3D12_OWNER *Owner, const AGX_D3
  * blocks */
 int AgxD3d12FormatMultisample(DXGI_FORMAT Format, unsigned Samples);
 /* C32: ResolveSubresource -- the average of a multisampled level's samples
- * into a single-sampled level of the same size (a Gallium resolve blit) */
+ * into a single-sampled level of the same size (a Gallium resolve blit), or of
+ * one source rectangle into a place of any level that holds it (Region) */
+typedef struct {
+  unsigned DstX, DstY, SrcX, SrcY, Width, Height;
+} AGX_D3D12_RESOLVE_REGION;
+typedef enum { AgxD3d12ResolveAverage, AgxD3d12ResolveMin, AgxD3d12ResolveMax } AGX_D3D12_RESOLVE_KIND;
+/* DstPlane, SrcPlane: 1 = the stencil of a combined depth/stencil texture. */
 HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Dst, unsigned DstLevel, unsigned DstLayer,
-                             const AGX_D3D12_BUFFER *Src, unsigned SrcLayer, DXGI_FORMAT Format);
+                             unsigned DstPlane, const AGX_D3D12_BUFFER *Src, unsigned SrcLayer, unsigned SrcPlane, DXGI_FORMAT Format,
+                             const AGX_D3D12_RESOLVE_REGION *Region, AGX_D3D12_RESOLVE_KIND Kind);
 /* C21 LIMITED: POT square1..32,depth1..2048,levels1/2,R32_UINT/RGBA8.
  * Pure allocation query; no owner/Screen/device creation.
  * Actual creation uses the same uncompressed one-BO modifier and64KiB size. */
@@ -352,6 +441,7 @@ typedef struct {
   unsigned long long Offset;
   unsigned Pitch, SlicePitch;
   int ToBuffer; /* 1: texture -> buffer, 0: buffer -> texture */
+  unsigned Plane; /* of a combined depth/stencil texture: 0 depth (4 bytes a texel), 1 stencil (1 byte) */
 } AGX_D3D12_TEXTURE_COPY;
 HRESULT AgxD3d12OwnerCopyTexture(AGX_D3D12_OWNER *Owner, const AGX_D3D12_TEXTURE_COPY *Copy);
 /* C10 (D3D12-C10-uav-clears.md): ClearUnorderedAccessView{Uint,Float} of
@@ -362,6 +452,9 @@ HRESULT AgxD3d12OwnerCopyTexture(AGX_D3D12_OWNER *Owner, const AGX_D3D12_TEXTURE
  * rects; buffers: [left, right) elements). */
 HRESULT AgxD3d12OwnerClearUav(AGX_D3D12_OWNER *Owner, const AGX_D3D12_UAV *Uav, const void *Values, int Float,
                               const RECT *Rects, unsigned RectCount);
+/* The next compute work runs after every command recorded so far: open draws
+ * are submitted first (it ends their render pass). Nothing without draws. */
+void AgxD3d12OwnerAfterEarlierWork(AGX_D3D12_OWNER *Owner);
 /* C11 (D3D12-C11-queries.md): a query heap of Gallium queries created on
  * first use -- HeapType 0 occlusion (OCCLUSION_COUNTER, and
  * OCCLUSION_PREDICATE for binary occlusion), 1 timestamp (TIMESTAMP),
@@ -385,10 +478,12 @@ HRESULT AgxD3d12OwnerResolveQueries(AGX_D3D12_OWNER *Owner, AGX_D3D12_QUERY_HEAP
  * 10-bit or multisampled (2x/4x) target renders into its own texture of
  * Bytes, converted or resolved into the allocation at each present.
  * *Allocation receives the D3DKMT allocation, *Presentation the record the
- * destroy call takes. */
+ * destroy call takes. BP-1: RuntimePrimary (the heap carries
+ * D3D12DDI_HEAP_FLAG_PRIMARY) makes that allocation a kernel primary
+ * (umd_primary_backbuffer.h). */
 HRESULT AgxD3d12OwnerCreatePresentationTexture(AGX_D3D12_OWNER *Owner, DXGI_FORMAT Format, unsigned Width,
                                                unsigned Height, int ShaderResource, unsigned Samples,
-                                               unsigned long long Bytes, HANDLE RuntimeResource,
+                                               unsigned long long Bytes, HANDLE RuntimeResource, int RuntimePrimary,
                                                AGX_D3D12_BUFFER *Texture, void **Presentation, UINT *Allocation);
 /* C76: handles have already been opened by the runtime on this device.
  * The returned record uses DestroyPresentationTexture's runtime lifetime. */
@@ -408,6 +503,14 @@ HRESULT AgxD3d12OwnerCopyTextureRegion(AGX_D3D12_OWNER *Owner, const AGX_D3D12_B
                                        unsigned DstLayer, unsigned DstX, unsigned DstY, const AGX_D3D12_BUFFER *Src,
                                        unsigned SrcLevel, unsigned SrcLayer, unsigned SrcX, unsigned SrcY,
                                        unsigned Width, unsigned Height, unsigned Layers);
+/* One plane of a combined depth/stencil texture to or from a plane of
+ * another one, or a colour or depth texture of the same element (R32, R8). */
+typedef struct {
+  const AGX_D3D12_BUFFER *Texture;
+  unsigned Level, Layer, X, Y, Plane;
+} AGX_D3D12_PLANE_POINT;
+HRESULT AgxD3d12OwnerCopyPlane(AGX_D3D12_OWNER *Owner, const AGX_D3D12_PLANE_POINT *Dst, const AGX_D3D12_PLANE_POINT *Src,
+                               unsigned Width, unsigned Height);
 /* C6f: clears depth (Flags bit 0) and/or stencil (bit 1) of a depth view */
 HRESULT AgxD3d12OwnerClearDepthStencil(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Texture, DXGI_FORMAT ViewFormat,
                                        unsigned Level, unsigned FirstLayer, unsigned Layers, unsigned Flags,
@@ -504,11 +607,34 @@ typedef struct {
    * tokens, which tag their compiled statistics (0 bytes: no stage) */
   unsigned long long StatsHash[5];
   unsigned StatsBytes[5];
+  /* OV6c (job-tracker ranges only, never the command stream): how the
+   * compiled VS reaches UAV-class memory (dxbc_nir_memory_access): 0 none
+   * (its UAV bindings are not accessed), 1 reads only, 2 writes. Read only
+   * when Vs is set; a zeroed struct (not compiled) is treated as writing. */
+  unsigned VsMemoryAccess;
+  AGX_D3D12_UNCHECKED Unchecked[5]; /* per stage (AGX_D3D12_HEAP_VS..DS) */
+  /* receipt-only: bit 0 depth test, 1 depth write, 2 stencil, from bit 4 the
+   * D3D12 comparison */
+  unsigned DepthReceipt;
 } AGX_D3D12_GRAPHICS;
 HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *Owner, const AGX_D3D12_GRAPHICS_DESC *Desc,
                                     AGX_D3D12_GRAPHICS *Graphics);
 void AgxD3d12OwnerDestroyGraphics(AGX_D3D12_OWNER *Owner, AGX_D3D12_GRAPHICS *Graphics);
+/* ASYNC_PSO (agx_d3d12_async_pso.h), from any thread, without the owner's lock.
+ * Map*: into a zeroed record the slot maps, dimensions, unchecked slots and
+ * memory access that the matching Create* gives the finished pipeline.
+ * CompileOutside(owner)..CompileOutside(NULL): this thread's Create* calls in
+ * between hold the owner's lock only for what needs it. */
+HRESULT AgxD3d12OwnerMapGraphics(AGX_D3D12_OWNER *Owner, const AGX_D3D12_GRAPHICS_DESC *Desc, AGX_D3D12_GRAPHICS *Graphics);
+HRESULT AgxD3d12OwnerMapCompute(AGX_D3D12_OWNER *Owner, const UINT *Tokens, const AGX_D3D12_ROOT_VIEWS *Root,
+                                AGX_D3D12_COMPUTE *Compute);
+void AgxD3d12OwnerCompileOutside(AGX_D3D12_OWNER *Owner);
+/* APPLE_AGX_D3D12_DISK_CACHE: names this build, GPU and set of switches to
+ * agx_win32_disk_cache.h, once per process. FALSE: no such cache. */
+BOOL AgxD3d12OwnerDiskIdentity(AGX_D3D12_OWNER *Owner);
 #define AGX_D3D12_VB_SLOTS 16
+#define AGX_D3D12_VIEWPORTS 16
+#define AGX_D3D12_ZERO_INDICES_MAX (1u << 24) /* 32 MiB of zeros for one draw */
 typedef struct {
   AGX_D3D12_GRAPHICS *Pipeline;
   unsigned NumRtvs;
@@ -524,6 +650,11 @@ typedef struct {
   } Dsv;
   float Viewport[6]; /* TopLeftX, TopLeftY, Width, Height, MinDepth, MaxDepth */
   RECT Scissor;
+  /* viewports and scissors 1..MoreViewportCount (SV_ViewportArrayIndex), in
+   * Viewport's layout; 0 and NULL with one viewport */
+  unsigned MoreViewportCount;
+  const float (*MoreViewports)[6];
+  const RECT *MoreScissors;
   unsigned Topology; /* D3D_PRIMITIVE_TOPOLOGY (C37: 33..64 = 1..32 control point patch lists) */
   struct {
     const AGX_D3D12_BUFFER *Buffer; /* NULL = unbound */
@@ -532,9 +663,13 @@ typedef struct {
   } Vb[AGX_D3D12_VB_SLOTS];
   float BlendFactor[4];
   unsigned StencilRef;
+  /* SetSamplePositions: PPP_MULTISAMPLECTL for targets of SampleCount
+   * samples; SampleCount 0 = the standard positions */
+  unsigned SampleCount, SampleWord;
   unsigned VertexCount, InstanceCount, StartVertex, StartInstance;
   /* C6d: an indexed draw (IndexSize 2 or 4): VertexCount/StartVertex count
-   * indices; RestartIndex 0 = no strip cut */
+   * indices; RestartIndex 0 = no strip cut. IndexBuffer NULL (a direct draw,
+   * IndexSize 2, at most AGX_D3D12_ZERO_INDICES_MAX indices): every index is 0 */
   const AGX_D3D12_BUFFER *IndexBuffer;
   unsigned long long IndexOffset;
   unsigned IndexSize;
@@ -568,7 +703,7 @@ typedef struct {
  * (batch reads: residency and hazards). Set for every stage before the Draw
  * or Dispatch that uses it, which consumes it; records the caller keeps
  * alive until that call returns. Heap NULL = none. */
-#define AGX_D3D12_HEAP_RANGES 64u
+#define AGX_D3D12_HEAP_RANGES 64u /* DXBC_HEAP_RANGE_NEAR */
 enum { AGX_D3D12_HEAP_VS, AGX_D3D12_HEAP_PS, AGX_D3D12_HEAP_GS, AGX_D3D12_HEAP_HS, AGX_D3D12_HEAP_DS,
        AGX_D3D12_HEAP_CS, AGX_D3D12_HEAP_STAGES };
 typedef struct {
@@ -586,6 +721,12 @@ typedef struct {
   unsigned SamplerCount;
   const unsigned *ReadSlots, *WriteSlots; /* original descriptor indices */
   const void *RefDescriptorData; /* actual CPU-visible GPU heap mirror, diagnostic only */
+  /* Not 0: Textures and Writes are everything a whole heap reaches, and the
+   * same number always means the same lists: a batch they joined needs them
+   * once. */
+  unsigned long long WholeSerial;
+  /* the ranges from AGX_D3D12_HEAP_RANGES on, as First: .x and .y are read */
+  const uint32_t (*MoreFirst)[4];
 } AGX_D3D12_HEAP_BINDING;
 /* C47: a sampler-heap entry's heap form (AgxD3d12OwnerSamplerDescriptor) */
 typedef struct AGX_D3D12_HEAP_SAMPLER {
@@ -651,6 +792,10 @@ HRESULT AgxD3d12OwnerSubmitForQueue(AGX_D3D12_OWNER *Owner, HANDLE Context);
  * the next command starts a new KMD job; the firmware times each job.
  * Caller holds the owner lock across replay. */
 void AgxD3d12OwnerSplitBatch(AGX_D3D12_OWNER *Owner);
+/* EXP3286: the command just replayed was refused and will be left out: drops
+ * the heap bindings and clears staged for it, which point into the caller's
+ * freed scratch. 0: the context is faulted, no command after it may run. */
+int AgxD3d12OwnerCommandRefused(AGX_D3D12_OWNER *Owner);
 
 #ifdef __cplusplus
 }

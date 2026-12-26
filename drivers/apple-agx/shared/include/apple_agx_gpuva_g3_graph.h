@@ -15,6 +15,16 @@ typedef void (*APPLE_AGX_GPUVA_G3_FREE)(void *, void *);
  * the buckets and Prev links make lookup and removal O(1). */
 #define APPLE_AGX_GPUVA_G3_FRAME_BUCKETS 4096u
 #define APPLE_AGX_GPUVA_G3_BACKING_BUCKETS 4096u
+/* Growing index (Registry.IndexGrow, off by default). GravityMark holds about
+ * 180000 frames and as many backings: 45 per bucket, and every new 16-KiB
+ * page walks two whole chains (EXP3268: 104 us per MiB mapped at the start,
+ * 280 us with 2.5 GiB mapped). With the switch on, an index that holds more
+ * entries than buckets moves to one eight times as large, at most
+ * 1 << APPLE_AGX_GPUVA_G3_INDEX_MAX_BITS buckets (2 MiB). Without memory the
+ * old index stays in use. Only the lookup changes: never the lists, their
+ * order, a count or a broker call. */
+#define APPLE_AGX_GPUVA_G3_INDEX_BITS 12u
+#define APPLE_AGX_GPUVA_G3_INDEX_MAX_BITS 18u
 typedef struct _APPLE_AGX_GPUVA_G3_FRAME {
   struct _APPLE_AGX_GPUVA_G3_FRAME *Next;
   unsigned long long Ipa, Generation, Mappings, Grants;
@@ -24,6 +34,21 @@ typedef struct _APPLE_AGX_GPUVA_G3_REGISTRY {
   APPLE_AGX_GPUVA_G3_FRAME *Frames;
   unsigned long long NextGeneration;
   APPLE_AGX_GPUVA_G3_FRAME *FrameBuckets[APPLE_AGX_GPUVA_G3_FRAME_BUCKETS];
+  /* The grown index of 1 << FrameIndexBits buckets, or NULL: FrameBuckets. */
+  APPLE_AGX_GPUVA_G3_FRAME **FrameIndex;
+  unsigned int FrameIndexBits, IndexGrow;
+  unsigned long long FrameCount;
+  /* Receipt only, frames and backings together: indices grown, refused for
+   * want of memory, entries moved, the client clock's ticks in moves, bytes
+   * of grown indices held now, and the most entries in one index. */
+  unsigned long long IndexGrows, IndexFailures, IndexMoved, IndexTicks;
+  unsigned long long IndexBytes, FramePeak, BackingPeak;
+  /* Receipt only, all graphs together: slab chunks now and at most, chunks
+   * refused for want of memory, nodes taken from slabs. */
+  unsigned long long SlabChunks, SlabChunkPeak, SlabRefused, SlabNodes;
+  /* Not 0: a table link into an empty slot keeps the proofs (see
+   * AppleAgxGpuvaG3GraphUpdateParent). Off by default. */
+  unsigned int KeepProofsAtLink;
 } APPLE_AGX_GPUVA_G3_REGISTRY;
 /* EXP1125: unreferenced shared local-reserve grants kept registered per
  * process (a broker bitmap bit each) so the next mapping of the same pages
@@ -47,10 +72,27 @@ typedef struct _APPLE_AGX_GPUVA_G3_NODE {
   /* GC (opt-in): the leaf was published GPU-private cached (UPDATE_LEAF
    * Flags bit AGX_GPUVA_V5_LEAF_PRIVATE_CACHED). */
   unsigned int PrivateCached;
+  unsigned int FromSlab; /* set for its whole life: where it goes back to */
   APPLE_AGX_GPUVA_G3_FRAME *Frame;
   APPLE_AGX_GPUVA_G3_BACKING_KIND Kind;
   struct _APPLE_AGX_GPUVA_G3_NODE *Prev, *HashNext;
 } APPLE_AGX_GPUVA_G3_NODE;
+
+/* Graph.NodeSlab (off by default). Every new 16-KiB page takes a leaf and a
+ * backing node, each an allocator call. With the switch on, a graph cuts its
+ * nodes from chunks of its own and keeps freed ones for its next page. The
+ * chunks go back when GraphDestroy has removed the last node, so nothing
+ * outlives the process; frames, which processes share, stay allocator calls.
+ * Without memory for a chunk the node comes from the allocator as before. */
+#define APPLE_AGX_GPUVA_G3_SLAB_BYTES 0x10000u
+typedef struct _APPLE_AGX_GPUVA_G3_SLAB {
+  struct _APPLE_AGX_GPUVA_G3_SLAB *Next;
+  unsigned long long Used; /* nodes ever cut from it */
+  APPLE_AGX_GPUVA_G3_NODE Nodes[1];
+} APPLE_AGX_GPUVA_G3_SLAB;
+#define APPLE_AGX_GPUVA_G3_SLAB_NODES \
+  ((APPLE_AGX_GPUVA_G3_SLAB_BYTES - 2u * sizeof(unsigned long long)) / \
+   sizeof(APPLE_AGX_GPUVA_G3_NODE))
 
 /* rc81 (EXP2011): a successful proof of a large range (at least
  * APPLE_AGX_GPUVA_G3_PROOF_MIN_PAGES pages, e.g. the grown TVB heap), keyed by
@@ -110,14 +152,27 @@ typedef struct _APPLE_AGX_GPUVA_G3_SLOTS {
   unsigned long long ReleaseSiteCount[8];
 } APPLE_AGX_GPUVA_G3_SLOTS;
 
+/* Why the topology changed: a link into an empty slot, a replaced link, a
+ * removed link, a table page registered at another level, a new root, a link
+ * the broker refused after its proofs were to be kept. */
+#define APPLE_AGX_GPUVA_G3_TOPOLOGY_LINK 0u
+#define APPLE_AGX_GPUVA_G3_TOPOLOGY_REPLACE 1u
+#define APPLE_AGX_GPUVA_G3_TOPOLOGY_UNLINK 2u
+#define APPLE_AGX_GPUVA_G3_TOPOLOGY_REUSE 3u
+#define APPLE_AGX_GPUVA_G3_TOPOLOGY_ROOT 4u
+#define APPLE_AGX_GPUVA_G3_TOPOLOGY_REFUSED 5u
+#define APPLE_AGX_GPUVA_G3_TOPOLOGY_KEPT 6u
 typedef struct _APPLE_AGX_GPUVA_G3_GRAPH {
   APPLE_AGX_GPUVA_V5_CLIENT *Client;
   APPLE_AGX_GPUVA_G3_ALLOC Allocate;
   APPLE_AGX_GPUVA_G3_FREE Free;
   void *MemoryContext;
   /* Optional proof-cache invalidation, before native mutation, under the
-   * caller's graph lock. TableIpa=0 invalidates topology; otherwise Index
-   * names the 16-KiB leaf in that table. No firmware protocol change. */
+   * caller's graph lock. TableIpa=0 invalidates topology, with Index one of
+   * APPLE_AGX_GPUVA_G3_TOPOLOGY_*; otherwise Index names the 16-KiB leaf in
+   * that table. TOPOLOGY_KEPT alone invalidates nothing: a table was linked
+   * into an empty slot (Registry.KeepProofsAtLink) and the link is in force.
+   * No firmware protocol change. */
   void (*InvalidateNative)(void *Context, unsigned long long TableIpa,
                            unsigned int Index);
   void *InvalidateContext;
@@ -144,6 +199,10 @@ typedef struct _APPLE_AGX_GPUVA_G3_GRAPH {
    * fresh allocation (AppleAgxGpuvaG3GraphReserveNode). */
   struct _APPLE_AGX_GPUVA_G3_NODE *SpareNode;
   APPLE_AGX_GPUVA_G3_NODE *BackingBuckets[APPLE_AGX_GPUVA_G3_BACKING_BUCKETS];
+  /* As FrameIndex, for this process; freed by GraphDestroy. */
+  APPLE_AGX_GPUVA_G3_NODE **BackingIndex;
+  unsigned int BackingIndexBits;
+  unsigned long long BackingCount;
   APPLE_AGX_GPUVA_G3_RANGE_PROOF Proofs[APPLE_AGX_GPUVA_G3_PROOF_ENTRIES];
   unsigned int NextProof;
   /* rc102 (depth 2): a second job of this process holds the same lease
@@ -153,6 +212,10 @@ typedef struct _APPLE_AGX_GPUVA_G3_GRAPH {
    * leased last (Asahi's bind token; 0 none). */
   APPLE_AGX_GPUVA_G3_SLOTS *SlotTable;
   unsigned int PreferredSlot;
+  /* Set between GraphInit and GraphCreate, never changed afterwards. */
+  unsigned int NodeSlab;
+  APPLE_AGX_GPUVA_G3_SLAB *Slabs; /* newest first; only that one has room */
+  APPLE_AGX_GPUVA_G3_NODE *FreeNodes;
 } APPLE_AGX_GPUVA_G3_GRAPH;
 
 #ifdef APPLE_AGX_G3_LOOKUP_STATS
@@ -192,6 +255,23 @@ bool AppleAgxGpuvaG3GraphTryLeafBackingEx(APPLE_AGX_GPUVA_G3_GRAPH *,
     unsigned long long TableIpa, unsigned int Index,
     unsigned long long GuestIpa, bool Writable,
     APPLE_AGX_GPUVA_G3_BACKING_KIND Kind, bool *Unavailable, bool gpu_private);
+/* Map guest_ipa[0..count-1] at the leaf entries index.. of one table with
+ * AGX_GPUVA_V5_MAP_RUN. Returns the mapped prefix: the graph and the broker
+ * are then as after TryLeafBackingEx for each of those pages, which returns
+ * true for them without a call. The caller continues there with the single
+ * calls; every refusal is handled by them. 0 also when runs are not in use,
+ * a job is in flight, or fewer than two pages at the start can form a run.
+ * refused: the broker refused a page of the run. An uncertain run returns 0
+ * with Uncertain set, and the next single call fails as after a lost call. */
+unsigned int AppleAgxGpuvaG3GraphMapRun(APPLE_AGX_GPUVA_G3_GRAPH *,
+    unsigned long long TableIpa, unsigned int Index,
+    const unsigned long long *GuestIpa, unsigned int Count, bool Writable,
+    APPLE_AGX_GPUVA_G3_BACKING_KIND Kind, bool GpuPrivate, bool *Refused);
+/* Under the registry's lock. Off returns the frame index to its inline
+ * buckets at once and a process's index at its next new backing. free_index
+ * is the graphs' Free. Also the last call before a registry is freed. */
+void AppleAgxGpuvaG3RegistrySetIndexGrow(APPLE_AGX_GPUVA_G3_REGISTRY *,
+    bool grow, APPLE_AGX_GPUVA_G3_FREE free_index, void *memory_context);
 bool AppleAgxGpuvaG3MappingAcquire(APPLE_AGX_GPUVA_G3_GRAPH *,
     unsigned long long GuestIpa);
 void AppleAgxGpuvaG3MappingRelease(APPLE_AGX_GPUVA_G3_GRAPH *,
@@ -263,6 +343,11 @@ bool AppleAgxGpuvaG3SlotsEnable(APPLE_AGX_GPUVA_G3_SLOTS *, unsigned int First,
  * slot (no broker call); EndJob then ends one job, the lease only with the
  * last. At most two jobs. */
 bool AppleAgxGpuvaG3GraphBeginNestedJob(APPLE_AGX_GPUVA_G3_GRAPH *);
+/* C1 (cross-process pairs): BeginJob of a graph that already holds its
+ * retained lease: JOB_BEGIN only. Never a LEASE, so no slot is picked,
+ * activated or stolen while another graph's job runs. false, nothing sent,
+ * without an enabled slot table or a held lease. */
+bool AppleAgxGpuvaG3GraphBeginLeasedJob(APPLE_AGX_GPUVA_G3_GRAPH *);
 bool AppleAgxGpuvaG3GraphDestroy(APPLE_AGX_GPUVA_G3_GRAPH *);
 
 #endif

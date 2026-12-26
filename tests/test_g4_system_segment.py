@@ -32,6 +32,7 @@ FIXTURE = r'''
 #include <assert.h>
 #include <string.h>
 #include <wchar.h>
+#include "apple_agx_start_policy.h"
 #define APPLE_AGX_GPUVA_G3_QUALIFICATION 1
 #define _Use_decl_annotations_
 #define TRUE 1
@@ -56,7 +57,10 @@ typedef struct {void *DeviceHandle; NTSTATUS (*DxgkCbGetDeviceInformation)(void 
     DXGKRNL_INTERFACE, *PDXGKRNL_INTERFACE;
 typedef struct {void *PhysicalDeviceObject; DXGK_START_INFO StartInfo;
  DXGKRNL_INTERFACE Interface; int InterfaceValid, DeviceInformation, Requested;
+ struct {long StartDeviceCount; long long StartEntryQpc;} MpoGate; /* S2-1b receipt */
 } ADMISSION_CONTEXT;
+static long InterlockedIncrement(long *p) {return ++*p;}
+static long long AdmissionMpoGateQpc(ADMISSION_CONTEXT *c) {(void)c; return 1;}
 static unsigned starts, reads, arms, queried;
 static int firmware=1, armed=1, info_status, last_status, irql;
 static int KeGetCurrentIrql(void) {return irql;}
@@ -74,6 +78,11 @@ static int AdmissionConsumeGpuvaArm(ADMISSION_CONTEXT *c,const wchar_t *name,int
  (void)c;assert(!wcscmp(name,L"G3Armed") && report);++arms;return armed;
 }
 static NTSTATUS AdmissionInterruptStart(ADMISSION_CONTEXT *c) {(void)c;++starts;return 123;}
+/* F1-k: policy 0 (absent) keeps the one-shot arm; the policy decisions
+ * themselves are exercised in test_render_start_policy. */
+static ULONG AdmissionStartPolicyAttempt(ADMISSION_CONTEXT *c) {
+ (void)c;return AppleAgxStartPolicyDecisionArm;
+}
 '''
 
 CASES = r'''

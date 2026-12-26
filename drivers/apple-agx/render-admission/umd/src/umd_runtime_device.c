@@ -12,6 +12,7 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
 extern "C" {
 #endif
 #include "umd_internal.h"
+#include "../../../mesa/winsys/agx_win32_wait.h"
 #if defined(__cplusplus)
 }
 #endif
@@ -34,6 +35,11 @@ static ULONG AdmissionUmdNextGeneration(VOID) {
 static INIT_ONCE AdmissionUmdTraceOnce = INIT_ONCE_STATIC_INIT;
 static WCHAR AdmissionUmdTracePath[MAX_PATH];
 static BOOL AdmissionUmdTraceRefusalsOnly;
+/* APPLE_AGX_UMD_REFUSALS_ONLY=2: refusals only, and of the measure-* lines
+ * just the ones AdmissionUmdTraceLightStage names (EXP3286: three
+ * per-draw receipts were 61 % of 1,062,704 lines and slow the run a stutter
+ * is measured in). */
+static BOOL AdmissionUmdTraceLight;
 /* EXP1920: a hung GravityMark thread never appended again, so the buffered
  * tail (the hang point) was lost when the process was killed. Opt-in
  * APPLE_AGX_UMD_TRACE_SYNC=1 writes every line at once (diagnostic runs). */
@@ -46,9 +52,10 @@ static BOOL CALLBACK AdmissionUmdTraceLoad(PINIT_ONCE Once, PVOID Parameter,
   UNREFERENCED_PARAMETER(Once);
   UNREFERENCED_PARAMETER(Parameter);
   UNREFERENCED_PARAMETER(Context);
+  length = GetEnvironmentVariableW(L"APPLE_AGX_UMD_REFUSALS_ONLY", only, 2);
+  AdmissionUmdTraceLight = length == 1u && only[0] == L'2';
   AdmissionUmdTraceRefusalsOnly =
-      GetEnvironmentVariableW(L"APPLE_AGX_UMD_REFUSALS_ONLY", only, 2) == 1u &&
-      only[0] == L'1';
+      AdmissionUmdTraceLight || (length == 1u && only[0] == L'1');
   AdmissionUmdTraceSync =
       GetEnvironmentVariableW(L"APPLE_AGX_UMD_TRACE_SYNC", only, 2) == 1u &&
       only[0] == L'1';
@@ -65,6 +72,32 @@ static PCWSTR AdmissionUmdTraceConfig(BOOL *RefusalsOnly) {
                             NULL, NULL);
   *RefusalsOnly = AdmissionUmdTraceRefusalsOnly;
   return AdmissionUmdTracePath[0] != L'\0' ? AdmissionUmdTracePath : NULL;
+}
+
+/* The lines level 2 keeps: refusals, errors, device lifetime, every failed
+ * status, the frame's own lines (present, wait, frame), shader statistics,
+ * the calls left out (dropped-call, unbound-root, predication) and lines
+ * written once, rarely or once per pipeline or shader. */
+static BOOL AdmissionUmdTraceLightStage(PCSTR Stage, HRESULT Status) {
+  return FAILED(Status) || strncmp(Stage, "reject-", 7u) == 0 ||
+         strncmp(Stage, "device-", 7u) == 0 ||
+         strcmp(Stage, "runtime-set-error") == 0 ||
+         strstr(Stage, "present") != NULL || strstr(Stage, "wait") != NULL ||
+         strstr(Stage, "frame") != NULL ||
+         strstr(Stage, "shader-stats") != NULL ||
+         strcmp(Stage, "measure-process-exit") == 0 ||
+         strcmp(Stage, "measure-d3d12-queue-context") == 0 ||
+         strcmp(Stage, "measure-d3d12-view-mismatch") == 0 ||
+         strcmp(Stage, "measure-d3d12-clear-rect") == 0 ||
+         strcmp(Stage, "measure-d3d12-dropped-call") == 0 ||
+         strcmp(Stage, "measure-d3d12-unbound-root") == 0 ||
+         strcmp(Stage, "measure-d3d12-predication") == 0 ||
+         strcmp(Stage, "measure-d3d12-pso-eager") == 0 ||
+         strcmp(Stage, "measure-d3d12-pso-async") == 0 ||
+         strncmp(Stage, "measure-d3d12-descriptor-heap", 29u) == 0 ||
+         strcmp(Stage, "measure-d3d12-pass-store") == 0 ||
+         strncmp(Stage, "measure-d3d12-disk-", 19u) == 0 ||
+         strcmp(Stage, "measure-d3d12-translation") == 0;
 }
 
 /* Opt-in, process-local diagnostics for standard-runtime admission. Never
@@ -162,6 +195,8 @@ static SRWLOCK AdmissionUmdTraceLock = SRWLOCK_INIT;
 static char AdmissionUmdTraceBuffer[ADMISSION_UMD_TRACE_BUFFER_BYTES];
 static DWORD AdmissionUmdTraceUsed;
 static LONGLONG AdmissionUmdTraceOldestQpc;
+static volatile LONG AdmissionUmdTraceDetached;
+static __declspec(thread) BOOL AdmissionUmdTraceNoWait; /* AdmissionUmdDiagnosticNoWait */
 
 static VOID AdmissionUmdTraceWriteLocked(VOID) {
   BOOL refusalsOnly;
@@ -188,6 +223,12 @@ VOID AdmissionUmdDiagnosticFlush(VOID) {
   SetLastError(saved);
 }
 
+/* ExitProcess has ended every other thread, one of them perhaps inside a write
+ * with the lock: from here on a line is dropped when the lock is not free. */
+VOID AdmissionUmdDiagnosticDetach(VOID) {
+  InterlockedExchange(&AdmissionUmdTraceDetached, 1);
+}
+
 static DWORD AdmissionUmdTraceSession(VOID) {
   static volatile LONG cached = -1;
   LONG value = InterlockedCompareExchange(&cached, -1, -1);
@@ -204,7 +245,10 @@ static VOID AdmissionUmdTraceAppend(const char *Line, DWORD Bytes,
                                     BOOL Urgent, LONGLONG Qpc) {
   LARGE_INTEGER frequency;
   (void)QueryPerformanceFrequency(&frequency);
-  AcquireSRWLockExclusive(&AdmissionUmdTraceLock);
+  if (!TryAcquireSRWLockExclusive(&AdmissionUmdTraceLock)) {
+    if (AdmissionUmdTraceNoWait || InterlockedCompareExchange(&AdmissionUmdTraceDetached, 0, 0)) return;
+    AcquireSRWLockExclusive(&AdmissionUmdTraceLock);
+  }
   if (AdmissionUmdTraceUsed + Bytes > ADMISSION_UMD_TRACE_BUFFER_BYTES)
     AdmissionUmdTraceWriteLocked();
   if (AdmissionUmdTraceUsed == 0u) AdmissionUmdTraceOldestQpc = Qpc;
@@ -235,7 +279,9 @@ VOID AdmissionUmdDiagnostic(PCSTR Stage, HRESULT Status,
     goto done;
   path = AdmissionUmdTraceConfig(&refusalsOnly);
   if (path == NULL) goto done;
-  if (refusalsOnly && strncmp(Stage,"reject-",7u)!=0 &&
+  if (AdmissionUmdTraceLight) {
+    if (!AdmissionUmdTraceLightStage(Stage, Status)) goto done;
+  } else if (refusalsOnly && strncmp(Stage,"reject-",7u)!=0 &&
       strncmp(Stage,"measure-",8u)!=0 &&
       strcmp(Stage,"runtime-set-error")!=0 &&
       strncmp(Stage,"device-",7u)!=0 &&
@@ -266,6 +312,28 @@ VOID AdmissionUmdDiagnostic(PCSTR Stage, HRESULT Status,
       diagnosticQpc.QuadPart);
  done:
   SetLastError(saved);
+}
+
+/* A line that is dropped when the trace lock is not free: a device can be
+ * destroyed inside ExitProcess, before our DllMain knows of it. */
+VOID AdmissionUmdDiagnosticNoWait(PCSTR Stage, HRESULT Status,
+                                  const UINT *Values, UINT Count) {
+  AdmissionUmdTraceNoWait = TRUE;
+  AdmissionUmdDiagnostic(Stage, Status, Values, Count);
+  AdmissionUmdTraceNoWait = FALSE;
+}
+
+/* EXP3286 receipt: "measure-d3d12-pass-store" {lookups, hits, entries,
+ * evictions, late (passes run after a hit), of those with another result than
+ * the record (must stay 0), 1 in the last row of a device or process}: the
+ * AGX_WIN32_PASS_* words of the pass record store (agx_win32_variant_cache.h
+ * AgxWin32PassStoreHook), in every library that links it. */
+VOID AdmissionUmdPassStoreReceipt(const UINT *Values, UINT Count) {
+  if (Values == NULL || Count != 7u) return;
+  if (Values[6])
+    AdmissionUmdDiagnosticNoWait("measure-d3d12-pass-store", S_OK, Values, Count);
+  else
+    AdmissionUmdDiagnostic("measure-d3d12-pass-store", S_OK, Values, Count);
 }
 
 static BOOL AdmissionUmdPresentMeasureSample(ULONG Count) {
@@ -311,6 +379,23 @@ VOID AdmissionUmdSetError(ADMISSION_UMD_DEVICE *Device, HRESULT Error) {
     Device->SetErrorCallback(Device->RuntimeCoreLayer, Error);
 }
 
+/* For CreateResource and OpenResource. The runtime takes only E_OUTOFMEMORY or
+ * a removed device from them; any other code is a critical error and removes
+ * the device (WDK "Handling Errors", AllowOutOfMemory). The frontend's own
+ * report comes after this one, so its AgxCreateRefusal is too late. The receipt
+ * keeps the first code; its second value is the code the runtime gets. */
+VOID AdmissionUmdSetCreateError(ADMISSION_UMD_DEVICE *Device, HRESULT Error) {
+  const HRESULT reported =
+      Error == E_INVALIDARG || Error == E_FAIL || Error == E_NOTIMPL
+          ? E_OUTOFMEMORY : Error;
+  UINT values[2] = {
+      (UINT)((ULONG_PTR)_ReturnAddress() - (ULONG_PTR)&__ImageBase),
+      (UINT)reported};
+  AdmissionUmdDiagnostic("runtime-set-error", Error, values, 2u);
+  if (Device != NULL && Device->SetErrorCallback != NULL)
+    Device->SetErrorCallback(Device->RuntimeCoreLayer, reported);
+}
+
 BOOL AdmissionUmdNextRenderSequence(
     ADMISSION_UMD_DEVICE *Device, UINT *Sequence) {
   LONG next;
@@ -348,17 +433,22 @@ static HRESULT APIENTRY AdmissionUmdDeallocateResource(
     return E_INVALIDARG;
   }
   ZeroMemory(&deallocate, sizeof(deallocate));
-  if (Retirement->Origin == 1u && !Retirement->Primary &&
-      !Retirement->Shared && Retirement->KernelResource == 0u &&
-      Retirement->KernelAllocation != 0u) {
+  /* PL-1: a device-associated allocation (hResource NULL at allocate) is
+   * released by HandleList and never names the runtime resource (EXP975). */
+  if ((Retirement->DeviceAssociated && Retirement->KernelAllocation != 0u) ||
+      (Retirement->Origin == 1u && !Retirement->Primary &&
+       !Retirement->Shared && Retirement->KernelResource == 0u &&
+       Retirement->KernelAllocation != 0u)) {
     allocation = Retirement->KernelAllocation;
     deallocate.NumAllocations = 1u;
     deallocate.HandleList = &allocation;
   } else {
     deallocate.hResource = runtimeResource;
   }
+  AdmissionUmdKernelEnter(AgxUmdKernelDeallocate);
   result = device->KernelCallbacks->pfnDeallocateCb(
       device->RuntimeDevice.handle, &deallocate);
+  AdmissionUmdKernelLeave();
   if (FAILED(result)) {
     receipt[0] = 2u;
     AdmissionUmdDiagnostic("umd-deallocate-failure", result, receipt,
@@ -452,6 +542,18 @@ static HRESULT AdmissionUmdRuntimeDeviceAttach(ADMISSION_UMD_DEVICE *device) {
     device->PagingWaitCompleted =
         GetEnvironmentVariableA("APPLE_AGX_PAGING_WAIT_COMPLETED", option,
                                 sizeof(option)) == 1u && option[0] == '1';
+  }
+  {
+    /* DEFER-MAP: level 2 (EXP3268) unless the word is exactly "0" (off) or
+     * "1" (maps only). Only the D3D12 queue owner, whose entry points are
+     * serialized by one lock and which alone uses this paging queue. */
+    char option[2] = {0};
+    device->PagingDefer = device->BorrowedContext ? 2u : 0u;
+    if (device->BorrowedContext &&
+        GetEnvironmentVariableA("APPLE_AGX_DEFER_MAP_WAIT", option,
+                                sizeof(option)) == 1u &&
+        (option[0] == '0' || option[0] == '1'))
+      device->PagingDefer = (UINT)(option[0] - '0');
   }
 #endif
   {
@@ -756,6 +858,25 @@ HRESULT AdmissionUmdRuntimeDeviceFinalize(ADMISSION_UMD_DEVICE *device,
   screenResult = AdmissionUmdScreenFinalize(device, &screenUndeallocated);
   if (FAILED(screenResult) || screenUndeallocated != 0u)
     return FAILED(screenResult) ? screenResult : E_FAIL;
+  {
+    /* PL-1/PL-1b: the retained displayed primary and every superseded one go
+     * before the device's other retirements and the kernel context (path 4).
+     * The helper hands back one object per call and NULL when none is
+     * left; a failed deallocation is queued for the finalize below. */
+    ADMISSION_UMD_RETIREMENT *retained;
+    while ((retained = (ADMISSION_UMD_RETIREMENT *)
+                AdmissionUmdRetentionDeviceDestroy(
+                    &device->PrimaryRetention)) != NULL) {
+      HRESULT released = AdmissionUmdRetirementDeallocate(&device->Retirement,
+                                                          retained);
+      AdmissionUmdRetentionReceipt(device, (UINT)retained->KernelAllocation,
+                                   4u, released);
+      if (FAILED(released))
+        AdmissionUmdRetirementQueue(&device->Retirement, retained);
+      else
+        AdmissionUmdRetirementFree(retained);
+    }
+  }
   AdmissionUmdRetirementFinalize(&device->Retirement, &retirement);
   if (retirement.Undeallocated != 0u) {
     device->LastRetirementError = retirement.LastError;
@@ -809,9 +930,76 @@ HRESULT AdmissionUmdRuntimeDeviceFinalize(ADMISSION_UMD_DEVICE *device,
   return terminalError;
 }
 
-/* RC42: no allocation, global lock, environment lookup or clock read at
- * inactive sites. Each Execute thread owns its accumulator and nesting stack. */
+/* RC42: no allocation, global lock, environment lookup or performance counter
+ * read at inactive sites. Each Execute thread owns its accumulator and nesting
+ * stack. Every site also stands in AgxUmdKernelThreads while it lasts. */
 #include "umd_wait_profile.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+DECLSPEC_ALIGN(64) struct AgxUmdKernelThreads AgxUmdKernelThreads = {AGX_UMD_KERNEL_MAGIC};
+#ifdef __cplusplus
+}
+#endif
+static __declspec(thread) unsigned AdmissionKernelDepth;
+static __declspec(thread) struct AgxUmdKernelThread *AdmissionKernelEntry;
+void AdmissionUmdKernelEnter(unsigned site) {
+  struct AgxUmdKernelThread *entry = AdmissionKernelEntry;
+  const unsigned depth = AdmissionKernelDepth++;
+  if (!depth) {
+    const LONG thread = (LONG)GetCurrentThreadId();
+    unsigned i;
+    entry = NULL;
+    for (i = 0u; i < AGX_UMD_KERNEL_THREADS && !entry; ++i) {
+      struct AgxUmdKernelThread *at = &AgxUmdKernelThreads.Entry[
+          (((unsigned)thread >> 2) + i) % AGX_UMD_KERNEL_THREADS];
+      if (!at->Thread && InterlockedCompareExchange(&at->Thread, thread, 0) == 0) entry = at;
+    }
+    AdmissionKernelEntry = entry;
+  }
+  if (!entry) return; /* more threads than entries */
+  if (depth < AGX_UMD_KERNEL_DEPTH) {
+    entry->Site[depth] = site;
+    entry->Tick[depth] = (unsigned)GetTickCount64();
+  }
+  entry->Depth = depth + 1u;
+}
+void AdmissionUmdKernelLeave(void) {
+  struct AgxUmdKernelThread *entry = AdmissionKernelEntry;
+  if (!AdmissionKernelDepth) return;
+  --AdmissionKernelDepth;
+  if (!entry) return;
+  entry->Depth = AdmissionKernelDepth;
+  if (!AdmissionKernelDepth) {
+    AdmissionKernelEntry = NULL;
+    (void)InterlockedExchange(&entry->Thread, 0);
+  }
+}
+unsigned AdmissionUmdKernelOthers(struct AgxUmdKernelOther *out, unsigned limit) {
+  const LONG self = (LONG)GetCurrentThreadId();
+  const unsigned now = (unsigned)GetTickCount64();
+  unsigned i, k, found = 0u;
+  for (i = 0u; i < AGX_UMD_KERNEL_THREADS; ++i) {
+    const struct AgxUmdKernelThread *at = &AgxUmdKernelThreads.Entry[i];
+    const LONG thread = at->Thread;
+    const unsigned depth = at->Depth;
+    struct AgxUmdKernelOther other;
+    unsigned inner;
+    if (!thread || thread == self || !depth) continue;
+    inner = (depth < AGX_UMD_KERNEL_DEPTH ? depth : AGX_UMD_KERNEL_DEPTH) - 1u;
+    other.Thread = (unsigned)thread;
+    other.Site = at->Site[inner] | at->Site[0] << 16;
+    other.Ms = now - at->Tick[inner];
+    if ((int)other.Ms < 0) other.Ms = 0u; /* it began after now was read */
+    for (k = found < limit ? found : limit; k && out[k - 1u].Ms < other.Ms; --k)
+      if (k < limit) out[k] = out[k - 1u];
+    if (k < limit) out[k] = other;
+    ++found;
+  }
+  return found;
+}
+/* Set in every token: End is then also called at a site without a profile. */
+#define ADMISSION_WAIT_ENTERED 0x80000000u
 static __declspec(thread) AgxWaitProfile AdmissionWait;
 static volatile LONG AdmissionWaitSerial;
 int AdmissionUmdWaitExecuteBegin(void) {
@@ -840,12 +1028,17 @@ void AdmissionUmdWaitSetPhase(unsigned phase) {
 }
 unsigned AdmissionUmdWaitBegin(unsigned site) {
   LARGE_INTEGER now;
-  if (!AdmissionWait.Active) return 0;
+  AdmissionUmdKernelEnter(site);
+  if (!AdmissionWait.Active) return ADMISSION_WAIT_ENTERED;
   QueryPerformanceCounter(&now);
-  return AgxWaitPush(&AdmissionWait,site,(unsigned long long)now.QuadPart);
+  return ADMISSION_WAIT_ENTERED |
+      AgxWaitPush(&AdmissionWait,site,(unsigned long long)now.QuadPart);
 }
 void AdmissionUmdWaitEnd(unsigned token) {
   LARGE_INTEGER now;
+  if (!token) return;
+  AdmissionUmdKernelLeave();
+  token &= ~ADMISSION_WAIT_ENTERED;
   if (!token || !AdmissionWait.Active) return;
   QueryPerformanceCounter(&now);
   AgxWaitPop(&AdmissionWait,token,(unsigned long long)now.QuadPart);

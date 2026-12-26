@@ -51,11 +51,13 @@ AGX_WIN32_NATIVE_DEVICE_RESULT AgxWin32NativeDeviceCreateBo(
       Device->Generation != Device->Screen->Generation || Bo->Live ||
       Device->NextSerial == ~0ULL)
     return AgxWin32NativeDeviceState;
-  serial = Device->NextSerial + 1ULL;
   created = AgxWin32NativeBoCreate(Device->Screen, ClassId, Bytes, Alignment,
                                    Flags, Bo);
   if (created != AgxWin32NativeBoSuccess)
     return screen_result(created);
+  /* After the call: it may leave the caller's lock (CreateOutside), and another
+   * creation takes a serial meanwhile. */
+  serial = Device->NextSerial + 1ULL;
   reserved = AgxWin32ConstructionReserve(&Device->Construction,
                                          Bo->Buffer.Transport.Token, serial,
                                          Bo->Bytes, &address);

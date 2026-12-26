@@ -51,6 +51,7 @@ def main():
     derived_pack = transform(pack, (
         ("   off_t offset;", "   unsigned offset;"),
         ("   off_t target =", "   unsigned target ="),
+        ("(1ul << 58)", "(1ull << 58)"),  # long has 32 bits on Windows
     ))
     a.header_output.parent.mkdir(parents=True, exist_ok=True)
     a.pack_output.parent.mkdir(parents=True, exist_ok=True)
@@ -66,7 +67,7 @@ def main():
         fromfile=str(a.pack_input), tofile=str(a.pack_output)))
     a.diff_output.write_text("".join(diff), encoding="utf-8")
     changed = [line for line in diff if line.startswith(("+", "-")) and not line.startswith(("+++", "---"))]
-    if len(changed) != 24:
+    if len(changed) != 26:
         raise SystemExit(f"unexpected derived diff size: {len(changed)} changed lines")
     print(f"header_sha256={HEADER_SHA256}")
     print(f"pack_sha256={PACK_SHA256}")

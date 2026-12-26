@@ -46,7 +46,7 @@ static void run_kernel(int fill, const unsigned char *a, unsigned int gx,
     for (unsigned int x = 0; x < gx; ++x) {
       if (x >= ARG(WIDTH) || y >= ARG(HEIGHT)) continue;
       unsigned int dx = ARG(ORIGIN_X) + x, dy = ARG(ORIGIN_Y) + y, v;
-      if (fill) {
+      if (fill == 1) {
         v = ARG(FILL);
       } else {
         unsigned int sx = ARG(SRC_X) + (((dx - ARG(MAP_X)) * ARG(STEP_X) + (ARG(STEP_X) >> 1)) >> 16);
@@ -54,6 +54,11 @@ static void run_kernel(int fill, const unsigned char *a, unsigned int gx,
         if (sx > ARG(SRC_MAX_X)) sx = ARG(SRC_MAX_X);
         if (sy > ARG(SRC_MAX_Y)) sy = ARG(SRC_MAX_Y);
         v = *pixel(s, ARG(SRC_PITCH), sx, sy);
+        if (fill == 2) {
+          if (ARG(FILL) & 1u)
+            v = (v & 0xff00ff00u) | ((v >> 16) & 0xffu) | ((v & 0xffu) << 16);
+          v |= ARG(FILL) & 0xff000000u;
+        }
       }
       *pixel(d, ARG(DST_PITCH), dx, dy) = v;
     }
@@ -62,8 +67,12 @@ static void run_kernel(int fill, const unsigned char *a, unsigned int gx,
 
 /* Walk the stream; returns launches executed. */
 static unsigned int execute(const APPLE_AGX_PRESENT_JOB *job, int fill) {
-  const APPLE_AGX_PRESENT_KERNEL *k = fill ? &AppleAgxPresentFill : &AppleAgxPresentCopy;
-  unsigned long long kernel_va = ARENA_VA + (fill ? APPLE_AGX_PRESENT_FILL_OFFSET : APPLE_AGX_PRESENT_COPY_OFFSET);
+  static const APPLE_AGX_PRESENT_KERNEL *const kernels[] = {
+      &AppleAgxPresentCopy, &AppleAgxPresentFill, &AppleAgxPresentConvert};
+  static const unsigned int offsets[] = {APPLE_AGX_PRESENT_COPY_OFFSET,
+      APPLE_AGX_PRESENT_FILL_OFFSET, APPLE_AGX_PRESENT_CONVERT_OFFSET};
+  const APPLE_AGX_PRESENT_KERNEL *k = kernels[fill];
+  unsigned long long kernel_va = ARENA_VA + offsets[fill];
   const unsigned char *w = cpu_of(job->CdmStreamBase);
   unsigned int launches = 0, barriers = 0;
   for (;;) {
@@ -124,10 +133,17 @@ static void reference(int fill, unsigned int colour, const APPLE_AGX_PRESENT_REC
     for (int y = rects[i].Top; y < rects[i].Bottom; ++y)
       for (int x = rects[i].Left; x < rects[i].Right; ++x) {
         unsigned int v = colour;
-        if (!fill) {
+        if (fill != 1) {
           unsigned int sx = sr->Left + (((x - dr->Left) * stepx + stepx / 2) >> 16);
           unsigned int sy = sr->Top + (((y - dr->Top) * stepy + stepy / 2) >> 16);
           v = src_mem[(sy * src.Pitch) / 4 + sx];
+          if (fill == 2) {
+            unsigned char b[4], t;
+            memcpy(b, &v, 4);
+            if (colour & APPLE_AGX_PRESENT_CONVERT_SWAP) { t = b[0]; b[0] = b[2]; b[2] = t; }
+            if (colour & APPLE_AGX_PRESENT_CONVERT_OPAQUE) b[3] = 0xff;
+            memcpy(&v, b, 4);
+          }
         }
         ref_mem[(y * dst.Pitch) / 4 + x] = v;
       }
@@ -160,6 +176,8 @@ int main(void) {
   assert(!memcmp(arena_mem, AppleAgxPresentCopy.Binary, AppleAgxPresentCopy.BinaryBytes));
   assert(!memcmp(arena_mem + APPLE_AGX_PRESENT_FILL_OFFSET, AppleAgxPresentFill.Binary,
                  AppleAgxPresentFill.BinaryBytes));
+  assert(!memcmp(arena_mem + APPLE_AGX_PRESENT_CONVERT_OFFSET, AppleAgxPresentConvert.Binary,
+                 AppleAgxPresentConvert.BinaryBytes));
   /* 1:1 copy over two sub-rects, one of them not a multiple of the group. */
   {
     APPLE_AGX_PRESENT_RECT sr = {10, 5, 90, 55}, dr = {100, 40, 180, 90};
@@ -199,6 +217,28 @@ int main(void) {
     assert(execute(&job, 1) == 1);
     reference(1, 0xff336699u, &dr, &dr, &rect, 1);
     assert(!memcmp(dst_mem, ref_mem, dst.Pitch * dst.Height));
+  }
+  /* copy with a format change: RGBA to BGRA, X8 to opaque A8, and both */
+  {
+    static const unsigned int how[] = {APPLE_AGX_PRESENT_CONVERT_SWAP,
+        APPLE_AGX_PRESENT_CONVERT_OPAQUE,
+        APPLE_AGX_PRESENT_CONVERT_SWAP | APPLE_AGX_PRESENT_CONVERT_OPAQUE};
+    APPLE_AGX_PRESENT_RECT sr = {10, 5, 90, 55}, dr = {100, 40, 180, 90};
+    APPLE_AGX_PRESENT_RECT rects[2] = {{100, 40, 180, 60}, {133, 60, 171, 89}};
+    src_mem[(6 * src.Pitch) / 4 + 11] = 0x04332211u;
+    for (unsigned int i = 0; i < 3; ++i) {
+      static const unsigned int want[] = {0x04112233u, 0xff332211u, 0xff112233u};
+      reset_dst();
+      assert(both(&arena, 2, how[i], &src, &sr, &dst, &dr, rects, 2, &job));
+      assert(job.Launches == 2 && execute(&job, 2) == 2);
+      reference(2, how[i], &sr, &dr, rects, 2);
+      assert(!memcmp(dst_mem, ref_mem, dst.Pitch * dst.Height));
+      assert(dst_mem[(41 * dst.Pitch) / 4 + 101] == want[i]);
+    }
+    /* it reads a source, so it needs one; there is no fourth kernel */
+    assert(!both(&arena, 2, how[0], NULL, &sr, &dst, &dr, rects, 2, &job));
+    assert(!both(&arena, 3, how[0], &src, &sr, &dst, &dr, rects, 2, &job));
+    assert(!both(&arena, -1, how[0], &src, &sr, &dst, &dr, rects, 2, &job));
   }
   /* refusals: nothing outside a surface or rect, no empty rect, bounded count */
   {

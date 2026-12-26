@@ -26,7 +26,10 @@
  *   - the notifier threshold (object 12) counts every kicked job (Asahi
  *     raises it at run()), so N's completion event is deferred until N+1
  *     ends; N's completion must be seen from its own stamps (U4);
- *   - one VM slot lease (graph slot 1): one process at a time.
+ *   - one VM slot lease (graph slot 1): one process at a time. C1: with
+ *     retained per-process VM slots (V1) two processes each hold their own
+ *     slot, and ADMISSION_JOB_WINDOW_CAP_CROSS_PROCESS admits one
+ *     cross-process class (below).
  *
  * Pure decisions and the in-flight window state; the KMD fills the inputs
  * under SchedulerLock. Refusals are stable receipt values (0 = allowed). */
@@ -57,6 +60,15 @@ typedef struct _ADMISSION_JOB_WINDOW_JOB {
    * proved its vertex/TA work independent of the compute job submitted just
    * before it, AGX_WIN32_DEVICE_FEATURE_RENDER_TA_INDEPENDENT). */
   unsigned int TaIndependent;
+  /* C1: the retained VM slot the job's process holds (V1; 0 = none: the
+   * baseline per-job slot, or no lease). For N the slot BeginJob leased;
+   * for N+1 the slot its process holds when the kick is decided. Read
+   * only for a cross-process pair. */
+  unsigned int VmSlot;
+  /* C2a (Wom1CrossProcessPrivateLead): a compute envelope the parser
+   * admitted with APPLE_AGX_G4_COMPUTE_PRIVATE_ONLY (only under the device
+   * feature): every allocation it references is private to its device. */
+  unsigned int PrivateOnly;
 } ADMISSION_JOB_WINDOW_JOB;
 
 /* Firmware-side features the window needs for some pairs (rc95: all 0).
@@ -77,6 +89,27 @@ typedef struct _ADMISSION_JOB_WINDOW_JOB {
  * top of the general depth-two mode; never two presents in one window
  * (one present arena per process, AppleAgxPresentBuild). */
 #define ADMISSION_JOB_WINDOW_CAP_PRESENT_PAIRS 0x10u
+/* C1 (investigation/analysis/DWM-COMPOSITION-LEVER.md, mechanism C;
+ * REG_DWORD Wom1CrossProcessPairs = 1, default off): one cross-process
+ * class joins the window: a compute job (KIND_COMPUTE, not a present)
+ * behind a running plain render (KIND_RENDER, no prelude) of another
+ * process: COMPUTE_ON_3D with its lead Barrier, the wire constructs of the
+ * same-process pair (EXP2088). Both jobs name their own, different,
+ * nonzero VM slots; the only new fact for the firmware is two context ids
+ * in flight (Asahi: one VM per file, queues of different VMs run
+ * concurrently). Every other cross-process pair keeps refusal 55. */
+#define ADMISSION_JOB_WINDOW_CAP_CROSS_PROCESS 0x20u
+/* K1 (REG_DWORD Wom1CrossProcessRenderPairs = 1, default unset; its own
+ * bit, independent of 0x20 in this decision): a second cross-process class
+ * joins the window: a render, plain or with a prelude, behind a running
+ * plain render of another process (TA_ON_3D, or COMPUTE_ON_3D for a
+ * prelude; the lead Barrier is kept). Both jobs name their own, different,
+ * nonzero VM slots (else 6), and the caller proves that the successor's
+ * buffer manager is live in its own firmware slot, another one than the
+ * running job's, with nothing to restore, evict or wait for
+ * (OtherManagerSlot, else 58). With the bit clear the decision is the one
+ * before K1 for every state. */
+#define ADMISSION_JOB_WINDOW_CAP_XPROC_RENDER 0x40u
 
 #define ADMISSION_JOB_WINDOW_CAPS_RC98                                       \
   (ADMISSION_JOB_WINDOW_CAP_SECOND_SIDECAR | ADMISSION_JOB_WINDOW_CAP_TA_ON_3D | \
@@ -124,25 +157,195 @@ typedef struct _ADMISSION_JOB_WINDOW_KICK_STATE {
   unsigned int General, SameManagerSlot;
   /* Q14: unproven prelude pairs require Wom1Depth2Prelude=1 in general mode. */
   unsigned int Prelude;
+  /* R14 (Wom1PreludeNotifyGate, with the compute Queue of Q2c): N is a
+   * prelude render whose compute part has not notified on Queue B yet
+   * (RunningPreludeComplete = its ComputePending.Complete). A job published
+   * on B now would raise B's threshold under it and the firmware (count ==
+   * threshold) would report N only with N+1. PreludeGateExpired: the caller
+   * held N+1 for the bound and gives up (fail-open). */
+  unsigned int PreludeNotifyGate, RunningPreludeComplete, PreludeGateExpired;
+  /* K1 (CAP_XPROC_RENDER, general mode): the caller proved that N+1's
+   * manager key is bound, valid and resident in a firmware slot other than
+   * N's, not poisoned, with no pending fence and no eviction needed
+   * (AppleAgxRenderManagerOtherSlotRefusal == OK). Read only for the K1
+   * class, where it replaces SameManagerSlot. */
+  unsigned int OtherManagerSlot;
 } ADMISSION_JOB_WINDOW_KICK_STATE;
 
 /* Previously unused policy reason; keep all existing wire values and layout. */
 #define ADMISSION_JOB_WINDOW_REFUSAL_PRELUDE_UNPROVEN 5u
+/* C1: the cross-process class is admitted (capability on, plain render ->
+ * compute) but a VM slot is zero or both are equal. Kick refusals in use:
+ * 1-5, 50-62, 63 (KMD KickLocked), 64, 65 (KMD Q3 checkpoint); 66-71 are
+ * the decision reasons of render_rc_progress.h, whose histogram ends at 71,
+ * so the next free policy number is 6 (C1), then 7 (R14); 8 is free. */
+#define ADMISSION_JOB_WINDOW_REFUSAL_CROSS_PROCESS_INELIGIBLE 6u
+/* R14: every other guard passed, but N is a prelude render that has not
+ * notified on Queue B and N+1 joins B. Not final: decided again by the
+ * next poll (like 4/52/53/54). */
+#define ADMISSION_JOB_WINDOW_REFUSAL_PRELUDE_NOTIFY_GATE 7u
 
 /* While N runs: may N+1 be kicked now? Refusal values:
  *   1 disabled, 2 stopping/resetting, 3 scheduler faulted, 4 preemption,
  *   5 general-mode prelude pair not explicitly enabled,
+ *   6 the admitted cross-process class with a zero or an equal VM slot (C1),
+ *   7 a Queue-B job behind a prelude render that has not notified (R14),
  *   50 window not exactly {N}, 51 window poisoned (a dropped job),
  *   52 no Prebound successor, 53 successor is not the scheduler's next
  *   fence, 54 a paging/CPU packet runs or heads the queue,
- *   55 another process (one VM slot), 56 a present or legacy job,
+ *   55 another process (one VM slot; C1: every cross-process pair but a
+ *   compute job behind a plain render under CAP_CROSS_PROCESS; K1: and but
+ *   a render or prelude render behind a plain render under
+ *   CAP_XPROC_RENDER), 56 a present or legacy job,
  *   57 both use the compute sidecar (U7), 58 render after render with
- *   another manager binding (legacy SceneId; Q6 live-slot key), 59 missing
+ *   another manager binding (legacy SceneId; Q6 live-slot key; K1: the
+ *   successor's own slot is not proven), 59 missing
  *   live-manager capability (U1), 60 the pair's Barrier is not available (TA on a 3D stamp,
  *   or any compute-queue Barrier). The TA Barrier on a compute stamp is
  *   the hardware-validated D3D-G1b one (EXP1279+). */
 unsigned int AdmissionJobWindowKickRefusal(
     const ADMISSION_JOB_WINDOW_KICK_STATE *State);
+/* C1: 1 when both jobs name a process and the processes differ. */
+unsigned int AdmissionJobWindowCrossProcess(const ADMISSION_JOB_WINDOW_JOB *Running,
+    const ADMISSION_JOB_WINDOW_JOB *Next);
+/* C1: cumulative receipt of cross-process pairs (device value
+ * Wom1CrossProcessPairsReceipt, written by the worker with and without
+ * Wom1JobDiagnostics, as Wom1Ov2Receipt). Counted only while the
+ * capability is declared. Considered: final kick decisions on a
+ * cross-process pair (a decision the next poll retries is not counted);
+ * Allowed: of those, refusal 0; Kicked: handed to the firmware; FellBack /
+ * Failed: allowed but undone to depth one / failed closed before or at the
+ * hand-over; the refusals by code (the first CODES distinct codes, further
+ * ones in RefusalOther); the last kicked pair and the last refused and
+ * undone successors (LastUndoneDetail: the KMD line in bits 0-15, the
+ * BeginSuccessorJob refusal in bits 16-23, as LastKickFailure). */
+/* v2: the C2a Lead*, v3: the 55 split, v4: the K1 Render* (appended; the
+ * first 240 bytes are v3's). */
+#define ADMISSION_JOB_WINDOW_XPROC_RECEIPT_VERSION 4u
+#define ADMISSION_JOB_WINDOW_XPROC_RECEIPT_V3_BYTES 240u
+/* K1: why the successor's own manager slot was not proven (refusal 58 of
+ * the K1 class). The values are APPLE_AGX_RENDER_MANAGER_OTHER_* of
+ * apple_agx_render_shared_memory.h (this header does not include it; a
+ * test pins the equality). 0: no query result was given. */
+#define ADMISSION_JOB_WINDOW_XPR_MANAGER_NONE 0u
+#define ADMISSION_JOB_WINDOW_XPR_MANAGER_UNPROVEN 1u  /* any state not named below */
+#define ADMISSION_JOB_WINDOW_XPR_MANAGER_UNBOUND 2u   /* key in no slot, a slot is free */
+#define ADMISSION_JOB_WINDOW_XPR_MANAGER_ALL_BOUND 3u /* key in no slot, eviction needed */
+#define ADMISSION_JOB_WINDOW_XPR_MANAGER_POISONED 4u
+#define ADMISSION_JOB_WINDOW_XPR_MANAGER_PENDING 5u   /* a pending fence of another job */
+#define ADMISSION_JOB_WINDOW_XPR_MANAGER_REASONS 6u
+/* v3 (receipt-only): which pairs refusal 55 refuses. The kind classes of
+ * the Refused55Kinds[running][next] table: */
+#define ADMISSION_JOB_WINDOW_XPROC_KIND_RENDER 0u   /* plain render */
+#define ADMISSION_JOB_WINDOW_XPROC_KIND_PRELUDE 1u  /* render with a compute prelude */
+#define ADMISSION_JOB_WINDOW_XPROC_KIND_COMPUTE 2u  /* compute envelope */
+#define ADMISSION_JOB_WINDOW_XPROC_KIND_OTHER 3u    /* present, legacy, none */
+#define ADMISSION_JOB_WINDOW_XPROC_KINDS 4u
+#define ADMISSION_JOB_WINDOW_XPROC_CODES 8u
+/* C2a (REG_DWORD Wom1CrossProcessPrivateLead = 1 on top of
+ * Wom1CrossProcessPairs and Q2c, default off): the kicked cross-process
+ * compute successor carries the UMD's private-only verdict, so it cannot
+ * conflict with the other process's render N. Its lead Barrier keeps its
+ * queue, slot and address but waits on the 3D stamp value already in
+ * memory (the OV2 construct, AdmissionJobWindowOv2WaitValue): satisfied on
+ * arrival, the compute overlaps N. Refusals (stable receipt values):
+ *   1 switch off, 2 not the cross-process plain render -> compute
+ *   COMPUTE_ON_3D pair with two different nonzero slots, 3 the compute is
+ *   not flagged private-only, 4 the 3D stamp was unreadable or zero (KMD). */
+#define ADMISSION_JOB_WINDOW_XPL_WAIVE 0u
+#define ADMISSION_JOB_WINDOW_XPL_OFF 1u
+#define ADMISSION_JOB_WINDOW_XPL_CLASS 2u
+#define ADMISSION_JOB_WINDOW_XPL_NOT_FLAGGED 3u
+#define ADMISSION_JOB_WINDOW_XPL_STAMP 4u
+#define ADMISSION_JOB_WINDOW_XPL_REASONS 5u
+unsigned int AdmissionJobWindowXprocLeadRefusal(unsigned int Enabled,
+    unsigned int Barrier, const ADMISSION_JOB_WINDOW_JOB *Running,
+    const ADMISSION_JOB_WINDOW_JOB *Next);
+typedef struct _ADMISSION_JOB_WINDOW_XPROC_RECEIPT {
+  unsigned int Version, Bytes;
+  unsigned int Considered, Allowed, Kicked, FellBack, Failed;
+  unsigned int RefusalCode[ADMISSION_JOB_WINDOW_XPROC_CODES];
+  unsigned int RefusalCount[ADMISSION_JOB_WINDOW_XPROC_CODES];
+  unsigned int RefusalOther;
+  unsigned int LastFence, LastRunningFence, LastRunningSlot, LastNextSlot;
+  unsigned int LastRefusal, LastRefusedFence;
+  unsigned int LastUndoneFence, LastUndoneDetail;
+  /* v2 (C2a): kicked cross-process pairs considered for the lead waiver
+   * (switch on), waived, the refusal per reason, the last waived successor
+   * with N's 3D end and the Barrier's wait value. */
+  unsigned int LeadConsidered, LeadWaived;
+  unsigned int LeadRefused[ADMISSION_JOB_WINDOW_XPL_REASONS];
+  unsigned int LastLeadFence, LastLeadExpected, LastLeadWaitValue;
+  /* v3: the three causes inside the 55 branch of the kick decision, each
+   * refusal in exactly one place: the capability was off; a job named no
+   * process (not a cross-process pair: not in Considered); or two processes
+   * with a kind pair that is not plain render -> compute, by raw kinds. */
+  unsigned int Refused55CapabilityOff, Refused55NoProcess;
+  unsigned int Refused55Kinds[ADMISSION_JOB_WINDOW_XPROC_KINDS]
+                             [ADMISSION_JOB_WINDOW_XPROC_KINDS];
+  /* v4 (K1): the cross-process render class under CAP_XPROC_RENDER
+   * (AdmissionJobWindowXprocRenderClass). Every pair of it is also in the
+   * counters above. RenderConsidered == RenderAllowed +
+   * RenderRefusedSameSlot (6) + sum RenderRefusedManager (58, by the
+   * ADMISSION_JOB_WINDOW_XPR_MANAGER_* reason) + RenderRefusedOther (any
+   * other final refusal; the last one is RenderLastRefusal). An allowed
+   * pair ends in exactly one of RenderKicked, RenderFellBack (depth one,
+   * no fault) and RenderFailed. */
+  unsigned int RenderConsidered, RenderAllowed, RenderKicked, RenderFellBack,
+               RenderFailed;
+  unsigned int RenderRefusedSameSlot;
+  unsigned int RenderRefusedManager[ADMISSION_JOB_WINDOW_XPR_MANAGER_REASONS];
+  unsigned int RenderRefusedOther;
+  unsigned int RenderLastRefusal, RenderLastRefusedFence, RenderLastManagerReason;
+  /* the last kicked pair: fences, VM slots, buffer-manager slots */
+  unsigned int RenderLastFence, RenderLastRunningFence;
+  unsigned int RenderLastRunningSlot, RenderLastNextSlot;
+  unsigned int RenderLastRunningManagerSlot, RenderLastNextManagerSlot;
+} ADMISSION_JOB_WINDOW_XPROC_RECEIPT;
+/* K1: 1 for the class CAP_XPROC_RENDER adds (two processes, Running a
+ * plain render, Next a render or a prelude render, by raw kinds); the
+ * 55 branch of AdmissionJobWindowKickRefusal uses the same function. */
+unsigned int AdmissionJobWindowXprocRenderClass(unsigned int Capabilities,
+    const ADMISSION_JOB_WINDOW_JOB *Running, const ADMISSION_JOB_WINDOW_JOB *Next);
+/* K1: counts one final decision of a pair of that class (the caller
+ * checked the class). ManagerReason: the owner query's result, read only
+ * for refusal 58. Receipt only. */
+void AdmissionJobWindowXprocRenderNote(ADMISSION_JOB_WINDOW_XPROC_RECEIPT *Receipt,
+    unsigned int Refusal, unsigned int ManagerReason,
+    const ADMISSION_JOB_WINDOW_JOB *Running, const ADMISSION_JOB_WINDOW_JOB *Next);
+void AdmissionJobWindowXprocRenderKicked(
+    ADMISSION_JOB_WINDOW_XPROC_RECEIPT *Receipt,
+    const ADMISSION_JOB_WINDOW_JOB *Running, const ADMISSION_JOB_WINDOW_JOB *Next,
+    unsigned int RunningManagerSlot, unsigned int NextManagerSlot);
+void AdmissionJobWindowXprocRenderUndone(
+    ADMISSION_JOB_WINDOW_XPROC_RECEIPT *Receipt, unsigned int FellBack);
+/* v3: the kind class of a raw ADMISSION_JOB_WINDOW_KIND_*. */
+unsigned int AdmissionJobWindowXprocKindClass(unsigned int Kind);
+/* v3: counts one kick decision that returned 55 (Capabilities as given to
+ * AdmissionJobWindowKickRefusal). Receipt only. */
+void AdmissionJobWindowXprocNote55(ADMISSION_JOB_WINDOW_XPROC_RECEIPT *Receipt,
+    unsigned int Capabilities, const ADMISSION_JOB_WINDOW_JOB *Running,
+    const ADMISSION_JOB_WINDOW_JOB *Next);
+/* C2a: counts one kicked cross-process pair (Refusal as above; Fence N+1,
+ * Expected N's 3D stamp, WaitValue the Barrier's). Returns 1 when an export
+ * is due: the first 16 considered pairs, then every 256th. */
+unsigned int AdmissionJobWindowXprocLeadNote(
+    ADMISSION_JOB_WINDOW_XPROC_RECEIPT *Receipt, unsigned int Refusal,
+    unsigned int Fence, unsigned int Expected, unsigned int WaitValue);
+void AdmissionJobWindowXprocReceiptInitialize(
+    ADMISSION_JOB_WINDOW_XPROC_RECEIPT *Receipt);
+/* Counts one final decision (Refusal as AdmissionJobWindowKickRefusal or
+ * the KMD's 63/65). Returns 1 when an export is due: the first 16
+ * considered pairs, then every 256th. */
+unsigned int AdmissionJobWindowXprocNote(
+    ADMISSION_JOB_WINDOW_XPROC_RECEIPT *Receipt, unsigned int Refusal,
+    const ADMISSION_JOB_WINDOW_JOB *Running, const ADMISSION_JOB_WINDOW_JOB *Next);
+/* The allowed pair reached the firmware (SubmitSuccessor succeeded). */
+void AdmissionJobWindowXprocKicked(ADMISSION_JOB_WINDOW_XPROC_RECEIPT *Receipt,
+    const ADMISSION_JOB_WINDOW_JOB *Running, const ADMISSION_JOB_WINDOW_JOB *Next);
+/* The allowed pair did not: FellBack (depth one, no fault) or failed. */
+void AdmissionJobWindowXprocUndone(ADMISSION_JOB_WINDOW_XPROC_RECEIPT *Receipt,
+    unsigned int FellBack, unsigned int Fence, unsigned int Detail);
 /* rc102 (EXP2047): the classes the wired window kicks. By default only
  * those whose Barrier waits on N's compute stamp; On3d (device value
  * Wom1JobDepth2KickOn3d = 1) adds those waiting on N's 3D stamp (R->R,
@@ -334,13 +537,19 @@ unsigned int AdmissionJobWindowOv5WaiverAvailable(unsigned int Switch,
  * provider's count, copied at export), refusals per reason, the last
  * waived render's fence, its 3D Barrier's WaitValue, StampSelf and sidecar
  * offset. */
-#define ADMISSION_JOB_WINDOW_OV5W_RECEIPT_VERSION 1u
+#define ADMISSION_JOB_WINDOW_OV5W_RECEIPT_VERSION 2u
 typedef struct _ADMISSION_JOB_WINDOW_OV5W_RECEIPT {
   unsigned int Version, Bytes;
   unsigned int Considered, Waived, Placed;
   unsigned int Refused[ADMISSION_JOB_WINDOW_OV5W_REASONS];
   unsigned int LastFence, LastWaitValue, LastStampSelf, LastOffset;
+  unsigned int Deferred; /* v2: kicks held back because the compute had not started */
 } ADMISSION_JOB_WINDOW_OV5W_RECEIPT;
+/* EXP2292 (H3): hold a waivable successor back while the running compute job's
+ * firmware start timestamp is still zero (the block is zeroed at build). 1 when
+ * the kick must wait for the next poll; a job without a block is never held. */
+unsigned int AdmissionJobWindowOv5WaiverDefer(unsigned int Refusal,
+    unsigned int HasTimestampBlock, unsigned long long Start);
 void AdmissionJobWindowOv5WaiverReceiptInitialize(
     ADMISSION_JOB_WINDOW_OV5W_RECEIPT *Receipt);
 /* Counts one decision (Refusal as above). Returns 1 when an export is due:
@@ -396,7 +605,7 @@ unsigned int AdmissionJobWindowResetAbort(ADMISSION_JOB_WINDOW *Window,
 /* rc102: cumulative receipt of the wired window (device value
  * Wom1JobWindow, exported with the job timing; decoded by
  * tools/agx_gpu_frame_breakdown.py --kmd-window). */
-#define ADMISSION_JOB_WINDOW_RECEIPT_VERSION 3u /* v2: KickFallbacks, v3: KickFallbacksPreempt */
+#define ADMISSION_JOB_WINDOW_RECEIPT_VERSION 4u /* v2: KickFallbacks, v3: KickFallbacksPreempt, v4: R14 gate */
 typedef struct _ADMISSION_JOB_WINDOW_RECEIPT {
   unsigned int Version, Bytes;
   unsigned int Kicks;          /* successors kicked while a job ran */
@@ -413,6 +622,15 @@ typedef struct _ADMISSION_JOB_WINDOW_RECEIPT {
   unsigned int LastKickStatus; /* NTSTATUS of the failed step (was Reserved) */
   unsigned int KickFallbacks;  /* v2: failed kicks undone to depth 1 (no fault) */
   unsigned int KickFallbacksPreempt; /* v3: of those, undone in a boundary preemption */
+  /* v4 (R14, Wom1PreludeNotifyGate): RefusedGate counts every kick decision
+   * the gate refused (several per hold at the 100 us poll), GateHolds the
+   * running fences it held. A hold ends once: GateSettled when the prelude's
+   * Queue-B completion was drained, GateTimeout when the 1000 us bound opened
+   * it first; the hold time (first refusal to that decision) goes to
+   * GateHoldSumUs / GateHoldMaxUs. A hold whose running job left the head
+   * first is in GateHolds only. */
+  unsigned int RefusedGate, GateHolds, GateSettled, GateTimeout;
+  unsigned int GateHoldSumUs, GateHoldMaxUs;
 } ADMISSION_JOB_WINDOW_RECEIPT;
 
 /* rc102 (EXP2045): the state at the last failed kick (device value
@@ -479,6 +697,14 @@ void AdmissionJobWindowReceiptKick(ADMISSION_JOB_WINDOW_RECEIPT *Receipt,
 /* Completions reported to Windows by one poll batch (1 or 2). */
 void AdmissionJobWindowReceiptReported(ADMISSION_JOB_WINDOW_RECEIPT *Receipt,
                                        unsigned int Count);
+/* R14: the gate refused a kick decision; FirstForFence starts a hold. */
+void AdmissionJobWindowReceiptGateRefused(ADMISSION_JOB_WINDOW_RECEIPT *Receipt,
+                                          unsigned int FirstForFence);
+/* R14: a hold ended after HoldUs; TimedOut: the bound opened it, not the
+ * drained completion. The sum saturates. */
+void AdmissionJobWindowReceiptGateEnded(ADMISSION_JOB_WINDOW_RECEIPT *Receipt,
+                                        unsigned long long HoldUs,
+                                        unsigned int TimedOut);
 
 /* rc95 receipt helper: a firmware stamp has reached the expected value
  * (stamps step by 0x100 and wrap; 0 expected is never reached). */

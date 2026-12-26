@@ -90,7 +90,7 @@ static AGX_WIN32_DEVICE_INFO make_info(void) {
 int main(void) {
   FAKE_SCREEN fake = {.Info = make_info()};
   AGX_WIN32_WINSYS_OPERATIONS transport_ops = {
-      unused_create, map, unmap, destroy, unused_submit, wait, retire_fence};
+      unused_create, map, unmap, destroy, unused_submit, wait, retire_fence, NULL};
   AGX_WIN32_SCREEN_OPERATIONS screen_ops = {query, create_class};
   AGX_WIN32_SCREEN screen;
   AGX_WIN32_SCREEN_BUFFER buffer;
@@ -151,6 +151,12 @@ int main(void) {
   /* OV2: the independent-subqueue feature is known too */
   fake.Info.Features = AGX_WIN32_DEVICE_FEATURE_SOFT_FAULTS |
                        AGX_WIN32_DEVICE_FEATURE_INDEPENDENT_SUBQUEUE;
+  assert(AgxWin32DeviceInfoValid(&fake.Info));
+  /* N4c-v2: and the cross-execution lead */
+  fake.Info.Features = AGX_WIN32_DEVICE_FEATURE_OV2_CROSS_LEAD;
+  assert(AgxWin32DeviceInfoValid(&fake.Info));
+  /* S2: and the two-plane overlay state */
+  fake.Info.Features = AGX_WIN32_DEVICE_FEATURE_MPO_TWO_PLANES;
   assert(AgxWin32DeviceInfoValid(&fake.Info));
   fake.Info.Features = AGX_WIN32_DEVICE_FEATURES_KNOWN + 1u;
   assert(!AgxWin32DeviceInfoValid(&fake.Info));

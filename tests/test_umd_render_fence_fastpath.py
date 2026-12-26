@@ -13,6 +13,8 @@ import subprocess
 import tempfile
 import unittest
 
+import umd_slot_mock  # umd_slot_array.h is on the include path
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / 'drivers/apple-agx/render-admission/umd/src/umd_gpuva_windows.c'
@@ -66,6 +68,7 @@ struct ADMISSION_UMD_SCREEN_BUFFER {
   BOOL CopyHeld, Direct, SystemDirect, GpuWritten, Mapped, Borrowed;
   UINT Flags;
 };
+#include "umd_slot_array.h"
 struct ADMISSION_UMD_DEVICE {
   const KERNEL_CALLBACKS *KernelCallbacks;
   struct { uintptr_t handle; } RuntimeDevice;
@@ -74,7 +77,7 @@ struct ADMISSION_UMD_DEVICE {
   volatile UINT64 *PagingFenceAddress;
   BOOL PagingWaitCompleted;
   int ScreenBufferLock;
-  ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[2];
+  ADMISSION_UMD_SLOT_ARRAY<ADMISSION_UMD_SCREEN_BUFFER,2> ScreenBuffers;
   UINT ScreenBufferHighWater;
   UINT64 NextRenderFence, PendingRenderFence;
   UINT PendingRenderSequence;
@@ -405,11 +408,12 @@ int main() {
         source = r'''
 #include <cassert>
 #include <cstring>
-using HRESULT = int;
-struct ADMISSION_UMD_DEVICE { int PagingWaitCompleted; };
+using HRESULT = int; using UINT = unsigned;
+struct ADMISSION_UMD_DEVICE { int PagingWaitCompleted, PagingDefer, BorrowedContext; };
 static const char *option;
 static unsigned GetEnvironmentVariableA(const char *name, char *out, unsigned bytes) {
-  assert(strcmp(name, "APPLE_AGX_PAGING_WAIT_COMPLETED") == 0 && bytes == 2);
+  assert((strcmp(name, "APPLE_AGX_PAGING_WAIT_COMPLETED") == 0 ||
+          strcmp(name, "APPLE_AGX_DEFER_MAP_WAIT") == 0) && bytes == 2);
   if (!option) return 0;
   unsigned length = (unsigned)strlen(option);
   if (length >= bytes) return length + 1;
@@ -417,12 +421,17 @@ static unsigned GetEnvironmentVariableA(const char *name, char *out, unsigned by
 }
 ''' + prefix + '(void)result; return 0; }\n' + r'''
 int main() {
-  const char *values[] = {nullptr, "", "0", "1", "11", "true", " 1", "1 "};
+  const char *values[] = {nullptr, "", "0", "1", "2", "3", "11", "22", "true", " 1", "1 "};
   for (const char *value : values) {
     option = value;
-    ADMISSION_UMD_DEVICE d = {1};
-    assert(AdmissionUmdRuntimeDeviceAttach(&d) == 0);
-    assert(d.PagingWaitCompleted == (value && strcmp(value, "1") == 0));
+    for (int borrowed = 0; borrowed < 2; ++borrowed) {
+      ADMISSION_UMD_DEVICE d = {1, 1, borrowed};
+      assert(AdmissionUmdRuntimeDeviceAttach(&d) == 0);
+      const bool one = value && strcmp(value, "1") == 0;
+      assert(d.PagingWaitCompleted == one);
+      /* DEFER-MAP: never outside the D3D12 queue owner */
+      assert(d.PagingDefer == (!borrowed ? 0 : one ? 1 : value && strcmp(value, "0") == 0 ? 0 : 2));
+    }
   }
 }
 '''

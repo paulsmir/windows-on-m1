@@ -74,20 +74,60 @@ void AgxWin32AsahiSetDrawBindings(struct pipe_context *, int (*)(void *), void *
 /* Exclusive owner scopes the IB view base to draw_vbo, then clears it.
  * Resource identity keeps native replacement index buffers unmodified. */
 void AgxWin32AsahiSetIndirectIndexBuffer(struct pipe_context *, struct pipe_resource *, unsigned);
-void AgxWin32AsahiIndirectMetrics(struct pipe_context *, unsigned out[3]);
+/* B-E: the owner scopes the per-draw HOIST verdict to draw_vbo, then clears it. */
+void AgxWin32AsahiSetExpandBefore(struct pipe_context *, int);
+/* {path, encode us, fallback reason, PF1 fold outcome}; the outcome is
+ * read once (the next counted draw sets it again). */
+void AgxWin32AsahiIndirectMetrics(struct pipe_context *, unsigned out[4]);
+/* APPLE_AGX_D3D12_STREAM_KEEP=1 (agx_win32_stream_scratch.h): {oversized
+ * outputs held, their MiB, released all the same, creations refused}, the last
+ * two since the context began; 0 (nothing written) when the switch is off. */
+int AgxWin32AsahiStreamKeep(struct pipe_context *, unsigned out[4]);
+/* PF1 (agx_win32_expand_ahead.h AGX_WIN32_FOLD_COUNTS): the context's fold
+ * counters since the previous call, then zeroed; 0 (nothing written) when
+ * APPLE_AGX_D3D12_EXPAND_FOLD is off or there is no context. */
+#define AGX_WIN32_FOLD_COUNTERS 20u
+int AgxWin32AsahiFoldCounters(struct pipe_context *, unsigned out[AGX_WIN32_FOLD_COUNTERS]);
+/* ONE-LAUNCH: {tables opened, draws appended, stream draws, switch state} since the previous call; 0 = no context */
+#define AGX_WIN32_ONE_LAUNCH_WORDS 4u
+int AgxWin32AsahiOneLaunchCounters(struct pipe_context *, unsigned out[AGX_WIN32_ONE_LAUNCH_WORDS]);
+/* Contents: someone else may have written the storage before this context does
+ * (another device, GDI, DWM). The first render pass, which on Windows is also
+ * every blit and copy, then loads it; otherwise all it does not draw is lost.
+ * 0: a new buffer which only this device writes; loading it would be waste. */
 struct pipe_resource *AgxWin32AsahiImportLinearColor32(
     struct pipe_screen *, const AGX_WIN32_SCREEN_BUFFER *,
     APPLE_AGX_U32 Width, APPLE_AGX_U32 Height, APPLE_AGX_U32 Pitch,
-    APPLE_AGX_U64 Bytes, AGX_WIN32_ASAHI_LINEAR_FORMAT);
+    APPLE_AGX_U64 Bytes, AGX_WIN32_ASAHI_LINEAR_FORMAT, int Contents);
+/* The two planes of a linear 4:2:0 image in one allocation: Width x Height
+ * texels of LumaBytes (1 or 2) bytes, then half as many chroma pairs each way
+ * at Pitch * Height, with the same pitch. Both textures hold the allocation's
+ * one BO. Their contents count as written (another device may have drawn
+ * them), and CPU transfers go through a staging copy. 0: nothing created. */
+int AgxWin32AsahiImportLinearPlanes(
+    struct pipe_screen *, const AGX_WIN32_SCREEN_BUFFER *,
+    APPLE_AGX_U32 Width, APPLE_AGX_U32 Height, APPLE_AGX_U32 Pitch,
+    APPLE_AGX_U64 Bytes, APPLE_AGX_U32 LumaBytes, struct pipe_resource *Planes[2]);
 void AgxWin32AsahiResourceRelease(struct pipe_resource **);
 struct pipe_surface;
 union pipe_color_union;
+/* SetSamplePositions for the draws from here on: the packed word (agx_win32_
+ * sample_positions.h) of batches with Samples samples; Samples 0 = the
+ * standard positions. */
+void AgxWin32AsahiSetSamplePositions(struct pipe_context *Context,unsigned Samples,unsigned Word);
 int AgxWin32AsahiClearRenderTargetRect(
     struct pipe_context *, struct pipe_surface *,
     const union pipe_color_union *, unsigned x, unsigned y,
     unsigned width, unsigned height);
+int AgxWin32AsahiClearDepthStencilRect(
+    struct pipe_context *, struct pipe_surface *, unsigned buffers,
+    double depth, unsigned stencil, unsigned x, unsigned y,
+    unsigned width, unsigned height);
 int AgxWin32AsahiResourceIdentity(
     struct pipe_resource *, AGX_WIN32_RELOC_ALLOCATION *);
+/* N4c-v4 receipt: the Mesa BO handle of a resource's storage (the handle
+ * measure-batch-deps-exact reports), 0 when it has none */
+unsigned AgxWin32AsahiResourceBoHandle(struct pipe_resource *);
 struct pipe_resource *AgxWin32AsahiCreateUncompressedDepthStencil(
     struct pipe_screen *,const struct pipe_resource *);
 /* False retains caller storage; retry only after pending ownership is resolved.
@@ -99,9 +139,24 @@ int AgxWin32AsahiBufferCopy(struct pipe_context *, struct pipe_resource *,
     APPLE_AGX_U64, struct pipe_resource *, APPLE_AGX_U64, APPLE_AGX_U64);
 void *AgxWin32AsahiBufferCurrentMap(struct pipe_context *, struct pipe_resource *);
 APPLE_AGX_U64 AgxWin32AsahiBufferGpuAddress(struct pipe_resource *);
+/* The label of the resource's BO, a string that stays (agx_win32_asahi_bo.h) */
+void AgxWin32AsahiResourceLabel(struct pipe_resource *, const char *);
 /* rc110 receipt-only: tiling | compressed << 4 | compressed modifier << 5 |
  * layout KiB << 8 (agx_win32_asahi_scene.c) */
 APPLE_AGX_U32 AgxWin32AsahiResourceLayoutFacts(struct pipe_resource *);
+/* the S8 resource Asahi keeps beside a combined depth/stencil one, or NULL */
+struct pipe_resource *AgxWin32AsahiStencilPlane(struct pipe_resource *);
+/* A fragment shader for AgxWin32AsahiBlitWithShader that gives the smallest
+ * or, with Max, the largest of a texel's Samples in the type of Format. The
+ * caller deletes it. NULL: not made. */
+void *AgxWin32AsahiMinmaxResolveShader(
+    struct pipe_context *, enum pipe_format Format, unsigned Samples,
+    int Array, int Max);
+/* pipe->blit with the caller's fragment shader, for one that the blitter has
+ * not; 0 when the blitter cannot draw or sample the formats. */
+struct pipe_blit_info;
+int AgxWin32AsahiBlitWithShader(
+    struct pipe_context *, const struct pipe_blit_info *, void *Shader);
 #ifdef APPLE_AGX_GPUVA_WINSYS
 /* C53 B1: reserved buffers over virtual BOs (agx_win32_asahi_bo.h) */
 struct pipe_resource *AgxWin32AsahiCreateReservedBuffer(struct pipe_screen *, APPLE_AGX_U64 Bytes);
@@ -136,10 +191,37 @@ void AgxWin32AsahiContextDiagnostic(struct pipe_context *,
  * submitted << 9 and fence (8 values), then any_faults, backend Failed,
  * held | terminal << 1 | last refused line << 8, held render fence. */
 APPLE_AGX_U64 AgxWin32AsahiContextNewestFence(struct pipe_context *);
+/* OV2 cross-execution receipt: active render batches holding a draw or a
+ * clear (the batch being submitted counts while the batch-kind hook runs) */
+unsigned AgxWin32AsahiContextOpenRenders(struct pipe_context *);
+/* R5 overlap (agx_d3d12_ta_proof.h): every CDM launch of the context so far;
+ * the driver launches in its open compute batches that are neither
+ * application dispatches nor query resolves (expansion batches left out);
+ * launches from now on are (1) / are not (0) the copies of a ResolveQueryData. */
+unsigned AgxWin32AsahiContextLaunches(struct pipe_context *);
+unsigned AgxWin32AsahiContextUnexplained(struct pipe_context *);
+void AgxWin32AsahiContextResolving(struct pipe_context *, int);
+/* CROSS-FOLD (agx_win32_cdm_unnamed): launches from now on are (1) / are not (0) the copy of a CopyBufferRegion */
+void AgxWin32AsahiContextNamed(struct pipe_context *, int);
 /* rc101 receipt-only: {APPLE_AGX_D3D12_LEAN_CDM_BARRIER mode, last lean
  * word, barriers left lean, full barriers} since the last call, which resets
  * the counts. */
 void AgxWin32AsahiContextCdmBarriers(struct pipe_context *, APPLE_AGX_U32 Out[4]);
+/* BAR1 receipt-only (APPLE_AGX_D3D12_CDM_JOB_RECEIPT=1): {compute jobs since
+ * the last call, then per job (at most 6) launches << 16 | application
+ * dispatches, omitted barriers}; returns the job count (0 when off). */
+unsigned AgxWin32AsahiContextCdmJobs(struct pipe_context *, APPLE_AGX_U32 Out[13]);
+/* LAUNCH-KINDS receipt-only (APPLE_AGX_D3D12_CDM_JOB_RECEIPT=1): {compute jobs since the last call, then per job (at
+ * most 4) launches << 16 | apps, blits << 20 | further programs << 10 | other, 4 x program << 16 | launches}; returns
+ * the job count (0 when off). */
+unsigned AgxWin32AsahiContextCdmKinds(struct pipe_context *, APPLE_AGX_U32 Out[25]);
+/* GPU-COLD-3 §9 (T): n (2..64) timestamp queries resolved into n consecutive U64 at Offset with ONE launch
+ * (agx_query.c, projected); 1 = recorded, 0 = not taken (resolve each query as before). */
+int AgxWin32AsahiQueryResolveTimestampRange(struct pipe_context *, struct pipe_query **Queries, unsigned Count,
+    struct pipe_resource *Resource, unsigned Offset);
+/* ... and n (2..64) single-value pipeline-statistics queries copied as U64 the same way (one launch). */
+int AgxWin32AsahiQueryResolveCopyRange(struct pipe_context *, struct pipe_query **Queries, unsigned Count,
+    struct pipe_resource *Resource, unsigned Offset);
 /* D3D12 C47: a texture view's packed descriptor for a descriptor heap */
 APPLE_AGX_U64 AgxWin32AsahiResourceLayoutKey(struct pipe_resource *);
 int AgxWin32AsahiTextureDescriptor(struct pipe_context *, struct pipe_resource *,
@@ -150,6 +232,7 @@ void AgxWin32AsahiBatchReadResources(struct pipe_context *, struct pipe_resource
     unsigned Count, int Compute);
 void AgxWin32AsahiBatchWriteResources(struct pipe_context *, struct pipe_resource *const *Resources,
     unsigned Count, int Compute);
+APPLE_AGX_U64 AgxWin32AsahiBatchIdentity(struct pipe_context *, int Compute);
 int AgxWin32AsahiImageDescriptors(struct pipe_context *, const struct pipe_image_view *, void *Texture,
     void *Pbe, APPLE_AGX_U64 *Key);
 unsigned AgxWin32AsahiPbeDescriptorBytes(void);
@@ -182,7 +265,7 @@ int AgxWin32AsahiQueryGroupBegin(struct pipe_context *, unsigned Type,
  * 0 = not done; resolve the native way. */
 int AgxWin32AsahiQueryResolveFlushWriters(struct pipe_context *, struct pipe_query *Query);
 int AgxWin32AsahiQueryResolveIntoRender(struct pipe_context *, struct pipe_query *Query,
-    struct pipe_resource *Resource, unsigned Offset, int ExistingPrelude);
+    struct pipe_resource *Resource, unsigned Offset);
 /* OV4: submit the open compute batch (1 = submitted, 0 = none or a fault) */
 int AgxWin32AsahiFlushComputeBatch(struct pipe_context *);
 int AgxWin32AsahiContextFlushForPresent(struct pipe_context *);

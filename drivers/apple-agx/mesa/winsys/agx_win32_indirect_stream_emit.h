@@ -91,14 +91,42 @@ agx_win32_stream_capacity_enabled(void)
    return !value || value[0] != '0';
 }
 
+/* ONE-LAUNCH: this draw's work-items join the launcher's open table when the table's launch is still the last
+ * thing in the launcher's CDM stream (nothing was encoded after it, so running this draw's expansion at that
+ * launch is the order its own launch would have had), the table was opened for this render batch, and it has
+ * a free slot. The launch reads its grid from the table at execution, so only the table changes. */
+static bool
+agx_win32_stream_multi_append(struct agx_batch *launcher, const struct agx_batch *render,
+                              uint64_t args, unsigned items)
+{
+   struct agx_win32_stream_multi *m = launcher->windows_stream_multi;
+   if (!m || launcher->windows_stream_multi_render != render ||
+       launcher->windows_stream_multi_end != launcher->cdm.current ||
+       m->draws == 0 || m->draws >= AGX_WIN32_STREAM_MULTI_MAX ||
+       items == 0 || items > UINT32_MAX - 31u - m->base[m->draws])
+      return false;
+   m->params[m->draws] = args;
+   m->base[m->draws + 1u] = m->base[m->draws] + items;
+   ++m->draws;
+   m->grid[0] = (m->base[m->draws] + 31u) / 32u;
+   return true;
+}
+
 /* Register the native query writer and retain its BO for both CDM and
- * render submission. Resolve flushes that writer before copying results. */
+ * render submission. Resolve flushes that writer before copying results.
+ * PF1b: a launcher other than the render batch (a folded Wb) writes the
+ * statistic, so it is registered and retains the BO as well; the render
+ * batch keeps its registration. */
 static uint64_t
-agx_win32_stream_query_address(struct agx_batch *batch, unsigned statistic)
+agx_win32_stream_query_address(struct agx_batch *batch, struct agx_batch *launcher,
+                               unsigned statistic)
 {
    struct agx_context *ctx = batch->ctx;
-   return ctx->active_queries && ctx->pipeline_statistics[statistic] ?
-      agx_get_query_address(batch, ctx->pipeline_statistics[statistic]) : 0;
+   if (!ctx->active_queries || !ctx->pipeline_statistics[statistic])
+      return 0;
+   if (launcher != batch)
+      (void)agx_get_query_address(launcher, ctx->pipeline_statistics[statistic]);
+   return agx_get_query_address(batch, ctx->pipeline_statistics[statistic]);
 }
 
 static unsigned
@@ -137,6 +165,179 @@ agx_win32_expand_prepare(struct agx_context *ctx)
    }
    if (!expand && !ctx->any_faults)
       (void)agx_win32_expand_open(ctx, render);
+}
+
+/* PF1 (agx_win32_expand_ahead.h): a refusal, counted; and this counted
+ * draw's outcome for the measure-d3d12-counted-path row (0x100 | reason). */
+static void
+agx_win32_fold_refused(struct agx_context *ctx, unsigned reason)
+{
+   agx_win32_fold_count(ctx, AGX_WIN32_FOLD_REFUSED + reason);
+   ctx->windows_indirect_fold = 0x100u | reason;
+}
+
+/* PF1: the open compute batch Wb that may take this counted draw's kernel,
+ * decided before the inputs' writers are flushed: Wb wrote the arguments or
+ * the count, or writes the bound render target, and has room. NULL (and
+ * every writer is flushed as before) otherwise, or with the switch off.
+ * Whether Wb is sealed for another render is decided with the render batch
+ * itself (agx_win32_fold_prepare). */
+static struct agx_batch *
+agx_win32_fold_candidate(struct agx_context *ctx,
+                         const struct pipe_draw_indirect_info *in)
+{
+   struct agx_batch *wb;
+   unsigned reason = 0;
+   if (!agx_win32_expand_fold_enabled())
+      return NULL;
+   ctx->windows_indirect_fold = 0;
+   wb = ctx->any_faults ? NULL : agx_win32_fold_compute(ctx);
+   if (ctx->any_faults)
+      reason = AGX_WIN32_FOLD_REFUSE_LOST;
+   else if (!agx_win32_fold_queries_allow(ctx))
+      reason = AGX_WIN32_FOLD_REFUSE_QUERY;
+   else if (!wb)
+      reason = AGX_WIN32_FOLD_REFUSE_NO_COMPUTE;
+   else if (!agx_win32_fold_writer(ctx, wb, in->buffer) &&
+            !(in->indirect_draw_count &&
+              agx_win32_fold_writer(ctx, wb, in->indirect_draw_count)) &&
+            !agx_win32_fold_target(ctx, wb))
+      reason = AGX_WIN32_FOLD_REFUSE_NOT_WRITER;
+   else if (!agx_win32_expand_room(wb))
+      reason = AGX_WIN32_FOLD_REFUSE_CAPACITY;
+   if (reason) {
+      agx_win32_fold_refused(ctx, reason);
+      return NULL;
+   }
+   return wb;
+}
+
+/* PF1, after the other writers were flushed: take the render batch the
+ * draw will use (agx_get_batch, as IE1a does; it may evict) and seal Wb as
+ * its expansion batch. A refusal flushes the writers the candidate skipped,
+ * so the draw keeps today's in-render prelude behind a submitted Wb. */
+static void
+agx_win32_fold_prepare(struct agx_context *ctx, struct agx_batch *wb,
+                       const struct pipe_draw_indirect_info *in)
+{
+   unsigned reason = 0;
+   struct agx_batch *render = ctx->any_faults ? NULL : agx_get_batch(ctx);
+   if (!render || ctx->any_faults || !agx_batch_is_active(wb) ||
+       agx_batch_is_submitted(wb) || !agx_win32_expand_room(wb))
+      reason = AGX_WIN32_FOLD_REFUSE_LOST;
+   else if (render->cdm.bo)
+      reason = AGX_WIN32_FOLD_REFUSE_PRELUDE;
+   else if (agx_win32_fold_owner(wb) && agx_win32_fold_owner(wb) != render)
+      reason = AGX_WIN32_FOLD_REFUSE_OTHER_RENDER;
+   /* PF1c: only the first seal checks the order. For a pair already sealed
+    * every write R recorded after the seal is a deferred hazard that runs
+    * after Wb (agx_win32_fold_defers, agx_win32_fold_follows), and another
+    * writer of this kernel's inputs was flushed by
+    * agx_win32_stream_flush_inputs (flushing R drops the seal: LOST). */
+   else if (agx_win32_fold_owner(wb) != render &&
+            agx_win32_fold_render_writes(ctx, wb, render))
+      reason = AGX_WIN32_FOLD_REFUSE_ORDER;
+   if (reason) {
+      agx_win32_fold_refused(ctx, reason);
+      if (!ctx->any_faults && agx_win32_fold_writer(ctx, wb, in->buffer))
+         agx_flush_writer(ctx, agx_resource(in->buffer), "Indirect stream arguments");
+      if (in->indirect_draw_count && !ctx->any_faults &&
+          agx_win32_fold_writer(ctx, wb, in->indirect_draw_count))
+         agx_flush_writer(ctx, agx_resource(in->indirect_draw_count),
+                          "Indirect stream count");
+      return;
+   }
+   /* FOLD-SEAL receipt: what makes Wb hold this draw's inputs (read-only) */
+   render->windows_fold_marks |=
+      (agx_win32_fold_writer(ctx, wb, in->buffer) ? AGX_WIN32_FOLD_SEAL_ARGS : 0u) |
+      (in->indirect_draw_count && agx_win32_fold_writer(ctx, wb, in->indirect_draw_count)
+          ? AGX_WIN32_FOLD_SEAL_COUNT : 0u) |
+      (agx_win32_fold_target(ctx, wb) ? AGX_WIN32_FOLD_SEAL_TARGET : 0u);
+   if (agx_win32_fold_owner(wb) == render)
+      return;
+   wb->windows_expand_fold = true;
+   wb->windows_fold_cause = 0;
+   wb->windows_expand_owner = render;
+   render->windows_expand = wb;
+   wb->windows_fold_marks |= AGX_WIN32_FOLD_MARK_COMPUTE;
+   render->windows_fold_marks |= AGX_WIN32_FOLD_MARK_RENDER;
+   agx_win32_fold_count(ctx, AGX_WIN32_FOLD_SEALS);
+   AgxWin32PerfNote("Expand fold: compute batch sealed");
+}
+
+/* B-E (agx_win32_expand_ahead.h), after the other writers were flushed: the
+ * draw's kernels go to R's own expansion batch E, and Wb, which holds only
+ * R's render target, is sealed without kernels (MARK_SEAL), so E, then Wb,
+ * then R are submitted in that order. Any refusal takes today's fold
+ * (agx_win32_fold_prepare), which decides and counts it. Returns true when
+ * the B-E pair is in place for this draw. */
+static bool
+agx_win32_before_prepare(struct agx_context *ctx, struct agx_batch *wb,
+                         const struct pipe_draw_indirect_info *in)
+{
+   struct agx_batch *expand = NULL;
+   struct agx_batch *render = ctx->any_faults ? NULL : agx_get_batch(ctx);
+   if (!render || ctx->any_faults || !agx_batch_is_active(wb) || agx_batch_is_submitted(wb) ||
+       render->cdm.bo)
+      goto fold;
+   /* a PF1 fold already sealed for this render keeps its kernels on Wb */
+   if (agx_win32_fold_owner(wb) && (agx_win32_fold_owner(wb) != render ||
+                                    render->windows_expand_seal != wb))
+      goto fold;
+   if (agx_win32_fold_owner(wb) != render && agx_win32_fold_render_writes(ctx, wb, render))
+      goto fold;
+   expand = agx_win32_expand_linked(render);
+   if (expand && (expand->windows_expand_fold || !agx_win32_expand_room(expand)))
+      goto fold;
+   if (!expand)
+      expand = agx_win32_expand_open(ctx, render); /* may evict or flush */
+   if (!expand || ctx->any_faults || !agx_batch_is_active(wb) || agx_batch_is_submitted(wb) ||
+       !agx_batch_is_active(render) || agx_batch_is_submitted(render) ||
+       !agx_win32_expand_room(expand))
+      goto fold;
+   if (agx_win32_fold_owner(wb) != render) {
+      wb->windows_expand_fold = true;
+      wb->windows_fold_cause = 0;
+      wb->windows_expand_owner = render;
+      wb->windows_fold_marks |= AGX_WIN32_FOLD_MARK_SEAL;
+      render->windows_expand_seal = wb;
+      agx_win32_fold_count(ctx, AGX_WIN32_FOLD_SEALS);
+      AgxWin32PerfNote("Expand before: compute batch sealed, kernels in E");
+   }
+   return true;
+fold:
+   if (!ctx->any_faults && agx_batch_is_active(wb) && !agx_batch_is_submitted(wb))
+      agx_win32_fold_prepare(ctx, wb, in);
+   return false;
+}
+
+/* B-E, at the draw: R's expansion batch E while R holds a B-E seal and the
+ * owner said HOIST for this draw; else NULL. */
+static struct agx_batch *
+agx_win32_before_linked(struct agx_context *ctx, struct agx_batch *render)
+{
+   if (!ctx->windows_expand_before ||
+       !agx_win32_expand_seal_linked(render))
+      return NULL;
+   struct agx_batch *expand = agx_win32_expand_linked(render);
+   return expand && !expand->windows_expand_fold && agx_win32_expand_room(expand) ? expand : NULL;
+}
+
+/* PF1, at the draw: R's sealed expansion batch with room, else NULL (the
+ * prelude stays in R's CDM). Switch off: NULL, nothing else. */
+static struct agx_batch *
+agx_win32_fold_linked(struct agx_context *ctx, struct agx_batch *render)
+{
+   struct agx_batch *wb;
+   if (!agx_win32_expand_fold_enabled())
+      return NULL;
+   wb = agx_win32_fold_queries_allow(ctx) ? agx_win32_expand_linked(render) : NULL;
+   if (wb && wb->windows_expand_fold && agx_win32_expand_room(wb))
+      return wb;
+   /* a refusal before entry already names this draw's reason */
+   if (!ctx->windows_indirect_fold)
+      agx_win32_fold_refused(ctx, AGX_WIN32_FOLD_REFUSE_DRAW);
+   return NULL;
 }
 
 /* The generated stream is not CPU-readable by the KMD validator. Prove the
@@ -183,8 +384,12 @@ static void
 agx_win32_stream_flush_inputs(struct agx_context *ctx,
                                const struct pipe_draw_indirect_info *in)
 {
-   agx_flush_writer(ctx, agx_resource(in->buffer), "Indirect stream arguments");
-   if (in->indirect_draw_count && !ctx->any_faults)
+   /* PF1: a fold candidate is not flushed for the inputs it wrote. */
+   struct agx_batch *fold = agx_win32_fold_candidate(ctx, in);
+   if (!fold || !agx_win32_fold_writer(ctx, fold, in->buffer))
+      agx_flush_writer(ctx, agx_resource(in->buffer), "Indirect stream arguments");
+   if (in->indirect_draw_count && !ctx->any_faults &&
+       (!fold || !agx_win32_fold_writer(ctx, fold, in->indirect_draw_count)))
       agx_flush_writer(ctx, agx_resource(in->indirect_draw_count),
                        "Indirect stream count");
    /* rc89: a BO creation and CPU map, outside graphics batch entry. */
@@ -198,6 +403,16 @@ agx_win32_stream_flush_inputs(struct agx_context *ctx,
       agx_flush_batch_for_reason(ctx, batch, "Indirect stream CDM capacity");
    if (!ctx->any_faults && agx_win32_expand_ahead_allowed(ctx))
       agx_win32_expand_prepare(ctx);
+   /* B-E: only when Wb holds the render target alone (it wrote neither the
+    * arguments nor the count) and the owner's gate said HOIST */
+   const bool before = fold && ctx->windows_expand_before &&
+                       !agx_win32_fold_writer(ctx, fold, in->buffer) &&
+                       !(in->indirect_draw_count &&
+                         agx_win32_fold_writer(ctx, fold, in->indirect_draw_count));
+   if (before)
+      (void)agx_win32_before_prepare(ctx, fold, in);
+   else if (fold)
+      agx_win32_fold_prepare(ctx, fold, in);
 }
 
 /* The captured block must be the complete native VS update that
@@ -255,9 +470,13 @@ agx_win32_emit_indirect_stream(struct agx_batch *batch,
       goto fail;
 
    /* IE1a (agx_win32_expand_ahead.h): the expansion batch opened before
-    * entry, if any; without one, or without room, the prelude stays. */
-   struct agx_batch *expand = agx_win32_expand_ahead_allowed(ctx) ?
-      agx_win32_expand_linked(batch) : NULL;
+    * entry, if any; without one, or without room, the prelude stays.
+    * PF1: the sealed compute batch takes the kernel as its last dispatch. */
+   /* B-E: R's own E ahead of its sealed Wb, when the pair is in place */
+   struct agx_batch *before = agx_win32_before_linked(ctx, batch);
+   struct agx_batch *expand = before ? before :
+      agx_win32_expand_ahead_allowed(ctx) ? agx_win32_expand_linked(batch) :
+      agx_win32_fold_linked(ctx, batch);
    if (expand && !agx_win32_expand_room(expand))
       expand = NULL;
    struct agx_batch *const launcher = expand ? expand : batch;
@@ -355,11 +574,11 @@ agx_win32_emit_indirect_stream(struct agx_batch *batch,
       .index_range = draw.index_buffer_range_B,
       .index_size = draw.indexed ? agx_index_size_to_B(draw.index_size) : 0,
       .restart = draw.restart, .topology = topology, .mode = stream->mode,
-      .ia_vertices = agx_win32_stream_query_address(batch, PIPE_STAT_QUERY_IA_VERTICES),
-      .ia_primitives = agx_win32_stream_query_address(batch, PIPE_STAT_QUERY_IA_PRIMITIVES),
-      .vs_invocations = agx_win32_stream_query_address(batch, PIPE_STAT_QUERY_VS_INVOCATIONS),
-      .c_primitives = agx_win32_stream_query_address(batch, PIPE_STAT_QUERY_C_PRIMITIVES),
-      .c_invocations = agx_win32_stream_query_address(batch, PIPE_STAT_QUERY_C_INVOCATIONS),
+      .ia_vertices = agx_win32_stream_query_address(batch, launcher, PIPE_STAT_QUERY_IA_VERTICES),
+      .ia_primitives = agx_win32_stream_query_address(batch, launcher, PIPE_STAT_QUERY_IA_PRIMITIVES),
+      .vs_invocations = agx_win32_stream_query_address(batch, launcher, PIPE_STAT_QUERY_VS_INVOCATIONS),
+      .c_primitives = agx_win32_stream_query_address(batch, launcher, PIPE_STAT_QUERY_C_PRIMITIVES),
+      .c_invocations = agx_win32_stream_query_address(batch, launcher, PIPE_STAT_QUERY_C_INVOCATIONS),
       .threads = agx_win32_stream_threads(capacity),
       .capacity = capacity, .feedback = feedback,
    };
@@ -367,23 +586,72 @@ agx_win32_emit_indirect_stream(struct agx_batch *batch,
    if (ctx->any_faults)
       return NULL;
    uint64_t args = agx_pool_upload_aligned(&launcher->pool, &params, sizeof(params), 8);
-   if (!args || !AgxWin32AsahiBatchComputeEnter(launcher))
+   const unsigned items = params.threads ? params.threads : capacity + 1u;
+   const bool one_launch = agx_win32_stream_one_launch();
+   if (!args)
+      goto fail;
+   if (one_launch && agx_win32_stream_multi_append(launcher, batch, args, items)) {
+      AgxWin32PerfNote("GPU stream one launch: draw appended");
+      ++ctx->windows_one_launch_counts[AGX_WIN32_ONE_LAUNCH_APPENDED];
+      goto launched;
+   }
+   struct agx_ptr table = {0};
+   if (one_launch) {
+      table = agx_pool_alloc_aligned(&launcher->pool, sizeof(struct agx_win32_stream_multi), 8);
+      if (!table.cpu || !table.gpu)
+         goto fail;
+      struct agx_win32_stream_multi *m = table.cpu;
+      memset(m, 0, sizeof(*m));
+      m->grid[0] = (items + 31u) / 32u;
+      m->grid[1] = m->grid[2] = 1u;
+      m->draws = 1u;
+      m->base[1] = items;
+      m->params[0] = args;
+   }
+   if (!AgxWin32AsahiBatchComputeEnter(launcher))
       goto fail;
    /* IE1a: the prelude's barrier less AGX_PREGFX (no graphics shares E).
     * Gallium's agx_launch_precomp ignores both; agx_launch_internal ends
     * this internal launch with the full CDM barrier in either batch, and the
     * KMD's compute -> render barrier orders R's VDM fetch after E ends. */
-   libagx_win32_indirect_stream(launcher,
-                                agx_1d(params.threads ? params.threads : capacity + 1u),
-                                expand ? AGX_BARRIER_ALL : AGX_BARRIER_ALL | AGX_PREGFX,
-                                args);
+   ctx->windows_cdm_named = 1; /* agx_win32_cdm_unnamed */
+   /* braces: the generated launch macros are whole statements */
+   if (one_launch) {
+      libagx_win32_indirect_stream_multi(launcher, agx_grid_indirect(table.gpu),
+                                         expand ? AGX_BARRIER_ALL : AGX_BARRIER_ALL | AGX_PREGFX,
+                                         table.gpu);
+   } else {
+      libagx_win32_indirect_stream(launcher, agx_1d(items),
+                                   expand ? AGX_BARRIER_ALL : AGX_BARRIER_ALL | AGX_PREGFX,
+                                   args);
+   }
+   ctx->windows_cdm_named = 0;
    if (!AgxWin32AsahiBatchComputeLeave(launcher))
       goto fail;
    if (ctx->any_faults)
       return NULL;
+   if (one_launch) {
+      launcher->windows_stream_multi = table.cpu;
+      launcher->windows_stream_multi_render = batch;
+      launcher->windows_stream_multi_end = launcher->cdm.current;
+      AgxWin32PerfNote("GPU stream one launch: table opened");
+      ++ctx->windows_one_launch_counts[AGX_WIN32_ONE_LAUNCH_TABLES];
+   }
+launched:
+   ++ctx->windows_one_launch_counts[AGX_WIN32_ONE_LAUNCH_DRAWS];
    if (expand) {
       ++expand->windows_expand_dispatches;
-      AgxWin32PerfNote("GPU stream expand ahead");
+      if (expand->windows_expand_fold) {
+         agx_win32_fold_count(ctx, AGX_WIN32_FOLD_KERNELS);
+         ctx->windows_indirect_fold = 1u;
+         AgxWin32PerfNote("GPU stream expand fold");
+      } else if (before) {
+         /* B-E: the counted-path row's outcome 2 = kernels in E ahead of the sealed Wb */
+         ctx->windows_indirect_fold = 2u;
+         AgxWin32PerfNote("GPU stream expand before");
+      } else {
+         AgxWin32PerfNote("GPU stream expand ahead");
+      }
    }
 
    ctx->windows_indirect_path = 3;

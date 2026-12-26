@@ -1,0 +1,208 @@
+{
+ "backend_phase": 3,
+ "entry": "DxgkDdiResetFromTimeout",
+ "entry_ms": 284775,
+ "failure_class": "F1",
+ "fences": {
+  "active": "0xcdd7",
+  "completed": "0xcdd6",
+  "last_aborted": "0x0",
+  "last_submitted": "0xcdd7"
+ },
+ "firmware_halted": 1,
+ "firmware_recoveries": 0,
+ "firmware_restart": {
+  "backend_start_result": 0,
+  "backend_stop_result": 0,
+  "cpu_control_after_stop": null,
+  "cpu_run_after_stop": null,
+  "epoch_after": 0,
+  "epoch_before": 0,
+  "epoch_unchanged": null,
+  "firmware": {
+   "cleanup_mask": "0x0",
+   "completed_mask": "0x0",
+   "last_result": 0,
+   "phase": 0
+  },
+  "firmware_status_after": null,
+  "firmware_status_before": null,
+  "flags": [],
+  "inbox_control_after_stop": null,
+  "ms": {
+   "boot": 0,
+   "rebuild": 0,
+   "stop": 0,
+   "total": 0
+  },
+  "outbox_control_after_stop": null,
+  "provider_state": "0x0",
+  "refused": 0,
+  "refused_reason": "none",
+  "restarts": 0,
+  "retained_commands": [],
+  "retained_flags": {
+   "active": false,
+   "prefix_unchanged": false,
+   "prepared": false,
+   "raw": "0x0"
+  },
+  "retained_forbidden_sent": [],
+  "rtkit_at_entry": {
+   "crashed": false,
+   "inbox_snapshot": false,
+   "outbox_snapshot": false
+  },
+  "stage": "none",
+  "status": "0x00000000",
+  "stop_kind": "none",
+  "succeeded": 0
+ },
+ "halt_count": 1,
+ "history": [
+  {
+   "entry": "DxgkDdiResetEngine",
+   "entry_ms": 282717,
+   "firmware_recoveries": 0,
+   "job_age_ms": 3115,
+   "last_aborted": "0x0",
+   "packet": "active/0xcdd7",
+   "poll_age_ms": 1,
+   "quiesce": "timeout",
+   "scheduler_faulted_at_entry": null,
+   "stage": "quiesce",
+   "status": "0xc0000483",
+   "wait_ms": 1000
+  },
+  {
+   "entry": "DxgkDdiResetEngine",
+   "entry_ms": 283751,
+   "firmware_recoveries": 0,
+   "job_age_ms": 0,
+   "last_aborted": "0x0",
+   "packet": "active/0xcdd7",
+   "poll_age_ms": 1035,
+   "quiesce": "timeout",
+   "scheduler_faulted_at_entry": {
+    "file": "scheduler_windows.c",
+    "line": 674,
+    "raw": "0x102a2"
+   },
+   "stage": "quiesce",
+   "status": "0xc0000483",
+   "wait_ms": 1001
+  },
+  {
+   "entry": "DxgkDdiResetFromTimeout",
+   "entry_ms": 284775,
+   "firmware_recoveries": 0,
+   "job_age_ms": 0,
+   "last_aborted": "0x0",
+   "packet": "active/0xcdd7",
+   "poll_age_ms": 2059,
+   "quiesce": "timeout",
+   "scheduler_faulted_at_entry": {
+    "file": "scheduler_windows.c",
+    "line": 674,
+    "raw": "0x102a2"
+   },
+   "stage": "quiesce",
+   "status": "0xc0000483",
+   "wait_ms": 1000
+  }
+ ],
+ "inbox_control": null,
+ "job_age_ms": 0,
+ "last_poll_guard": 0,
+ "outbox_control": null,
+ "packet": {
+  "context": "0xffff80888e99caa0",
+  "fence": "0xcdd7",
+  "state": "active"
+ },
+ "poll_age_ms": 2059,
+ "preemption": "wait-current-boundary",
+ "provider_phase": 6,
+ "quiesce": "timeout",
+ "resets": 3,
+ "retirement_after": {
+  "captured": true,
+  "fence": "0xcdd7",
+  "meaning": "sequential shared-memory observations, not atomic GPU state",
+  "queues": {
+   "compute": {
+    "capacity": 1280,
+    "complete": false,
+    "done": 362,
+    "event_number": 2,
+    "event_seen": false,
+    "expected_done": 363,
+    "expected_stamp": "0x3da000",
+    "read_mask": 7,
+    "stamp": "0x3d9f00",
+    "write": 363
+   }
+  },
+  "recovery_pending": false,
+  "runtime_phase": 1
+ },
+ "retirement_before": {
+  "captured": true,
+  "fence": "0xcdd7",
+  "meaning": "sequential shared-memory observations, not atomic GPU state",
+  "queues": {
+   "compute": {
+    "capacity": 1280,
+    "complete": false,
+    "done": 362,
+    "event_number": 2,
+    "event_seen": false,
+    "expected_done": 363,
+    "expected_stamp": "0x3da000",
+    "read_mask": 7,
+    "stamp": "0x3d9f00",
+    "write": 363
+   }
+  },
+  "recovery_pending": false,
+  "runtime_phase": 1
+ },
+ "rtkit_crashed": false,
+ "scheduler_faulted_at_entry": {
+  "file": "scheduler_windows.c",
+  "line": 674,
+  "raw": "0x102a2"
+ },
+ "stage": "quiesce",
+ "status": "0xc0000483",
+ "succeeded": 0,
+ "tdr_halt_observe": {
+  "ack_ms": 2,
+  "acked": true,
+  "after": {
+   "halt_count": 1,
+   "halted": 1,
+   "resume": 0
+  },
+  "before": {
+   "halt_count": 0,
+   "halted": 0,
+   "resume": 0
+  },
+  "endpoint": "0x21",
+  "first_change_ms": 2,
+  "message": "0x0085000000000000",
+  "observe": "ran",
+  "polls": 2,
+  "send_status": "ok",
+  "sent_n": 0,
+  "skip_reason": "none",
+  "worker_wait_ms": 0
+ },
+ "version": 6,
+ "wait_ms": 1000,
+ "worker": {
+  "active": false,
+  "scheduled": false
+ }
+}
