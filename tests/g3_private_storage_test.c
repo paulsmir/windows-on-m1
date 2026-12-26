@@ -2,6 +2,131 @@
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
+/* Heap runs: [0, Blocks) of the window backed once, in VA order, zeroed, every
+ * unit held by this owner. */
+static void heap_backed(const APPLE_AGX_G3_PRIVATE_POOL *q, unsigned owner,
+    const unsigned char *cpu, APPLE_AGX_G3_PRIVATE_MANAGER *m) {
+  unsigned va=APPLE_AGX_G3_PRIVATE_HEAP_VA_OFFSET;
+  for(unsigned i=2;i<AppleAgxG3PrivateManagerExtentCount(m);++i) {
+    const APPLE_AGX_G3_PRIVATE_EXTENT *e=AppleAgxG3PrivateManagerExtent(m,i);
+    unsigned first,count;
+    assert(AppleAgxG3PrivateOwned(q,owner,e,&first,&count) && e->VaOffset==va);
+    for(unsigned j=0;j<e->Bytes;++j) assert(cpu[e->Offset+j]==0);
+    va+=e->Bytes;
+  }
+  assert(va==APPLE_AGX_G3_PRIVATE_HEAP_VA_OFFSET+m->Blocks*APPLE_AGX_G3_PRIVATE_HEAP_BLOCK);
+}
+/* Free runs of the given lengths, the rest of the pool held by others. */
+static void in_pieces(APPLE_AGX_G3_PRIVATE_POOL *q, const unsigned *runs, unsigned count) {
+  APPLE_AGX_G3_PRIVATE_EXTENT gap[512], e;
+  unsigned used=APPLE_AGX_G3_PRIVATE_UNITS, i;
+  memset(q,0,sizeof(*q));
+  for(i=0;i<count;++i) used-=runs[i];
+  for(i=0;i<=count;++i) {
+    unsigned hold=used/(count+1-i);
+    used-=hold;
+    assert(hold);
+    for(unsigned part;hold;hold-=part) {
+      part=hold<100 ? hold : 100;
+      assert(AppleAgxG3PrivateAllocate(q,1000+i,part<<16,&e));
+    }
+    if(i<count) assert(AppleAgxG3PrivateAllocate(q,5000+i,runs[i]<<16,&gap[i]));
+  }
+  assert(!used);
+  for(i=0;i<count;++i) assert(AppleAgxG3PrivateFree(q,5000+i,&gap[i]));
+}
+static void heap_from_pieces(unsigned char *cpu) {
+  static APPLE_AGX_G3_PRIVATE_POOL q, old;
+  static unsigned single[512];
+  const unsigned exp3386[]={11,46,46,46,46,46,46,46,46};
+  const unsigned long long va=1ULL<<36;
+  APPLE_AGX_G3_PRIVATE_POOL_STATS st;
+  APPLE_AGX_G3_PRIVATE_PREPARE_DIAGNOSTIC why;
+  APPLE_AGX_G4_NATIVE_RENDER full={0}, small;
+  APPLE_AGX_G3_PRIVATE_EXTENT *grown;
+  full.WidthPx=2560;full.HeightPx=1600;full.Layers=full.Samples=1;
+  full.UtileWidthPx=32;full.UtileHeightPx=16;
+  small=full;small.WidthPx=1280;small.HeightPx=800;
+  /* EXP3386 s5a: the first render of a new process, 2560x1600 with 4 samples:
+   * 645 of 1024 units used, 379 free, longest run 46, a heap of 64. */
+  {
+    APPLE_AGX_G3_PRIVATE_MANAGER m={0}; APPLE_AGX_G3_PRIVATE_SCENE s={0};
+    in_pieces(&q,exp3386,9);q.Clusters=1;
+    AppleAgxG3PrivatePoolStats(&q,1,&st);
+    assert(st.GlobalUnits==645 && st.LargestFreeUnits==46);
+    memset(cpu,0xa5,APPLE_AGX_G3_PRIVATE_UNITS*APPLE_AGX_G3_PRIVATE_UNIT);
+    assert(AppleAgxG3PrivatePrepareObserved(&q,1,cpu,va,&full,&m,&s,&why));
+    assert(m.Blocks==32 && m.GrownCount==1);
+    heap_backed(&q,1,cpu,&m);
+    AppleAgxG3PrivatePoolStats(&q,1,&st);
+    assert(st.OwnerUnits==2+64+7);
+  }
+  /* A run that is long enough is still taken whole. */
+  {
+    const unsigned runs[]={20,40,90};
+    APPLE_AGX_G3_PRIVATE_MANAGER m={0}; APPLE_AGX_G3_PRIVATE_SCENE s={0};
+    in_pieces(&q,runs,3);q.Clusters=1;
+    assert(AppleAgxG3PrivatePrepare(&q,1,cpu,va,&full,&m,&s) && !m.GrownCount);
+  }
+  /* Worst case: no two free units touch. The heap still fits, first at once
+   * and then as a small heap that grows. */
+  for(unsigned i=0;i<512;++i) single[i]=1;
+  small.UtileHeightPx=32;
+  for(unsigned grow=0;grow<2;++grow) {
+    APPLE_AGX_G3_PRIVATE_MANAGER m={0};
+    unsigned need=grow ? 8 : 32;
+    in_pieces(&q,single,200);
+    memset(cpu,0xa5,APPLE_AGX_G3_PRIVATE_UNITS*APPLE_AGX_G3_PRIVATE_UNIT);
+    m.Owner=1;m.VaBase=va;m.Generation=1; /* the heap alone, no lists */
+    assert(AppleAgxG3PrivateBackHeap(&q,1,cpu,&m,need));
+    if(grow) {
+      heap_backed(&q,1,cpu,&m);
+      assert(AppleAgxG3PrivateGrowHeap(&q,1,cpu,&m,32,&grown) && grown==&m.Grown[15]);
+    }
+    assert(m.Blocks==32 && m.GrownCount==APPLE_AGX_G3_PRIVATE_HEAP_GROWS);
+    heap_backed(&q,1,cpu,&m);
+  }
+  /* One unit short: refused, nothing changed, neither pool nor manager. */
+  {
+    APPLE_AGX_G3_PRIVATE_MANAGER m={0}, mold;
+    in_pieces(&q,single,63);
+    m.Owner=1;m.VaBase=va;m.Generation=1;
+    assert(AppleAgxG3PrivateBackHeap(&q,1,cpu,&m,8));
+    old=q;mold=m;
+    assert(!AppleAgxG3PrivateGrowHeap(&q,1,cpu,&m,32,&grown) && !grown);
+    assert(!memcmp(&old,&q,sizeof(q)) && !memcmp(&mold,&m,sizeof(m)));
+  }
+  /* The same for a new process: the scene fits, the heap lacks a unit. */
+  {
+    const unsigned runs[]={24,24,24};
+    APPLE_AGX_G3_PRIVATE_MANAGER m={0}, none={0}; APPLE_AGX_G3_PRIVATE_SCENE s={0};
+    in_pieces(&q,runs,3);q.Clusters=1;old=q; /* 72 of the 73 it needs */
+    assert(!AppleAgxG3PrivatePrepareObserved(&q,1,cpu,va,&full,&m,&s,&why));
+    assert(why.Predicate==3 && why.FailedRange==2);
+    assert(!memcmp(old.Blocks,q.Blocks,sizeof(q.Blocks)) && !memcmp(&m,&none,sizeof(m)));
+  }
+  /* A refusal between two runs gives the first one back. */
+  {
+    const unsigned runs[]={30,30,30,30};
+    APPLE_AGX_G3_PRIVATE_MANAGER m={0}, mold;
+    in_pieces(&q,runs,4);
+    m.Owner=1;m.VaBase=va;m.Generation=1;mold=m;
+    q.NextGeneration=~0ULL-1ULL;old=q; /* one more allocation, then none */
+    assert(!AppleAgxG3PrivateBackHeap(&q,1,cpu,&m,32));
+    assert(q.NextGeneration!=old.NextGeneration);
+    assert(!memcmp(old.Blocks,q.Blocks,sizeof(q.Blocks)) && !memcmp(&mold,&m,sizeof(m)));
+  }
+  /* The limit of a process counts the whole heap, not its runs. */
+  {
+    APPLE_AGX_G3_PRIVATE_MANAGER m={0}; APPLE_AGX_G3_PRIVATE_EXTENT held[2];
+    memset(&q,0,sizeof(q));
+    assert(AppleAgxG3PrivateAllocate(&q,1,120<<16,&held[0]) &&
+           AppleAgxG3PrivateAllocate(&q,1,63<<16,&held[1]));
+    m.Owner=1;m.VaBase=va;m.Generation=1;old=q;
+    assert(!AppleAgxG3PrivateBackHeap(&q,1,cpu,&m,32));
+    assert(!memcmp(&old,&q,sizeof(q)) && !m.Blocks);
+  }
+}
 int main(void) {
   const unsigned pool_bytes=APPLE_AGX_G3_PRIVATE_UNITS*APPLE_AGX_G3_PRIVATE_UNIT;
   unsigned char *cpu=malloc(pool_bytes);
@@ -253,6 +378,7 @@ int main(void) {
     }
     assert(seen[0] && seen[1] && seen[2]);
   }
+  heap_from_pieces(cpu);
   free(cpu);
   return 0;
 }
