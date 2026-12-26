@@ -114312,3 +114312,11 @@ WHAT IS STILL UNKNOWN: whether the power words read from Windows as m1n1 leaves 
 EXPECTED: no APPL0006; no HV audio platform line; contract maps 61 and routes 13, equal to the reference. Other devices with a problem: only ACPI\APPL8900\0, as read in EXP3386. ACPI, WHEA and bugcheck events: none.
 STOP: hang, bugcheck, SError, reset. Not reachable over Wi-Fi 15 minutes after the launch: read the m1n1 log, leave the machine as it is, no hard stop and no second try. RECOVERY: 750619fa + MUWLANMAC01 d911b738; nothing has to be removed.
 - Launcher launch-kbd3389.sh sha256 a1d42381549964f8 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 9a198bb5a564369405609b75ef1e1da236f2cd5ab209c3e2359245436c8d1322; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 0b01398d6.
+
+EXP3389 ACTUAL 2026-12-26: silent boot 2 of HEADPHONE_BOOT_STA.md, standing m1n1 750619fa + Mu MUWLANAUDHP001 9a198bb5, over Wi-Fi alone. Chain rc=0, ended 21:20:03Z, SSH 31 s after the launch.
+- No ACPI\APPL0006 line at all, as expected: the guard of the table works. Only ACPI\APPL8900\0 has a problem, as in EXP3386.
+- m1n1: no audio platform line; contract maps 61, routes 13, equal to the reference; no error line, no SError, no bugcheck.
+- No ACPI, WHEA or bugcheck event; no audio driver package; GPU 30.0.3135.0 OK, Wi-Fi up, dwm 1360. Nothing was played. The picture on the panel was not checked by eye.
+Verdict: confirmed. Both silent boots of the sheet passed (EXP3388, EXP3389).
+CORRECTION to the launcher line in the BEFORE of EXP3388 and EXP3389 (it says that no AppleAgx package is present): it is a fixed text of the launcher. GPU 30.0.3135.0 was bound in both boots, as the text of each BEFORE says.
+NEXT in this boot: one Portal 2 replay in which the memory holder starts only while the recording plays (order of the architect, step 6 of the 3135 sheet). Holder: 10 s after the recording begins, aims at 550 MB available, at most 150 s, ends at the first refusal line or below 200 MB. PASS: no refusal, and lines of trim or repair present. No shortage line: the result is not provoked, no third size.
