@@ -113616,3 +113616,11 @@ Verdict: passed.
 
 EXP3349 HARDWARE BEFORE 2026-12-26T08:38:05Z: repeat of EXP3347 in the same boot, same script, no change. SINGLE VARIABLE: the game files were read before in this boot.
 - WHY THIS HYPOTHESIS: the long gaps are at the level load, the driver is silent in them, and EXP3335 had Portal starts before it in its boot. EXPECTED if the files were cold: no gap above 1000 ms and first 60 s near 39 fps. If the gap stays near 2 s, it belongs to 3133 and goes to the architect. STOP and RECOVERY as EXP3347.
+
+EXP3349 HARDWARE ACTUAL 2026-12-26 (second Portal 2 replay in boot EXP3346-vis, 30.0.3133.0)
+- Replay complete, saves unchanged, game and Steam closed, dwm 1384, 0 resets, 0 bugchecks, 0 reject-native-envelope, 0 reject-batch.
+- Frames: whole replay 46.5 fps, first 60 s 38.8, rest 50.7, p99 53.3 ms, longest 906 ms. No gap above 1000 ms, as expected for files already read. The gap at 2.3 s of the replay went from 2016 to 336 ms.
+- NEW VALUE: Wom1G3PrivateAcquireFailure, absent before in this boot and in EXP3345 to EXP3348. Status 0xC000009A, branch 11, decision 3 (process limit). The game held 246 of its 246 units in 15 scenes and asked for 11 more, wanted limit 242. In the whole pool 972 of 1024 units were used. Not poisoned, no job in flight, no quarantined scene.
+- The driver log has 3 lines reject-private-escape 0x8876017c, each followed within 0.3 ms by a scene-wait line and then by normal frames. EXP3335 on 3132 and EXP3347 have none.
+- Units used in the pool before and after the game rows of this boot: 643, 784, 657, 761 with 7, 9, 8, 9 processes. No steady growth.
+Verdict: load gap explained by cold files. The refusal check did not pass by the letter of the stop rule; the game itself did not fail. No further run until the architect has ruled.
