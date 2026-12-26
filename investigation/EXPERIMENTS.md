@@ -113269,3 +113269,8 @@ EXP3328 HARDWARE ACTUAL 2026-12-26 (function probes of 30.0.3132.0 = fc5a6a0bf50
 - D with a planted wrong value: all three FAIL, each line names pixel (6,5), so the probe sees an error.
 - 0 resets, 0 faults, 0 bugchecks, dwm the same process.
 Verdict: hypothesis confirmed for the arm64 probe with small workloads. Not covered: x64 and x86, real programs, the cost of tier 3. Next: desktop, one D3D11 and one 32-bit OpenGL program.
+
+EXP3329 HARDWARE BEFORE 2026-12-26T01:20:52Z: desktop and programs on 30.0.3132.0 (fc5a6a0bf50017d8525fea5df79bfad79e5d0fd3), part 4 of the order. Boot EXP3327-vis, standing pair 750619fa + 170a91b4, no install, 3132 by order over the base 3119. FULL GRAPHICS.
+- Six window cases of dxv-cases12, each its own process: gl-swapbuffers-win and gl-swapbuffers-borderless x86, gl-swapbuffers-win arm64, d3d11-discard-win, d3d11-flipdiscard-win and render-d3d11 x64. Then the desktop until 5 minutes are over.
+- HYPOTHESIS: the 32-bit OpenGL library, which links the pass store for the first time, draws and shows its window as before. WHY THIS HYPOTHESIS: 1. it is built from the same source as the parts that passed EXP3327 and EXP3328; 2. the same-build check includes it. WHAT IS STILL UNKNOWN: it has never run.
+- EXPECTED: every case PASS, dwm the same process, no fault. STOP: anything else in health, receipts, no repeat. RECOVERY: 3131 by the kit with a restart.
