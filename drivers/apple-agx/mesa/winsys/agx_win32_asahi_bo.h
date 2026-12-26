@@ -179,6 +179,9 @@ typedef struct {
    * allocation none is made until CodeSpareUntil. */
   struct agx_bo *CodeSpares[AGX_WIN32_CODE_SPARES_MAX];
   unsigned CodeSpareCount, CodeSpareWanted;
+  struct agx_bo *CodeSpareUnmapped; /* made, but the GPU was busy for its map */
+  int (*CodeSpareIdle)(const void *context); /* no submission is unfinished */
+  const void *CodeSpareContext;
   int64_t CodeSpareUntil;
   unsigned CodeSpareStats[AgxWin32CodeSpareStats];
   /* C53 T2D: the next agx_bo_create makes a virtual BO (a reserved
@@ -345,6 +348,8 @@ extern unsigned (*AgxWin32BoCensusHook)(unsigned Event, uint32_t *Values,
 struct agx_bo *AgxWin32AsahiLookupBo(struct agx_device *, uint32_t);
 /* Makes one spare; the caller holds the owner's lock and may leave it in the
  * waits. 1: call again, 0: enough for now. One thread at a time. */
+/* One more spare. 1: call again at once, 0: none is wanted now or it was
+ * refused, -1: the GPU is busy, call again soon. */
 int AgxWin32AsahiCodeSpareFill(AGX_WIN32_ASAHI_BACKEND *);
 /* of a struct agx_bo, for receipts */
 const char *AgxWin32AsahiBoLabel(const void *Bo);

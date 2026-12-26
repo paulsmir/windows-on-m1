@@ -2897,7 +2897,13 @@ int AdmissionUmdGpuvaValidateCpuPoolMap(ADMISSION_UMD_DEVICE *device,
    * graph still looks valid: a pre-Lock pool proof must not authenticate the
    * new CPU mapping. The existing touch is CPU-only and its fence is waited. */
   /* touch_device distinguishes clean refusal from accepted-work uncertainty.
-   * A clean refusal can unlock and retry the map without losing the device. */
+   * A clean refusal can unlock and retry the map without losing the device.
+   * The touch is waited for with the owner's lock held, behind every submission
+   * in flight: the thread of the spares refuses then and maps later. */
+  if (device->WaitOutside && device->WaitOutside(-1) && !AdmissionUmdGpuvaRenderIdle(device)) {
+    device->GpuvaFailure = HRESULT_FROM_WIN32(ERROR_BUSY);
+    return 0;
+  }
   if (!touch_device(device, identity.GpuVa)) return 0;
   APPLE_AGX_G3_NATIVE_QUERY q = identity;
   HRESULT hr = E_FAIL;
@@ -2937,6 +2943,14 @@ int AdmissionUmdGpuvaValidateCpuPoolMap(ADMISSION_UMD_DEVICE *device,
   AdmissionUmdDiagnostic("reject-cpu-pool-map", device->GpuvaFailure,
       values, ARRAYSIZE(values));
   return 0;
+}
+
+/* No submission of this device is unfinished. The low half of the fences is
+ * enough and is read whole on x86 too; a removed device is not idle. */
+int AdmissionUmdGpuvaRenderIdle(const ADMISSION_UMD_DEVICE *device) {
+  if (!device->RenderFenceAddress) return device->NextRenderFence == 0u;
+  const UINT completed = *(const volatile UINT *)device->RenderFenceAddress;
+  return (int)(completed - (UINT)device->NextRenderFence) >= 0;
 }
 
 int AdmissionUmdGpuvaPrepareCpuMap(ADMISSION_UMD_DEVICE *device,uint64_t token) {

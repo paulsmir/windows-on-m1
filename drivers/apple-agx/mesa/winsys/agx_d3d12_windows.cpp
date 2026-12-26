@@ -17,6 +17,7 @@ extern "C" {
 #include "agx_d3d12_windows.h"
 #include "../../d3d12/agx_d3d12_shared_open.h"
 #include "../../d3d12/agx_d3d12_queue_sync.h"
+#include "../../d3d12/agx_d3d12_worker.h"
 #include "../../d3d12/agx_d3d12_job_barriers.h"
 #include "../../d3d12/agx_d3d12_ta_proof.h"
 #if defined(APPLE_AGX_D3D12_PREPARED_NIR_OWNER) && APPLE_AGX_D3D12_PREPARED_NIR_OWNER
@@ -79,7 +80,8 @@ struct AGX_D3D12_OWNER {
   HANDLE KernelContext;
   bool QueueWaitCompleted;
   volatile LONG CreatesOutside; /* creations that left Lock for a wait */
-  HANDLE SpareThread, SpareWake; /* APPLE_AGX_D3D12_CODE_SPARES; NULL: none */
+  AgxD3d12Worker *SpareThread; /* APPLE_AGX_D3D12_CODE_SPARES; NULL: none */
+  HANDLE SpareWake;
   volatile LONG SpareStop;
   AGX_D3D12_ERROR_CALLBACK Error;
   void *ErrorContext;
@@ -251,9 +253,9 @@ extern "C" void (*AgxWin32CompileOutsideHook)(int leave);
 extern "C" void AgxD3d12OwnerLock(AGX_D3D12_OWNER *owner) { if (owner) EnterCriticalSection(&owner->Lock); }
 extern "C" void AgxD3d12OwnerUnlock(AGX_D3D12_OWNER *owner) {
   if (!owner) return;
-  /* the end of an execution that used spares */
-  const HANDLE wake = owner->Lock.RecursionCount == 1 && owner->Backend.CodeSpareCount < owner->Backend.CodeSpareWanted
-      ? owner->SpareWake : NULL;
+  /* the end of an execution that used spares; not in the pause after a refusal */
+  const HANDLE wake = owner->Lock.RecursionCount == 1 && owner->Backend.CodeSpareCount < owner->Backend.CodeSpareWanted &&
+      os_time_get_nano() >= owner->Backend.CodeSpareUntil ? owner->SpareWake : NULL;
   LeaveCriticalSection(&owner->Lock);
   if (wake) SetEvent(wake);
 }
@@ -286,23 +288,28 @@ struct OwnerCreateOutside {
   OwnerCreateOutside &operator=(const OwnerCreateOutside &) = delete;
 };
 /* SPARES: keeps the spare shader buffers (agx_win32_shader_code.h) full. It
- * holds the lock only between two kernel calls, so an execution never waits
- * for one of its waits. Receipt measure-code-spares-wait {taken, missed,
+ * leaves the lock in a creation, a paging wait and pfnLockCb. The proof of a
+ * map ends with a GPU wait that must keep it (the next render fence is written
+ * after that wait), so it maps only while no submission is unfinished: then an
+ * execution waits at most for one empty packet. Receipt measure-code-spares-wait {taken, missed,
  * refilled, dropped, refused, there now, wanted}, totals of this owner, when
  * one changed: once a second and at the end. */
-static DWORD WINAPI owner_spare_thread(void *context) {
+static int owner_spare_idle(const void *context) {
+  return AdmissionUmdGpuvaRenderIdle(&static_cast<const AGX_D3D12_OWNER *>(context)->Runtime);
+}
+static void owner_spare_thread(void *context) {
   auto *owner = static_cast<AGX_D3D12_OWNER *>(context);
   AGX_WIN32_ASAHI_BACKEND *const b = &owner->Backend;
   UINT values[AgxWin32CodeSpareStats + 2u] = {}, told[AgxWin32CodeSpareStats + 2u] = {};
   ULONGLONG next = 0;
   for (bool stop = false; !stop;) {
     stop = InterlockedCompareExchange(&owner->SpareStop, 0, 0) != 0;
-    bool more = false;
+    int more = 0;
     EnterCriticalSection(&owner->Lock);
     if (!stop) {
       OwnerCreateOutside outside(owner);
       t_wait_outside = true;
-      more = AgxWin32AsahiCodeSpareFill(b) != 0;
+      more = AgxWin32AsahiCodeSpareFill(b);
       t_wait_outside = false;
     }
     memcpy(values, b->CodeSpareStats, sizeof(b->CodeSpareStats));
@@ -315,17 +322,15 @@ static DWORD WINAPI owner_spare_thread(void *context) {
       memcpy(told, values, sizeof(told));
       next = GetTickCount64() + 1000u;
     }
-    if (!stop && !more)
-      (void)WaitForSingleObject(owner->SpareWake, memcmp(values, told, sizeof(values)) ? 1000u : INFINITE);
+    if (!stop && more <= 0)
+      (void)WaitForSingleObject(owner->SpareWake, more ? 10u : memcmp(values, told, sizeof(values)) ? 1000u : INFINITE);
   }
-  return 0;
 }
 static void owner_spares_stop(AGX_D3D12_OWNER *owner) {
   if (owner->SpareThread) {
     InterlockedExchange(&owner->SpareStop, 1);
     SetEvent(owner->SpareWake);
-    (void)WaitForSingleObject(owner->SpareThread, INFINITE);
-    CloseHandle(owner->SpareThread);
+    (void)AgxD3d12WorkerStop(owner->SpareThread);
     owner->SpareThread = NULL;
   }
   if (owner->SpareWake) CloseHandle(owner->SpareWake);
@@ -343,8 +348,10 @@ static void owner_spares_start(AGX_D3D12_OWNER *owner) {
   if (!wanted) return;
   owner->SpareWake = CreateEventW(NULL, FALSE, FALSE, NULL);
   if (!owner->SpareWake) return;
+  owner->Backend.CodeSpareIdle = owner_spare_idle;
+  owner->Backend.CodeSpareContext = owner;
   owner->Backend.CodeSpareWanted = wanted < AGX_WIN32_CODE_SPARES_MAX ? wanted : AGX_WIN32_CODE_SPARES_MAX;
-  owner->SpareThread = CreateThread(NULL, 0, owner_spare_thread, owner, 0, NULL);
+  owner->SpareThread = AgxD3d12WorkerStart(owner_spare_thread, owner);
   if (!owner->SpareThread) {
     owner->Backend.CodeSpareWanted = 0;
     owner_spares_stop(owner);

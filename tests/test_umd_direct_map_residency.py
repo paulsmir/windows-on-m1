@@ -20,6 +20,8 @@ typedef void *PVOID;
 enum { AppleAgxWin32BufferCpuRead=1, AppleAgxWin32BufferCpuWrite=2, AppleAgxWin32BufferGpuOnly=32, AppleAgxWin32BufferShareable=64, AppleAgxWin32BufferGpuWrite=8 };
 #define APPLE_AGX_GPUVA_WINSYS 1
 #define E_INVALIDARG ((HRESULT)0x80070057u)
+#define ERROR_BUSY 170
+#define HRESULT_FROM_WIN32(x) ((HRESULT)(0x80070000u|(x)))
 #define DXGI_ERROR_DEVICE_HUNG ((HRESULT)0x887a0006u)
 static unsigned locks,unlocks,waits;static int lock_outside;
 static bool fail_wait,fail_lock,fail_unlock,null_lock,rename_lock;
@@ -219,6 +221,30 @@ int main() {
    }
   }
  }
+ /* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? The touch waits behind every
+  * submission in flight with the owner's lock held: the thread of the spares
+  * must refuse the map cleanly then, and any other thread must not. */
+ static int spare_thread;static volatile uint64_t fence;
+ for(int round=0;round<5;++round) {
+  ADMISSION_UMD_DEVICE d={};d.Magic=ADMISSION_UMD_DEVICE_MAGIC;d.PagingQueue=(HANDLE)1;
+  d.KernelCallbacks=&cb;d.DirectCpuPool=TRUE;d.Adapter=&a;d.KernelContext=(HANDLE)2;d.RuntimeDevice.handle=(HANDLE)3;current=&d;
+  d.WaitOutside=[](int leave) {assert(leave==-1);return spare_thread;};d.RenderFenceAddress=&fence;
+  auto &s=d.ScreenBuffers[0];s.Active=TRUE;s.Token=10;s.KernelAllocation=0x100;
+  s.SystemDirect=TRUE;s.Bytes=64ull<<20;s.Flags=3;s.CanonicalGpuVa=0x10000;
+  locks=unlocks=waits=made=evicted=queries=touches=0;expected_waits=1;
+  reject_pool=fail_unlock=rename_lock=escape_fail=deferred=touch_fail=touch_refuse=null_lock=false;
+  spare_thread=round!=1;                       /* 1: a replay waits, as before */
+  d.NextRenderFence=round==3?0x100000002ull:41; /* 3: the low half wrapped */
+  fence=round==2?41:round==3?0xffffffffull:round==4?UINT64_MAX:40; /* 4: the device was removed */
+  const bool refused=round!=1 && round!=2;
+  void *address=NULL;assert(AdmissionUmdScreenMapBuffer(&d,10,0,4,3,&address)==!refused);
+  assert(touches==(refused?0u:1u) && locks==1 && !d.DrawTerminal && !s.Transition);
+  if(refused) {
+   assert(!address && unlocks==1 && !s.Mapped && !s.CpuAccess.ActiveLocks && d.LastScreenError==HRESULT_FROM_WIN32(ERROR_BUSY));
+   fence=d.NextRenderFence;assert(AdmissionUmdScreenMapBuffer(&d,10,0,4,3,&address) && touches==1 && made==1);
+  }
+  assert(address==data && AdmissionUmdScreenUnmapBuffer(&d,10));
+ }
  puts("direct CPU pool maps: PASS");
 }
 '''
@@ -283,7 +309,7 @@ static inline int InterlockedIncrement(volatile int *v) { return __sync_add_and_
 struct CB {''')
         prefix = prefix.replace('HRESULT(*pfnEvictCb)(HANDLE,const D3DDDICB_EVICT*);',
                                 'HRESULT(*pfnEvictCb)(HANDLE,const D3DDDICB_EVICT*); HRESULT(*pfnLockCb)(HANDLE,D3DDDICB_LOCK*); HRESULT(*pfnUnlockCb)(HANDLE,D3DDDICB_UNLOCK*);')
-        prefix = prefix.replace('UINT Magic; ADMISSION_UMD_SLOT_ARRAY<SLOT,16> ScreenBuffers', 'HRESULT LastScreenError; UINT Lock2Mode; volatile int Lock2Refused, Lock2RefusedTotal, Lock2Ingress; volatile unsigned long long *RenderFenceAddress; volatile long long RenderCompletedFence; BOOL DirectCpuPool; ADAPTER *Adapter; HANDLE KernelContext; UINT Magic; ADMISSION_UMD_SLOT_ARRAY<SLOT,16> ScreenBuffers')
+        prefix = prefix.replace('UINT Magic; ADMISSION_UMD_SLOT_ARRAY<SLOT,16> ScreenBuffers', 'HRESULT LastScreenError; int (*WaitOutside)(int); UINT Lock2Mode; volatile int Lock2Refused, Lock2RefusedTotal, Lock2Ingress; volatile unsigned long long *RenderFenceAddress; volatile long long RenderCompletedFence; BOOL DirectCpuPool; ADAPTER *Adapter; HANDLE KernelContext; UINT Magic; ADMISSION_UMD_SLOT_ARRAY<SLOT,16> ScreenBuffers')
         prefix = prefix.replace('struct CB {', 'struct ADAPTER { UINT Magic; struct { HANDLE handle; } RuntimeAdapter; };\nstruct D3DDDICB_ESCAPE { HANDLE hDevice,hContext; void *pPrivateDriverData; UINT PrivateDriverDataSize; };\nstruct CB {')
         prefix = prefix.replace('HRESULT(*pfnUnlockCb)(HANDLE,D3DDDICB_UNLOCK*);', 'HRESULT(*pfnUnlockCb)(HANDLE,D3DDDICB_UNLOCK*); HRESULT(*pfnEscapeCb)(HANDLE,D3DDDICB_ESCAPE*); HRESULT(*pfnLock2Cb)(HANDLE,D3DDDICB_LOCK2*); HRESULT(*pfnUnlock2Cb)(HANDLE,D3DDDICB_UNLOCK2*);')
         prefix += '#include "apple_agx_g3_copy_abi.h"\n#define ADMISSION_UMD_ADAPTER_MAGIC 0x66u\n#define AppleAgxG3WalkLeafAbsent 1u\n#define AppleAgxG3WalkLeafNotPublished 2u\n'
@@ -302,6 +328,7 @@ struct CB {''')
         screen = (SRC.parent/'umd_win32_screen.c').read_text()
         funcs = '\n'.join(function(gpu,n) for n in ('watch_slots','find_slot','release_copies','allocation_handle','translate_handles','evict','trim_residency_with','trim_residency','residency_request','make_resident','restore_residency'))
         funcs += '\n' + function(gpu,'AdmissionUmdGpuvaRestoreCpuMapResidency',required=False)
+        funcs += '\n' + function(gpu,'AdmissionUmdGpuvaRenderIdle')
         funcs += '\n' + function(gpu,'placement_query') + '\n' + function(gpu,'AdmissionUmdGpuvaDeferCpuPoolMap')
         funcs += '\n' + function(gpu,'AdmissionUmdGpuvaValidateCpuPoolMap',required=False)
         funcs += '\n' + '\n'.join(function(screen,n) for n in ('AdmissionUmdScreenUnlock','AdmissionUmdScreenLock2Way','AdmissionUmdScreenLock2','AdmissionUmdScreenLock2Shared','AdmissionUmdScreenCpuAllocation','AdmissionUmdScreenFind','AdmissionUmdScreenMapBuffer','AdmissionUmdScreenUnmapBuffer'))

@@ -265,6 +265,8 @@ struct CALLBACKS {
  HRESULT (*pfnSubmitCommandCb)(HANDLE,D3DDDICB_SUBMITCOMMAND*);
  void (*pfnSignalSynchronizationObjectFromGpu2Cb)();
 };
+#define ERROR_BUSY 170
+#define HRESULT_FROM_WIN32(x) ((HRESULT)(0x80070000u|(x)))
 struct ADAPTER { UINT Magic; struct { HANDLE handle; } RuntimeAdapter; };
 #include "umd_slot_array.h"
 struct ADMISSION_UMD_DEVICE {
@@ -272,6 +274,7 @@ struct ADMISSION_UMD_DEVICE {
  D3DKMT_HANDLE RenderSyncObject; CALLBACKS *KernelCallbacks; int ScreenBufferLock;
  ADMISSION_UMD_SLOT_ARRAY<ADMISSION_UMD_SCREEN_BUFFER,SLOTS> ScreenBuffers; uint64_t NextRenderFence; UINT RenderCbSequence;
  BOOL DrawTerminal,ScreenClosing,BorrowedContext,DirectCpuPool; HRESULT GpuvaFailure;
+ int (*WaitOutside)(int); volatile uint64_t *RenderFenceAddress;
 };
 static int locks;
 static void AcquireSRWLockShared(int *l) {assert(*l>=0);++*l;++locks;}
@@ -417,7 +420,7 @@ class CpuPoolRehome(unittest.TestCase):
         names = ('find_slot', 'trim_residency_with', 'trim_residency',
                  'residency_request', 'touch_device', 'placement_query',
                  'evict_now', 'rehome_cpu_pool', 'native_held_ready') + tuple(extra_names) + (
-                 'submit', 'AdmissionUmdGpuvaValidateCpuPoolMap')
+                 'submit', 'AdmissionUmdGpuvaRenderIdle', 'AdmissionUmdGpuvaValidateCpuPoolMap')
         umd_funcs = '\n'.join(umd_function(umd, n) for n in names
                               if n in umd or n == 'find_slot')
         with tempfile.TemporaryDirectory(prefix='rc107-rehome-') as tmp:

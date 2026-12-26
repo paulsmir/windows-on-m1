@@ -125,7 +125,8 @@ static HRESULT kernel_free(void*,D3DDDICB_DEALLOCATE *r) {
 static size_t live_allocations() { std::lock_guard<std::mutex> l(kernel_lock); return kernel_live.size(); }
 /* The owner's lock and what leaves it. */
 struct AGX_D3D12_OWNER { CRITICAL_SECTION Lock; volatile LONG CreatesOutside = 0; HANDLE SpareWake = nullptr;
- struct { unsigned CodeSpareCount, CodeSpareWanted; } Backend = {}; }; /* tests/test_code_spares.py */
+ struct { unsigned CodeSpareCount, CodeSpareWanted; int64_t CodeSpareUntil; } Backend = {}; }; /* tests/test_code_spares.py */
+static int64_t os_time_get_nano() { return std::chrono::steady_clock::now().time_since_epoch().count(); }
 static void SetEvent(HANDLE) {}
 @@OWNER@@
 /* The creation transaction of agx_bo_create. */
@@ -145,7 +146,6 @@ static void (*AgxWin32BoPressureHook)(unsigned,unsigned,unsigned,unsigned,unsign
 static void (*AgxWin32BatchRefusalHook)(unsigned,unsigned,unsigned,unsigned);
 static void (*AgxWin32CreateOutsideHook)(int) = owner_create_outside;
 static void AgxWin32AsahiDrainPendingVa(AGX_WIN32_ASAHI_BACKEND *) {}
-static int64_t os_time_get_nano() { return std::chrono::steady_clock::now().time_since_epoch().count(); }
 static std::atomic<int> sleeps;
 static void os_time_sleep(int64_t us) { ++sleeps; std::this_thread::sleep_for(std::chrono::microseconds(us)); }
 static int dispose(windows_bo *bo) {

@@ -23,6 +23,7 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
 #include "agx_d3d12_view_mapping.h"
 #include "agx_d3d12_shared_open.h"
 #include "agx_d3d12_queue_sync.h"
+#include "agx_d3d12_worker.h"
 #include "agx_d3d12_ingress_gate.h"
 #include "agx_d3d12_r1_blend_projection.h"
 #include "agx_d3d12_r1_shader_span.h"
@@ -9595,7 +9596,8 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
 struct AgxD3d12Ingress {
     SRWLOCK lock; /* the gate only; never held across a wait, a replay or a runtime callback */
     AgxC2Gate gate;
-    HANDLE wake, stop, worker;
+    HANDLE wake, stop;
+    AgxD3d12Worker *worker;
     HANDLE egress_context;
     D3DKMT_HANDLE ingress_fence, egress_fence;
     const volatile UINT64 *ingress_value; /* the OS's mapping of the completed value */
@@ -9804,7 +9806,7 @@ static HRESULT IngressReplay(AgxD3d12CommandQueue *queue, const AgxC2Entry &e) {
     if (wait_profile) AdmissionUmdWaitExecuteEnd(hr);
     return hr;
 }
-static DWORD WINAPI IngressWorker(void *context) {
+static void IngressWorker(void *context) {
     auto *queue = static_cast<AgxD3d12CommandQueue *>(context);
     AgxD3d12Ingress *in = queue->ingress;
     t_ingress_worker = true; /* SetDeviceError */
@@ -9863,7 +9865,6 @@ static DWORD WINAPI IngressWorker(void *context) {
         IngressRelease(head);
     }
     while (IngressDrop(queue, kIngressShutdownDrop)) {} /* their waits have not passed */
-    return 0;
 }
 static HRESULT IngressCreateFence(AgxD3d12Device *device, D3DKMT_HANDLE *fence, const volatile UINT64 **value) {
     D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 create = {};
@@ -9877,7 +9878,6 @@ static HRESULT IngressCreateFence(AgxD3d12Device *device, D3DKMT_HANDLE *fence, 
 }
 static void IngressFree(AgxD3d12Device *device, AgxD3d12Ingress *in) {
     if (!in) return;
-    if (in->worker) CloseHandle(in->worker);
     if (in->wake) CloseHandle(in->wake);
     if (in->stop) CloseHandle(in->stop);
     const D3DKMT_HANDLE fences[] = {in->ingress_fence, in->egress_fence};
@@ -9930,7 +9930,7 @@ static void IngressStart(AgxD3d12CommandQueue *queue) {
         in->wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         in->stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         queue->ingress = in; /* the worker reads it */
-        if (in->wake && in->stop) in->worker = CreateThread(nullptr, 0, IngressWorker, queue, 0, nullptr);
+        if (in->wake && in->stop) in->worker = AgxD3d12WorkerStart(IngressWorker, queue);
         if (!in->worker) hr = E_OUTOFMEMORY;
     }
     if (FAILED(hr) && in) {
@@ -9953,7 +9953,9 @@ static void IngressStop(AgxD3d12CommandQueue *queue) {
     AgxD3d12Ingress *in = queue->ingress;
     if (!in) return;
     SetEvent(in->stop);
-    WaitForSingleObject(in->worker, INFINITE);
+    const bool never_began = AgxD3d12WorkerStop(in->worker);
+    in->worker = nullptr;
+    if (never_began) while (IngressDrop(queue, kIngressShutdownDrop)) {} /* else the worker's: its lock may have died with it */
     /* {calls, run at once, deferred, replayed, dropped, refused, most pending} */
     const AgxC2Gate &g = in->gate;
     const UINT values[] = {static_cast<UINT>(in->sequence), static_cast<UINT>(g.immediate), static_cast<UINT>(g.deferred),
