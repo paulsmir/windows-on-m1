@@ -22,7 +22,7 @@ E4 is a layer **in front of** the present display code, not a change of it.
   source 0, target 0, one path.
 * **Display table present, switch off:** only `StartDevice` is taken, to hide
   the pipe's resources (section 5). Without this, a new firmware with an old
-  setting would stop the GPU driver.
+  setting would stop the GPU driver. The start receipt says so in one line.
 
 Why not extend `display.c`: the checks for source 0 and target 0 are spread over
 `display.c`, `scanout_windows.c`, `mpo_windows.c`, `mpo_contract.c` and
@@ -72,14 +72,20 @@ At PASSIVE level, without a lock held while waiting:
    stride, format, timing, scaling. `D3DDDI_ID_ALL` = all sources in one step.
 2. Check everything before touching anything. With `MCC_ENFORCE` and no monitor:
    `STATUS_GRAPHICS_INVALID_VIDPN_TOPOLOGY`, nothing changed.
-3. Panel: the same scan-out calls as today (`AdmissionScanoutCommit`, `SetVisible`)
-   with the same values. If the VidPN has the one path 0 to 0, it goes unchanged
-   to the present `CommitVidPn`.
-4. Monitor: `DcpCorePowerOn`, `DcpCoreSetMode`, wait for `JobDone`. Measured 0.4 to
-   0.5 s; the core gives up after 8.5 s at the latest. The panel keeps flipping.
-5. The new route table becomes valid in one step for the flip path. On failure the
-   old table and old mode are set again and the error is returned. If the pipe had
-   to be reset, the monitor is reported as gone and then as new.
+3. Monitor first: `DcpCorePowerOn`, `DcpCoreSetMode`, wait for `JobDone`, **at most
+   2 s** (one constant). 0.4 to 0.5 s was measured in m1n1 [HW]; the core itself
+   would wait 8.5 s. Windows probably holds its display lock here [HYP], so the
+   desktop may stand still. A commit that does not change the monitor never waits.
+4. Then the panel: the same scan-out calls as today (`AdmissionScanoutCommit`,
+   `SetVisible`) with the same values. If the VidPN has the one path 0 to 0, it goes
+   unchanged to the present `CommitVidPn`.
+5. The new route table becomes valid in one step for the flip path.
+
+Failure or 2 s over: the old route table stays, the panel was not touched, the call
+returns `STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED`. The worker ends the abort
+outside the call: the old mode again, or pipe reset and "monitor gone, monitor
+new". If the panel's step fails, the worker sets the monitor's old mode. The
+receipt records how long each commit took.
 
 Source and target need not have the same number: "second screen only" may arrive as
 source 0 to target 1.
@@ -91,9 +97,11 @@ source 0 to target 1.
   exchanged without a lock. A DPC runs the core (`DcpCorePresent`).
 * The pipe maps the whole local segment (segment 2, one contiguous range) once
   at pipe start and removes it only after a confirmed stop. So no flip needs a
-  map call, and no late frame can hit a hole. The DART code has no read-only
-  mapping yet; whether this DART type offers one is checked in Asahi's source
-  first. A primary must lie inside the segment and match the committed size.
+  map call, and no late frame can hit a hole. The mapping is **read-only**: Linux
+  `io-pgtable-dart.c` has a no-write bit for this DART type (first format, bit 7)
+  [SRC; not tried on this DART]. It is one more field in the chip row; a type
+  without it is an accepted limit, named in the row. The panel's mapping stays as
+  it is. A primary must lie inside the segment and match the committed size.
 * `FrameDone` reports the new address (or the plane's `PresentId`) with
   `DxgkCbNotifyInterrupt` inside `DxgkCbSynchronizeExecution`, target = the
   monitor. A dropped frame is reported with the one that replaced it.
@@ -101,8 +109,18 @@ source 0 to target 1.
   `FrameDone` gives the sync at the mode's rate.
 * Duplicate: a source's flip is reported as done only when **both** pipes show it;
   until then both targets report the old address. So Windows never reuses a
-  picture that one screen still reads. For this the panel code receives a copy of the Windows
-  interface with our `NotifyInterrupt`, which holds back only this case.
+  picture that one screen still reads. For this the panel code receives a copy of
+  the Windows interface with our `NotifyInterrupt`. Without a duplicate route that
+  function is one flag read and the call to Windows: no lock, no allocation.
+* The panel does not wait for a slow partner for ever. After 4 periods of the slower
+  target (one constant) the monitor leaves the pair. The held address is reported
+  as soon as one of these is **confirmed**: the monitor shows a newer one, the
+  coprocessor is stopped, or its DART entries are gone and the TLB is invalidated.
+  Until then the picture is held. The worker starts the pipe reset at once and
+  reports the monitor as gone.
+  If none can be confirmed (three independent failures), the panel goes on after
+  the reset deadline and the receipt says so. The pipe can only read, so the
+  damage is a wrong picture on the lost monitor, not wrong memory.
 * Monitor gone while flips run: each is completed by the timer until Windows takes the
   path away. A flip never waits for a cable.
 
@@ -125,7 +143,10 @@ inside the callback). No port driver, no table, wrong table: panel only.
 **Resources.** Mu adds the pipe's registers and lines 469 and 481 to `APPL0002` in
 E7. Today's parsers refuse unknown memory and a second level line [SRC]. Our
 `StartDevice` therefore passes on a copy of `DxgkCbGetDeviceInformation` that
-removes exactly the rows named in the table. The parsers stay as they are.
+removes the rows of the pipe: memory that lies in a block the table names, and lines by number.
+If such a row does not match the table exactly, it is hidden all the same, the pipe
+stays off and the panel starts. A row that belongs to neither is left for the
+present parsers, as today. The parsers stay as they are.
 All lines arrive as message 0 (EXP2272): our interrupt routine asks its own two status
 registers first, then always calls the panel's routine.
 
@@ -155,6 +176,8 @@ touched.
 4. The E2 firmware model and the E3 port model behind it: cable removed after
    every single step, also inside a commit; late answers; two pipes in one table.
 5. Duplicate with unequal rates: no address is reported while one pipe reads it.
+   A monitor pipe that stops answering: at every point of a flip, with each of the
+   three proofs working or failing. The panel goes on within the bound.
 6. Every safeguard is removed once; a test must fail. Then an independent review
    and the build with `/W4 /WX /analyze`.
 
@@ -163,9 +186,9 @@ touched.
 | # | Question | Settled by |
 |---|---|---|
 | D1 | Do three or four lines on one adapter connect? Two are proven (EXP2272) | first hardware run; counters per source |
-| D2 | May `CommitVidPn` take up to 8.5 s? The page gives no limit | normal case 0.5 s; the receipt records the time |
+| D2 | Is 2 s in `CommitVidPn` enough, and does the panel's desktop stand still meanwhile? | the time in the receipt |
 | D3 | Room for primaries: 3440x1440 needs 19 MiB each, segment 2 has 384 MiB, peak seen 248 (EXP3267) | receipt; if refused, a smaller mode, never a crash |
-| D4 | Does a second source change the panel's speed? | GravityMark with the switch on, no monitor, against a control of the same evening |
+| D4 | Does a second source change the panel's speed? | GravityMark with the switch on, no monitor, against a control of the same evening; keep rule: not below control minus 0.2 % |
 | D5 | Order of commit, visible and first flip on a new path: not in the pages read | every order in the model; hold the last picture or black |
 
 ## PORTABILITY
