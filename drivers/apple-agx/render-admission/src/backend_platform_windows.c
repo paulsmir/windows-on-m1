@@ -349,6 +349,12 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
    * the worker, or the Resetting holder with the worker idle). */
   BOOLEAN HaltResumed;
   ULONG ResumedHaltCount;
+  /* An event was taken as one of a resumed halt (stays set until a firmware
+   * restart). LateHaltCount / LateHaltSinceMs: the unresumed halt the job
+   * poll sees and since when, 0 = none. Same owner as above. */
+  BOOLEAN HaltEventTakenAsOld;
+  ULONG LateHaltCount;
+  ULONGLONG LateHaltSinceMs;
   /* G4-recovery receipt: submit-to-recovery latency, jobs past the KMD
    * deadline (no longer terminal) and the longest job. */
   ULONGLONG JobSubmitMs;
@@ -4323,7 +4329,8 @@ static VOID AdmissionGpuFaultCapture(ADMISSION_PLATFORM_RUNTIME *Runtime,
    * guest (rc92, EXP2027). Only the firmware's own Timeout/Fault is read, and
    * not while a reset is under way: the event may then be long past. */
   Event->InfoSkip = AdmissionGpuFaultInfoSkip(&halt,
-      EventKind == ADMISSION_TDR_HOST_HALT_EVENT_KIND ? 1u : 0u,
+      EventKind == ADMISSION_TDR_HOST_HALT_EVENT_KIND ||
+              EventKind == ADMISSION_LATE_HALT_EVENT_KIND ? 1u : 0u,
       InterlockedCompareExchange(&Runtime->Resetting, 0, 0) != 0 ? 1u : 0u,
       Runtime->ReadFaultInfo ? 1u : 0u, Runtime->SgxBase != NULL ? 1u : 0u);
   if (Event->InfoSkip == ADMISSION_GPU_FAULT_SKIP_NONE) {
@@ -4464,8 +4471,48 @@ static APPLE_AGX_BACKEND_BOOL AdmissionTransportHaltResumed(void *Context) {
     return APPLE_AGX_BACKEND_FALSE;
   KeMemoryBarrier();
   AdmissionFirmwareHaltState(runtime, status, &halt);
-  return AdmissionGpuHaltAlreadyResumed(&halt) != 0u
-             ? APPLE_AGX_BACKEND_TRUE : APPLE_AGX_BACKEND_FALSE;
+  if (AdmissionGpuHaltAlreadyResumed(&halt) == 0u)
+    return APPLE_AGX_BACKEND_FALSE;
+  runtime->HaltEventTakenAsOld = TRUE;
+  return APPLE_AGX_BACKEND_TRUE;
+}
+
+/* In the job poll. An event whose halt shows up later than the wait of
+ * AdmissionTransportRecover is taken as an old one, and no other event comes
+ * for that halt: resume it here. Only after such a verdict, and only when the
+ * same halt has stood for 100 ms: until then its own event may be on its way
+ * and is handled first (with its FAULT_INFO read). */
+static VOID AdmissionLateHaltPoll(ADMISSION_PLATFORM_RUNTIME *Runtime) {
+  const volatile ULONG *status;
+  ADMISSION_GPU_HALT_STATE halt;
+  ULONGLONG now;
+  if (!Runtime->HaltEventTakenAsOld)
+    return;
+  status = (const volatile ULONG *)Runtime->Initdata
+      .DataObjects[AppleAgxInitdataMemoryFirmwareStatus].CpuAddress;
+  if (status == NULL)
+    return;
+  KeMemoryBarrier();
+  AdmissionFirmwareHaltState(Runtime, status, &halt);
+  if (halt.Halted == 0u || halt.Resume != 0u ||
+      halt.HaltCount == halt.ResumedHaltCount) {
+    Runtime->LateHaltSinceMs = 0ULL;
+    return;
+  }
+  now = AdmissionPlatformNowMs();
+  if (Runtime->LateHaltSinceMs == 0ULL ||
+      Runtime->LateHaltCount != halt.HaltCount) {
+    Runtime->LateHaltCount = halt.HaltCount;
+    Runtime->LateHaltSinceMs = now;
+    return;
+  }
+  if (now - Runtime->LateHaltSinceMs < 100u)
+    return;
+  /* A refused resume is tried again at the next poll. */
+  if (AppleAgxG13QueueRuntimeRecoverHostHalt(
+          &Runtime->Provider.QueueProvider.Runtime,
+          ADMISSION_LATE_HALT_EVENT_KIND) == AppleAgxG13QueueRuntimeResultOk)
+    Runtime->LateHaltSinceMs = 0ULL;
 }
 
 #define ADMISSION_TDR_HALT_PENDING_NONE 0u    /* nothing is owed */
@@ -8527,6 +8574,9 @@ AdoptedKicked:
     InterlockedCompareExchange(&adapter->SchedulerFaulted, 0x40000L | __LINE__, 0);
   }
 #endif
+  /* The 100 ms of a late halt are counted within one job: a time left by an
+   * earlier job would resume at the first poll. */
+  runtime->LateHaltSinceMs = 0ULL;
   /* rc102: the job ends when the backend no longer holds it as its pending
    * job (at depth 2 its successor may be pending right after). */
   while (runtime->Backend.Phase == AppleAgxBackendRuntimeSubmitted &&
@@ -8682,6 +8732,9 @@ AdoptedKicked:
       InterlockedCompareExchange(&adapter->SchedulerFaulted, 0x40000L | __LINE__, 0);
       break;
     }
+    /* After the events of this poll: a halt whose event was still in the ring
+     * is resumed by it, with its FAULT_INFO read. */
+    AdmissionLateHaltPoll(runtime);
     UNREFERENCED_PARAMETER(drained);
     UNREFERENCED_PARAMETER(completed);
 #if defined(APPLE_AGX_SUBMIT_QUALIFICATION)
@@ -9438,6 +9491,13 @@ static NTSTATUS AdmissionPlatformDestroy(
       Runtime->Backend.Phase != AppleAgxBackendRuntimeStopped ||
       Runtime->Backend.Firmware.CompletedMask != 0u ||
       Runtime->Backend.Firmware.CleanupMask != 0u) {
+    /* A halt of the last reset may have been acknowledged with no job left
+     * to look for it. No worker runs any more: resume it before the stop
+     * conversation, while the firmware and its status page are still there. */
+    if (Runtime->Rtkit.Running != APPLE_AGX_RTKIT_FALSE) {
+      APPLE_AGX_G13_QUEUE_RUNTIME_RESULT queued;
+      (void)AdmissionTdrHaltPendingResolve(Runtime, &queued);
+    }
     if (!Runtime->ProviderReady &&
         Runtime->Backend.Phase == AppleAgxBackendRuntimeStopped) {
       if (AppleAgxFirmwareRollback(&Runtime->Backend.Firmware,
@@ -10754,6 +10814,8 @@ static VOID AdmissionFwRestartResetKmdState(
   /* The new firmware counts its halts from the rebuilt status block. */
   runtime->HaltResumed = FALSE;
   runtime->ResumedHaltCount = 0u;
+  runtime->HaltEventTakenAsOld = FALSE;
+  runtime->LateHaltSinceMs = 0ULL;
   InterlockedExchange(&runtime->TdrHaltPending, 0);
   /* The template buffer manager's InitBM named a slot to the old firmware. */
   runtime->UnmanagedInitBmSlot = 0u;
