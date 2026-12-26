@@ -418,7 +418,12 @@ VOID DexUnitWake(DEX_UNIT *Unit) {
 BOOLEAN DexUnitInterrupt(DEX_UNIT *Unit) {
   BOOLEAN ours = FALSE;
 
-  InterlockedIncrement(&Unit->InInterrupt);
+  /* Two lines need not have one lock.  The core has one reader: the line stays
+   * up until that one is through, and the interrupt comes again. */
+  if (InterlockedIncrement(&Unit->InInterrupt) != 1) {
+    InterlockedDecrement(&Unit->InInterrupt);
+    return TRUE;
+  }
   if (Unit->Core.Listening || Unit->Pipe.Dead) {
     const uint32_t before = Unit->Core.InHead;
 

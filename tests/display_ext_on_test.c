@@ -280,9 +280,11 @@ static VOID StandThere(VOID) {
 }
 #define NOT_IN_PULSE()                                                         \
   CHECK(K.Irql != DEVICE_LEVEL || Pulsing != Mapped[i].Pipe + 1)
+static ULONG RegisterReads[PIPES];
 unsigned int NtRead32(const volatile VOID *Register) {
   StandThere();
   FIND(at);
+  RegisterReads[Mapped[i].Pipe]++;
   NOT_IN_PULSE();
   Attach();
   Preempt();
@@ -2974,6 +2976,35 @@ static void *SecondProcessor(void *unused) {
   return NULL;
 }
 
+/* The second line of the adapter interrupts while the first is looked at. */
+static VOID TwoLines(VOID) {
+  void *second;
+
+  Begin(23, 0);
+  Settle();
+  for (ULONG i = 0; i < 4; i++) {
+    const KIRQL old = K.Irql;
+    ULONG before;
+
+    Describe("two lines, round %u", i);
+    Second = 1;
+    CHECK(pthread_create(&second, NULL, SecondProcessor, NULL) == 0);
+    while (Second == 1)
+      usleep(100);
+    before = RegisterReads[0];
+    K.Irql = DEVICE_LEVEL;
+    CHECK(Ddi.DxgkDdiInterruptRoutine(Panel, 1));
+    K.Irql = old;
+    CHECK(Second == 2 && RegisterReads[0] == before); /* one reader */
+    CHECK(pthread_join(second, NULL) == 0 && Second == 4);
+    CHECK(RegisterReads[0] != before);
+    Second = 0;
+    Play(300 * MS);
+    Alive(300, 20);
+  }
+  End();
+}
+
 /* Not confirmed that it has stopped: off for good, the panel goes on. */
 static VOID Dead(VOID) {
   static const ULONG both[TARGETS] = {0, 0, DEX_NO_SOURCE},
@@ -4337,6 +4368,7 @@ int main(int argc, char **argv) {
   PanelBack();
   PowerStates();
   NoPlanes();
+  TwoLines();
   SameMonitor();
   OnePipe();
   Race();
