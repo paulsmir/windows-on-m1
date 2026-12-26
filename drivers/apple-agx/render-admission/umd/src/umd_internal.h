@@ -436,6 +436,7 @@ HRESULT AdmissionUmdReleaseRuntimeResource(
     D3D10DDI_HDEVICE DeviceHandle, D3D10DDI_HRESOURCE ResourceHandle);
 HRESULT AdmissionUmdSubmitPresent(ADMISSION_UMD_DEVICE *Device,
                                   ADMISSION_UMD_RESOURCE *Source,
+                                  const ADMISSION_UMD_RESOURCE *Destination,
                                   PVOID DxgiContext);
 HRESULT APIENTRY AdmissionUmdSetDisplayMode(
     DXGI_DDI_ARG_SETDISPLAYMODE *Args);
@@ -496,6 +497,10 @@ int AdmissionUmdGpuvaFinishDirectMap(ADMISSION_UMD_DEVICE *device,
                                      uint64_t token);
 int AdmissionUmdGpuvaPublishDirectMap(ADMISSION_UMD_DEVICE *device,
                                       uint64_t token);
+/* GDI-2: the destination of a blt present is mapped and resident, its paging
+ * reached. No submission names it, so nothing else waits for that. */
+int AdmissionUmdGpuvaPresentDestination(ADMISSION_UMD_DEVICE *device,
+                                        uint64_t token);
 /* Sends delayed presentation uploads whose surface nobody uses; no wait. */
 void AdmissionUmdGpuvaRetryUploads(ADMISSION_UMD_DEVICE *device);
 /* The last attempt, before the slot's allocations are released. */

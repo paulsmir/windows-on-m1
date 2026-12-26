@@ -4251,6 +4251,7 @@ static bool IngressWanted(const AgxD3d12CommandQueue *queue);
 static HRESULT IngressGate(AgxD3d12CommandQueue *queue, UINT kind, UINT count, const D3D12DDI_HCOMMANDLIST *lists,
                            void *payload);
 static void IngressStop(AgxD3d12CommandQueue *queue);
+static void IngressDrained(AgxD3d12CommandQueue *queue);
 static void IngressFree(AgxD3d12Device *device, struct AgxD3d12Ingress *in);
 #endif
 static void ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE handle, HRESULT error, UINT line) {
@@ -5488,7 +5489,7 @@ static VOID APIENTRY Present(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMANDQUEU
     UINT reason = !list || !list->device || !queue || !queue->context || !arg || !out ? 1u
                 : !source || !source->heap || !source->heap->presentation ? 2u
                 : arg->phSurfacesToPresent[0].SubResourceIndex != 0 ? 3u : 0u;
-    UINT allocation = 0;
+    UINT allocation = 0, destination = 0;
     HRESULT hr = reason ? E_INVALIDARG : E_NOTIMPL;
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
     if (!reason) {
@@ -5505,6 +5506,23 @@ static VOID APIENTRY Present(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMANDQUEU
             hr = gate;
             allocation = source->heap->allocation; /* what PreparePresent answers */
         }
+        if (SUCCEEDED(hr) && (arg->Flags.Value & 1u)) {
+            /* GDI-2: a blt names the window's shared surface and dxgkrnl copies into it. Without one it copies to staging
+             * and waits for that under the device lock, which the bridge's worker needs to let the queue go: then the
+             * worker finishes first, and the wait is here, where the process can still be ended. */
+            const auto *target = static_cast<const AgxD3d12Resource *>(arg->hDstResource.pDrvPrivate);
+            const bool usable = target && target != source && target->heap && target->heap != source->heap &&
+                                target->heap->presentation && !arg->DstSubResourceIndex;
+            const HRESULT named = AgxD3d12OwnerPresentDestination(owner, usable ? target->heap->presentation : nullptr, &destination);
+            if (named != S_FALSE) {
+#ifdef APPLE_AGX_GPUVA_WINSYS
+                if (!destination && gate == S_OK) IngressDrained(queue);
+#endif
+                /* {named by the runtime, usable, allocation, 1: waited for the bridge} */
+                const UINT values[] = {target ? 1u : 0u, usable ? 1u : 0u, destination, !destination && gate == S_OK ? 1u : 0u};
+                AdmissionUmdDiagnostic("measure-present-destination", named, values, 4);
+            }
+        }
         if (FAILED(hr)) reason = 4u;
     }
 #else
@@ -5512,6 +5530,7 @@ static VOID APIENTRY Present(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMANDQUEU
 #endif
     if (!reason) {
         out->hSrcAllocation = allocation;
+        out->hDstAllocation = destination;
         out->hContext = queue->context;
         out->AddedGpuWork = FALSE;
         out->BackBufferMultiplicity = 1;
@@ -9588,6 +9607,7 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
 struct AgxD3d12Ingress {
     SRWLOCK lock; /* the gate only; never held across a wait, a replay or a runtime callback */
     AgxC2Gate gate;
+    CONDITION_VARIABLE left; /* an entry left the gate */
     HANDLE wake, stop, worker;
     HANDLE egress_context;
     D3DKMT_HANDLE ingress_fence, egress_fence;
@@ -9754,6 +9774,7 @@ static bool IngressDrop(AgxD3d12CommandQueue *queue, UINT reason) {
     if (!taken) return false;
     IngressFail(reason, e, state, reason == kIngressRemovedDrop
                                       ? IngressSignalCpu(queue->device, in->egress_fence, e.egress) : S_FALSE);
+    WakeAllConditionVariable(&in->left);
     IngressRelease(e);
     return true;
 }
@@ -9841,6 +9862,7 @@ static DWORD WINAPI IngressWorker(void *context) {
         const UINT pending = in->gate.count;
         const int state = in->gate.state;
         ReleaseSRWLockExclusive(&in->lock);
+        WakeAllConditionVariable(&in->left);
         /* {call, kind, us from the call to its replay, us of the replay, still pending} */
         const LONGLONG ticks = hz.QuadPart ? hz.QuadPart : 1;
         const UINT values[] = {static_cast<UINT>(head.sequence), head.kind,
@@ -9920,6 +9942,7 @@ static void IngressStart(AgxD3d12CommandQueue *queue) {
     if (SUCCEEDED(hr)) hr = IngressCreateFence(device, &in->egress_fence, nullptr);
     if (SUCCEEDED(hr)) {
         InitializeSRWLock(&in->lock);
+        InitializeConditionVariable(&in->left);
         in->wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         in->stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         queue->ingress = in; /* the worker reads it */
@@ -10053,6 +10076,15 @@ static HRESULT IngressAdmit(AgxD3d12CommandQueue *queue, UINT kind, UINT count, 
     SetEvent(in->wake);
     if (reason) IngressFail(reason, e, state, hr);
     return hr;
+}
+/* GDI-2: what is pending now has been replayed and its egress signalled, or was dropped after a removal. */
+static void IngressDrained(AgxD3d12CommandQueue *queue) {
+    AgxD3d12Ingress *in = queue->ingress;
+    AcquireSRWLockExclusive(&in->lock);
+    const unsigned long long until = in->gate.replayed + in->gate.dropped + in->gate.count;
+    while (in->gate.replayed + in->gate.dropped < until)
+        (void)SleepConditionVariableSRW(&in->left, &in->lock, INFINITE, 0);
+    ReleaseSRWLockExclusive(&in->lock);
 }
 /* The one test in Execute and Present of every other process. */
 static bool IngressWanted(const AgxD3d12CommandQueue *queue) {

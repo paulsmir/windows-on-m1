@@ -1419,6 +1419,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryAdapterInfo(
     /* STRETCH-1: and broker bit 8 (scaled layer records). */
     if (AdmissionScanoutMpoScaledSource(context))
       info->Features |= AGX_WIN32_DEVICE_FEATURE_MPO_STRETCH;
+    /* GDI-2: the effective switch, the one the caps answer with. */
+    if (context->GdiAccel)
+      info->Features |= AGX_WIN32_DEVICE_FEATURE_GDI_ACCEL;
     status = STATUS_SUCCESS;
     break;
   }

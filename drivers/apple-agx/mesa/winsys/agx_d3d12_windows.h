@@ -497,6 +497,11 @@ void AgxD3d12OwnerDestroyPresentationTexture(AGX_D3D12_OWNER *Owner, void *Prese
  * flush for present, publish the allocation's direct map) and returns its
  * D3DKMT allocation in *Allocation. */
 HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *Owner, void *Presentation, UINT *Allocation);
+/* GDI-2: a blt present into the window's shared surface Presentation (NULL:
+ * the runtime named none). S_FALSE while the KMD's Wom1GdiAccel is not
+ * effective; S_OK with its D3DKMT allocation in *Allocation, mapped and
+ * resident, or 0 without one. */
+HRESULT AgxD3d12OwnerPresentDestination(AGX_D3D12_OWNER *Owner, void *Presentation, UINT *Allocation);
 /* C8b: a GPU copy between texture regions of the same format class
  * (resource_copy_region); Layers counts array layers from each layer start. */
 HRESULT AgxD3d12OwnerCopyTextureRegion(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Dst, unsigned DstLevel,

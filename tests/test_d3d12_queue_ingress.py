@@ -68,6 +68,10 @@ static void HeapFree(void*,unsigned,void*p){std::lock_guard<std::mutex> l(live_l
 struct SRWLOCK{void*p;}; static std::map<SRWLOCK*,std::mutex> locks; static std::mutex locks_lock;
 static std::mutex &of(SRWLOCK*s){std::lock_guard<std::mutex> l(locks_lock);return locks[s];}
 static void InitializeSRWLock(SRWLOCK*){} static void AcquireSRWLockExclusive(SRWLOCK*s){of(s).lock();} static void ReleaseSRWLockExclusive(SRWLOCK*s){of(s).unlock();}
+struct CONDITION_VARIABLE{void*p;}; static std::map<CONDITION_VARIABLE*,std::condition_variable_any> leaves;
+static std::condition_variable_any &of(CONDITION_VARIABLE*c){std::lock_guard<std::mutex> l(locks_lock);return leaves[c];}
+static void InitializeConditionVariable(CONDITION_VARIABLE*){} static void WakeAllConditionVariable(CONDITION_VARIABLE*c){of(c).notify_all();}
+static BOOL SleepConditionVariableSRW(CONDITION_VARIABLE*c,SRWLOCK*s,DWORD,unsigned){of(c).wait(of(s));return TRUE;}
 struct Object{bool manual,set;std::thread *thread;};
 static HANDLE CreateEventW(void*,BOOL manual,BOOL set,void*){{std::lock_guard<std::mutex> l(live_lock);++live;}return new Object{manual!=0,set!=0,nullptr};}
 static void SetEvent(HANDLE h){std::lock_guard<std::mutex> l(big);((Object*)h)->set=true;changed.notify_all();}

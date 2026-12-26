@@ -4756,6 +4756,23 @@ extern "C" HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *owner, void *pre
   return hr;
 }
 
+extern "C" HRESULT AgxD3d12OwnerPresentDestination(AGX_D3D12_OWNER *owner, void *presentation, UINT *allocation) {
+  if (allocation) *allocation = 0;
+  if (!owner || !allocation) return E_INVALIDARG;
+  if (!(owner->Runtime.Screen.Info.Features & AGX_WIN32_DEVICE_FEATURE_GDI_ACCEL)) return S_FALSE;
+  if (!presentation) return S_OK;
+  auto *record = static_cast<struct AGX_D3D12_PRESENTATION *>(presentation);
+  HRESULT hr = record->Resource.KernelAllocation ? S_OK : E_INVALIDARG;
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  if (SUCCEEDED(hr)) {
+    OwnerLock lock(owner);
+    if (!AdmissionUmdGpuvaPresentDestination(&owner->Runtime, record->RenderBuffer.Transport.Token)) hr = E_FAIL;
+  }
+#endif
+  if (SUCCEEDED(hr)) *allocation = record->Resource.KernelAllocation;
+  return hr;
+}
+
 /* C8b: texture-to-texture copies on the GPU */
 /* texture-to-texture region copies (D3D12 CopyTextureRegion between
  * subresources): whole elements -- texels, or the BC1-BC7 4x4 blocks C29

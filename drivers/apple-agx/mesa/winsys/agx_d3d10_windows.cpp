@@ -1578,9 +1578,45 @@ HRESULT AgxD3d10WindowsPresentationSubmitSurfaces(
   AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *Resource=Resources[Count-1u];
   HRESULT result=flush_for_present(Device,Resources,Count);
   if(SUCCEEDED(result))
-    result=AdmissionUmdSubmitPresent(&Device->Runtime,&Resource->Resource,DxgiContext);
+    result=AdmissionUmdSubmitPresent(&Device->Runtime,&Resource->Resource,NULL,DxgiContext);
   AdmissionUmdPresentMeasure(AdmissionUmdMeasureNativeSubmitReturn,result,NULL,0u);
   AdmissionUmdDiagnostic("g4-present-exit",result,NULL,0u);
+  return result;
+}
+
+BOOL AgxD3d10WindowsKernelGdiAccel(AGX_D3D10_WINDOWS_DEVICE *Device) {
+  return Device && Device->Stage==AgxD3d10DeviceReady && Device->Adapter &&
+      (Device->Adapter->Runtime.DeviceInfo.Features & AGX_WIN32_DEVICE_FEATURE_GDI_ACCEL)!=0u;
+}
+
+/* GDI-2 (DXGI_DDI_ARG_PRESENT.hDstResource): the driver submits what is
+ * rendered and names both kernel handles; dxgkrnl clips, copies on this
+ * context behind the rendering and tells the compositor. */
+HRESULT AgxD3d10WindowsPresentationSubmitTo(
+    AGX_D3D10_WINDOWS_DEVICE *Device,
+    AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *Resource,
+    AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *Destination,
+    PVOID DxgiContext) {
+  HRESULT result=E_INVALIDARG;
+  if(AgxD3d10WindowsKernelGdiAccel(Device) && Resource && Destination &&
+     Resource!=Destination && Resource->Device==Device && Destination->Device==Device &&
+     Resource->Resource.Magic==ADMISSION_UMD_RESOURCE_MAGIC &&
+     Destination->Resource.Magic==ADMISSION_UMD_RESOURCE_MAGIC &&
+     Destination->Resource.KernelAllocation) {
+    result=flush_for_present(Device,&Resource,1u);
+#ifdef APPLE_AGX_GPUVA_WINSYS
+    if(SUCCEEDED(result) &&
+       !AdmissionUmdGpuvaPresentDestination(&Device->Runtime,
+                                            Destination->RenderBuffer.Transport.Token))
+      result=E_FAIL;
+#endif
+    if(SUCCEEDED(result))
+      result=AdmissionUmdSubmitPresent(&Device->Runtime,&Resource->Resource,
+                                       &Destination->Resource,DxgiContext);
+  }
+  UINT values[2]={Resource?(UINT)Resource->Resource.KernelAllocation:0u,
+      Destination?(UINT)Destination->Resource.KernelAllocation:0u};
+  AdmissionUmdDiagnostic("measure-present-destination",result,values,ARRAYSIZE(values));
   return result;
 }
 /* S2: the kernel's answer to "two overlay planes" is

@@ -2593,6 +2593,15 @@ static int restore_residency(ADMISSION_UMD_DEVICE *device, uint64_t token) {
   return 1;
 }
 
+/* GDI-2: a buffer without a slot has no known mapping: 0. */
+int AdmissionUmdGpuvaPresentDestination(ADMISSION_UMD_DEVICE *device,
+                                        uint64_t token) {
+  AcquireSRWLockShared(&device->ScreenBufferLock);
+  const bool known=find_slot(device,token)!=nullptr;
+  ReleaseSRWLockShared(&device->ScreenBufferLock);
+  return known && restore_residency(device,token);
+}
+
 /* rc107: the KMD's read-only census of where VidMm currently maps this
  * allocation (APPLE_AGX_G3_NATIVE_QUERY_PLACEMENT_VERSION). It is never a
  * native-readiness proof; the batch refuses it. 0 on transport failure or an
