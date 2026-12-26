@@ -161,6 +161,8 @@ uint64_t AtcPortRun(ATC_PORT *port);
 static inline void AtcPortControllerEvent(ATC_PORT *port) {
   port->ControllerEvent = true;
 }
+/* From now on: how often to look without an interrupt; 0 = never. */
+void AtcPortPoll(ATC_PORT *port, uint64_t period);
 /* The operating system has created (true) or removed the USB host. */
 static inline void AtcPortRole(ATC_PORT *port, bool host) {
   port->HostRole = host;

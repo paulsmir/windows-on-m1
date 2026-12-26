@@ -5,7 +5,7 @@
  * accessors.  Everything runs at passive level; waits have a limit.
  *
  * Offsets and sequences: this project's m1n1 src/i2c.c, src/tps6598x.c,
- * src/tbx_dpxbar_plan.c, src/hv_usb_dwc3_seq.c (MIT).  The crossbar's
+ * src/tbx_dpxbar_plan.c, src/hv_usb_dwc3_seq.c, src/hv_apgpio_filter.c (MIT).  The crossbar's
  * disconnect order: Asahi Linux drivers/mux/apple-display-crossbar.c
  * (GPL-2.0-only OR MIT), read for its facts.
  */
@@ -22,6 +22,8 @@ typedef enum ATC_BLOCK {
   AtcBlockI2c = 0,
   AtcBlockUsb, /* xHCI registers first, the core's own from 0xc100 */
   AtcBlockCrossbar,
+  AtcBlockPins, /* the pin controller; shared with other drivers */
+  AtcBlockPipe, /* switch between USB controller and PHY */
   AtcBlockCount,
 } ATC_BLOCK;
 
@@ -56,6 +58,17 @@ bool AtcControllerRead(const ATC_IO *io, uint8_t address,
                        const AXD_HPM_PROFILE *profile, uint32_t *status,
                        uint32_t *dataStatus, bool *plugEvent, bool *dataEvent);
 
+/* ---- interrupt pin --------------------------------------------------------- */
+
+/* Only the registers of this one pin are ever written. */
+/* False if another pin uses the group: its interrupts would arrive here. */
+bool AtcPinGroupFree(const ATC_IO *io, uint32_t count, uint32_t pin,
+                     uint32_t group);
+/* Input, active low; masked or not. */
+void AtcPinSet(const ATC_IO *io, uint32_t pin, uint32_t group, bool enable);
+bool AtcPinFired(const ATC_IO *io, uint32_t pin, uint32_t group);
+void AtcPinClear(const ATC_IO *io, uint32_t pin, uint32_t group);
+
 /* ---- display crossbar ------------------------------------------------------ */
 
 typedef struct ATC_CROSSBAR_ROW {
@@ -81,6 +94,8 @@ bool AtcCrossbarDisconnect(const ATC_IO *io, const ATC_CROSSBAR_ROW *row,
 /* Out of reset already, USB 2 PHY in host mode.  The core becomes a host; the
  * xHCI part is reset by its own driver. */
 bool AtcUsbStartHost(const ATC_IO *io);
+/* The state of its reset; readable at any time. */
+bool AtcUsbReleased(const ATC_IO *io);
 /* Before the reset. */
 void AtcUsbStop(const ATC_IO *io);
 /* True only if the registers prove that no transfer runs. */

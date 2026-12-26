@@ -232,6 +232,52 @@ bool AtcControllerRead(const ATC_IO *io, uint8_t address,
   return true;
 }
 
+/* ---- interrupt pin --------------------------------------------------------- */
+
+#define PIN(pin) (4u * (pin))
+#define PIN_DATA (1u << 0)
+#define PIN_MODE (7u << 1)
+#define MODE_OUTPUT (1u << 1)
+#define MODE_LOW (3u << 1) /* interrupt while low */
+#define MODE_OFF (7u << 1) /* input without interrupt */
+#define PIN_INPUT (1u << 9)
+#define PIN_GROUP (7u << 16)
+#define GROUP(group) ((group) << 16)
+#define PIN_STATUS(pin, group) (0x800u + 0x40u * (group) + 4u * ((pin) >> 5))
+
+bool AtcPinGroupFree(const ATC_IO *io, uint32_t count, uint32_t pin,
+                     uint32_t group) {
+  uint32_t i;
+
+  for (i = 0; i < count; i++) {
+    uint32_t value, mode;
+
+    if (i == pin)
+      continue;
+    value = io->Read32(io->Context, AtcBlockPins, PIN(i));
+    mode = value & PIN_MODE;
+    if ((value & PIN_GROUP) == GROUP(group) && mode > MODE_OUTPUT &&
+        mode != MODE_OFF)
+      return false;
+  }
+  return true;
+}
+
+void AtcPinSet(const ATC_IO *io, uint32_t pin, uint32_t group, bool enable) {
+  Mask(io, AtcBlockPins, PIN(pin), PIN_DATA | PIN_MODE | PIN_GROUP,
+       PIN_INPUT | GROUP(group) | (enable ? MODE_LOW : MODE_OFF));
+}
+
+bool AtcPinFired(const ATC_IO *io, uint32_t pin, uint32_t group) {
+  return (io->Read32(io->Context, AtcBlockPins, PIN_STATUS(pin, group)) &
+          1u << (pin & 31u)) != 0;
+}
+
+void AtcPinClear(const ATC_IO *io, uint32_t pin, uint32_t group) {
+  io->Write32(io->Context, AtcBlockPins, PIN_STATUS(pin, group),
+              1u << (pin & 31u));
+}
+
 /* ---- display crossbar ------------------------------------------------------ */
 
 /* One bit per input, except where noted.  "Gate": set = clock stopped. */
@@ -361,6 +407,14 @@ bool AtcCrossbarDisconnect(const ATC_IO *io, const ATC_CROSSBAR_ROW *row,
 #define APPLE_LINK_TIMER_MASK 0x00ffffffu
 #define APPLE_LINK_TIMER_VALUE 0x00140a10u
 #define CORE_RESET_LIMIT 100000u
+
+#define PIPE_RESET 0x1cu
+#define PIPE_RESET_RELEASED (1u << 0)
+
+bool AtcUsbReleased(const ATC_IO *io) {
+  return (io->Read32(io->Context, AtcBlockPipe, PIPE_RESET) &
+          PIPE_RESET_RELEASED) != 0;
+}
 
 bool AtcUsbStartHost(const ATC_IO *io) {
   uint32_t id = io->Read32(io->Context, AtcBlockUsb, CORE_ID);

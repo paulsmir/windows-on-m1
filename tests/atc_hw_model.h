@@ -10,8 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { M_I2C, M_USB, M_XBAR, M_BLOCKS };
-static const char M_Name[] = "iux";
+enum { M_I2C, M_USB, M_XBAR, M_PINS, M_PIPE, M_BLOCKS }; /* as ATC_BLOCK */
+static const char M_Name[] = "iuxgp";
 
 static struct {
   uint32_t Reg[M_BLOCKS][0x4000];
@@ -143,7 +143,7 @@ int SideI2cRead(uint8_t address, uint8_t reg, uint8_t *data, size_t size);
 int SideI2cWrite(uint8_t address, uint8_t reg, const uint8_t *data,
                  size_t size);
 
-static void ModelTrace(FILE *out) {
+static inline void ModelTrace(FILE *out) {
   static const uint32_t pattern[] = {0, 0xffffffffu, 0x5a5a5a5au};
   static const uint32_t id[] = {0x5533180au, 0x5533190au, 0x5533310bu};
   static const uint8_t bytes[9] = {0x02, 0x07, 0, 1, 2, 3, 4, 5, 0xff};

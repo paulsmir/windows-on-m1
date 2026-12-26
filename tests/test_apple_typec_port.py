@@ -48,6 +48,18 @@ class PortTests(unittest.TestCase):
         self.assertGreater(len(want), 500)
         self.assertEqual(have, want)
 
+    def test_table_and_backend(self):
+        dcp = ROOT / 'drivers' / 'apple-dcp'
+        r = run('backend', [ROOT / 'tests' / 'atc_backend_test.c', TYPEC / 'core' / 'atc_port.c',
+                            TYPEC / 'hw' / 'atc_hw.c', TYPEC / 'hw' / 'atc_table.c',
+                            TYPEC / 'hw' / 'atc_backend.c', TYPEC / 'phy' / 'atcphy.c',
+                            dcp / 'core' / 'src' / 'dcp_dart.c', dcp / 'hw' / 'dcp_hw.c',
+                            COMMON / 'src' / 'axd_hpm.c', COMMON / 'src' / 'axd_altmode.c',
+                            COMMON / 'src' / 'axd_dptx.c'],
+                [TYPEC / 'core', TYPEC / 'hw', TYPEC / 'phy', dcp / 'core' / 'include',
+                 dcp / 'hw', COMMON / 'include'])
+        self.assertEqual((r.returncode, r.stdout), (0, 'OK\n'), r.stderr[-2000:])
+
 
 if __name__ == '__main__':
     unittest.main()

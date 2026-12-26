@@ -331,6 +331,15 @@ void AtcPortInit(ATC_PORT *port, const ATC_PORT_CONFIG *config,
   port->ControllerEvent = true; /* read the state of a cable already there */
 }
 
+void AtcPortPoll(ATC_PORT *port, uint64_t period) {
+  if (port->Config.PollPeriod == period)
+    return;
+  port->Config.PollPeriod = period;
+  if (!port->ReadFailed) /* else the retry comes first */
+    port->ReadAgain =
+        period != 0 ? port->Ops->Now(port->Context) + period : 0;
+}
+
 uint64_t AtcPortRun(ATC_PORT *port) {
   uint32_t i;
 
