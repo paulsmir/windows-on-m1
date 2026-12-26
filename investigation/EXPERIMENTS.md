@@ -114140,3 +114140,25 @@ Used afterwards for the lid step A2 of PWR12_LID_AND_SLEEP.md with the owner, wh
 EXPECTED: package bound, launch contract equal to the reference, no audio package, desktop and network up.
 STOP: a bugcheck, a GPU reset, no network. RECOVERY: 3133 through KIT-VIS3134, then 3132, then 3119.
 - Launcher launch-kbd3382.sh sha256 aaf2da9c827f0b07 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD fb0c2b5a1.
+
+EXP3381 HARDWARE ACTUAL 2026-12-26 (speaker session with the owner, boot 19:08Z to 19:31Z)
+- D5 PASS (19:21:13Z): tone process killed at 20.2 s; status 6 s later, before the watch: muted=1 confirmed=1 amps_down=1; no tone process left after 15 s. Owner: silence.
+- D6 PASS (19:25:09Z): the other half killed at 20.2 s: PLAYER_ENDED, played_ms=21058, muted_after=1 amps_down=1.
+- D7 PASS (19:26:34Z): the watching Mac cut off at 20.2 s: NO_BEAT, played_ms=29775, limit 31200, muted_after=1 amps_down=1. The owner was told to write if anything was heard in D6 or D7 and reported no sound.
+- Run 1, -70 dB, 60 s (19:29:03Z): played_ms=60168, watch exit 0, RUN COUNTS, MUTE CONFIRMED, code 0x8c on both sides at 1, 11, 21, 31, 41 and 51 s. Owner: heard nothing. 1 kHz LSB peak inside the limits: left V 6.7703 I 5.5796, right V 6.5558 I 5.7725.
+- Run 1 NOT PASSED by the judge, old and corrected tool: PLAY_CFG2 in the receipt is 0xc8 on both sides, the level needs 0x8c. 0xc8 is the mute code. That the last read of the driver came after the mute is a guess, the audio session checks it. Harmonics without a verdict: left V h2 0.0738 against 1 % = 0.0677, all others below.
+- By the page run 2 was not asked for and not played. Stop as planned: mute confirmed=1 amps_down=1, SpeakerProtection 0, endpoint gone. Every guard report violations=0 link_faults=0 expiries=0.
+- Evidence: EXP3381-vis/evidence/spk, the owner's words for each step in ok-*.txt.
+Verdict: hypothesis 1 confirmed, a cut-off run ends in confirmed silence with the speakers switched on. Hypothesis 2 supported by the numbers but without a valid verdict. Hypothesis 3 not tested.
+
+EXP3382 HARDWARE ACTUAL 2026-12-26 (way back to the standing pair 750619fa + 170a91b4 with 30.0.3134.0)
+- Audio packages 0, contract equal, wired adapter and Wi-Fi up, dwm 1392. PACED=0 STORM=0 BUGCHECK=0 DART=0. BACK PASS, rc=0, end 19:33:22Z.
+Verdict: confirmed.
+
+EXP3383 HARDWARE BEFORE 2026-12-26 (sleep by the lid, step A2 of PWR12_LID_AND_SLEEP.md, in the boot EXP3382-vis, the owner at the machine)
+- Order: architect 2026-12-26. Owner's own yes for A2, warned that Windows may not wake. Standing pair, GPU 30.0.3134.0 (working package, STANDING is 30.0.3133.0), AppleSmc 0.1.0.24. Lid close action of Windows is Sleep on AC and on battery (read only).
+- SINGLE VARIABLE: ButtonsEnabled 1 (Windows is told about the lid) instead of 4 (observe).
+- HYPOTHESIS: closing the lid for 30 s puts Windows into Modern Standby and opening it brings back picture, keys, touch pad and network. WHY THIS HYPOTHESIS: 1. the lid key reads right, 4 changes in EXP3304; 2. display off and on works since 3123 (EXP3304, EXP3305); 3. the lid action is Sleep.
+- WINDOWS CONTRACT: lid close starts standby (event 506), lid open ends it (507). AGX/ASAHI CONTRACT: the SMC reports the lid by the key MSLD. TRANSLATION: AppleSmc polls the key and reports the lid switch. WHAT IS STILL UNKNOWN: whether polling and wake work in standby on this machine.
+- EXPECTED: LID_GATE PASS with 2 changes, events 506 and 507, picture and input within 5 s, network within 30 s. The panel may stay lit behind the closed lid, that is no failure. STOP: 60 s after opening no picture and no reaction. RECOVERY: key and touch pad, SSH for 3 min, then the power key for 10 s; next boot: standing pair, delete the value first.
+- Host watchdogs and automatic recovery off, disk cache written before. The value is deleted at the end. Evidence: EXP3383-lida2/evidence.
