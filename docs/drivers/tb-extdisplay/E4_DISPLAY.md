@@ -1,0 +1,176 @@
+# E4: the second screen in Windows (GPU driver)
+
+Design, 2026-12-26. Base: `arch/next-3133` = 3c80239f. Nothing here has run on
+hardware. [SRC] = read in source, [DOC] = Microsoft Learn page, [HW] =
+experiment, [HYP] = assumption, to be settled by the test named.
+
+**Result wanted:** extend, duplicate and "second screen only" with a monitor on
+the USB-C port, also when it is plugged in or removed at any moment.
+
+## 1. Decision
+
+E4 is a layer **in front of** the present display code, not a change of it.
+
+* `DriverEntry` gets one line after `AdmissionBugcheckDisplayRegister`:
+  `AdmissionDisplayExtRegister(RegistryPath, &initialization)`.
+* **Switch off (default) and no display table in the firmware:** the function
+  returns at once. The callback table is byte for byte the same, so every call
+  from and to Windows is the same.
+* **Switch on:** it saves the callbacks it needs and puts its own in their
+  place. Each one serves the monitor itself and passes on what belongs to the
+  panel to the saved callback, in the form that callback knows today:
+  source 0, target 0, one path.
+* **Display table present, switch off:** only `StartDevice` is taken, to hide
+  the pipe's resources (section 5). Without this, a new firmware with an old
+  setting would stop the GPU driver.
+
+Why not extend `display.c`: the checks for source 0 and target 0 are spread over
+`display.c`, `scanout_windows.c`, `mpo_windows.c`, `mpo_contract.c` and
+`allocation_windows.c`. Changing them all would touch the path of the only screen
+that works.
+
+Switch: `ExtDisplay` (DWORD 1) in the service's `Parameters` key, read once in
+`DriverEntry`. The device key is emptied at start (EXP3291).
+
+## 2. What Windows asks for, and the answer with the switch on
+
+| Request | Panel code today [SRC] | With the switch on |
+|---|---|---|
+| Start | 1 source, 1 child | panel starts first, unchanged. Then sources = 1 + pipes, children = 1 + connectors, from the table. If the pipe cannot start, the counts stay and the monitor is "not connected" |
+| Child relations | child 0, internal | child 0 from the panel code, then one `DISPLAYPORT_EXTERNAL`, `HpdAwarenessInterruptible`, per connector; last entry stays zero [DOC]. Child number = target number |
+| Child status, hot plug | always connected | true only when mode list and EDID (or its failure) have arrived. Changes go out with `DxgkCbIndicateChildStatus` (DISPATCH or lower [DOC]) |
+| Device descriptor | "not supported" | EDID bytes at offset and length asked; past the end `STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA`, no EDID `STATUS_MONITOR_NO_DESCRIPTOR` [DOC] |
+| Is this VidPN supported | one path 0 to 0 | empty: yes. Otherwise each path on its own rules, each target at most once, any source to any target. One source to two targets = duplicate |
+| Recommend, enumerate | panel modes | per path; the pivot set is not touched [DOC]. Monitor: timings of the DCP's list only; source sizes that the pipe can scale to that timing |
+| Commit | parses the VidPN itself | section 3 |
+| Visibility, power flags | panel hidden or shown | per source: goes to every target of that source. `PathPoweredOff`: store the mode, do not light the monitor [DOC] |
+| Flip (`SetVidPnSourceAddress`, `...MultiPlaneOverlay3`) | source 0 only | section 4 |
+| Overlay caps and check | two planes for source 0 | source that drives only the panel: panel answer. Any other source: one plane. Windows checks all sources in one call: panel planes go to the panel code, the others are checked here |
+| Vertical sync on/off | whole adapter | both. The per-source variant (`ControlInterrupt3`) stays unregistered and its capability 0 [DOC] |
+| Shared primary | panel sizes, source 0 | also the sizes of the committed or offered monitor modes |
+| Active path update, link info, gamma, scan line | answer for target 0 | target 1: identity only, no optional link features, no gamma, scan line "not supported" as on the panel today |
+| Pointer | refused, Windows draws it | the same (E6 adds a plane) |
+| Child power, adapter power, stop, remove, unload | | monitor: `DcpCorePowerOff`. Adapter: pipe stops before the panel code, starts after it |
+| GPU reset (TDR) | | passed on; the pipe keeps the last frame |
+
+No capability bit changes in E4. Rotation, more modes, 10 bit, virtual modes: E5.
+Pointer plane, second plane, lid, sleep: E6.
+
+**Duplicate.** The pages read neither demand it from a driver nor say that Windows
+replaces a refused one, so the driver does it: both pipes scan the same primary,
+each scales on its own. Offered are only sizes that both can show.
+
+**Connection model.** The driver uses child status for the panel, so also here.
+The newer connector-change calls come with `SetTimingsFromVidPn`, which replaces
+`CommitVidPn` [DOC] and would change the panel's path.
+
+## 3. Commit
+
+At PASSIVE level, without a lock held while waiting:
+
+1. Read all affected paths into a plain route table: source, targets, size,
+   stride, format, timing, scaling. `D3DDDI_ID_ALL` = all sources in one step.
+2. Check everything before touching anything. With `MCC_ENFORCE` and no monitor:
+   `STATUS_GRAPHICS_INVALID_VIDPN_TOPOLOGY`, nothing changed.
+3. Panel: the same scan-out calls as today (`AdmissionScanoutCommit`, `SetVisible`)
+   with the same values. If the VidPN has the one path 0 to 0, it goes unchanged
+   to the present `CommitVidPn`.
+4. Monitor: `DcpCorePowerOn`, `DcpCoreSetMode`, wait for `JobDone`. Measured 0.4 to
+   0.5 s; the core gives up after 8.5 s at the latest. The panel keeps flipping.
+5. The new route table becomes valid in one step for the flip path. On failure the
+   old table and old mode are set again and the error is returned. If the pipe had
+   to be reset, the monitor is reported as gone and then as new.
+
+Source and target need not have the same number: "second screen only" may arrive as
+source 0 to target 1.
+
+## 4. Flips and vertical sync
+
+* The flip call may come at device interrupt level; the core is not allowed
+  there. So the call only checks and stores: one slot per pipe, latest wins,
+  exchanged without a lock. A DPC runs the core (`DcpCorePresent`).
+* The pipe maps the whole local segment (segment 2, one contiguous range) once
+  at pipe start and removes it only after a confirmed stop. So no flip needs a
+  map call, and no late frame can hit a hole. The DART code has no read-only
+  mapping yet; whether this DART type offers one is checked in Asahi's source
+  first. A primary must lie inside the segment and match the committed size.
+* `FrameDone` reports the new address (or the plane's `PresentId`) with
+  `DxgkCbNotifyInterrupt` inside `DxgkCbSynchronizeExecution`, target = the
+  monitor. A dropped frame is reported with the one that replaced it.
+* The DCP reports only shown frames. Between them a timer locked to the last
+  `FrameDone` gives the sync at the mode's rate.
+* Duplicate: a source's flip is reported as done only when **both** pipes show it;
+  until then both targets report the old address. So Windows never reuses a
+  picture that one screen still reads. For this the panel code receives a copy of the Windows
+  interface with our `NotifyInterrupt`, which holds back only this case.
+* Monitor gone while flips run: each is completed by the timer until Windows takes the
+  path away. A flip never waits for a cable.
+
+## 5. Pipe, port, resources
+
+One pipe object per table row: DCP core and hardware back end of E2, one worker
+thread (all PASSIVE work), one DPC, one timer. The worker owns every request; a
+spin lock at DISPATCH serializes the core.
+
+| Port event | Pipe |
+|---|---|
+| `Available(epoch, lanes)` | `Acquire`, then `DcpCoreConnect` |
+| `Hpd` low or high, pulse | to the core; low = monitor gone |
+| core asks `Link` | worker calls the port's `Link`, then `DcpCoreLinkDone` |
+| `Going(deadline)` | report "not connected", `DcpCoreDisconnect`, `Release` within 200 ms, also when the DCP does not answer |
+
+The callback only stores the event and wakes the worker (E3 rule: no call from
+inside the callback). No port driver, no table, wrong table: panel only.
+
+**Resources.** Mu adds the pipe's registers and lines 469 and 481 to `APPL0002` in
+E7. Today's parsers refuse unknown memory and a second level line [SRC]. Our
+`StartDevice` therefore passes on a copy of `DxgkCbGetDeviceInformation` that
+removes exactly the rows named in the table. The parsers stay as they are.
+All lines arrive as message 0 (EXP2272): our interrupt routine asks its own two status
+registers first, then always calls the panel's routine.
+
+## 6. Files
+
+| File in `render-admission` | Content |
+|---|---|
+| `src/display_ext_route.c`, `include/display_ext_route.h` | plain C: routes, legality, size and scaling rules, duplicate completion, sync clock |
+| `src/display_ext_vidpn_windows.c` | the VidPN and child callbacks |
+| `src/display_ext_pipe_windows.c` | pipe object, worker, DPC, flips, port client |
+| `src/display_ext_windows.c` | registration, interface copy, resource filter |
+| `include/render_admission.h` | one own block: one pointer in the context, one prototype |
+| `src/driver.c`, the project file | one line; the new files and those of `apple-dcp` |
+
+Paging, pool, scheduler, `BeginJob`, receipts, `display.c`, `scanout_windows.c`: not
+touched.
+
+## 7. Proof offline
+
+1. **Off = the same.** `DriverEntry` on a model of Windows, base and new, switch
+   absent or 0: same callback table, same start result (1 source, 1 child), same recorded calls
+   to Windows and to the scan-out page. Also with the display table present.
+2. **On, no monitor:** the panel's scan-out page sees the same accesses as at the base for
+   start, mode set, 1000 flips, hide, stop.
+3. A model of Windows' VidPN objects drives the real callbacks: every topology,
+   every pivot, every listed mode, refusals; each acquired object is released.
+4. The E2 firmware model and the E3 port model behind it: cable removed after
+   every single step, also inside a commit; late answers; two pipes in one table.
+5. Duplicate with unequal rates: no address is reported while one pipe reads it.
+6. Every safeguard is removed once; a test must fail. Then an independent review
+   and the build with `/W4 /WX /analyze`.
+
+## 8. Open, and what settles it
+
+| # | Question | Settled by |
+|---|---|---|
+| D1 | Do three or four lines on one adapter connect? Two are proven (EXP2272) | first hardware run; counters per source |
+| D2 | May `CommitVidPn` take up to 8.5 s? The page gives no limit | normal case 0.5 s; the receipt records the time |
+| D3 | Room for primaries: 3440x1440 needs 19 MiB each, segment 2 has 384 MiB, peak seen 248 (EXP3267) | receipt; if refused, a smaller mode, never a crash |
+| D4 | Does a second source change the panel's speed? | GravityMark with the switch on, no monitor, against a control of the same evening |
+| D5 | Order of commit, visible and first flip on a new path: not in the pages read | every order in the model; hold the last picture or black |
+
+## PORTABILITY
+
+Number of pipes, connectors, sources, streams, registers and limits come from the
+table and the rows of `drivers/apple-dcp`. The monitor code knows no chip name.
+Target 0 = internal panel is a table entry: a machine without a panel starts at
+the first connector. More than one pipe is covered by the model test only.
