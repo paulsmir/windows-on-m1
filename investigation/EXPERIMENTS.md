@@ -114404,3 +114404,11 @@ HYPOTHESIS: the desktop is as in EXP3391 and Wom1GdiSurface word 1 is 0. WHY THI
 USE: if steps 1 to 5 were clean, the FULL GravityMark of 3136 runs in this fresh boot; its limit is the FULL of 3133 of the same evening minus 0.2 percent.
 STOP: hang, bugcheck, SError, GPU reset. Not reachable over Wi-Fi 15 minutes after the launch: leave the machine as it is.
 - Launcher launch-kbd3393.sh sha256 ccbb6212c05826db (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 764ccfa09.
+
+EXP3393 ACTUAL 2026-12-27 (30.0.3136.0, Wom1GdiAccel removed again, restart, then one short and one FULL GravityMark, over Wi-Fi alone, end 23:34:48Z of 2026-12-26)
+- Value removed and read back absent, Wom1GdiSurface word 1 is 0 after the restart, gdiread off OK. SSH over Wi-Fi 29 s after the launch, contract the same, m1n1 fault lines 0, dwm 1364 from start to end.
+- Preparation: settle 257 s, free memory at the start 3952 MB, one short run before the FULL run.
+- Short run 62.673 fps (EXP3391: 62.835). FULL 10110, started 11 minutes after the launch.
+- Refusals NONE, no private refusal, 0 resets, 0 bugchecks.
+Verdict: the way back from the switch works. The FULL value is judged only against the control on 30.0.3133.0 the same evening (EXP3394).
+- Evidence: .local/experiments/EXP3393-vis/evidence/full.
