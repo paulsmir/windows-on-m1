@@ -114262,3 +114262,11 @@ EXP3386 NOTE 2026-12-26 (30.0.3135.0, step 5 again: one replay with the warm sha
 - Limit: one run each, and the second run also finds the game's files in memory, so the shorter gaps are not all due to the shader cache. Another job loaded the Mac while the game was starting.
 - Pool before: 632 of 1024 used, longest free run 165. After: 832 used, longest run 70. 17 more releases of idle scenes (58 to 75), the last at 975 units with a longest run of 6 after it.
 Verdict: warm replay passed. Step 5 stays not passed as a whole, because of s5a.
+
+EXP3386 NOTE 2026-12-26 (30.0.3135.0, step 8 of the kit sheet: overlay counter, DRAW_TRACE_TAG=6e59202f, 21 pictures, not a speed run)
+- Run clean: CHECK_OK, UMDLINES_OK, G4_REFUSAL NONE, saves unchanged. 12504 lines of the chosen shader in 18 different states (without the constants).
+- Pictures: 9 show the solid green box (a04 to a06 at 33.95 to 36.47 s, a12 to a17 at 43.74 to 49.63 s after the replay command), 12 are right. Tool: bench-tools/p2s135/tagshots.py.
+- Every picture agrees with one split. Right: blend word 3931498b, target format 91, texture view format 91. Wrong: blend word 39088844, target format 87, texture view format 87. The three pictures with both states in the 0.7 s before them (a03, a06, 12) lie at a change of state.
+- Decoded by the writer at 1da348c40: 3931498b = blending ON, source alpha and inverse source alpha. 39088844 = blending OFF, one and zero. Write mask 7 in both. The texture (size, levels, mapping 1688) and the pixel shader are the same; the filter is the same, the address modes differ, but the modes of the wrong frames also occur together with blending on.
+- Meaning: with blending off the letters' quads are drawn solid, which is the green box. The state is already wrong when the pipeline is described to our driver, so the fault is above our driver, in the overlay or in the layer that turns its Direct3D 9 calls into Direct3D 12. Which of the two is not shown. That our driver draws a blend-off pipeline solid is correct.
+Verdict: step 8 passed as an experiment; the open question of EXP3361 is answered: the wrong state reaches our driver.
