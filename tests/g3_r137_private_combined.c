@@ -15,6 +15,22 @@ static int r137_escape_transport(void *opaque,APPLE_AGX_G3_PRIVATE_REQUEST *q) {
 }
 #include "g4_mesa_attachment_shim.h"
 #include "g3_r137_mesa_prepare.inc"
+/* Every page of the backed heap translates to its run, and none behind it. */
+static void r137_heap_mapped(ADMISSION_G3_PROCESS *p) {
+  ULONGLONG va=p->PrivateVa+APPLE_AGX_G3_PRIVATE_HEAP_VA_OFFSET, ipa;
+  for(unsigned i=2;i<AppleAgxG3PrivateManagerExtentCount(&p->PrivateManager);++i) {
+    const APPLE_AGX_G3_PRIVATE_EXTENT *e=AppleAgxG3PrivateManagerExtent(&p->PrivateManager,i);
+    for(unsigned at=0;at<e->Bytes;at+=0x4000u,va+=0x4000u) {
+      ipa=0;
+      assert(AppleAgxGpuvaG3GraphTranslateVa(&p->Graph,va,&ipa) &&
+             ipa==local_ipa+vidmm_local_bytes+e->Offset+at);
+    }
+  }
+  assert(va==p->PrivateVa+APPLE_AGX_G3_PRIVATE_HEAP_VA_OFFSET+
+         p->PrivateManager.Blocks*0x20000ULL);
+  if(p->PrivateManager.Blocks<32u)
+    assert(!AppleAgxGpuvaG3GraphTranslateVa(&p->Graph,va,&ipa));
+}
 static void r137_private_combined(void) {
   ADMISSION_CONTEXT a={0};ADMISSION_G3_STATE state={0};REPLAY_BROKER broker={0};
   APPLE_AGX_GPUVA_V5_IO io={&broker,ReplayWrite64,ReplayRead64,ReplayWrite32,ReplayBarrier, 0};
@@ -41,6 +57,17 @@ static void r137_private_combined(void) {
   APPLE_AGX_G3_PRIVATE_EXTENT high_backing_fill[4]={{0}};
   for(unsigned i=0;i<4;++i)
     assert(AppleAgxG3PrivateAllocate(&state.PrivatePool,100+i,8u<<20,&high_backing_fill[i]));
+  /* A pool in pieces: runs of 12 units, later of 25. The heap of the first
+   * render (16 units) and its growth (48) then need several runs each. */
+  const int pieces=getenv("G3_REPLAY_R137_PIECES")!=NULL;
+  APPLE_AGX_G3_PRIVATE_EXTENT wall[39]={{0}}, hole[39]={{0}};
+  if(pieces) {
+    for(unsigned i=0;i<39;++i)
+      assert(AppleAgxG3PrivateAllocate(&state.PrivatePool,200+i,12u<<16,&hole[i]) &&
+             AppleAgxG3PrivateAllocate(&state.PrivatePool,300+i,1u<<16,&wall[i]));
+    for(unsigned i=0;i<39;++i)
+      assert(AppleAgxG3PrivateFree(&state.PrivatePool,200+i,&hole[i]));
+  }
   R137_TRANSPORT t={.Adapter=&a,.Escape={.hDevice=&device,.hContext=&context,.hKmdProcessHandle=p,.Flags={1}}};
   AGX_WIN32_ASAHI_BACKEND umd={.Gpuva={.Ops={r137_escape_transport},.Context=&t}};
   AGX_G4_BATCH batch={0};
@@ -61,7 +88,9 @@ static void r137_private_combined(void) {
     ULONGLONG ipa=0;
     small.WidthPx=1280;small.HeightPx=800;small.UtileWidthPx=small.UtileHeightPx=32;
     assert(prepare_process_buffers(&umd,&small_batch,&small,small_ranges));
-    assert(p->PrivateManager.Blocks==8u && p->PrivateManager.GrownCount==0u);
+    assert(p->PrivateManager.Blocks==8u &&
+           p->PrivateManager.GrownCount==(pieces ? 1u : 0u));
+    r137_heap_mapped(p);
     assert(small_ranges[2].Va==p->PrivateVa+APPLE_AGX_G3_PRIVATE_HEAP_VA_OFFSET);
     assert(small_ranges[2].Bytes==32u*0x20000u);
     assert(AppleAgxGpuvaG3GraphTranslateVa(&p->Graph,small_ranges[2].Va+8u*0x20000u-0x4000u,&ipa));
@@ -98,8 +127,14 @@ static void r137_private_combined(void) {
     assert(r137_escape_transport(&t,&drop));
     assert(!p->PrivateScenes);
   }
+  if(pieces) for(unsigned i=0;i<39;i+=2)
+    assert(AppleAgxG3PrivateFree(&state.PrivatePool,300+i,&wall[i]));
   assert(prepare_process_buffers(&umd,&batch,r,ranges));
-  assert(p->PrivateManager.Blocks==32u && p->PrivateManager.GrownCount==1u);
+  assert(p->PrivateManager.Blocks==32u &&
+         (pieces ? p->PrivateManager.GrownCount>2u : p->PrivateManager.GrownCount==1u));
+  r137_heap_mapped(p);
+  if(pieces) for(unsigned i=1;i<39;i+=2)
+    assert(AppleAgxG3PrivateFree(&state.PrivatePool,300+i,&wall[i]));
   /* One growth of the heap is one count (EXP1115). Its own test
    * (test_heap_growth_is_counted_once) asks for it, so that a receipt-only
    * defect does not hide the rest of this case. */
@@ -110,7 +145,7 @@ static void r137_private_combined(void) {
   {
     ULONGLONG ipa=0;
     assert(AppleAgxGpuvaG3GraphTranslateVa(&p->Graph,ranges[2].Va+8u*0x20000u,&ipa));
-    assert(ipa==local_ipa+vidmm_local_bytes+p->PrivateManager.Grown[0].Offset);
+    assert(pieces || ipa==local_ipa+vidmm_local_bytes+p->PrivateManager.Grown[0].Offset);
     assert(AppleAgxGpuvaG3GraphTranslateVa(&p->Graph,ranges[2].Va+32u*0x20000u-0x4000u,&ipa));
   }
   /* Exercise the existing per-owner refusal through the actual typed escape.
@@ -141,7 +176,7 @@ static void r137_private_combined(void) {
     assert(a.G3PrivateFailureClaim==2 && private_registry_writes==writes+1);
     APPLE_AGX_G3_PRIVATE_FAILURE first=a.G3PrivateFailure;
     /* v2 14c253871 (poison site), v3 f46f3547a (limit, reserve, decision). */
-    assert(first.Version==3 && first.Bytes==sizeof(first));
+    assert(first.Version==4 && first.AskedUnits && first.FreeRuns && first.Bytes==sizeof(first));
     assert(first.OwnerLimitUnits==limit && first.WantedLimitUnits==limit &&
            first.SceneUnits==sceneUnits &&
            first.ReserveUnits==APPLE_AGX_G3_PROCESS_RESERVE_UNITS);
@@ -377,6 +412,7 @@ static void r137_private_combined(void) {
   expect_ok("R137 combined destroy",AdmissionDdiDestroyProcess(&a,p));
   for(unsigned i=0;i<4;++i)
     assert(AppleAgxG3PrivateFree(&state.PrivatePool,100+i,&high_backing_fill[i]));
+  for(unsigned i=0;i<APPLE_AGX_G3_PRIVATE_UNITS;++i) assert(!state.PrivatePool.Blocks[i].Owner);
   free(arena);free(local_cpu);local_cpu=NULL;
   puts("R137 private combined: PASS");
   return;

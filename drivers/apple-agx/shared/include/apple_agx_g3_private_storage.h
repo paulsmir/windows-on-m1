@@ -10,13 +10,18 @@
  * slab leases; the lists below already name those blocks. */
 #define APPLE_AGX_G3_PRIVATE_HEAP_BLOCK 0x20000u
 #define APPLE_AGX_G3_PRIVATE_HEAP_BLOCKS 32u
-#define APPLE_AGX_G3_PRIVATE_HEAP_GROWS 8u
+#define APPLE_AGX_G3_PRIVATE_HEAP_UNITS \
+  (APPLE_AGX_G3_PRIVATE_HEAP_BLOCKS*(APPLE_AGX_G3_PRIVATE_HEAP_BLOCK/ \
+                                     APPLE_AGX_G3_PRIVATE_UNIT))
+/* Enough for a heap whose every unit is a run of its own. */
+#define APPLE_AGX_G3_PRIVATE_HEAP_GROWS (APPLE_AGX_G3_PRIVATE_HEAP_UNITS-1u)
 typedef struct {
   unsigned long long Owner, Generation, VaBase;
-  /* Page list, block list, and the heap's first backed blocks. */
+  /* Page list, block list, and the first run of the heap. */
   APPLE_AGX_G3_PRIVATE_EXTENT Extents[3];
-  /* Asahi buffer.rs ensure_blocks: later blocks, VA-contiguous after
-   * Extents[2]; Blocks of the 32-block window are backed, never fewer. */
+  /* Further runs of the heap, VA-contiguous after Extents[2], and later
+   * blocks (Asahi buffer.rs ensure_blocks); Blocks of the 32-block window are
+   * backed, never fewer. A run need not end where a block does. */
   APPLE_AGX_G3_PRIVATE_EXTENT Grown[APPLE_AGX_G3_PRIVATE_HEAP_GROWS];
   unsigned GrownCount, Blocks;
 } APPLE_AGX_G3_PRIVATE_MANAGER;
@@ -30,6 +35,51 @@ static inline APPLE_AGX_G3_PRIVATE_EXTENT *AppleAgxG3PrivateManagerExtent(
   if (!m || i>=AppleAgxG3PrivateManagerExtentCount(m)) return 0;
   return i<3u ? &m->Extents[i] : &m->Grown[i-3u];
 }
+/* Backs and zeroes heap blocks [Blocks, blocks) from as many free runs of the
+ * pool as it takes: one if one is long enough, else the longest first. The heap
+ * needs contiguous GPU addresses only: Asahi buffer.rs allocates each block by
+ * itself, the firmware reads GPU page numbers from the lists, and every 16 KiB
+ * page has its own leaf entry (the TVB window, apple_agx_g3_tvb.h, already
+ * backs one block from two 64 KiB granules). So free units are not refused for
+ * lying apart. 0: refused, pool and manager unchanged. */
+static inline int AppleAgxG3PrivateBackHeap(APPLE_AGX_G3_PRIVATE_POOL *pool,
+    unsigned long long owner, unsigned char *cpu,
+    APPLE_AGX_G3_PRIVATE_MANAGER *m, unsigned blocks) {
+  const unsigned per_block=APPLE_AGX_G3_PRIVATE_HEAP_BLOCK/APPLE_AGX_G3_PRIVATE_UNIT;
+  const unsigned before=m->Blocks ? 1u+m->GrownCount : 0u;
+  unsigned at=m->Blocks*per_block, left=(blocks-m->Blocks)*per_block, runs=before;
+  unsigned decision=AppleAgxG3PrivateDecide(pool,owner,left);
+  APPLE_AGX_G3_PRIVATE_POOL_STATS s;
+  AppleAgxG3PrivatePoolStats(pool,owner,&s);
+  if (left>APPLE_AGX_G3_PRIVATE_UNITS-s.GlobalUnits ||
+      (decision!=APPLE_AGX_G3_POOL_DECISION_BASE &&
+       decision!=APPLE_AGX_G3_POOL_DECISION_GREW)) return 0;
+  while (left && runs<=APPLE_AGX_G3_PRIVATE_HEAP_GROWS) {
+    APPLE_AGX_G3_PRIVATE_EXTENT *e=runs ? &m->Grown[runs-1u] : &m->Extents[2];
+    unsigned count;
+    AppleAgxG3PrivatePoolStats(pool,owner,&s);
+    count=left<s.LargestFreeUnits ? left : s.LargestFreeUnits;
+    if (!count || !AppleAgxG3PrivateAllocateAt(pool,owner,
+            count*APPLE_AGX_G3_PRIVATE_UNIT,APPLE_AGX_G3_PRIVATE_HEAP_VA_OFFSET+
+                at*APPLE_AGX_G3_PRIVATE_UNIT,e)) break;
+    memset(cpu+e->Offset,0,e->Bytes);
+    at+=count; left-=count; ++runs;
+  }
+  if (left) {
+    while (runs>before) {
+      APPLE_AGX_G3_PRIVATE_EXTENT *e;
+      --runs;
+      e=runs ? &m->Grown[runs-1u] : &m->Extents[2];
+      (void)AppleAgxG3PrivateFree(pool,owner,e);
+      memset(e,0,sizeof(*e));
+    }
+    return 0;
+  }
+  m->GrownCount=runs-1u;
+  m->Blocks=blocks;
+  return 1;
+}
+
 typedef struct {
   unsigned long long Generation;
   APPLE_AGX_G3_PRIVATE_EXTENT Extents[6];
@@ -104,7 +154,6 @@ static inline int AppleAgxG3PrivatePrepareObserved(APPLE_AGX_G3_PRIVATE_POOL *po
     const APPLE_AGX_G4_NATIVE_RENDER *render,
     APPLE_AGX_G3_PRIVATE_MANAGER *manager, APPLE_AGX_G3_PRIVATE_SCENE *scene,
     APPLE_AGX_G3_PRIVATE_PREPARE_DIAGNOSTIC *diagnostic) {
-  APPLE_AGX_G3_PRIVATE_MANAGER m={0};
   APPLE_AGX_G3_PRIVATE_SCENE s={0};
   unsigned required[9], managers=0, scratch=0, need;
   int fresh;
@@ -133,20 +182,21 @@ static inline int AppleAgxG3PrivatePrepareObserved(APPLE_AGX_G3_PRIVATE_POOL *po
     AppleAgxG3PrivatePrepareFailure(diagnostic,pool,owner,6u,2u);
     return 0;
   }
-  m=*manager;
-  for (unsigned i=0;i<9;++i) {
+  /* Built in place, it is large: no manager until it has its Generation. */
+  if (fresh) memset(manager,0,sizeof(*manager));
+  for (unsigned n=0;n<9;++n) {
+    /* The heap last: it takes what lies apart, the others need one run each. */
+    const unsigned i=n<2 ? n : n==8 ? 2u : n+1u;
     APPLE_AGX_G3_PRIVATE_EXTENT *e;
     if (i<3) {
-      e=&m.Extents[i];
+      e=&manager->Extents[i];
       if (fresh) {
         if (i<2 ? !AppleAgxG3PrivateAllocate(pool,owner,required[i],e) :
-            !AppleAgxG3PrivateAllocateAt(pool,owner,
-                need*APPLE_AGX_G3_PRIVATE_HEAP_BLOCK,
-                APPLE_AGX_G3_PRIVATE_HEAP_VA_OFFSET,e)) {
+            !AppleAgxG3PrivateBackHeap(pool,owner,cpu,manager,need)) {
           AppleAgxG3PrivatePrepareFailure(diagnostic,pool,owner,3u,i);
           goto Fail;
         }
-        ++managers;
+        if (i<2) ++managers;
       }
     } else {
       e=&s.Extents[i-3];
@@ -156,7 +206,7 @@ static inline int AppleAgxG3PrivatePrepareObserved(APPLE_AGX_G3_PRIVATE_POOL *po
       }
       ++scratch;
     }
-    if (fresh || i>=3) memset(cpu+e->Offset,0,e->Bytes);
+    if ((fresh && i<2) || i>=3) memset(cpu+e->Offset,0,e->Bytes);
     s.Ranges[i]=i==2 ? (APPLE_AGX_G4_PROCESS_RANGE){
         va+APPLE_AGX_G3_PRIVATE_HEAP_VA_OFFSET,required[2],0} :
         (APPLE_AGX_G4_PROCESS_RANGE){va+e->VaOffset,e->Bytes,0};
@@ -168,8 +218,8 @@ static inline int AppleAgxG3PrivatePrepareObserved(APPLE_AGX_G3_PRIVATE_POOL *po
   if (fresh) {
     unsigned long long number=s.Ranges[2].Va>>15;
     unsigned blocks=APPLE_AGX_G4_TVB_HEAP_BLOCKS;
-    unsigned *page_list=(unsigned *)(cpu+m.Extents[0].Offset);
-    unsigned *block_list=(unsigned *)(cpu+m.Extents[1].Offset);
+    unsigned *page_list=(unsigned *)(cpu+manager->Extents[0].Offset);
+    unsigned *block_list=(unsigned *)(cpu+manager->Extents[1].Offset);
     if (number+4ULL*blocks>0xffffffffULL) {
       AppleAgxG3PrivatePrepareFailure(diagnostic,pool,owner,4u,2u);
       goto Fail;
@@ -178,11 +228,11 @@ static inline int AppleAgxG3PrivatePrepareObserved(APPLE_AGX_G3_PRIVATE_POOL *po
       block_list[2*i]=(unsigned)(number+4ULL*i);
       for (unsigned j=0;j<4;++j) page_list[4*i+j]=(unsigned)(number+4ULL*i+j);
     }
-    m.Owner=owner; m.VaBase=va; m.Generation=m.Extents[0].Generation;
-    m.Blocks=need;
+    manager->Owner=owner; manager->VaBase=va;
+    manager->Generation=manager->Extents[0].Generation;
   }
   s.Generation=s.Extents[0].Generation;
-  *manager=m; *scene=s;
+  *scene=s;
   return 1;
 Fail:
   while (scratch) {
@@ -190,37 +240,39 @@ Fail:
     memset(cpu+e->Offset,0,e->Bytes);
     (void)AppleAgxG3PrivateFree(pool,owner,e);
   }
-  while (managers) {
-    APPLE_AGX_G3_PRIVATE_EXTENT *e=&m.Extents[--managers];
-    memset(cpu+e->Offset,0,e->Bytes);
-    (void)AppleAgxG3PrivateFree(pool,owner,e);
+  if (fresh) {
+    /* The heap runs are zeroed and never held data. */
+    for (unsigned i=0;manager->Blocks && i<=manager->GrownCount;++i)
+      (void)AppleAgxG3PrivateFree(pool,owner,
+          i ? &manager->Grown[i-1u] : &manager->Extents[2]);
+    while (managers) {
+      APPLE_AGX_G3_PRIVATE_EXTENT *e=&manager->Extents[--managers];
+      memset(cpu+e->Offset,0,e->Bytes);
+      (void)AppleAgxG3PrivateFree(pool,owner,e);
+    }
+    memset(manager,0,sizeof(*manager));
   }
   return 0;
 }
 
 /* Asahi buffer.rs ensure_blocks: back heap blocks [Blocks, blocks) at their
- * window VA. CPU-only: the caller maps *grown (NULL when nothing was needed)
- * before a render names the new blocks, and grows only an idle manager.
+ * window VA. CPU-only: the caller maps the new runs, *grown and what follows
+ * it up to GrownCount (NULL when nothing was needed), before a render names the
+ * new blocks, and grows only an idle manager.
  * A failure leaves pool and manager unchanged. */
 static inline int AppleAgxG3PrivateGrowHeap(APPLE_AGX_G3_PRIVATE_POOL *pool,
     unsigned long long owner, unsigned char *cpu,
     APPLE_AGX_G3_PRIVATE_MANAGER *m, unsigned blocks,
     APPLE_AGX_G3_PRIVATE_EXTENT **grown) {
-  APPLE_AGX_G3_PRIVATE_EXTENT e;
+  unsigned before;
   if (grown) *grown=0;
   if (!pool || !cpu || !m || !grown || !owner || !m->Generation ||
       m->Owner!=owner || !m->Blocks ||
       blocks>APPLE_AGX_G3_PRIVATE_HEAP_BLOCKS) return 0;
   if (blocks<=m->Blocks) return 1;
-  if (m->GrownCount>=APPLE_AGX_G3_PRIVATE_HEAP_GROWS ||
-      !AppleAgxG3PrivateAllocateAt(pool,owner,
-          (blocks-m->Blocks)*APPLE_AGX_G3_PRIVATE_HEAP_BLOCK,
-          APPLE_AGX_G3_PRIVATE_HEAP_VA_OFFSET+
-              m->Blocks*APPLE_AGX_G3_PRIVATE_HEAP_BLOCK,&e)) return 0;
-  memset(cpu+e.Offset,0,e.Bytes);
-  m->Grown[m->GrownCount]=e;
-  *grown=&m->Grown[m->GrownCount++];
-  m->Blocks=blocks;
+  before=m->GrownCount;
+  if (!AppleAgxG3PrivateBackHeap(pool,owner,cpu,m,blocks)) return 0;
+  *grown=&m->Grown[before];
   return 1;
 }
 
