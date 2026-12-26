@@ -1,0 +1,11 @@
+# clang --warning-suppression-mappings for -Werror=microsoft-enum-value (build-asahi-runtime-closure.py and the Vulkan
+# build). An enumerator has 32 bits under the MSVC ABI, so a value from bit 32 on is lost. clang also reports bit 31,
+# which is only read back negative. These files have an enumerator with bit 31 and none above.
+[microsoft-enum-value]
+src:*compiler/nir/nir.h
+src:*compiler/nir\\nir.h
+src:*compiler\\nir/nir.h
+src:*compiler\\nir\\nir.h
+src:*vulkan/runtime/vk_meta.h
+src:*vulkan\\runtime\\vk_meta.h
+src:*vulkan/runtime\\vk_meta.h
