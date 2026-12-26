@@ -113416,3 +113416,12 @@ EXP3337 HARDWARE ACTUAL 2026-12-26 (silent speaker boot, package 0.1.12.30, KIT-
 - A second effect: spk.exe beat does not end when the connection is lost. Seven of these processes stayed until I ended them.
 - Evidence: EXP3337-vis/evidence/spk with SHA256SUMS, test sources in evidence/spk/beat.
 Verdict: S0 and the drills not tested. The run refused as designed when the sign of life was missing. Defect of the tool spk.exe (reading of the beat), not of the audio driver and not of the network. Next: a new spk.exe that reads the input through a FileStream on the handle, then S0 again under an own BEFORE.
+
+EXP3339 HARDWARE BEFORE 2026-12-26T05:22:26Z (silent S0 and drills D1 to D4, continued in the boot of EXP3337, no new boot)
+- Order: architect 2026-12-26 after EXP3337. Page SPEAKER_BENCH_SILENT.md, level mute only; D5 to D7, run 1 and every audible tone stay closed. PAVEL-OK-SPK10.txt covers the silent part.
+- Launch: beatgate.sh PASS 05:22Z, BEAT CHECK bad=0, then silent.sh of KIT-SPK11, SHA256SUMS 3c1396c54e372991. Boot EXP3337-vis, m1n1 86cda775 + Mu 2f460aae, GPU 30.0.3132.0 bound; base of the driver line is STANDING 30.0.3119.0, 3113 only the emergency fallback.
+- SINGLE VARIABLE against EXP3337: spk.exe 745488c0ebadda5f (build e0e0a21f2) instead of 2aa7804c, it reads the sign of life in another way. Driver 0.1.12.30 unchanged, still installed.
+- HYPOTHESIS: with the sign of life arriving the run starts, stays muted and ends by itself in every drill. WHY THIS HYPOTHESIS: 1. the cause of the refusal was reproduced without a run; 2. the new file passed the beat check on this machine; 3. all steps before the run passed in EXP3337.
+- WINDOWS CONTRACT, AGX/ASAHI CONTRACT, TRANSLATION and what is unknown: as in EXP3337.
+- EXPECTED and STOP: as in EXP3337. Evidence: EXP3337-vis/evidence/spk3339.
+- RECOVERY: EXP3338, the standing pair with 3132, audio package removed.
