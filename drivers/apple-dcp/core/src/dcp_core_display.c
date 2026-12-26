@@ -145,7 +145,7 @@ void DcpiFrameRun(DCP_CORE *core) {
     core->WaitDeadline = 0;
   if (core->FrameState == DcpFrameIdle && core->HasNext &&
       !FramesBlocked(core)) {
-    static const uint8_t zero[64];
+    static const uint8_t zero[64] = {0};
 
     if (core->HeldCount == DCP_MAX_HELD || row->Abi->Swap->StartSize > 64u) {
       DcpiFail(core, DcpFailFrames);
