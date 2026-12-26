@@ -26,12 +26,6 @@ typedef struct OWN_CHUNK {
     ULONG Used, Live;
 } OWN_CHUNK;
 
-typedef enum {
-    OwnOff = 0,
-    OwnWorking,
-    OwnLeaving, /* to sleep or away: requests of the display driver still work */
-} OWN_STATE;
-
 typedef struct OWN_PORT {
     WDFDEVICE Device;
     const ATC_TABLE_PORT *Row; /* NULL: not ours */
@@ -44,21 +38,19 @@ typedef struct OWN_PORT {
     ATC_BACKEND Backend;
     OWN_CHUNK *Chunks;
     ATC_PORT Port;
-    BOOLEAN PortReady; /* Port and Backend are initialized */
 
     WDFWAITLOCK Lock; /* everything below and the port core */
     PKTHREAD volatile Holder;
-    OWN_STATE State;
-    BOOLEAN Stop;
+    BOOLEAN Running; /* the hardware is ours: from D0 entry until it is off again */
+    BOOLEAN Stop;    /* the worker ends */
     PKTHREAD Thread;
     KEVENT Wake;
     KDPC WakeDpc;
 
     BOOLEAN PinUsable;
     BOOLEAN ControllerStarted;
-    ULONG ReadSerial; /* of the line, before the last read */
-    BOOLEAN ReadDone;
-    BOOLEAN ReadEvent;
+    BOOLEAN ReadDone;  /* since the last look at the line */
+    BOOLEAN ReadEvent; /* and it had something */
 
     APPLE_PORT_CALLBACK Callback;
     PVOID ListenerContext;

@@ -29,7 +29,6 @@ static struct {
         KSPIN_LOCK Lock; /* taken at the interrupt's IRQL */
         KIRQL Irql;
         ATC_LINE State;
-        volatile ULONG Serial; /* counts the times the pin fired */
         OWN_PORT *Member[ATC_TABLE_MAX_PORTS];
     } Line[ATC_TABLE_MAX_PORTS];
     FAST_MUTEX Bus[ATC_TABLE_MAX_PORTS];
@@ -41,7 +40,7 @@ static VOID ReadTable(VOID)
 {
     const ULONG provider = 'ACPI';
     ATC_TABLE_STATUS result;
-    ULONG size = 0, got = 0;
+    ULONG size = 0, got;
     NTSTATUS status;
 
     status = AuxKlibGetSystemFirmwareTable(provider, ATC_TABLE_SIGNATURE, NULL, 0, &size);
@@ -55,11 +54,11 @@ static VOID ReadTable(VOID)
         return;
     status = AuxKlibGetSystemFirmwareTable(provider, ATC_TABLE_SIGNATURE, G.TableMemory, size,
                                            &got);
-    if (!NT_SUCCESS(status) || got > size)
+    if (!NT_SUCCESS(status))
         return;
-    result = AtcTableOpen(&G.Table, G.TableMemory, got);
+    result = AtcTableOpen(&G.Table, G.TableMemory, size);
     TraceLoggingWrite(Trace, "Table", TraceLoggingUInt32(result, "Result"),
-                      TraceLoggingUInt32(got, "Size"));
+                      TraceLoggingUInt32(size, "Size"));
     G.Broken = result != AtcTableOk;
 }
 
@@ -345,7 +344,6 @@ BOOLEAN OwnIsr(OWN_PORT *Own)
         action = AtcLineFired(&G.Line[index].State, ours);
         LineApply(Own, action);
         if (action == AtcLineMask) {
-            G.Line[index].Serial++;
             for (i = 0; i < ATC_TABLE_MAX_PORTS; i++) {
                 OWN_PORT *member = G.Line[index].Member[i];
 
@@ -386,8 +384,8 @@ static BOOLEAN LineAfterRun(OWN_PORT *own)
     BOOLEAN poll = TRUE;
 
     if (G.Line[index].Member[own->Index] == own) {
-        /* A read that began before the pin fired does not count. */
-        if (own->ReadDone && own->ReadSerial == G.Line[index].Serial)
+        /* If the pin fired after the read, it fires again at once. */
+        if (own->ReadDone)
             LineApply(own, AtcLineAsked(&G.Line[index].State, 1u << own->Index, own->ReadEvent));
         poll = AtcLinePoll(&G.Line[index].State);
     }
@@ -409,7 +407,6 @@ static bool OpReadController(void *context, ATC_CONTROLLER *controller)
     OWN_PORT *own = context;
     bool ok = false;
 
-    own->ReadSerial = G.Line[own->LineIndex].Serial;
     ExAcquireFastMutex(&G.Bus[own->BusIndex]);
     if (!own->ControllerStarted)
         own->ControllerStarted =
@@ -589,7 +586,7 @@ static VOID Worker(PVOID Context)
 
         Lock(own);
         stop = own->Stop;
-        if (!stop && own->State == OwnWorking)
+        if (!stop && own->Running)
             next = Run(own);
         Unlock(own);
         if (stop)
@@ -622,35 +619,27 @@ VOID OwnSetRole(OWN_PORT *Own, BOOLEAN Host)
 
 /* ---- power ------------------------------------------------------------------------ */
 
-/* Runs the core until done; the worker does not.  The lock is free in between:
- * the display driver may have to release the port. */
-static BOOLEAN RunUntil(OWN_PORT *own, bool (*done)(const ATC_PORT *), ULONG64 limit)
+/* The worker does the work; the display driver may have to release the port. */
+static BOOLEAN WaitUntil(OWN_PORT *own, bool (*done)(const ATC_PORT *), ULONG64 limit)
 {
     const ULONG64 end = Now() + limit;
 
+    KeSetEvent(&own->Wake, IO_NO_INCREMENT, FALSE);
     for (;;) {
-        ULONG64 next, now;
         BOOLEAN ready;
 
         Lock(own);
         ready = done(&own->Port);
-        next = ready ? 0 : AtcPortRun(&own->Port);
-        ready = ready || done(&own->Port);
-        TraceState(own);
         Unlock(own);
-        if (ready)
-            return TRUE;
-        now = Now();
-        if (now >= end)
-            return FALSE;
-        /* Not longer than 5 ms: a release brings no event here. */
-        Pause(next > now && next - now < 5 * MILLISECOND ? (ULONG)(next - now) + 101
-                                                         : 5 * MILLISECOND);
+        if (ready || Now() >= end)
+            return ready;
+        Pause((ULONG)MILLISECOND);
     }
 }
 
 NTSTATUS OwnD0Entry(OWN_PORT *Own)
 {
+    NTSTATUS status = STATUS_SUCCESS;
     BOOLEAN ok;
 
     Lock(Own);
@@ -659,8 +648,8 @@ NTSTATUS OwnD0Entry(OWN_PORT *Own)
         Own->PinUsable = AtcPinGroupFree(&Own->Backend.Config.Io, Own->Row->PinCount,
                                          Own->Row->Pin, Own->Row->PinGroup);
         Own->ControllerStarted = FALSE;
-        Own->State = OwnLeaving; /* not the worker's yet */
-        AtcPortWake(&Own->Port);
+        AtcPortWake(&Own->Port); /* reads the controller too */
+        Own->Running = TRUE;
     }
     Unlock(Own);
     TraceLoggingWrite(Trace, "TakeOver", TraceLoggingUInt32(Own->Row->Port, "Port"),
@@ -668,21 +657,17 @@ NTSTATUS OwnD0Entry(OWN_PORT *Own)
                       TraceLoggingBoolean(Own->PinUsable, "PinUsable"));
     if (!ok)
         return STATUS_DEVICE_HARDWARE_ERROR;
-    ok = RunUntil(Own, AtcPortIsRestored, WAKE_LIMIT);
+    ok = WaitUntil(Own, AtcPortIsRestored, WAKE_LIMIT);
     TraceLoggingWrite(Trace, "Awake", TraceLoggingUInt32(Own->Row->Port, "Port"),
                       TraceLoggingBoolean(ok, "Ok"));
     Lock(Own);
     /* A USB child would now read registers of a controller in reset. */
     if ((Own->Port.HostRole || Own->Port.Reported) && !Own->Port.UsbUp) {
-        Own->State = OwnOff;
-        Unlock(Own);
-        return STATUS_DEVICE_HARDWARE_ERROR;
+        Own->Running = FALSE;
+        status = STATUS_DEVICE_HARDWARE_ERROR;
     }
-    AtcPortControllerEvent(&Own->Port); /* the state after the start */
-    Own->State = OwnWorking;
     Unlock(Own);
-    KeSetEvent(&Own->Wake, IO_NO_INCREMENT, FALSE);
-    return STATUS_SUCCESS;
+    return status;
 }
 
 VOID OwnD0Exit(OWN_PORT *Own)
@@ -690,25 +675,19 @@ VOID OwnD0Exit(OWN_PORT *Own)
     BOOLEAN off;
 
     Lock(Own);
-    if (Own->State != OwnWorking) { /* it never started */
-        Unlock(Own);
-        return;
-    }
-    Own->State = OwnLeaving;
     AtcPortSleep(&Own->Port);
     Unlock(Own);
     /* If it does not end, the next start takes over whatever is left. */
-    off = RunUntil(Own, AtcPortIsOff, SLEEP_LIMIT);
+    off = WaitUntil(Own, AtcPortIsOff, SLEEP_LIMIT);
     TraceLoggingWrite(Trace, "Asleep", TraceLoggingUInt32(Own->Row->Port, "Port"),
                       TraceLoggingBoolean(off, "Ok"));
     Lock(Own);
+    Own->Running = FALSE;
     ExAcquireFastMutex(&G.Bus[Own->BusIndex]);
     if (Own->ControllerStarted)
         (VOID)AtcControllerStop(&Own->Backend.Config.Io, (uint8_t)Own->Row->Address,
                                 Own->Backend.Rows.Controller);
     ExReleaseFastMutex(&G.Bus[Own->BusIndex]);
-    Own->ControllerStarted = FALSE;
-    Own->State = OwnOff;
     Unlock(Own);
 }
 
@@ -834,9 +813,7 @@ NTSTATUS OwnPrepare(OWN_PORT *Own, WDFCMRESLIST Translated)
     Lock(Own);
     AtcPortInit(&Own->Port, &port, &PortOps, Own);
     AtcPortListen(&Own->Port, Own->Callback != NULL);
-    Own->State = OwnOff;
     Own->Stop = FALSE;
-    Own->PortReady = TRUE;
     Unlock(Own);
     status = AddMemory(Own);
     if (!NT_SUCCESS(status))
@@ -855,13 +832,11 @@ NTSTATUS OwnPrepare(OWN_PORT *Own, WDFCMRESLIST Translated)
 
 VOID OwnRelease(OWN_PORT *Own)
 {
-    BOOLEAN freed = TRUE, ready;
+    BOOLEAN freed;
     ULONG i;
 
     Lock(Own);
     Own->Stop = TRUE;
-    ready = Own->PortReady;
-    Own->PortReady = FALSE;
     Unlock(Own);
     if (Own->Thread) {
         KeSetEvent(&Own->Wake, IO_NO_INCREMENT, FALSE);
@@ -870,8 +845,7 @@ VOID OwnRelease(OWN_PORT *Own)
         Own->Thread = NULL;
     }
     KeFlushQueuedDpcs();
-    if (ready)
-        freed = AtcBackendFree(&Own->Backend);
+    freed = AtcBackendFree(&Own->Backend);
     if (!freed)
         TraceLoggingWrite(Trace, "DartNotClosed", TraceLoggingUInt32(Own->Row->Port, "Port"));
     FreeChunks(Own);
@@ -917,8 +891,7 @@ static NTSTATUS Listen(PVOID Context, APPLE_PORT_CALLBACK Callback, PVOID Listen
     else {
         own->Callback = Callback;
         own->ListenerContext = ListenerContext;
-        if (own->PortReady)
-            AtcPortListen(&own->Port, Callback != NULL);
+        AtcPortListen(&own->Port, Callback != NULL);
     }
     Unlock(own);
     KeSetEvent(&own->Wake, IO_NO_INCREMENT, FALSE);
@@ -931,7 +904,7 @@ static NTSTATUS Request(OWN_PORT *own, const ATC_REQUEST *request)
 
     if (!NT_SUCCESS(status))
         return status;
-    if (!own->PortReady || own->State == OwnOff) {
+    if (!own->Running) {
         status = STATUS_DEVICE_NOT_READY;
     } else {
         own->Answer = FALSE;

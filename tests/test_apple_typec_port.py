@@ -23,6 +23,11 @@ def run(name, sources, includes, *args):
             flags = [f for f in STRICT if source.name != 'atcphy.c' or 'onversion' not in f]
             if source.name == 'atcphy.c':
                 flags.append('-Wno-gnu-zero-variadic-macro-arguments')
+            if source.name == 'own_port_test.c':  # Windows conventions: MSVC /W4 checks them
+                flags = [f for f in flags if 'onversion' not in f and f not in
+                         ('-Wpedantic', '-Wshadow')]
+                flags += ['-Wno-unknown-pragmas', '-Wno-four-char-constants',
+                          '-Wno-unused-function']
             subprocess.run(['cc', *flags, *(f'-I{i}' for i in includes), '-c', str(source),
                             '-o', objects[-1]], check=True)
         subprocess.run(['cc', '-fsanitize=address,undefined', '-o', str(exe), *objects],
@@ -66,6 +71,21 @@ class PortTests(unittest.TestCase):
                             COMMON / 'src' / 'axd_hpm.c', COMMON / 'src' / 'axd_altmode.c',
                             COMMON / 'src' / 'axd_dptx.c'],
                 [TYPEC / 'core', TYPEC / 'hw', TYPEC / 'phy', dcp / 'core' / 'include',
+                 dcp / 'hw', COMMON / 'include'])
+        self.assertEqual((r.returncode, r.stdout), (0, 'OK\n'), r.stderr[-2000:])
+
+    def test_windows_part(self):
+        """own_port.c with the real core and hardware code on a model of the kernel calls."""
+        dcp = ROOT / 'drivers' / 'apple-dcp'
+        r = run('own', [ROOT / 'tests' / 'own_port_test.c', TYPEC / 'core' / 'atc_port.c',
+                        TYPEC / 'windows' / 'src' / 'apple_typec_logic.c',
+                        TYPEC / 'hw' / 'atc_hw.c', TYPEC / 'hw' / 'atc_table.c',
+                        TYPEC / 'hw' / 'atc_backend.c', TYPEC / 'phy' / 'atcphy.c',
+                        dcp / 'core' / 'src' / 'dcp_dart.c', dcp / 'hw' / 'dcp_hw.c',
+                        COMMON / 'src' / 'axd_hpm.c', COMMON / 'src' / 'axd_altmode.c',
+                        COMMON / 'src' / 'axd_dptx.c'],
+                [ROOT / 'tests' / 'nt_model', ROOT / 'tests', TYPEC / 'windows' / 'include',
+                 TYPEC / 'core', TYPEC / 'hw', TYPEC / 'phy', dcp / 'core' / 'include',
                  dcp / 'hw', COMMON / 'include'])
         self.assertEqual((r.returncode, r.stdout), (0, 'OK\n'), r.stderr[-2000:])
 
