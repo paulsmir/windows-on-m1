@@ -113989,3 +113989,15 @@ EXP3374 HARDWARE BEFORE 2026-12-26T15:14:56Z: trace of two D3D12 suites at once,
 - EXPECTED: for at least three long stops the wait stack of both main threads, the thread that wakes them and what it did before. INCONCLUSIVE if the trace holds fewer than three stops or no stacks.
 - STOP: refusal, reset, bugcheck, C: below 5120 MB. RECOVERY: wpr -cancel, end the test programs; 3133.
 - Tool .local/experiments/KIT-DISKC/twotrace.sh sha256 e287ccf76a7bc40fecc1928e98a4d3a84a6dfd10d58a9aa53b49fbc59d8cbc27, twotrace.ps1 c4494e0e9e766622cbffa5f6996288e3fb8967b6fe55c612970ee63e53916a8b, two.wprp 6f36bfcffcfe98f19b942840c2fc5aeddf7a8261b8f02f5de2a75102d744c381. Evidence .local/experiments/EXP3374-twotrace/.
+
+EXP3374 HARDWARE ACTUAL 2026-12-26 (trace of two suites at once, LOCK2 not set, 30.0.3134.0, boot EXP3365-vis)
+- Two suites 260.7 s, 126 PASS and 0 FAIL each, refusals NONE, 0 resets. Trace of 30 s, 76 MB, sha256 554f68404559e73916040472d9187ac2872803f92b7ee16dc2bb27b9fce043a0.
+- Main threads: 1528 waited 26797 ms and ran 3294 ms, 10684 waited 26770 and ran 3327. Of the waits of 1528, 25662 ms are 2154 waits longer than 5 ms, about 12 ms each, and nearly all have one stack: suite_x64.exe, KernelBase, ntdll, kernel, FLTMGR, Ntfs, kernel, Ntfs, wait. The waker is a completion through storport and CLASSPNP.
+- The writer is the test program itself, not a module of the driver: its own return addresses stand directly above KernelBase. The gaps between two driver log lines are many short file waits in a row, not one long wait on one object.
+Verdict: the hypothesis of a common object held by a system thread or the driver is rejected. Both wait for the disk while the test program writes its own output.
+
+EXP3375 HARDWARE BEFORE 2026-12-26T15:21:49Z: two suites at once, 30.0.3134.0, same boot, LOCK2 not set, disk cache off. SINGLE VARIABLE against EXP3374: the standard output goes to its file through cmd.exe redirection instead of the redirection of Start-Process in PowerShell; no trace.
+- HYPOTHESIS: the file handle made by Start-Process writes through to the disk on every write, and two programs that do so slow each other down.
+- WHY THIS HYPOTHESIS: 1. the stacks of EXP3374; 2. each wait ends with a disk completion, which an ordinary cached write does not need.
+- EXPECTED: both suites end in about 15 to 40 s. REJECTED if they need more than 120 s. STOP: refusal, reset, bugcheck. RECOVERY: end the test programs; 3133.
+- Tool .local/experiments/KIT-DISKC/pr.ps1 sha256 592759a67a5bf80c1344110ea4b14d72491f6f23aa70806e408f0334dff61ceb. Evidence .local/experiments/EXP3375-twocmd/.
