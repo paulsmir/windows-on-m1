@@ -113697,3 +113697,13 @@ EXP3356 HARDWARE ACTUAL 2026-12-26 (Portal 2 level start with trace and sampler 
 - Compilation in total: this run 770 states, 5.5 s; owner's run EXP3355 1273 states, 9.3 s in 88 s of play, 374 of them over 10 ms, longest 76 ms.
 - NOT EXPLAINED: the 1590 ms gap of EXP3355 with 1588 ms unmeasured did not appear here. The replay cannot answer it.
 - Verdict: the expectation of the plan (processor time or files above our driver) is rejected for the 792 and 305 ms gaps, they are mostly our own compilation. Open for the rest.
+
+EXP3357 HARDWARE BEFORE 2026-12-26T10:42:59Z: two driver switches against compilation on the presenting thread, five replays of the owner's pavel1.dem on STANDING 30.0.3133.0 (3c80239f3), boot EXP3346-vis, pair 750619fa + 170a91b4, no install (order of the architect, replay permission PAVEL-OK-P2REPLAY.txt).
+- EXCEPTION to the rule that these switches are absent in games: APPLE_AGX_D3D12_DISK_CACHE and APPLE_AGX_D3D12_ASYNC_PSO are set to 1 for one game process each, never in the user environment. The rule stays for KEEP and normal games.
+- Order, one variable each against A: A both absent; B DISK_CACHE=1, first run, fills; C DISK_CACHE=1 in a new process, hits; D ASYNC_PSO=1, DISK_CACHE absent; E both absent, drift.
+- HYPOTHESIS: C removes most of the compile time, D moves it off the presenting thread.
+- WHY THIS HYPOTHESIS: 1. EXP3356 had 552 of 792 ms and 235 of 305 ms of two gaps in compilation on that thread; 2. the source offers finished programs to the runtime's cache under a key of build, GPU and switches; 3. with the background switch only pipelines created by the presenting thread go to workers, and an execution waits for those it needs, so nothing should be drawn late.
+- READ per run: gaps over 100, 300 and 700 ms, frames per second, compile lines by thread, disk words, time in the cache calls, refusals, resets. PICTURES: three game screenshots at fixed demo ticks after the measured part, A against E gives the noise. They cannot show an object that came late in the measured part.
+- LIMITS: one run per arm; without the menu wait of EXP3349 at the end; the runtime's cache already holds entries of D3D9On12.
+- FAILURE: C with few hits, a refused or bad entry, a wrong picture, a reject line, a longer gap than A and E. STOP: reset, bugcheck, dwm restarted, saves changed, refusal receipt changed, sign-in or update window. RECOVERY: end the game, the switches end with the process; 3132, then 3119.
+- Tool .local/bench-tools/p2cache, SHA256SUMS sha256 7644e4980961a5b20f55f70e9c0fca0d5da3fafe98f09194e5940083af4f2eca. Evidence .local/experiments/EXP3357-p2cache/.
