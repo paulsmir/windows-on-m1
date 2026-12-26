@@ -113334,3 +113334,13 @@ EXP3333 HARDWARE BEFORE 2026-12-26T04:37:09Z: the replay of EXP3332 on 30.0.3132
 - HYPOTHESIS: the repeated record command in the menu leads to the 76.5 s lock call of EXP3331. WHY THIS HYPOTHESIS: 1. in EXP3331 the commands began with the close at 01:45:42Z and the stall at 01:45:43Z; 2. EXP3332 without them did not stall.
 - WHAT IS STILL UNKNOWN: what the kernel waits for. A stall confirms the command as part of the trigger. No stall removes it as a sufficient cause; the recording itself, the exit through the game's menu and input by hand remain.
 - STOP: reset, bugcheck, dwm restarted, a Steam window that asks for something. RECOVERY: end of the game, 3131 by the kit with a restart.
+
+EXP3333 HARDWARE ACTUAL 2026-12-26 (replay plus the recorder command, 30.0.3132.0 = fc5a6a0bf50017d8525fea5df79bfad79e5d0fd3, boot EXP3327-vis)
+- playdemo 04:38:26Z, disconnect 04:41:17Z, then the record command 45 times, every 2 s from 04:41:19Z to 04:42:47Z, quit 04:42:47Z, process gone 04:42:50Z.
+- The game accepted the first command in the menu and answered the later ones with Already recording. No level was loaded after it, so no demo file was written; the folder holds pavel1.dem only.
+- No standstill: no 10 s gap in the driver log, no trace and no dump saved. No ssh read was made during the watch apart from the deviation below, so nothing can be said about a read that ends a stall.
+- Replay part 7900 frames, 46.4 fps, median 17.7 ms, p99 54.2 ms, 26 frames over 100 ms. EXP3332 by the same script: 7913 frames, 46.5 fps, 54.8 ms, 25 frames.
+- Paging wait receipts of this boot, read 04:43:07Z after the run: Wom1G3PagingWait 756 waits, 0 timeouts, 2.412 s in total, longest 0.056 s at 01:12:23Z. The boot includes the stall of EXP3331 (01:45:43Z to 01:47:02Z). So waits of this kind in the driver did not make up the 76.5 s. Wom1G3LivePagingWait 6148 entries, all with reason 2, its ring holds only the last 16.
+- 0 resets, 0 bugchecks, dwm the same process, saves unchanged in hash and time.
+- DEVIATION: the Mac made two directory commands over ssh at about 04:38:02Z, while the game started and before playdemo. The paging receipts were read only after the run, there is no value from before it. The watcher exported the service key and not the device key, so its kmd files of EXP3332 and EXP3333 hold no driver receipts; corrected for the next runs.
+Verdict: the recorder command after the close is not a sufficient cause. The defect of EXP3331 stays open. Not tested: recording during play, the exit through the game's menu, input by hand.
