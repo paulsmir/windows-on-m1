@@ -17,6 +17,9 @@ const DCP_DART_FORMAT DcpDartT8020 = {
     /* m1n1 sets this bit when it maps the firmware's text; nobody states what
      * it means, so nothing else gets it. */
     .TextBits = 4,
+    /* Known for this table format (first of two) from Linux io-pgtable-dart;
+     * not yet tried on this DART (E7 reads it back). */
+    .NoWriteBits = 0x80,
     .Roots = 4,
 };
 
@@ -176,9 +179,8 @@ static uint64_t PageAt(const uint64_t *pages, uint64_t physical, uint64_t at) {
 
 static DCP_STATUS MapAll(DCP_DART *dart, uint64_t address,
                          const uint64_t *pages, uint64_t physical,
-                         uint64_t size, bool text) {
-  uint64_t bits = dart->Format->LeafBits |
-                  (text ? dart->Format->TextBits : 0);
+                         uint64_t size, uint64_t extra) {
+  uint64_t bits = dart->Format->LeafBits | extra;
   uint64_t at;
   DCP_STATUS status;
 
@@ -207,11 +209,15 @@ static DCP_STATUS MapAll(DCP_DART *dart, uint64_t address,
   return DcpInvalid;
 }
 
+static uint64_t Text(const DCP_DART *dart, bool text) {
+  return text ? dart->Format->TextBits : 0;
+}
+
 DCP_STATUS DcpDartMap(DCP_DART *dart, uint64_t address, uint64_t physical,
                       uint64_t size, bool text) {
   if (!RangeOk(dart, address, size) || physical > ~(uint64_t)0 - size)
     return DcpInvalid;
-  return MapAll(dart, address, NULL, physical, size, text);
+  return MapAll(dart, address, NULL, physical, size, Text(dart, text));
 }
 
 DCP_STATUS DcpDartMapPages(DCP_DART *dart, uint64_t address,
@@ -221,7 +227,31 @@ DCP_STATUS DcpDartMapPages(DCP_DART *dart, uint64_t address,
 
   if (pages == NULL || !RangeOk(dart, address, size))
     return DcpInvalid;
-  return MapAll(dart, address, pages, 0, size, text);
+  return MapAll(dart, address, pages, 0, size, Text(dart, text));
+}
+
+DCP_STATUS DcpDartMapReadOnly(DCP_DART *dart, uint64_t address,
+                              uint64_t physical, uint64_t size) {
+  if (dart->Format->NoWriteBits == 0)
+    return DcpUnsupported;
+  if (!RangeOk(dart, address, size) || physical > ~(uint64_t)0 - size)
+    return DcpInvalid;
+  return MapAll(dart, address, NULL, physical, size, dart->Format->NoWriteBits);
+}
+
+bool DcpDartIsReadOnly(const DCP_DART *dart, uint64_t address, uint64_t size) {
+  const uint64_t bits = dart->Format->NoWriteBits;
+  uint64_t at;
+
+  if (bits == 0 || !RangeOk(dart, address, size))
+    return false;
+  for (at = 0; at < size; at += DCP_DART_PAGE) {
+    const uint64_t *leaf = Leaf(dart, address + at);
+
+    if (leaf == NULL || !(*leaf & VALID) || (*leaf & bits) != bits)
+      return false;
+  }
+  return true;
 }
 
 DCP_STATUS DcpDartUnmap(DCP_DART *dart, uint64_t address, uint64_t size) {

@@ -2163,6 +2163,31 @@ static void PowerOffWithoutProof(void) {
   Finish();
 }
 
+/* A black picture ends like a frame and frees what was on the screen. */
+static void BlackPicture(void) {
+  Where = "black picture";
+  memset(&F, 0, sizeof(F));
+  Ready();
+  Ask(DcpCoreConnect(&Core, 1, 2, 0x1e));
+  Pump(3000 * MS);
+  Ask(DcpCorePowerOn(&Core));
+  Mode(0);
+  Pump(20000 * MS);
+  Present(3, 40 * MS);
+  CHECK(H.Shown == 3 && H.Retired == 2);
+  CHECK(DcpCorePresent(&Core, NULL, ++Cookie) == DcpOk);
+  H.Seen[Cookie] = 1;
+  H.Accepted++;
+  Pump(40 * MS);
+  CHECK(H.Shown == 4 && H.Retired == 3 && M.Scanout == 0);
+  CHECK(Core.ModeValid && Core.Powered); /* the monitor stays on */
+  Present(2, 40 * MS);
+  CHECK(H.Shown == 6 && H.Retired == 5 && M.Scanout == Cookie << 20);
+  Ask(DcpCoreStop(&Core));
+  Pump(20000 * MS);
+  Finish();
+}
+
 /* The firmware sends without end: each run is short and the core lives. */
 static void Flood(void) {
   Where = "flood";
@@ -2239,6 +2264,7 @@ int main(int argc, char **argv) {
   EndlessCallback();
   PoisonWithFrames();
   PowerOffWithoutProof();
+  BlackPicture();
   Flood();
   Where = "";
   memset(&F, 0, sizeof(F));

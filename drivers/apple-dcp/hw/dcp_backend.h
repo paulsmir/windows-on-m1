@@ -83,6 +83,17 @@ DCP_STATUS DcpBackendFree(DCP_BACKEND *backend);
  * the first reset. */
 DCP_STATUS DcpBackendMapFrame(DCP_BACKEND *backend, const uint64_t *pages,
                               uint32_t count, uint64_t *address);
+/*
+ * One contiguous range that all pictures lie in, read-only for the display.
+ * DcpUnsupported: this DART cannot do that, nothing was mapped.  Unmap it only
+ * when no frame inside it is read any more, or as the proof that none can be:
+ * DcpOk means that the display cannot reach it.
+ */
+DCP_STATUS DcpBackendMapRange(DCP_BACKEND *backend, uint64_t physical,
+                              uint64_t size, uint64_t *address);
+DCP_STATUS DcpBackendUnmapRange(DCP_BACKEND *backend, uint64_t address,
+                                uint64_t size);
+
 /* After FrameRetired, and before the memory is given back.  Anything but
  * DcpOk: the memory must be kept. */
 DCP_STATUS DcpBackendUnmapFrame(DCP_BACKEND *backend, uint64_t address,

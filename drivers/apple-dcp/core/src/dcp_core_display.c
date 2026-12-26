@@ -293,12 +293,17 @@ DCP_STATUS DcpCorePresent(DCP_CORE *core, const DCP_FRAME *frame,
 
   if (core->State != DcpCoreReady || !core->ModeValid || FramesBlocked(core))
     return DcpBusy;
-  status = DcpCheckFrame(frame, &core->Row->Planes, core->ScreenWidth,
-                         core->ScreenHeight);
-  if (status != DcpOk)
-    return status;
+  if (frame != NULL) {
+    status = DcpCheckFrame(frame, &core->Row->Planes, core->ScreenWidth,
+                           core->ScreenHeight);
+    if (status != DcpOk)
+      return status;
+  }
   DropNext(core, DcpBusy);
-  core->Next = *frame;
+  if (frame != NULL)
+    core->Next = *frame;
+  else
+    memset(&core->Next, 0, sizeof(core->Next)); /* every layer off */
   core->NextCookie = cookie;
   core->HasNext = true;
   return DcpOk;

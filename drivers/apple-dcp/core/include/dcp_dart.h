@@ -27,6 +27,7 @@ typedef struct DCP_DART_FORMAT {
   uint32_t AddressShift; /* page number << shift */
   uint64_t LeafBits;     /* always set in a mapping */
   uint64_t TextBits;     /* added for the first segment of the firmware */
+  uint64_t NoWriteBits;  /* the device may only read; 0 = not offered */
   uint32_t Roots;
 } DCP_DART_FORMAT;
 
@@ -82,6 +83,12 @@ DCP_STATUS DcpDartMap(DCP_DART *dart, uint64_t address, uint64_t physical,
 DCP_STATUS DcpDartMapPages(DCP_DART *dart, uint64_t address,
                            const uint64_t *pages, uint32_t count,
                            bool text);
+/* The device can read this range but not write it.  DcpUnsupported if this
+ * kind of DART has no such bit. */
+DCP_STATUS DcpDartMapReadOnly(DCP_DART *dart, uint64_t address,
+                              uint64_t physical, uint64_t size);
+/* Every page of the range is mapped and carries the bit, read from the tables. */
+bool DcpDartIsReadOnly(const DCP_DART *dart, uint64_t address, uint64_t size);
 
 /*
  * DcpOk only if the DART confirmed the invalidation.  Otherwise the memory

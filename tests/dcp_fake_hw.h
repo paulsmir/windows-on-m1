@@ -274,6 +274,7 @@ static const DCP_IO FakeIo = {NULL,       FakeRead32,  FakeWrite32,
 
 /* What the hardware finds at an address, from the registers down.  Written
  * from the format description, not from the core's code. */
+static bool WalkNoWrite; /* of the last page found */
 static bool Walk(uint32_t which, uint32_t stream, uint64_t address,
                  uint64_t *physical, bool *text) {
   const FAKE_DART *dart = &Hw.Dart[which];
@@ -299,7 +300,8 @@ static bool Walk(uint32_t which, uint32_t stream, uint64_t address,
     return false;
   *physical = (entry & 0xffffffc000ull) | (address & 0x3fff);
   *text = (entry & 4) != 0;
-  CHECK((entry & ~0xffffffc004ull) == 0xfff0000000003ull);
+  WalkNoWrite = (entry & 0x80) != 0;
+  CHECK((entry & ~0xffffffc084ull) == 0xfff0000000003ull);
   return true;
 }
 

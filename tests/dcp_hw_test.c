@@ -211,6 +211,53 @@ static void TestMappings(void) {
   CHECK(DcpBackendFree(&B) == DcpOk && Allocated() == 0);
 }
 
+/* The whole picture memory, once, and the display cannot write to it. */
+static void TestReadOnlyRange(void) {
+  const uint64_t base = 0x840000000ull, size = 0x18000000ull; /* 384 MiB */
+  DCP_DART_FORMAT old = DcpDartT8020;
+  uint64_t a = 1, b = 0, p, page = 0x900000000ull;
+  bool text;
+
+  Start();
+  CHECK(DcpBackendMapRange(&B, base, size, &a) == DcpBusy && a == 0);
+  CHECK(DcpBackendOps.Reset(&B) == DcpOk);
+  CHECK(DcpBackendMapRange(&B, base, size, &a) == DcpOk && a != 0);
+  for (uint64_t at = 0; at < size; at += 0x4000) {
+    CHECK(Walk(1, 0, a + at, &p, &text) && p == base + at && !text);
+    CHECK(WalkNoWrite);
+  }
+  CHECK(Empty(1, 4, a) && Empty(1, 0, a + size));
+  CHECK(DcpDartIsReadOnly(&B.Frames, a, size));
+  /* One writable page in it is seen, and so is a hole. */
+  CHECK(DcpDartUnmap(&B.Frames, a + 0x4000, 0x4000) == DcpOk);
+  CHECK(!DcpDartIsReadOnly(&B.Frames, a, size));
+  CHECK(DcpDartMap(&B.Frames, a + 0x4000, base + 0x4000, 0x4000, false) ==
+        DcpOk);
+  CHECK(!DcpDartIsReadOnly(&B.Frames, a, size));
+  /* A single picture is mapped as before. */
+  CHECK(DcpBackendMapFrame(&B, &page, 1, &b) == DcpOk);
+  CHECK(Walk(1, 0, b, &p, &text) && !WalkNoWrite);
+  CHECK(DcpBackendUnmapFrame(&B, b, 1) == DcpOk);
+  CHECK(DcpBackendUnmapRange(&B, a, size) == DcpOk);
+  CHECK(Empty(1, 0, a) && Empty(1, 0, a + size - 0x4000));
+  CHECK(DcpBackendMapRange(&B, base + 1, 0x4000, &a) == DcpInvalid && a == 0);
+  CHECK(DcpBackendMapRange(&B, base, 0, &a) != DcpOk && a == 0);
+
+  /* A type without the bit says so and maps nothing. */
+  old.NoWriteBits = 0;
+  B.Frames.Format = &old;
+  CHECK(DcpBackendMapRange(&B, base, 0x8000, &a) == DcpUnsupported && a == 0);
+  CHECK(Empty(1, 0, 0x4000));
+  B.Frames.Format = &DcpDartT8020;
+
+  /* The display still sees it until the invalidation is confirmed. */
+  CHECK(DcpBackendMapRange(&B, base, 0x8000, &a) == DcpOk);
+  Hw.StuckAfter = 1;
+  CHECK(DcpBackendUnmapRange(&B, a, 0x8000) != DcpOk);
+  CHECK(DcpBackendOps.Reset(&B) == DcpOk);
+  CHECK(DcpBackendFree(&B) == DcpOk && Allocated() == 0);
+}
+
 /* Random work against a plain array as reference. */
 static void TestTablesRandomly(void) {
   enum { Slots = 64 };
@@ -413,6 +460,7 @@ int main(int argc, char **argv) {
   TestResetCleansUp();
   TestResetRefuses();
   TestMappings();
+  TestReadOnlyRange();
   TestTablesRandomly();
   TestNoMemory();
   TestConfig();

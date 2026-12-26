@@ -438,7 +438,8 @@ void DcpCoreLinkDone(DCP_CORE *core, uint32_t id, DCP_STATUS status);
 
 /*
  * Queues a frame; the latest one wins.  DcpBusy: no mode is set now.  The
- * buffers stay with the hardware until FrameRetired.
+ * buffers stay with the hardware until FrameRetired.  NULL: a black picture;
+ * its FrameDone means that no earlier buffer is read any more.
  */
 DCP_STATUS DcpCorePresent(DCP_CORE *core, const DCP_FRAME *frame,
                           uint64_t cookie);

@@ -403,3 +403,28 @@ DCP_STATUS DcpBackendUnmapFrame(DCP_BACKEND *b, uint64_t address,
                                 uint32_t count) {
   return DcpDartUnmap(&b->Frames, address, (uint64_t)count * DCP_DART_PAGE);
 }
+
+DCP_STATUS DcpBackendMapRange(DCP_BACKEND *b, uint64_t physical, uint64_t size,
+                              uint64_t *address) {
+  DCP_STATUS status;
+
+  *address = 0;
+  if (!b->Touched)
+    return DcpBusy;
+  status = DcpDartFind(&b->Frames, size, DCP_DART_PAGE, address);
+  if (status == DcpOk)
+    status = DcpDartMapReadOnly(&b->Frames, *address, physical, size);
+  /* What the tables say, not what was asked for. */
+  if (status == DcpOk && !DcpDartIsReadOnly(&b->Frames, *address, size)) {
+    (void)DcpDartUnmap(&b->Frames, *address, size);
+    status = DcpInvalid;
+  }
+  if (status != DcpOk)
+    *address = 0;
+  return status;
+}
+
+DCP_STATUS DcpBackendUnmapRange(DCP_BACKEND *b, uint64_t address,
+                                uint64_t size) {
+  return DcpDartUnmap(&b->Frames, address, size);
+}
