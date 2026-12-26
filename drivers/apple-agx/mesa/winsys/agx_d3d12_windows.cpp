@@ -323,7 +323,7 @@ static void owner_spares_stop(AGX_D3D12_OWNER *owner) {
   if (owner->SpareThread) {
     InterlockedExchange(&owner->SpareStop, 1);
     SetEvent(owner->SpareWake);
-    AgxD3d12WorkerStop(owner->SpareThread);
+    (void)AgxD3d12WorkerStop(owner->SpareThread);
     owner->SpareThread = NULL;
   }
   if (owner->SpareWake) CloseHandle(owner->SpareWake);

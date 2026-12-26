@@ -51,14 +51,18 @@ static AgxD3d12Worker *AgxD3d12WorkerStart(void (*run)(void *), void *context) {
     AgxD3d12WorkerRelease(worker);
     return nullptr;
 }
-/* The caller has told the work to end. */
-static void AgxD3d12WorkerStop(AgxD3d12Worker *worker) {
-    if (!worker) return;
-    if (InterlockedCompareExchange(&worker->State, AgxD3d12Worker::kCancelled, AgxD3d12Worker::kCreated) !=
-        AgxD3d12Worker::kCreated) {
+/* The caller has told the work to end. True: it never began, and its end is the
+ * caller's. Otherwise it has done that itself or, at process exit, was killed,
+ * perhaps inside one of its own locks: the caller must not take them. */
+static bool AgxD3d12WorkerStop(AgxD3d12Worker *worker) {
+    if (!worker) return true;
+    const bool began = InterlockedCompareExchange(&worker->State, AgxD3d12Worker::kCancelled, AgxD3d12Worker::kCreated) !=
+                       AgxD3d12Worker::kCreated;
+    if (began) {
         const HANDLE ended[] = {worker->Done, worker->Thread};
         (void)WaitForMultipleObjects(2, ended, FALSE, INFINITE);
     }
     CloseHandle(worker->Thread);
     AgxD3d12WorkerRelease(worker);
+    return !began;
 }

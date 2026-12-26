@@ -187,7 +187,7 @@ static void in_dllmain() {
   { loader.lock(); Device d("4"); CHECK(threads == 1 && modules == 1); in_time(d); CHECK(!calls && threads == 1 && modules == 1); d.after(); /* never began */
     loader.unlock(); Device::gone(); CHECK(!calls); }
   { Device d("4"); d.full(4); loader.lock(); in_time(d); CHECK(threads == 1 && modules == 1); d.after(); loader.unlock(); Device::gone(); } /* cannot exit */
-  { static std::atomic<int> ran; loader.lock(); auto *w = AgxD3d12WorkerStart([](void *) { ++ran; }, nullptr); CHECK(w); AgxD3d12WorkerStop(w); /* the work is cancelled */
+  { static std::atomic<int> ran; loader.lock(); auto *w = AgxD3d12WorkerStart([](void *) { ++ran; }, nullptr); CHECK(w && AgxD3d12WorkerStop(w)); /* the work is cancelled */
     loader.unlock(); Device::gone(); CHECK(!ran); }
   { kill_threads = 1; Device d("4"); for (int i = 0; threads; ++i) { CHECK(i < 20000); std::this_thread::yield(); } /* process exit */
     d.owner.SpareThread->State = AgxD3d12Worker::kRunning; in_time(d); kill_threads = 0; } }
@@ -259,7 +259,7 @@ class CodeSpares(unittest.TestCase):
                 (3, ('OWNER', ' &&\n      os_time_get_nano() >= owner->Backend.CodeSpareUntil', '')),
                 (4, ('WINSYS', '    ++b->CodeSpareStats[AgxWin32CodeSpareRefused];\n    b->CodeSpareUntil=os_time_get_nano()+AGX_WIN32_CODE_SPARE_PAUSE_NS;\n',
                      '    ++b->CodeSpareStats[AgxWin32CodeSpareRefused];\n')),
-                (5, ('OWNER', '    AgxD3d12WorkerStop(owner->SpareThread);\n', '')),
+                (5, ('OWNER', '    (void)AgxD3d12WorkerStop(owner->SpareThread);\n', '')),
                 (8, ('WORKER', '{worker->Done, worker->Thread}', '{worker->Thread, worker->Thread}')),
                 (8, ('WORKER', '{worker->Done, worker->Thread}', '{worker->Done, worker->Done}')),
                 (8, ('WORKER', 'AgxD3d12Worker::kCancelled, AgxD3d12Worker::kCreated) !=', 'AgxD3d12Worker::kCreated, AgxD3d12Worker::kCreated) !=')),

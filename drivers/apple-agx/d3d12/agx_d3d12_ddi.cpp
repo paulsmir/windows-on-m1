@@ -9640,9 +9640,9 @@ static void IngressStop(AgxD3d12CommandQueue *queue) {
     AgxD3d12Ingress *in = queue->ingress;
     if (!in) return;
     SetEvent(in->stop);
-    AgxD3d12WorkerStop(in->worker); /* also when it never began: what it would have dropped */
+    const bool never_began = AgxD3d12WorkerStop(in->worker);
     in->worker = nullptr;
-    while (IngressDrop(queue, kIngressShutdownDrop)) {}
+    if (never_began) while (IngressDrop(queue, kIngressShutdownDrop)) {} /* else the worker's: its lock may have died with it */
     /* {calls, run at once, deferred, replayed, dropped, refused, most pending} */
     const AgxC2Gate &g = in->gate;
     const UINT values[] = {static_cast<UINT>(in->sequence), static_cast<UINT>(g.immediate), static_cast<UINT>(g.deferred),

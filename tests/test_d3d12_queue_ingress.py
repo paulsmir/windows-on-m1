@@ -42,6 +42,7 @@ SHIM = r'''
 #include <string>
 #include <thread>
 #include <vector>
+#include <unistd.h>
 using UINT=unsigned; using UINT64=uint64_t; using SIZE_T=size_t; using LONG=int; using LONGLONG=int64_t; using DWORD=unsigned;
 using HANDLE=void*; using D3DKMT_HANDLE=unsigned; using HRESULT=int32_t; using BOOL=int; using LPVOID=void*;
 #define WINAPI
@@ -74,14 +75,15 @@ static DWORD WaitForMultipleObjects(DWORD n,const HANDLE*h,BOOL,DWORD ms){
   if(!ms)return WAIT_TIMEOUT; changed.wait(l);}
 }
 static DWORD WaitForSingleObject(HANDLE h,DWORD ms){return WaitForMultipleObjects(1,&h,FALSE,ms);}
-static HANDLE CreateThread(void*,size_t,DWORD(*f)(void*),void*c,DWORD,DWORD*){auto*o=(Object*)CreateEventW(nullptr,1,0,nullptr);o->thread=new std::thread([=]{f(c);SetEvent(o);});return o;}
+static bool unborn; static std::atomic<Object*> killed{nullptr}; /* a thread the loader lock holds back; one the end of the process killed */
+static HANDLE CreateThread(void*,size_t,DWORD(*f)(void*),void*c,DWORD,DWORD*){auto*o=(Object*)CreateEventW(nullptr,1,0,nullptr);if(unborn)return o;o->thread=new std::thread([=]{f(c);SetEvent(o);});return o;}
 typedef void*HMODULE;typedef const wchar_t*LPCWSTR;
 #define GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS 4
 static std::atomic<int> modules;static BOOL GetModuleHandleExW(DWORD,LPCWSTR,HMODULE*m){++modules;*m=&modules;return TRUE;}
 static BOOL FreeLibrary(HMODULE){--modules;return TRUE;}
 #define FreeLibraryAndExitThread(m,code) do{FreeLibrary(m);return code;}while(0) /* the last statement of the thread */
 static void forget(Object*); /* the kernel keeps its own reference to an event */
-static void CloseHandle(HANDLE h){auto*o=(Object*)h;forget(o);if(o->thread){o->thread->join();delete o->thread;}delete o;std::lock_guard<std::mutex> l(live_lock);--live;}
+static void CloseHandle(HANDLE h){auto*o=(Object*)h;if(o==killed)return;forget(o);if(o->thread){o->thread->join();delete o->thread;}delete o;std::lock_guard<std::mutex> l(live_lock);--live;}
 static void Sleep(DWORD ms){std::this_thread::sleep_for(std::chrono::milliseconds(ms));}
 static DWORD GetLastError(){return 0;}
 union LARGE_INTEGER{int64_t QuadPart;};
@@ -245,6 +247,11 @@ int main(int argc,char**argv){
   assert(!IngressWanted(&q)&&once(q,{1})==S_FALSE&&!q.ingress&&!q.ingress_tried&&got("measure-d3d12-ingress")==0);
   if(argc>2){g_foreign_textures=1;assert(!IngressWanted(&q));}  /* the off word */
   return 0;}
+ if(mode=="unborn"||mode=="killed"){/* the ends without the worker's own: queued work is dropped here, or left with the worker's lock */
+  unborn=mode=="unborn";g_foreign_textures=1;Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{1})==S_OK&&q.ingress->gate.count==1);
+  alarm(20);if(unborn){q.gone();assert(!q.ingress&&done().empty());std::lock_guard<std::mutex> l(live_lock);assert(live==2);return 0;} /* the thread's own block and event */
+  Sleep(20);AcquireSRWLockExclusive(&q.ingress->lock);killed=(Object*)q.ingress->worker->Thread;SetEvent(killed.load());
+  IngressStop(&q);assert(got("measure-d3d12-ingress-total")==1);_exit(0);}
  if(mode!="always")g_foreign_textures=1;
  {/* nothing pending: at once. Then a wait: held until its signal, before the application's fence, list reset at once */
   Queue q(&d);auto f=fence_new(),g=fence_new();
@@ -386,6 +393,10 @@ class QueueIngress(unittest.TestCase):
 
     def test_dormant_without_a_foreign_texture(self):
         self.run_model('dormant')
+
+    def test_ends_without_the_worker(self):
+        self.run_model('unborn')   # DllMain: what the worker would have dropped is dropped
+        self.run_model('killed')   # process exit: the worker died inside its own lock
 
     def test_off_word(self):
         self.run_model('dormant', 'foreign', switch='0')
