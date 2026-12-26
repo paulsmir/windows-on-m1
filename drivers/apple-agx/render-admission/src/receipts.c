@@ -3770,8 +3770,24 @@ _Use_decl_annotations_ VOID AdmissionPagingProfileAdd(volatile LONG64 *Triplet,
 
 /* EXP1052 receipt-only: {version, qpc, frequency}, the paging profile, then
  * the broker client's per-command calls/ticks/max, then (EXP1087) sixteen
- * private scene cache counters.  Never called from the paging path; written
- * at most every two seconds and never flushed. */
+ * private scene cache counters.  Never called from the paging path: by DWM's
+ * frame-arm escape, and by the GPU worker's receipts when there was paging
+ * since.  Written at most every two seconds and never flushed. */
+static LONG64 AdmissionPagingProfileCalls(ADMISSION_CONTEXT *Context) {
+  LONG64 calls = 0;
+  ULONG i;
+  for (i = 0u; i < ADMISSION_PAGING_PROFILE_OPS; ++i)
+    calls += InterlockedCompareExchange64(&Context->PagingProfile.Build[i][0],
+                                          0, 0);
+  return calls;
+}
+
+_Use_decl_annotations_ BOOLEAN AdmissionPagingProfileChanged(
+    ADMISSION_CONTEXT *Context) {
+  return Context != NULL && AdmissionPagingProfileCalls(Context) !=
+      InterlockedCompareExchange64(&Context->PagingProfile.PublishedCalls, 0, 0);
+}
+
 _Use_decl_annotations_ void AdmissionRecordPagingProfile(
     ADMISSION_CONTEXT *Context, const APPLE_AGX_GPUVA_V5_CLIENT *Client,
     const ULONGLONG *PrivateStats) {
@@ -3791,6 +3807,8 @@ _Use_decl_annotations_ void AdmissionRecordPagingProfile(
                                    now, last) != last)
     return;
   AdmissionQueueDdiStatus(Context);
+  InterlockedExchange64(&Context->PagingProfile.PublishedCalls,
+                        AdmissionPagingProfileCalls(Context));
   RtlZeroMemory(value, sizeof(value));
   value[0] = 1u;
   value[1] = (ULONGLONG)now;

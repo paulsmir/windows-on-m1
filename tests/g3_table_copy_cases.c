@@ -79,6 +79,13 @@ static void table_copy_cases(void) {
   /* Only the update's own entries are read and written. */
   expect_ok("table copy map",sys_update(&a,p,local_cpu+leaves[0],0,8,4,ptes,0,0));
   tc_same(p,leaves[0]);
+  /* The receipt's counts: three invalid PTEs, one copy back in part. */
+  { const APPLE_AGX_GPUVA_G3_LEAF_WORK was=state.LeafWork;
+    DXGK_PTE none[3]={0};
+    assert(was.ValidPtes==4);
+    expect_ok("table copy count",sys_update(&a,p,local_cpu+leaves[0],0,40,3,none,0,0));
+    assert(state.LeafWork.ValidPtes==4 && state.LeafWork.InvalidPtes==was.InvalidPtes+3);
+    assert(state.LeafWork.Copies[0]==was.Copies[0] && state.LeafWork.Copies[1]==was.Copies[1]+1); }
   ((ULONGLONG *)(local_cpu+leaves[0]))[100]=~0ULL;
   expect_ok("table copy one group",sys_update(&a,p,local_cpu+leaves[0],0,16,4,ptes,0,0));
   assert(((ULONGLONG *)(local_cpu+leaves[0]))[100]==~0ULL);

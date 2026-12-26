@@ -815,8 +815,8 @@ typedef struct _ADMISSION_G3_LEAF_HISTORY {
   ULONG First, Count, ValidCount, Flags, Status, FirstSegment;
 } ADMISSION_G3_LEAF_HISTORY;
 /* EXP1052 receipt-only paging profile. Triplets are {count, ticks, max}.
- * Kept in memory on the paging path; published only from the DWM frame-arm
- * escape (PASSIVE, rate-limited, no flush). */
+ * Kept in memory on the paging path; published by AdmissionRecordPagingProfile
+ * (PASSIVE, rate-limited, no flush). */
 #define ADMISSION_PAGING_PROFILE_OPS 32u
 typedef struct _ADMISSION_PAGING_PROFILE {
   volatile LONG64 Build[ADMISSION_PAGING_PROFILE_OPS][3];
@@ -824,6 +824,7 @@ typedef struct _ADMISSION_PAGING_PROFILE {
   volatile LONG64 QueueToDispatch[3], DispatchToWorker[3], Worker[3];
   volatile LONG64 NotifyToDpc[3];
   volatile LONG64 LastPublishedQpc;
+  volatile LONG64 PublishedCalls; /* sum of Build[][0] at the last write */
 } ADMISSION_PAGING_PROFILE;
 /* EXP1121 receipt-only: the last 128 VIRTUAL_TRANSFER, VIRTUAL_FILL and
  * UPDATE_PAGE_TABLE operations VidMm built, kept in memory on the paging
@@ -2050,6 +2051,8 @@ void AdmissionRecordG3PagingWait(_In_opt_ ADMISSION_CONTEXT *Context);
 void AdmissionRecordG3LiveWait(_In_opt_ ADMISSION_CONTEXT *Context,
     _In_ const ADMISSION_G3_LIVE_WAIT_ENTRY *Entry);
 VOID AdmissionPagingProfileAdd(_Inout_ volatile LONG64 *Triplet, LONGLONG Ticks);
+/* TRUE if Windows built paging operations since the profile was written. */
+BOOLEAN AdmissionPagingProfileChanged(_In_opt_ ADMISSION_CONTEXT *Context);
 /* Caller at PASSIVE_LEVEL outside the paging path; Client may be NULL. */
 void AdmissionRecordPagingProfile(_In_opt_ ADMISSION_CONTEXT *Context,
     _In_opt_ const struct _APPLE_AGX_GPUVA_V5_CLIENT *Client,

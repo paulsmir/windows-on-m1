@@ -783,6 +783,7 @@ NTSTATUS AdmissionGpuvaG3MirrorTable(
         first = 0u;
         count = 2048u;
       }
+      ++process->State->LeafWork.Copies[count == 2048u ? 0u : 1u];
       RtlCopyMemory((PUCHAR)original_cpu_address + first * sizeof(ULONGLONG),
                     (PUCHAR)entry->Memory.CpuAddress + first * sizeof(ULONGLONG),
                     count * sizeof(ULONGLONG));
@@ -5370,7 +5371,11 @@ VOID AdmissionGpuvaG3BrokerRunExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
  * that got past their waits, then their us since the driver started in
  * APPLE_AGX_GPUVA_G3_PHASE_* order: 3 new tables, 4 pool placement, 5 frame
  * references, 6 leaves published, 7 records, 8 copy back to VidMm's page, 9
- * all from the lock to its release (the rest of a call is its waits).
+ * all from the lock to its release. Version 2: us 10 taking the lock, 11 the
+ * longest of one update, 12 in the check whether it may run beside a job, 13
+ * checking the private links (in 9), 14 in parent updates (in 9); 15 valid and
+ * 16 invalid PTEs of leaf updates; tables copied back 17 whole, 18 in part; 19
+ * times another change made whole copies necessary.
  *
  * Wom1PrivateEvictGrown likewise (default on; 0: requests above 246 units take
  * no scene from other processes, as before). Wom1PrivateEvictGrownReceipt,
@@ -5387,7 +5392,7 @@ VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   APPLE_AGX_GPUVA_G3_REGISTRY *registry;
   UNICODE_STRING name;
   LARGE_INTEGER frequency;
-  ULONGLONG words[15], leaf[12], fit[11], evict[5], phases[10], slab[7];
+  ULONGLONG words[15], leaf[12], fit[11], evict[5], phases[20], slab[7];
   BOOLEAN grow, buffer, sceneFit, evictGrown, nodeSlab;
   UINT i;
   if (adapter == NULL || key == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
@@ -5437,11 +5442,24 @@ VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   slab[4] = registry->SlabChunkPeak;
   slab[5] = registry->SlabRefused;
   slab[6] = registry->SlabNodes;
-  phases[0] = 1u; phases[1] = sizeof(phases);
+  phases[0] = 2u; phases[1] = sizeof(phases);
   phases[2] = state->LeafWork.PhaseUpdates;
   for (i = 0u; i < 7u; ++i)
     phases[3u + i] = state->LeafWork.Phase[i] * 1000000ULL /
         (ULONGLONG)frequency.QuadPart;
+  phases[10] = state->LeafWork.LockTicks;
+  phases[11] = state->LeafWork.LockMaxTicks;
+  phases[12] = state->LeafWork.CheckTicks;
+  phases[13] = state->LeafWork.LinkTicks;
+  phases[14] = state->LeafWork.ParentTicks;
+  for (i = 10u; i < 15u; ++i)
+    phases[i] = phases[i] * 1000000ULL / (ULONGLONG)frequency.QuadPart;
+  phases[15] = state->LeafWork.ValidPtes;
+  phases[16] = state->LeafWork.InvalidPtes;
+  phases[17] = state->LeafWork.Copies[0];
+  phases[18] = state->LeafWork.Copies[1];
+  phases[19] = (ULONGLONG)InterlockedCompareExchange64(
+      &state->LeafWork.CopyEpoch, 0, 0);
   state->SceneFit.On = sceneFit ? 1u : 0u;
   state->SceneFit.EvictGrown = evictGrown ? 1u : 0u;
   fit[0] = 1u; fit[1] = sizeof(fit);
@@ -5477,6 +5495,9 @@ VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, evict, sizeof(evict));
   RtlInitUnicodeString(&name, L"Wom1PagingNodeSlabReceipt");
   (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, slab, sizeof(slab));
+  /* DWM does not arm frames while a game owns the screen (EXP3335). */
+  if (AdmissionPagingProfileChanged(adapter))
+    AdmissionRecordPagingProfile(adapter, &state->Client, state->PrivateStats);
 }
 
 VOID AdmissionGpuvaG3LockProfileExport(ADMISSION_CONTEXT *adapter, HANDLE key,
