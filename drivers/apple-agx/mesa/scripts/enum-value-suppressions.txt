@@ -9,3 +9,7 @@ src:*compiler\\nir\\nir.h
 src:*vulkan/runtime/vk_meta.h
 src:*vulkan\\runtime\\vk_meta.h
 src:*vulkan/runtime\\vk_meta.h
+src:*mesa/main/formats.h
+src:*mesa/main\\formats.h
+src:*mesa\\main/formats.h
+src:*mesa\\main\\formats.h
