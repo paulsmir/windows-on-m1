@@ -113368,3 +113368,19 @@ EXP3335 HARDWARE BEFORE 2026-12-26T04:50:23Z: reference replay of Portal 2 on 30
 - MEASURED: frame intervals of the replay, frames over 100 ms, split into the first 60 s and the rest. One run gives a reference, no spread; EXP3332 and EXP3333 with the trace gave 46.5 and 46.4 fps.
 - HYPOTHESIS: without the trace the figures stay within the spread of these two. WHY THIS HYPOTHESIS: the trace writes to memory only and both runs agreed closely.
 - FAIL: replay not started, reset, bugcheck, dwm restarted, a Steam window that asks for something. RECOVERY: end of the game, 3131 by the kit with a restart.
+
+EXP3335 HARDWARE ACTUAL 2026-12-26 (Portal 2 reference replay, 30.0.3132.0 = fc5a6a0bf50017d8525fea5df79bfad79e5d0fd3, boot EXP3327-vis, 04:50:56Z to 04:55:53Z, no trace)
+- First 60 s: 2354 frames, 39.2 fps, median 22.9 ms, p95 43.4, p99 91.3, longest 745 ms, 22 frames over 100 ms, 1 over 500 ms.
+- Rest of the replay, 110 s: 5589 frames, 50.7 fps, median 17.0 ms, p95 32.2, p99 46.4, longest 140 ms, 3 frames over 100 ms.
+- Whole replay: 7943 frames, 46.7 fps, p99 52.9 ms, 25 over 100 ms. Menu: 60.0 fps.
+- The runs with the trace, EXP3332 and EXP3333, gave 46.5 and 46.4 fps and 25 and 26 frames over 100 ms: the trace cost is within the spread seen.
+- Mac load mean 2.83 before and 2.38 after. 0 resets, 0 bugchecks, dwm the same process, saves unchanged in hash and time, no standstill.
+- The paging profile receipt was not renewed between 04:51:34Z and 04:54:25Z: Windows writes it from a DWM call, and there is none while the game holds the screen. Its totals stay right, but it cannot follow a stall in the game live. In that gap UpdatePageTable grew by 7769 calls and 2.348 s, the worker by 0.010 s.
+Verdict: valid as the reference for 3133, one run. The figures come from split.py in the folder.
+
+EXP3336 HARDWARE BEFORE 2026-12-26T04:56:35Z: one run of the owner's recorded Counter-Strike 1.6 walk on 30.0.3132.0 (fc5a6a0bf50017d8525fea5df79bfad79e5d0fd3) as a reference for 3133. Boot EXP3327-vis, standing pair 750619fa + 170a91b4, no install, 3132 by order over the base 3119. Folder .local/experiments/EXP3336-cs.
+- The owner allowed the bench to start this recording. The standard script cs-bench-run.sh with the mode cs-bench-playnoovl.ps1, 2560x1600 full screen, 3771 frames.
+- SINGLE VARIABLE against EXP3319: the package, 3132 instead of 3131; the boot differs too. It is a cold first run and may be compared with a cold first run only: 3131 gave 52.366 fps there.
+- The Mac is held quiet only for the length of the run.
+- HYPOTHESIS: 3132 gives about the same cold figure as 3131. WHY THIS HYPOTHESIS: its changes are in D3D12 and memory paths, and the 32-bit OpenGL window case passed in EXP3329. One run is a reference, no verdict on speed.
+- FAIL: no result line, reset, bugcheck, dwm restarted, a Steam window that asks for something. RECOVERY: end of the game, 3131 by the kit with a restart.
