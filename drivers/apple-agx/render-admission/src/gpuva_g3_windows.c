@@ -5208,7 +5208,8 @@ VOID AdmissionGpuvaG3RefuseJob(ADMISSION_CONTEXT *adapter,
     return;
   process = (ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
   ExAcquireFastMutex(&process->State->Lock);
-  /* First: no later submission may take the fence slot freed below. */
+  /* First, so that later submissions are refused. One that has passed that
+   * check already ends here too, by refusal 5. */
   context->GpuvaG3Poisoned = TRUE;
   for (s = process->PrivateScenes; s; s = s->Next)
     if (s->Context == context && s->Fence == fence && s->Queued && !s->Started)

@@ -11,7 +11,8 @@
  *     device is lost); any other stops the scheduler until a reset.
  * Each is written at the refusals 1, 2, 4, 8, ... and with every other export
  * of the same worker, so Total is a lower bound while the driver runs: once
- * the worker has run, the real number is below twice Total. An orderly stop writes the exact one.
+ * the worker has run, the real number is below twice Total. An orderly stop
+ * writes the exact one.
  * No value, or an unchanged one, does not prove that nothing was refused. Not
  * counted, because the parser did not run or did not refuse:
  *   preflight: a command buffer whose memory is not there yet (the UMD touches
