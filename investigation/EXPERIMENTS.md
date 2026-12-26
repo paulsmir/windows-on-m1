@@ -113812,3 +113812,11 @@ Plain Windows restart on the standing pair m1n1 750619fa + Mu 170a91b4, for the 
 - RECOVERY: the same pair started again from the Mac; the package is not touched.
 - Evidence experiments/EXP3359-vis/.
 - Launcher launch-kbd3359.sh sha256 4184b8b98f20f30c (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 050daa87b.
+
+EXP3361 HARDWARE BEFORE 2026-12-26T12:08:47Z: draw lines around a right and a wrong overlay counter, replay of the owner's pavel1.dem to 46 s on STANDING 30.0.3133.0 (3c80239f3), boot EXP3359-vis, pair 750619fa + 170a91b4, no install, no driver switch (order of the architect, replay permission PAVEL-OK-P2REPLAY.txt).
+- SINGLE VARIABLE against EXP3358 F1: driver log level 1 in place of 2, so every draw has a line; captures at 37.0, 38.5, 40.0, 43.5, 44.3 and 45.0 s of the recording.
+- HYPOTHESIS: in a wrong frame the overlay's draw reaches our driver with another pixel shader than in a right frame.
+- WHY THIS HYPOTHESIS: 1. in EXP3358 the box was wrong where the game draws no crosshair, with and without the cache; 2. the overlay draws after the game and may take over a state of its last draw; 3. a solid box is what a draw without its texture gives.
+- READ: per draw the pixel shader tag, vertices, instances, targets, topology and refusal. LIMIT: 3133 writes no descriptor, texture, sampler, blend or constant per draw. A different tag settles the question, an equal tag leaves it open and needs a new receipt.
+- STOP: reset, bugcheck, dwm restarted, saves changed, refusal receipt changed. RECOVERY: end the game; 3132, then 3119.
+- Tool .local/experiments/KIT-P2DRAW, SHA256SUMS sha256 b5f94be80d87909920eef7be2aa2396658e32ed84d9f2abc80b84389a069a2b4. Evidence .local/experiments/EXP3361-p2draw/ (pictures and log local only).
