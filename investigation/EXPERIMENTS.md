@@ -113274,3 +113274,19 @@ EXP3329 HARDWARE BEFORE 2026-12-26T01:20:52Z: desktop and programs on 30.0.3132.
 - Six window cases of dxv-cases12, each its own process: gl-swapbuffers-win and gl-swapbuffers-borderless x86, gl-swapbuffers-win arm64, d3d11-discard-win, d3d11-flipdiscard-win and render-d3d11 x64. Then the desktop until 5 minutes are over.
 - HYPOTHESIS: the 32-bit OpenGL library, which links the pass store for the first time, draws and shows its window as before. WHY THIS HYPOTHESIS: 1. it is built from the same source as the parts that passed EXP3327 and EXP3328; 2. the same-build check includes it. WHAT IS STILL UNKNOWN: it has never run.
 - EXPECTED: every case PASS, dwm the same process, no fault. STOP: anything else in health, receipts, no repeat. RECOVERY: 3131 by the kit with a restart.
+
+EXP3329 HARDWARE ACTUAL 2026-12-26 (desktop and programs on 30.0.3132.0 = fc5a6a0bf50017d8525fea5df79bfad79e5d0fd3, boot EXP3327-vis)
+- 01:21:11Z to 01:26:19Z. x86 gl-swapbuffers-win PASS (114 presents, own frame valid): the first run of the 32-bit library with the pass store. x86 gl-swapbuffers-borderless NOT_PROVABLE (flip-path-unknown), as in the expectation table: it drew, the test cannot prove the screen.
+- x64 d3d11-discard-win PASS, the same as in 17 earlier results of the EXP33xx series, while the older table expected-3119 says INVISIBLE. x64 d3d11-flipdiscard-win NOT_PROVABLE (independent flip or overlay), allowed by the table. x64 render-d3d11 PASS, as the reference.
+- arm64 gl-swapbuffers-win: NOT RUN. My mistake in the list: the arm64 program has no such case, the suite ran only its controls (exit 1). No statement about 64-bit OpenGL.
+- Desktop 5 minutes: 0 resets, 0 bugchecks, 0 events, dwm the same process in all eight health reads.
+Verdict: hypothesis confirmed for the window case. BEFORE expected PASS for every case; two are NOT_PROVABLE and one did not run, so that wording was too strong. Next: EXP3330.
+
+EXP3330 HARDWARE BEFORE 2026-12-26T01:26:41Z: APPLE_AGX_D3D12_ASYNC_PSO=1 on 30.0.3132.0 (fc5a6a0bf50017d8525fea5df79bfad79e5d0fd3), part 5 of the order. Boot EXP3327-vis, standing pair 750619fa + 170a91b4, no install, 3132 by order over the base 3119. RENDER_ONLY.
+- One variable: the switch, in the GravityMark process only. One short run with the driver log for the errors. Only if it is clean one FULL run, an addition of mine to the order: GravityMark writes its end picture only there. No speed limit, no speed verdict.
+- HYPOTHESIS: pipelines compiled beside the presenting thread give the same picture and no new error. WHY THIS HYPOTHESIS: 1. the pipeline locks let nobody compile twice; 2. the host fixtures for the workers pass. WHAT IS STILL UNKNOWN: the workers have never run on the hardware.
+- PICTURE: the four normal end pictures of EXP3326 and EXP3327 differ from each other by a mean of 1.3 to 8.2 of 255, because the end moment is not the same. More than 12, or anything wrong to the eye, is a failure.
+- REJECTS of a normal short (gm3327cz): 191 reject-cxx-throw with their stack and object lines, 16 reject-d3d12-owner-state. EXPECTED: no new kind, no reject-d3d12-pso-async, and measure-d3d12-pso-async lines present.
+- STOP: a new reject, invalid run, reset, bugcheck, dwm restarted. No repeat. RECOVERY: the switch ends with the process; 3131 by the kit with a restart.
+
+EXP3330 NOTE 2026-12-26T01:27:09Z: the BEFORE above and the EXP3329 ACTUAL were written to this file before the start, but their commit failed (shell error of mine) and was made up for seconds after the start, before the game process ran.
