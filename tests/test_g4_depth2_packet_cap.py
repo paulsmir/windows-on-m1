@@ -67,7 +67,7 @@ class Depth2PacketCap(unittest.TestCase):
             (p / 'g4_submit_virtual_functions.inc').write_text(funcs)
             cmd = [os.environ.get('CC', 'clang'), '-std=c11', '-Wall', '-Wextra',
                    '-Werror', '-Wno-unused-function', '-ftrivial-auto-var-init=pattern',
-                   '-fsanitize=address,undefined', '-I', str(p), '-I', str(INCLUDE),
+                   '-fsanitize=address,undefined', '-I', str(p), '-I', str(ROOT / 'tests'), '-I', str(INCLUDE),
                    '-I', str(SHARED / 'include'), *extra, str(p / 'test.c'),
                    *map(str, sources), '-o', str(p / 'test')]
             built = subprocess.run(cmd, capture_output=True, text=True)
