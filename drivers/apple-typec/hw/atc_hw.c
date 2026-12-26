@@ -210,17 +210,17 @@ static uint32_t Word(const uint8_t *p) {
 
 bool AtcControllerRead(const ATC_IO *io, uint8_t address,
                        const AXD_HPM_PROFILE *profile, uint32_t *status,
-                       uint32_t *dataStatus, bool *plugEvent, bool *dataEvent) {
+                       uint32_t *dataStatus, bool *plugEvent, bool *dataEvent,
+                       bool *anyEvent) {
   uint8_t events[AXD_HPM_IRQ_WIDTH], word[4];
-  bool any;
 
   *plugEvent = *dataEvent = false;
-  if (!ReadEvents(io, address, profile, events, &any))
+  if (!ReadEvents(io, address, profile, events, anyEvent))
     return false;
   /* Before the clearing: valid also when something fails after it. */
   *plugEvent = AxdHpmIrqTest(events, profile->IntPlug);
   *dataEvent = AxdHpmIrqTest(events, profile->IntDataStatus);
-  if (any && !AtcI2cWrite(io, address, AXD_HPM_REG_INT_CLEAR1, events,
+  if (*anyEvent && !AtcI2cWrite(io, address, AXD_HPM_REG_INT_CLEAR1, events,
                           profile->IrqWidth))
     return false;
   if (!AtcI2cRead(io, address, AXD_HPM_REG_STATUS, word, sizeof(word)))

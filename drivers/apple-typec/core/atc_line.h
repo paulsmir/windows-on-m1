@@ -5,6 +5,9 @@
  * masked in between.  Another controller, one that this driver must not touch,
  * may hold it for ever; then the ports are read once per second instead.
  *
+ * A port is a member from before its controller may use the pin until after it
+ * may no longer.  Else the others would find a pin that nobody explains.
+ *
  * Serialized by the interrupt's lock.  The caller changes the pin.
  */
 #ifndef ATC_LINE_H

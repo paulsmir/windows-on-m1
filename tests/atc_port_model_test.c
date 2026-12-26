@@ -103,7 +103,7 @@ static struct {
   bool LastOk;
 
   /* Counters. */
-  uint32_t Reports, Hosts, Offers;
+  uint32_t Reports, Hosts, Offers, Levels;
 } W;
 
 #define PLUG 1u
@@ -241,8 +241,8 @@ static void OpStop(void *c) {
   (void)c;
   Act();
   CHECK(W.Usb);
-  if (!Port.Asleep)
-    CHECK(W.Host == HostNone);
+  if (!Port.Asleep) /* long after the last access */
+    CHECK(W.Host == HostNone && Clock >= W.LastChildAccess + 60000 * MS);
   W.Running = W.Stuck = false;
 }
 
@@ -323,6 +323,7 @@ static void OpEvent(void *c, const ATC_EVENT *e) {
   case AtcEventHpd:
     CHECK(W.Available && e->Epoch == W.Epoch && W.Hpd != (e->Value != 0));
     W.Hpd = e->Value != 0;
+    W.Levels++;
     break;
   case AtcEventHpdPulse:
     CHECK(W.Available && W.Hpd);
@@ -555,7 +556,7 @@ static void Settled(void) {
   AXD_HPM_PORT_STATUS status;
   AXD_PHY_MODE mode;
 
-  Pump(60000 * MS);
+  Pump(120000 * MS);
   AxdHpmDecodeStatus(&AxdHpmProfileCd321x, W.Status, W.Data, &status);
   mode = AtcPortMode(&status, true);
   CHECK(!W.PlugEvent && !W.DataEvent && !Port.ReadFailed);
@@ -765,6 +766,73 @@ static void HeldAndBack(void) {
   Pump(31000 * MS);
   CHECK(W.Hosts == 2);
   Settled();
+}
+
+/* The monitor goes and comes between two reads. */
+static void LostLevel(void) {
+  uint32_t levels, offers;
+
+  Where = "lost level";
+  Begin(0);
+  Listen(true);
+  Cable(PLUG | HOSTROLE, USB3 | DP(PIN_D) | LEVEL);
+  Pump(3000 * MS);
+  levels = W.Levels;
+  offers = W.Offers;
+  CHECK(levels == 1 && W.Hpd);
+  Cable(PLUG | HOSTROLE, USB3 | DP(PIN_D));
+  Cable(PLUG | HOSTROLE, USB3 | DP(PIN_D) | LEVEL);
+  Settled();
+  CHECK(W.Levels == levels + 2u && W.Offers == offers && W.Pulses == 0);
+  /* A pulse is not that, nor is an event of another kind. */
+  Cable(PLUG | HOSTROLE, USB3 | DP(PIN_D) | LEVEL | PULSE);
+  Settled();
+  AtcPortControllerEvent(&Port);
+  Settled();
+  AtcPortControllerEvent(&Port);
+  Settled();
+  CHECK(W.Levels == levels + 2u && W.Pulses == 1);
+  for (int i = 0; i < 2; i++) { /* the bit is still set from the last one */
+    W.Data |= PULSE;
+    W.DataEvent = true;
+    Port.DataStatus = W.Data;
+    Interrupt();
+    Settled();
+  }
+  CHECK(W.Levels == levels + 2u && W.Pulses == 3);
+
+  /* Before anybody listens it does not matter. */
+  Begin(0);
+  Cable(PLUG | HOSTROLE, USB3 | DP(PIN_D) | LEVEL);
+  Pump(3000 * MS);
+  Cable(PLUG | HOSTROLE, USB3 | DP(PIN_D));
+  Cable(PLUG | HOSTROLE, USB3 | DP(PIN_D) | LEVEL);
+  Pump(3000 * MS);
+  Cable(PLUG | HOSTROLE, USB3 | DP(PIN_D));
+  Pump(3000 * MS);
+  Listen(true);
+  Settled();
+  CHECK(W.Levels == 0);
+}
+
+/* The same while the display driver has not released the port yet. */
+static void BackWhileGoing(void) {
+  uint32_t offers;
+
+  Where = "back while going";
+  for (uint64_t at = 480; at < 800; at += 10) {
+    Steps = (uint32_t)at;
+    Begin(0);
+    Listen(true);
+    Cable(PLUG | HOSTROLE, USB3 | DP(PIN_D) | LEVEL);
+    Pump(3000 * MS);
+    offers = W.Offers;
+    Cable(PLUG | HOSTROLE, USB2 | DP(PIN_C) | LEVEL);
+    Pump(at * MS);
+    Cable(PLUG | HOSTROLE, USB3 | DP(PIN_D) | LEVEL);
+    Settled();
+    CHECK(W.Offers <= offers + (at < 600 ? 1u : 2u));
+  }
 }
 
 /* The display driver comes late, goes, comes again. */
@@ -995,6 +1063,8 @@ int main(void) {
   BusFails();
   SleepTwice();
   HeldAndBack();
+  BackWhileGoing();
+  LostLevel();
   StrayHost();
   Asleep();
   Sweep(FaultRead, "failed read");

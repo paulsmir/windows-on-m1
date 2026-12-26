@@ -57,7 +57,7 @@ sync. The DCP code is still a separate library with no Windows types.
 
 | # | Item | Reason |
 |---|---|---|
-| M1 | Four level-triggered rows in `hv_irq_routes`: 469 (mailbox), 481 (DART faults), 627 (I2C0), one AP GPIO group (proposal: group 0, 190) | Windows needs a GIC, Apple has an AIC. m1n1 opens an AIC line for the guest only if the line has a row, and reopens a level line at end of interrupt only if the row says level (`hv_vgic.c`, `hv_irq_route_level_eoi_target`) [SRC] |
+| M1 | Four level-triggered rows in `hv_irq_routes`: 469 (mailbox), 481 (DART faults), 627 (I2C0), one AP GPIO group (proposal: group 0, 190). **627 is probably not needed**: the port driver polls the I2C bus (E3_PORT.md section 5). Its row stays until E7 has proved that on the machine | Windows needs a GIC, Apple has an AIC. m1n1 opens an AIC line for the guest only if the line has a row, and reopens a level line at end of interrupt only if the row says level (`hv_vgic.c`, `hv_irq_route_level_eoi_target`) [SRC] |
 | M2 | CPU start (PSCI), stage 2, timers | Existing; not specific to this driver |
 | M3 | Standalone profile only: one stage-2 map of the iBoot page-table region | The assisted profile already maps it: the launcher maps RAM up to 0xa00000000 and removes only 0x9df708000-0x9e1337fff and 0x9e6e20000-0x9ffe1ffff [HW, launch logs]; the tables of both DARTs are at 0x9ffeac000-0x9fff04000. The standalone runtime maps only up to `ram_end` [SRC `hv_autonomous_runtime.c`] |
 | M4 | Existing USB code on port 1, to be switched off when E3 is used: at the first enable of line 857 m1n1 resets the xHCI and programs both `dart-usb1` instances (`hv_prepare_j313_xhci_handoff`, `hv_prepare_j313_xhci_darts`) | Not a permanent remainder. It is needed today because the inbox USB driver knows nothing of the DART, and because Windows sees a low memory window that the DART does not. It runs **once per boot** (`static int state`), so it cannot restore the DART after the port loses power. The port driver must take it over |
@@ -339,7 +339,7 @@ external display has passed on hardware.
    KMD's resource parser accepts one edge and at most one level line today
    and must learn to match lines by table, before any Mu with new lines ships.
 2. `APPL0007` replaces `XHC1` as parent of the USB controller of port 1 and
-   gets I2C0, the GPIO block, PHY, crossbar, DWC3 and lines 627, 190, 857.
+   gets I2C0, the GPIO block, PHY, crossbar, DWC3 and lines 190, 857 (627 probably not, see M1).
 3. A platform table (custom ACPI signature, read through the standard
    firmware-table interface) carries what the ADT knows: PHY tunables and
    fuse trims, `segment-ranges`, page-table regions, pipe-to-port links, the

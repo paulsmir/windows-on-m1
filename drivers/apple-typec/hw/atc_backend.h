@@ -37,6 +37,7 @@ typedef struct ATC_BACKEND {
   DCP_DART Dart; /* one set of tables for both DARTs */
   uint64_t Root;
   bool DartWritten; /* a DART was given our tables */
+  bool DartOpen;    /* a DART may use the tables */
   bool Released;    /* the USB controller is out of reset */
   uint32_t Input;   /* of the crossbar, or ATC_CROSSBAR_NONE */
 } ATC_BACKEND;
@@ -54,8 +55,11 @@ bool AtcBackendAddMemory(ATC_BACKEND *b, uint64_t start, uint64_t size);
  * changed. */
 bool AtcBackendTakeOver(ATC_BACKEND *b);
 
-/* After the port is off.  False: a DART may still use the tables, so they stay
- * allocated for ever. */
+/* After the port is off, while the DARTs still have power. */
+bool AtcBackendDartClose(ATC_BACKEND *b);
+
+/* No register access.  False: a DART was not closed and may still use the
+ * tables, so they stay allocated for ever. */
 bool AtcBackendFree(ATC_BACKEND *b);
 
 /* The members of ATC_PORT_OPS with these names. */

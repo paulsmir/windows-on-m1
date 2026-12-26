@@ -39,8 +39,8 @@ EVT_WDF_DEVICE_D0_ENTRY AtcEvtD0Entry;
 EVT_WDF_DEVICE_D0_EXIT AtcEvtD0Exit;
 EVT_WDF_DRIVER_UNLOAD AtcEvtDriverUnload;
 EVT_WDF_INTERRUPT_ISR AtcEvtIsr;
-EVT_WDF_INTERRUPT_ENABLE AtcEvtInterruptEnable;
-EVT_WDF_INTERRUPT_DISABLE AtcEvtInterruptDisable;
+EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED AtcEvtInterruptsConnected;
+EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED AtcEvtInterruptsLeaving;
 EVT_WDF_INTERRUPT_DPC AtcEvtDpc;
 EVT_URS_DEVICE_FILTER_RESOURCE_REQUIREMENTS AtcEvtFilterResources;
 EVT_URS_SET_ROLE AtcEvtSetRole;
@@ -105,6 +105,8 @@ NTSTATUS AtcEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     pnp.EvtDeviceReleaseHardware = AtcEvtReleaseHardware;
     pnp.EvtDeviceD0Entry = AtcEvtD0Entry;
     pnp.EvtDeviceD0Exit = AtcEvtD0Exit;
+    pnp.EvtDeviceD0EntryPostInterruptsEnabled = AtcEvtInterruptsConnected;
+    pnp.EvtDeviceD0ExitPreInterruptsDisabled = AtcEvtInterruptsLeaving;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, ATC_CONTEXT);
@@ -127,10 +129,10 @@ NTSTATUS AtcEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     /* One interrupt is left to this device after the resource filter: of the mailbox, or
      * of the port controllers.  KMDF binds it to the interrupt resource it receives. */
     WDF_INTERRUPT_CONFIG_INIT(&icfg, AtcEvtIsr, AtcEvtDpc);
-    icfg.EvtInterruptEnable = AtcEvtInterruptEnable;
-    icfg.EvtInterruptDisable = AtcEvtInterruptDisable;
-    return WdfInterruptCreate(device, &icfg, WDF_NO_OBJECT_ATTRIBUTES,
-                              &AtcGetContext(device)->interrupt);
+    status = WdfInterruptCreate(device, &icfg, WDF_NO_OBJECT_ATTRIBUTES,
+                                &AtcGetContext(device)->interrupt);
+    AtcGetContext(device)->own.Interrupt = AtcGetContext(device)->interrupt;
+    return status;
 }
 
 /* Moves the xHCI window and the xHCI interrupt to the host role; keeps the rest (contracts
@@ -261,23 +263,23 @@ NTSTATUS AtcEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     return STATUS_SUCCESS;
 }
 
-NTSTATUS AtcEvtInterruptEnable(WDFINTERRUPT Interrupt, WDFDEVICE AssociatedDevice)
+NTSTATUS AtcEvtInterruptsConnected(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 {
-    ATC_CONTEXT *ctx = AtcGetContext(AssociatedDevice);
+    ATC_CONTEXT *ctx = AtcGetContext(Device);
 
-    UNREFERENCED_PARAMETER(Interrupt);
+    UNREFERENCED_PARAMETER(PreviousState);
     if (ctx->mode == ATC_MODE_OWN)
-        OwnInterruptEnable(&ctx->own, TRUE);
+        OwnInterruptConnected(&ctx->own, TRUE);
     return STATUS_SUCCESS;
 }
 
-NTSTATUS AtcEvtInterruptDisable(WDFINTERRUPT Interrupt, WDFDEVICE AssociatedDevice)
+NTSTATUS AtcEvtInterruptsLeaving(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 {
-    ATC_CONTEXT *ctx = AtcGetContext(AssociatedDevice);
+    ATC_CONTEXT *ctx = AtcGetContext(Device);
 
-    UNREFERENCED_PARAMETER(Interrupt);
+    UNREFERENCED_PARAMETER(TargetState);
     if (ctx->mode == ATC_MODE_OWN)
-        OwnInterruptEnable(&ctx->own, FALSE);
+        OwnInterruptConnected(&ctx->own, FALSE);
     return STATUS_SUCCESS;
 }
 

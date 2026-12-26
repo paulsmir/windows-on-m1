@@ -68,7 +68,7 @@ Down, whenever the PHY mode or orientation must change, or the cable is gone:
 
 Up:
 
-1. Domain on (ACPI), PHY to the wanted mode.
+1. PHY to the wanted mode. The power domains are on already (section 10).
 2. USB 2 PHY to host while DWC3 is in reset; release the reset; DWC3 core start
    as host; PIPE to USB 3 if the mode has it.
 3. DART: write our stream, close all others, then only `PortTypeDfp` to UrsCx.
@@ -83,7 +83,7 @@ HPD changes and link-rate changes touch neither USB nor the mode.
 |---|---|
 | KMD does not release | after 200 ms go on; its later calls carry an old epoch and are refused |
 | Windows does not finish the USB removal | **wait, without limit; the PHY stays as it is.** A program may hold a USB disk. Switching the PHY under a running xHCI can hang the machine [SRC Asahi]. DP is then not offered; the state is recorded |
-| xHCI not halted after role None | after 1 s the driver stops it itself: nobody else owns it any more |
+| xHCI not halted after role None | after 60 s the driver stops it itself; asleep after 1 s, because the host sleeps before its parent |
 | Windows never creates the USB host | after 5 s `Detach`, then 10 s in which a late host may still come |
 | A host appears after it was told to go | told to go again, once |
 | PHY step times out | port off, one retry; then the port rests until the next detach |
@@ -102,6 +102,10 @@ The design needs none of these answers:
 * before the PHY is touched the registers must prove that xHCI has halted (step
   4), whatever the order of the callback;
 * `EvtUrsSetRole` only records the role and wakes the worker. It never waits.
+
+The 60 s in section 2 are the one place where time replaces proof: if role None comes before
+the removal, the removed host's driver still has to stop its controller, and it gets a minute for
+that. A controller that runs longer is taken as abandoned [HYP].
 
 One risk stays: a child that still reads registers after it halted, while we go
 on to step 5 [HYP]. Test on hardware: 100 unplugs under load with the time from
@@ -135,6 +139,10 @@ in the service's `Parameters`, default off: `PortOwner` (whole design),
   reading once per second; a port not marked as ours gets no bus access.
 * The interrupt handler only masks and wakes the worker. All I2C runs in the
   worker at PASSIVE.
+* A port is a member of the pin from before its controller may use the pin until after it
+  was told to stop. Any device of the pin serves all members.
+* A pin that is of no use (given up, or another pin uses our interrupt group) is masked and the
+  interrupt is reported inactive to Windows, else a level nobody lowers would repeat for ever.
 * The pin is open again only after every port on it has read its controller. If 8
   rounds in a row find nothing, a controller that is not ours holds the pin: it stays masked and
   the ports are read once per second. The same if another pin uses our interrupt group.
@@ -150,8 +158,9 @@ no unmapping is needed while Windows runs. A lost power domain needs only the
 registers again.
 
 Mu leaves every stream of these DARTs in bypass. The driver closes all streams except
-ours. Memory of Windows that the table does not list makes the start fail. If a DART does not
-confirm that it is closed, its tables are never freed.
+ours. Memory of Windows that the table does not list makes the start fail. The DARTs are
+closed at the end of D0 exit, while they surely have power. If one does not confirm that, its
+tables are never freed.
 
 M5 stays in m1n1: it hides the 64-bit capability from the USB driver. Without it
 Windows would use memory above 4 GiB, which this DART cannot address.
@@ -185,13 +194,13 @@ Done 2026-12-26 (`tests/test_apple_typec_port.py`, `tests/test_atcphy_port.py`,
 | I2C, controller, crossbar, DWC3 | same writes as m1n1's modules on one register model |
 | Core | 20 kinds of fault at every step, and stories (held disk, late host, sleep, ...) |
 | Table, joined hardware part | each contradiction refused; whole life on a register model with rules |
-| Windows part (`own_port.c`) | the real file with a model of the kernel calls: lives, sleep with power loss, silent or foreign controller, 3000 random cable changes, each call that can fail |
-| Safeguards | 94 removed one at a time; those no test noticed are listed below |
+| Windows part (`own_port.c`) | the real file with a model of the kernel calls: lives, sleep with power loss, silent or foreign controller, 3000 random cable changes, two ports that start and stop at random on one pin and one bus, each call that can fail |
+| Independent review | nine findings, all settled: seven by code with a test, two by this contract (power domains, 60 s) |
+| Safeguards | 115 removed one at a time; those no test noticed are listed below |
 | Compiler | ARM64, `/W4 /WX` and the driver rules of `/analyze`: no warnings; Inf2Cat clean |
 
-Removed without a failing test, because nothing goes wrong at once: clearing the pin's
-latch before opening it (one more interrupt), `Running = FALSE` after a failed wake-up (the
-device is removed next).
+Removed without a failing test, because nothing goes wrong: clearing the pin's latch before
+opening it (one more interrupt).
 
 These are model tests, not recorded proof. They cannot show that the PHY trains a real link or that UrsCx behaves
 as assumed. That is E7.
@@ -204,6 +213,7 @@ as assumed. That is E7.
 | P3 | Does UrsCx keep the parent in D0 while the child exists | hardware; the driver has no idle power-down, so only the system sends it to sleep |
 | P4 | An address limit in ACPI that would make M5 unnecessary | documentation, then hardware |
 | P6 | Is `EvtUrsSetRole(None)` called for a host that Windows never created | hardware; the 10 s rule covers a no |
+| P8 | Does an interrupt reported inactive stop a level that nobody lowers, and does the framework activate it again after a sleep | Microsoft's pages do not say; hardware, by a wrong pin in the table |
 | P7 | Does a device of UrsCx answer the KMD's interface query | hardware, before E4 uses it |
 | P5 | Two lanes or four after a wake of the monitor behind a hub | hardware |
 
@@ -214,7 +224,8 @@ as assumed. That is E7.
 | Mu: table `APPT` | `drivers/apple-typec/hw/atc_table.h`; from the ADT, with the tuning values and fuse trims m1n1 reads. Fuses only by 32-bit reads |
 | Mu: `_CRS` of the port | `tools/usb/gen_port_acpi.py`: xHCI window, xHCI interrupt, shared pin interrupt, then the port's pages. Bus and pins only in the table |
 | m1n1 | reads the owner field; with `Windows` it leaves port, PHY, `dart-usb` and pin 106 alone and lets the guest reach those pages; keeps M5 |
-| Interrupts | 857 (xHCI) and 190 (pin 106) checked in the exact images and entered in the registry; 627 not needed |
+| **Power domains** | The driver touches none. Before Windows starts, m1n1 switches on the domains of `atc-phy`, `dart-usb`, `usb-drd`, the crossbar and the I2C bus (today `usb_phy_bringup`) and they stay on. If Mu later gives the device `_PR0`, all of them must be on before D0 entry and until D0 exit has returned. A read in a domain that is off can hang the machine |
+| Interrupts | 857 (xHCI) and 190 (pin 106) checked in the exact images and entered in the registry; 627 (I2C) probably not needed, but not freed before E7 has shown it |
 
 ## PORTABILITY
 

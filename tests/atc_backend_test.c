@@ -193,7 +193,7 @@ static void Begin(void) {
 }
 
 static void End(void) {
-  CHECK(AtcBackendFree(&B));
+  CHECK(AtcBackendDartClose(&B) && AtcBackendFree(&B));
   CHECK(Pages == 0 && Allocated == 0);
   CHECK(AtcBackendFree(&B)); /* twice does no harm */
 }
@@ -237,7 +237,7 @@ static void Memory(void) {
   CHECK(AtcBackendTakeOver(&B));
   DartLocked = true;
   CHECK(!AtcBackendDartReady(&B));
-  CHECK(!AtcBackendFree(&B) && Pages == 2 && Allocated == 0);
+  CHECK(!AtcBackendDartClose(&B) && !AtcBackendFree(&B) && Pages == 2 && Allocated == 0);
   for (int i = 0; i < 200; i++) {
     free(PageCpu[i]);
     PageCpu[i] = NULL;
@@ -264,13 +264,25 @@ static void TakeOver(void) {
   CHECK(!Released() && !PipeOnUsb3() && !PhyPowered() && !Running());
   CHECK(AtcBackendTakeOver(&B)); /* and once more, off already */
   End();
+  /* The power goes while everything is still up. */
+  Begin();
+  CHECK(AtcBackendAddMemory(&B, 0, 0x4000) && AtcBackendTakeOver(&B));
+  CHECK(AtcBackendPhySet(&B, AxdPhyUsb3, false) && AtcBackendDartReady(&B));
+  CHECK(AtcBackendUsbUp(&B, true));
+  memset(M.Reg[M_PIPE], 0, sizeof(M.Reg[M_PIPE]));
+  memset(M.Reg[M_USB], 0, sizeof(M.Reg[M_USB]));
+  memset(Phy, 0, sizeof(Phy));
+  memset(Dart, 0, sizeof(Dart));
+  CHECK(AtcBackendTakeOver(&B));
+  CHECK(AtcBackendPhySet(&B, AxdPhyUsb3, false));
+  End();
   /* The controller does not stop: nothing is touched. */
   Begin();
   M.StuckRun = true;
   M.Reg[M_USB][9] = 0;
   CHECK(!AtcBackendTakeOver(&B));
   CHECK(Released() && PipeOnUsb3() && PhyPowered());
-  CHECK(AtcBackendFree(&B));
+  CHECK(AtcBackendDartClose(&B) && AtcBackendFree(&B));
   CHECK(Pages == 0);
 }
 

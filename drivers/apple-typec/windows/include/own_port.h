@@ -28,6 +28,7 @@ typedef struct OWN_CHUNK {
 
 typedef struct OWN_PORT {
     WDFDEVICE Device;
+    WDFINTERRUPT Interrupt;
     const ATC_TABLE_PORT *Row; /* NULL: not ours */
     ULONG Index;     /* of the row, and the bit in ATC_LINE */
     ULONG LineIndex; /* ports with the same pin have the same one */
@@ -46,11 +47,13 @@ typedef struct OWN_PORT {
     PKTHREAD Thread;
     KEVENT Wake;
     KDPC WakeDpc;
+    KDPC GiveUpDpc; /* the same on another processor */
 
+    BOOLEAN Connected; /* the interrupt, and Windows may deliver it */
     BOOLEAN PinUsable;
     BOOLEAN ControllerStarted;
     BOOLEAN ReadDone;  /* since the last look at the line */
-    BOOLEAN ReadEvent; /* and it had something */
+    BOOLEAN ReadEvent; /* and it had something, of any kind */
 
     APPLE_PORT_CALLBACK Callback;
     PVOID ListenerContext;
@@ -59,7 +62,7 @@ typedef struct OWN_PORT {
     ULONG Traced[3];
 } OWN_PORT;
 
-/* Everything at PASSIVE_LEVEL, except OwnInterruptEnable and OwnIsr. */
+/* Everything at PASSIVE_LEVEL, except OwnIsr. */
 
 /* Table and switches, once per driver. */
 NTSTATUS OwnDriverLoad(WDFDRIVER Driver);
@@ -75,7 +78,7 @@ NTSTATUS OwnPrepare(OWN_PORT *Own, WDFCMRESLIST Translated);
 VOID OwnRelease(OWN_PORT *Own);
 NTSTATUS OwnD0Entry(OWN_PORT *Own);
 VOID OwnD0Exit(OWN_PORT *Own);
-VOID OwnInterruptEnable(OWN_PORT *Own, BOOLEAN Enable);
+VOID OwnInterruptConnected(OWN_PORT *Own, BOOLEAN Connected);
 BOOLEAN OwnIsr(OWN_PORT *Own);
 VOID OwnSetRole(OWN_PORT *Own, BOOLEAN Host);
 

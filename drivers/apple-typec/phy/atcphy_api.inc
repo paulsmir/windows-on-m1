@@ -134,6 +134,7 @@ void atcphy_reset_to_off(atcphy_dev_t *atcphy)
     atcphy_usb2_power_off(atcphy);
     atcphy_power_off(atcphy);
     atcphy_setup_pipehandler(atcphy);
+    atcphy->pipehandler_up = false; /* on the dummy now, also after a loss of power */
 }
 
 /* atc.c atcphy_sw_set() + atcphy_mux_set() for an already decided mode. */

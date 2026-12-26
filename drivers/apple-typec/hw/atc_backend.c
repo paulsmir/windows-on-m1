@@ -101,25 +101,30 @@ bool AtcBackendDartReady(ATC_BACKEND *b) {
 
   if (b->Dart.TableCount == 0)
     return false; /* no memory was added */
-  b->DartWritten = true;
+  b->DartWritten = b->DartOpen = true;
   for (i = 0; i < ATC_DARTS; i++)
     if (!SetDart(b, i, true))
       return false;
   return true;
 }
 
-bool AtcBackendFree(ATC_BACKEND *b) {
+bool AtcBackendDartClose(ATC_BACKEND *b) {
   uint32_t i;
   bool ok = true;
 
-  if (b->Phy == NULL)
-    return true;
   if (b->DartWritten)
     for (i = 0; i < ATC_DARTS; i++)
       ok = SetDart(b, i, false) && ok;
+  b->DartOpen = b->DartOpen && !ok;
+  return ok;
+}
+
+bool AtcBackendFree(ATC_BACKEND *b) {
+  if (b->Phy == NULL)
+    return true;
   atcphy_destroy(b->Phy);
   b->Phy = NULL;
-  if (!ok)
+  if (b->DartOpen)
     return false;
   b->DartWritten = false;
   if (DcpDartRelease(&b->Dart) != DcpOk)
@@ -241,5 +246,5 @@ bool AtcBackendLinkRate(ATC_BACKEND *b, uint32_t mbps) {
 bool AtcBackendReadController(ATC_BACKEND *b, ATC_CONTROLLER *c) {
   return AtcControllerRead(&b->Config.Io, (uint8_t)b->Config.Port->Address,
                            b->Rows.Controller, &c->Status, &c->DataStatus,
-                           &c->PlugEvent, &c->DataEvent);
+                           &c->PlugEvent, &c->DataEvent, &c->AnyEvent);
 }

@@ -26,6 +26,7 @@ typedef struct ATC_CONTROLLER {
   uint32_t DataStatus;
   bool PlugEvent; /* a cable came or went since the last read */
   bool DataEvent; /* the data status was written since the last read */
+  bool AnyEvent;  /* these or any other: the pin was active for a reason */
 } ATC_CONTROLLER;
 
 /* What the port tells the display driver. */
@@ -114,6 +115,8 @@ typedef struct ATC_PORT {
   uint64_t SeenAt;
   bool Hpd;
   bool HpdPulse;
+  bool HpdLost;         /* low and high again between two reads */
+  uint32_t DataStatus;  /* of the last read */
 
   /* The hardware. */
   ATC_SETTING Now;

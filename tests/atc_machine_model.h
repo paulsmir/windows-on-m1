@@ -195,7 +195,8 @@ static void DartRegWrite(void *c, DCP_BLOCK_KIND block, uint32_t offset,
   uint32_t *reg = c;
 
   (void)block;
-  CHECK(Power && !Running() && offset < 0x400);
+  CHECK(Power && offset < 0x400);
+  CHECK(!Running() || offset < 0x100 || v == 0); /* only to close it */
   reg[offset / 4] = v;
 }
 

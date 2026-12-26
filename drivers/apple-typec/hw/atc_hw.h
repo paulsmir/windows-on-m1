@@ -56,7 +56,8 @@ bool AtcControllerPending(const ATC_IO *io, uint8_t address,
  * new interrupt.  The two events are valid even if the result is false. */
 bool AtcControllerRead(const ATC_IO *io, uint8_t address,
                        const AXD_HPM_PROFILE *profile, uint32_t *status,
-                       uint32_t *dataStatus, bool *plugEvent, bool *dataEvent);
+                       uint32_t *dataStatus, bool *plugEvent, bool *dataEvent,
+                       bool *anyEvent);
 
 /* ---- interrupt pin --------------------------------------------------------- */
 

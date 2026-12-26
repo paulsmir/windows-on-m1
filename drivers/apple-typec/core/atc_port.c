@@ -9,7 +9,9 @@
 #define ROLE_LIMIT (5000 * MS)   /* until a reported host exists */
 #define ROLE_SETTLE (10000 * MS) /* it may still appear and read registers */
 #define HALT_POLL (10 * MS)
-#define HALT_LIMIT (1000 * MS) /* then the controller is stopped by us */
+/* Then the controller is stopped by us.  Asleep, the host sleeps already.
+ * Awake, its driver may still be about to go: the order is not documented. */
+#define HALT_LIMIT(port) ((port)->Asleep ? 1000 * MS : 60000 * MS)
 #define HALT_SETTLE (100 * MS) /* late reads of the removed USB driver */
 #define RETRY_SETUP (100 * MS)
 #define MAX_FAILURES 2u
@@ -120,6 +122,11 @@ static void ReadController(ATC_PORT *port, uint64_t now) {
     port->TryAgain = 0;
   }
   port->Seen = seen;
+  /* The status was written and is the same: the level was low in between. */
+  if (port->Hpd && status.HpdLevel && port->DataEvent && !status.HpdIrq &&
+      controller.DataStatus == port->DataStatus)
+    port->HpdLost = true;
+  port->DataStatus = controller.DataStatus;
   port->Hpd = status.HpdLevel && AtcPortLanes(seen.Mode) != 0;
   if (port->Hpd && status.HpdIrq && port->DataEvent)
     port->HpdPulse = true;
@@ -190,8 +197,8 @@ static bool UsbDown(ATC_PORT *port, uint64_t now) {
     port->HaltedSince = 0;
     if (port->RunningSince == 0)
       port->RunningSince = now;
-    if (now >= port->RunningSince + HALT_LIMIT) {
-      port->Ops->XhciStop(port->Context); /* nobody else owns it any more */
+    if (now >= port->RunningSince + HALT_LIMIT(port)) {
+      port->Ops->XhciStop(port->Context);
       port->RunningSince = now;
     }
     return Wait(port, AtcWaitHalt, now + HALT_POLL);
@@ -276,14 +283,14 @@ static bool Announce(ATC_PORT *port, uint64_t now) {
   if (port->Listener && !port->Told) {
     port->Told = true;
     port->HpdTold = false;
-    port->HpdPulse = false;
+    port->HpdPulse = port->HpdLost = false;
     Tell(port, AtcEventAvailable, AtcPortLanes(port->Now.Mode));
     return true;
   }
-  if (port->Told && port->HpdTold != port->Hpd) {
-    port->HpdTold = port->Hpd;
-    port->HpdPulse = false;
-    Tell(port, AtcEventHpd, port->Hpd);
+  if (port->Told && (port->HpdTold != port->Hpd || port->HpdLost)) {
+    port->HpdTold = !port->HpdTold; /* lost: low now, high in the next step */
+    port->HpdPulse = port->HpdLost = false;
+    Tell(port, AtcEventHpd, port->HpdTold);
     return true;
   }
   if (port->HpdPulse) {

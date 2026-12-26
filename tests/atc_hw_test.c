@@ -96,7 +96,7 @@ static void ControllerModel(void) {
 static void Controller(void) {
   const AXD_HPM_PROFILE *cd = &AxdHpmProfileCd321x;
   uint32_t status, data;
-  bool plug, event, pending;
+  bool plug, event, pending, any;
 
   ControllerModel();
   CHECK(AtcControllerStart(&Io, 0x3f, cd));
@@ -109,8 +109,8 @@ static void Controller(void) {
   /* Nothing pending: nothing is cleared. */
   memset(M.Data[0x18], 0xee, 9);
   CHECK(AtcControllerPending(&Io, 0x3f, cd, &pending) && !pending);
-  CHECK(AtcControllerRead(&Io, 0x3f, cd, &status, &data, &plug, &event));
-  CHECK(!plug && !event && M.Data[0x18][0] == 0xee);
+  CHECK(AtcControllerRead(&Io, 0x3f, cd, &status, &data, &plug, &event, &any));
+  CHECK(!plug && !event && !any && M.Data[0x18][0] == 0xee);
 
   /* A masked event does not hold the line. */
   M.Data[0x14][2] = 0x10;
@@ -122,9 +122,17 @@ static void Controller(void) {
   memcpy(M.Data[0x1a], (uint8_t[]){0xff, 0x82, 0x82, 0x10}, 4);
   memcpy(M.Data[0x5f], (uint8_t[]){0x73, 0x85, 0, 0}, 4);
   CHECK(AtcControllerPending(&Io, 0x3f, cd, &pending) && pending);
-  CHECK(AtcControllerRead(&Io, 0x3f, cd, &status, &data, &plug, &event));
-  CHECK(plug && event && status == 0x108282ffu && data == 0x8573u);
+  CHECK(AtcControllerRead(&Io, 0x3f, cd, &status, &data, &plug, &event, &any));
+  CHECK(plug && event && any && status == 0x108282ffu && data == 0x8573u);
   CHECK(memcmp(M.Data[0x18], M.Data[0x14], 9) == 0);
+
+  /* The power status alone: the pin had a reason. */
+  memset(M.Data[0x14], 0, 9);
+  M.Data[0x14][1] = 0x02;
+  CHECK(AtcControllerRead(&Io, 0x3f, cd, &status, &data, &plug, &event, &any));
+  CHECK(!plug && !event && any);
+  M.Data[0x14][0] = 0x02;
+  M.Data[0x14][1] = 0x04;
 
   /* The bus fails after the events were cleared: they are not lost. */
   for (uint32_t fail = 1; fail <= 5; fail++) {
@@ -132,7 +140,7 @@ static void Controller(void) {
     M.Silent = fail;
     memset(M.Data[0x18], 0, 9);
     plug = event = true;
-    pending = AtcControllerRead(&Io, 0x3f, cd, &status, &data, &plug, &event);
+    pending = AtcControllerRead(&Io, 0x3f, cd, &status, &data, &plug, &event, &any);
     /* 1 events, 2 clear, 3 status, 4 data status; a write to a silent device
      * is not noticed, but the reads after it are. */
     CHECK(pending == (fail == 5));

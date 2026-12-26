@@ -100,7 +100,7 @@ static void ExFreePool(PVOID p) {
 #define PAGE_NOCACHE 2
 #define PAGE_WRITECOMBINE 4
 #define MM_ANY_NODE_OK 0
-static struct NT_RUN { uint8_t *Cpu; uint64_t Physical; SIZE_T Size; } NtRun[64];
+static struct NT_RUN { uint8_t *Cpu; uint64_t Physical; SIZE_T Size; } NtRun[128];
 static uint64_t NtNextPhysical = 0x900001000ull;
 static PVOID MmAllocateContiguousNodeMemory(SIZE_T size, PHYSICAL_ADDRESS low, PHYSICAL_ADDRESS high,
                                             PHYSICAL_ADDRESS boundary, int protect, int node) {
@@ -108,7 +108,7 @@ static PVOID MmAllocateContiguousNodeMemory(SIZE_T size, PHYSICAL_ADDRESS low, P
   NtCheck(Nt.Irql == 0 && protect == (PAGE_READWRITE | PAGE_WRITECOMBINE));
   if (NtFails())
     return NULL;
-  for (int i = 0; i < 64; i++)
+  for (int i = 0; i < 128; i++)
     if (!NtRun[i].Cpu) {
       NtRun[i] = (struct NT_RUN){aligned_alloc(0x1000, size), NtNextPhysical, size};
       memset(NtRun[i].Cpu, 0xa5, size);
@@ -119,7 +119,7 @@ static PVOID MmAllocateContiguousNodeMemory(SIZE_T size, PHYSICAL_ADDRESS low, P
   abort();
 }
 static void MmFreeContiguousMemory(PVOID p) {
-  for (int i = 0; i < 64; i++)
+  for (int i = 0; i < 128; i++)
     if (NtRun[i].Cpu == p) {
       free(p);
       NtRun[i].Cpu = NULL;
@@ -130,13 +130,13 @@ static void MmFreeContiguousMemory(PVOID p) {
 }
 static PHYSICAL_ADDRESS MmGetPhysicalAddress(PVOID p) {
   PHYSICAL_ADDRESS a = {0};
-  for (int i = 0; i < 64; i++)
+  for (int i = 0; i < 128; i++)
     if (NtRun[i].Cpu == p)
       a.QuadPart = (LONGLONG)NtRun[i].Physical;
   return a;
 }
 static uint8_t *NtPhysical(uint64_t physical) {
-  for (int i = 0; i < 64; i++)
+  for (int i = 0; i < 128; i++)
     if (NtRun[i].Cpu && physical - NtRun[i].Physical < NtRun[i].Size)
       return NtRun[i].Cpu + (physical - NtRun[i].Physical);
   return NULL;
@@ -274,6 +274,21 @@ static void KeFlushQueuedDpcs(void) {
     }
 }
 
+#define HighImportance 2
+#define ALL_PROCESSOR_GROUPS 0xffff
+typedef struct { ULONG Index; } PROCESSOR_NUMBER;
+#define KeSetImportanceDpc(d, i) ((void)(d))
+#define KeGetCurrentProcessorNumberEx(p) 7u
+#define KeQueryActiveProcessorCountEx(g) 8u
+static NTSTATUS KeGetProcessorNumberFromIndex(ULONG i, PROCESSOR_NUMBER *n) {
+  n->Index = i;
+  return 0;
+}
+static NTSTATUS KeSetTargetProcessorDpcEx(PKDPC d, PROCESSOR_NUMBER *n) {
+  NtCheck(!d->Queued && n->Index == 0); /* another one than the current */
+  return 0;
+}
+
 typedef VOID KSTART_ROUTINE(PVOID);
 typedef struct NT_THREAD {
   pthread_t Id;
@@ -283,35 +298,37 @@ typedef struct NT_THREAD {
   KEVENT *Waits;
   uint64_t Until; /* 0 = no limit */
 } NT_THREAD, *PKTHREAD;
-static NT_THREAD NtWorker, NtMain;
+static NT_THREAD NtWorkers[2], NtMain; /* one worker per device */
+static int NtDevice;                   /* the device that has its turn */
+#define NtWorker (NtWorkers[NtDevice])
 static pthread_mutex_t NtBaton = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t NtTurn = PTHREAD_COND_INITIALIZER;
-static _Thread_local bool NtIsWorker;
-static PKTHREAD KeGetCurrentThread(void) { return NtIsWorker ? &NtWorker : &NtMain; }
-static void NtHand(bool toWorker) {
+static _Thread_local NT_THREAD *NtSelf; /* a worker, or NULL: the test */
+#define NtIsWorker (NtSelf != NULL)
+static PKTHREAD KeGetCurrentThread(void) { return NtSelf ? NtSelf : &NtMain; }
+static void NtHand(NT_THREAD *worker, bool toWorker) {
   pthread_mutex_lock(&NtBaton);
-  NtWorker.Turn = toWorker;
+  worker->Turn = toWorker;
   pthread_cond_broadcast(&NtTurn);
-  while (NtWorker.Turn == toWorker)
+  while (worker->Turn == toWorker)
     pthread_cond_wait(&NtTurn, &NtBaton);
   pthread_mutex_unlock(&NtBaton);
 }
-static void *NtThreadMain(void *unused) {
-  (void)unused;
-  NtIsWorker = true;
+static void *NtThreadMain(void *self) {
+  NtSelf = self;
   pthread_mutex_lock(&NtBaton);
-  while (!NtWorker.Turn)
+  while (!NtSelf->Turn)
     pthread_cond_wait(&NtTurn, &NtBaton);
   pthread_mutex_unlock(&NtBaton);
-  NtWorker.Routine(NtWorker.Context);
+  NtSelf->Routine(NtSelf->Context);
   abort();
 }
 static void PsTerminateSystemThread(NTSTATUS status) {
   (void)status;
   NtCheck(NtIsWorker && Nt.Irql == 0 && Nt.WaitLocks == 0);
   pthread_mutex_lock(&NtBaton);
-  NtWorker.Ended = true;
-  NtWorker.Turn = false;
+  NtSelf->Ended = true;
+  NtSelf->Turn = false;
   pthread_cond_broadcast(&NtTurn);
   pthread_mutex_unlock(&NtBaton);
   pthread_exit(NULL);
@@ -323,7 +340,7 @@ static bool NtRunWorker(void) {
   if (NtWorker.Waits && !NtWorker.Waits->Set &&
       (NtWorker.Until == 0 || NtClock() < NtWorker.Until))
     return false;
-  NtHand(true);
+  NtHand(&NtWorker, true);
   return true;
 }
 static NTSTATUS KeWaitForSingleObject(PVOID object, int reason, int mode, BOOLEAN alertable,
@@ -337,12 +354,13 @@ static NTSTATUS KeWaitForSingleObject(PVOID object, int reason, int mode, BOOLEA
       NtRunWorker();
     }
     pthread_join(NtWorker.Id, NULL);
+    NtWorker.Routine = NULL;
     return 0;
   }
-  NtWorker.Waits = object;
-  NtWorker.Until = time ? NtClock() + (uint64_t)-time->QuadPart / 10 + 1 : 0;
-  NtHand(false);
-  NtWorker.Waits->Set = false;
+  NtSelf->Waits = object;
+  NtSelf->Until = time ? NtClock() + (uint64_t)-time->QuadPart / 10 + 1 : 0;
+  NtHand(NtSelf, false);
+  NtSelf->Waits->Set = false;
   return 0;
 }
 typedef struct { int Unused; } OBJECT_ATTRIBUTES;
@@ -355,7 +373,7 @@ static NTSTATUS PsCreateSystemThread(HANDLE *h, int access, OBJECT_ATTRIBUTES *a
   if (NtFails())
     return STATUS_INSUFFICIENT_RESOURCES;
   NtWorker = (NT_THREAD){.Routine = routine, .Context = context};
-  NtCheck(pthread_create(&NtWorker.Id, NULL, NtThreadMain, NULL) == 0);
+  NtCheck(pthread_create(&NtWorker.Id, NULL, NtThreadMain, &NtWorker) == 0);
   *h = &NtWorker;
   return 0;
 }
@@ -371,6 +389,7 @@ static void ObDereferenceObject(PVOID o) { (void)o, Nt.References--; }
 
 /* ---- KMDF, UrsCx, firmware table, trace ---- */
 typedef void *WDFDRIVER, *WDFDEVICE, *WDFKEY, *WDFINTERRUPT;
+static VOID WdfInterruptReportInactive(WDFINTERRUPT i); /* the test */
 typedef struct { uint32_t Data1; uint8_t Rest[12]; } GUID;
 #define DEFINE_GUID(n, a, ...) static const GUID n = {a, {0}}
 typedef struct {
@@ -384,7 +403,8 @@ typedef struct { WDFDEVICE ParentObject; } WDF_OBJECT_ATTRIBUTES;
 #define WDF_NO_OBJECT_ATTRIBUTES NULL
 typedef struct { INTERFACE *Table; } WDF_QUERY_INTERFACE_CONFIG;
 #define WDF_QUERY_INTERFACE_CONFIG_INIT(c, t, g, f) ((c)->Table = (t))
-static uint64_t NtInterface[16];
+static uint64_t NtInterfaces[2][16];
+#define NtInterface (NtInterfaces[NtDevice])
 static NTSTATUS WdfDeviceAddQueryInterface(WDFDEVICE d, WDF_QUERY_INTERFACE_CONFIG *c) {
   (void)d;
   memcpy(NtInterface, c->Table, c->Table->Size);
@@ -393,10 +413,11 @@ static NTSTATUS WdfDeviceAddQueryInterface(WDFDEVICE d, WDF_QUERY_INTERFACE_CONF
 #define WdfDeviceCreateDeviceInterface(d, g, r) ((void)(d), (void)(g), STATUS_SUCCESS)
 #define WdfObjectReference(o) ((void)(o), Nt.References++)
 #define WdfObjectDereference(o) ((void)(o), Nt.References--)
-static struct NT_WAITLOCK NtWaitLock;
+static struct NT_WAITLOCK NtWaitLock[2];
 static NTSTATUS WdfWaitLockCreate(WDF_OBJECT_ATTRIBUTES *a, WDFWAITLOCK *l) {
   (void)a;
-  *l = &NtWaitLock;
+  *l = &NtWaitLock[NtDevice];
+  (*l)->Held = false;
   return 0;
 }
 #define DECLARE_CONST_UNICODE_STRING(name, text) static const char *name##Text = #name; \

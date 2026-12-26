@@ -349,6 +349,16 @@ BOOLEAN OwnIsr(OWN_PORT *Own)
 
                 if (member) {
                     AtcPortControllerEvent(&member->Port);
+                    if (!ours) { /* this processor may never get out of the interrupt */
+                        PROCESSOR_NUMBER other;
+
+                        if (NT_SUCCESS(KeGetProcessorNumberFromIndex(
+                                (KeGetCurrentProcessorNumberEx(NULL) + 1) %
+                                    KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS),
+                                &other)))
+                            (VOID)KeSetTargetProcessorDpcEx(&member->GiveUpDpc, &other);
+                        KeInsertQueueDpc(&member->GiveUpDpc, NULL, NULL);
+                    }
                     KeInsertQueueDpc(&member->WakeDpc, NULL, NULL);
                 }
             }
@@ -358,22 +368,30 @@ BOOLEAN OwnIsr(OWN_PORT *Own)
     return ours;
 }
 
-VOID OwnInterruptEnable(OWN_PORT *Own, BOOLEAN Enable)
+/* Around the time in which the port's controller may use the pin.  Every device of the
+ * pin can serve it for all, so this does not depend on the own interrupt. */
+static VOID LineMember(OWN_PORT *own, BOOLEAN member)
 {
-    const ULONG index = Own->LineIndex;
-    KIRQL old;
+    const ULONG index = own->LineIndex, bit = 1u << own->Index;
+    const KIRQL old = LineLock(index);
 
-    if (!Own->PinUsable)
-        return;
-    old = LineLock(index);
-    if (Enable) {
-        G.Line[index].Member[Own->Index] = Own;
-        LineApply(Own, AtcLineJoin(&G.Line[index].State, 1u << Own->Index));
-    } else if (G.Line[index].Member[Own->Index]) {
-        G.Line[index].Member[Own->Index] = NULL;
-        LineApply(Own, AtcLineLeave(&G.Line[index].State, 1u << Own->Index));
+    if (member) {
+        G.Line[index].Member[own->Index] = own;
+        LineApply(own, AtcLineJoin(&G.Line[index].State, bit));
+    } else if (G.Line[index].Member[own->Index]) {
+        G.Line[index].Member[own->Index] = NULL;
+        LineApply(own, AtcLineLeave(&G.Line[index].State, bit));
     }
     LineUnlock(index, old);
+}
+
+/* After the interrupt was connected, before it is disconnected. */
+VOID OwnInterruptConnected(OWN_PORT *Own, BOOLEAN Connected)
+{
+    WdfWaitLockAcquire(Own->Lock, NULL);
+    Own->Connected = Connected;
+    WdfWaitLockRelease(Own->Lock);
+    KeSetEvent(&Own->Wake, IO_NO_INCREMENT, FALSE);
 }
 
 /* After a run of the core: may the pin be unmasked?  Result: read by time. */
@@ -381,17 +399,24 @@ static BOOLEAN LineAfterRun(OWN_PORT *own)
 {
     const ULONG index = own->LineIndex;
     KIRQL old = LineLock(index);
-    BOOLEAN poll = TRUE;
+    BOOLEAN poll = TRUE, useless = !own->PinUsable;
 
     if (G.Line[index].Member[own->Index] == own) {
         /* If the pin fired after the read, it fires again at once. */
         if (own->ReadDone)
             LineApply(own, AtcLineAsked(&G.Line[index].State, 1u << own->Index, own->ReadEvent));
         poll = AtcLinePoll(&G.Line[index].State);
+        useless = G.Line[index].State.Broken;
     }
     LineUnlock(index, old);
     if (own->ReadDone)
         own->ReadDone = own->ReadEvent = FALSE;
+    if (useless && own->Connected) {
+        /* Whoever holds it: nobody would ever lower it again. */
+        own->Connected = FALSE;
+        WdfInterruptReportInactive(own->Interrupt);
+        TraceLoggingWrite(Trace, "InterruptOff", TraceLoggingUInt32(own->Row->Port, "Port"));
+    }
     return poll;
 }
 
@@ -415,7 +440,7 @@ static bool OpReadController(void *context, ATC_CONTROLLER *controller)
     if (own->ControllerStarted)
         ok = AtcBackendReadController(&own->Backend, controller);
     ExReleaseFastMutex(&G.Bus[own->BusIndex]);
-    if (controller->PlugEvent || controller->DataEvent)
+    if (controller->AnyEvent)
         own->ReadEvent = TRUE;
     own->ReadDone = ok;
     TraceLoggingWrite(Trace, "Controller", TraceLoggingUInt32(own->Row->Port, "Port"),
@@ -637,6 +662,20 @@ static BOOLEAN WaitUntil(OWN_PORT *own, bool (*done)(const ATC_PORT *), ULONG64 
     }
 }
 
+/* Locked.  The hardware is not used any more; it may lose its power. */
+static VOID LetGo(OWN_PORT *own)
+{
+    own->Running = FALSE;
+    /* Also if the start of the controller failed: it may have got half of it. */
+    ExAcquireFastMutex(&G.Bus[own->BusIndex]);
+    (VOID)AtcControllerStop(&own->Backend.Config.Io, (uint8_t)own->Row->Address,
+                            own->Backend.Rows.Controller);
+    ExReleaseFastMutex(&G.Bus[own->BusIndex]);
+    LineMember(own, FALSE);
+    if (!AtcBackendDartClose(&own->Backend))
+        TraceLoggingWrite(Trace, "DartNotClosed", TraceLoggingUInt32(own->Row->Port, "Port"));
+}
+
 NTSTATUS OwnD0Entry(OWN_PORT *Own)
 {
     NTSTATUS status = STATUS_SUCCESS;
@@ -648,6 +687,8 @@ NTSTATUS OwnD0Entry(OWN_PORT *Own)
         Own->PinUsable = AtcPinGroupFree(&Own->Backend.Config.Io, Own->Row->PinCount,
                                          Own->Row->Pin, Own->Row->PinGroup);
         Own->ControllerStarted = FALSE;
+        if (Own->PinUsable)
+            LineMember(Own, TRUE);
         AtcPortWake(&Own->Port); /* reads the controller too */
         Own->Running = TRUE;
     }
@@ -663,7 +704,7 @@ NTSTATUS OwnD0Entry(OWN_PORT *Own)
     Lock(Own);
     /* A USB child would now read registers of a controller in reset. */
     if ((Own->Port.HostRole || Own->Port.Reported) && !Own->Port.UsbUp) {
-        Own->Running = FALSE;
+        LetGo(Own); /* there will be no D0 exit */
         status = STATUS_DEVICE_HARDWARE_ERROR;
     }
     Unlock(Own);
@@ -682,12 +723,7 @@ VOID OwnD0Exit(OWN_PORT *Own)
     TraceLoggingWrite(Trace, "Asleep", TraceLoggingUInt32(Own->Row->Port, "Port"),
                       TraceLoggingBoolean(off, "Ok"));
     Lock(Own);
-    Own->Running = FALSE;
-    ExAcquireFastMutex(&G.Bus[Own->BusIndex]);
-    if (Own->ControllerStarted)
-        (VOID)AtcControllerStop(&Own->Backend.Config.Io, (uint8_t)Own->Row->Address,
-                                Own->Backend.Rows.Controller);
-    ExReleaseFastMutex(&G.Bus[Own->BusIndex]);
+    LetGo(Own);
     Unlock(Own);
 }
 
@@ -832,7 +868,6 @@ NTSTATUS OwnPrepare(OWN_PORT *Own, WDFCMRESLIST Translated)
 
 VOID OwnRelease(OWN_PORT *Own)
 {
-    BOOLEAN freed;
     ULONG i;
 
     Lock(Own);
@@ -845,9 +880,7 @@ VOID OwnRelease(OWN_PORT *Own)
         Own->Thread = NULL;
     }
     KeFlushQueuedDpcs();
-    freed = AtcBackendFree(&Own->Backend);
-    if (!freed)
-        TraceLoggingWrite(Trace, "DartNotClosed", TraceLoggingUInt32(Own->Row->Port, "Port"));
+    (VOID)AtcBackendFree(&Own->Backend); /* the chunks know what must stay */
     FreeChunks(Own);
     for (i = 0; i < AtcTableBlockCount; i++)
         if (Own->Mapped[i]) {
@@ -956,6 +989,8 @@ NTSTATUS OwnPortCreate(WDFDEVICE Device, OWN_PORT *Own)
     Own->Device = Device;
     KeInitializeEvent(&Own->Wake, SynchronizationEvent, FALSE);
     KeInitializeDpc(&Own->WakeDpc, WakeWorker, Own);
+    KeInitializeDpc(&Own->GiveUpDpc, WakeWorker, Own);
+    KeSetImportanceDpc(&Own->GiveUpDpc, HighImportance);
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = Device;
     status = WdfWaitLockCreate(&attributes, &Own->Lock);
