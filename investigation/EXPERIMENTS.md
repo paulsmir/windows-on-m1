@@ -113707,3 +113707,9 @@ EXP3357 HARDWARE BEFORE 2026-12-26T10:42:59Z: two driver switches against compil
 - LIMITS: one run per arm; without the menu wait of EXP3349 at the end; the runtime's cache already holds entries of D3D9On12.
 - FAILURE: C with few hits, a refused or bad entry, a wrong picture, a reject line, a longer gap than A and E. STOP: reset, bugcheck, dwm restarted, saves changed, refusal receipt changed, sign-in or update window. RECOVERY: end the game, the switches end with the process; 3132, then 3119.
 - Tool .local/bench-tools/p2cache, SHA256SUMS sha256 7644e4980961a5b20f55f70e9c0fca0d5da3fafe98f09194e5940083af4f2eca. Evidence .local/experiments/EXP3357-p2cache/.
+
+EXP3357 NOTE 2026-12-26T10:50:02Z: after replay A the game did not take disconnect and quit and the series stopped before B, as built.
+- The measured part of A was over at 10:46:58Z and is valid. The game kept drawing (driver log grew 416 KB in 5 s, no reset, health OK), so this was not a hang.
+- Cause, from the console log: no command after the first demo_gototick with pause had any effect, also no picture. This is a defect of the picture part of the tool.
+- The bench ended this game by its process id and closed Steam. Pictures in B to E now come from a second plain replay at fixed times, so they are near the same place and not at the same tick. A has no pictures, E serves as the reference. The measured part is unchanged.
+- Tool SHA256SUMS sha256 now f18e25aacdb73d6ec33a5261799f2fcd38cae96a11a08322d3452a419d32f9e5.
