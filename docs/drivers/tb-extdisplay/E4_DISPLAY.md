@@ -236,6 +236,11 @@ touched.
    from the coprocessor.
 9. A pipe that could not be stopped or hidden is dead for this load of the driver.
    After a new load it is used only after a reset that was confirmed.
+   This is the **one exception** of the rule that a picture is released only when
+   the pipe provably no longer reads it. If hiding cannot be confirmed even after
+   the reset, Windows gets the picture back all the same (`DexReleaseExpired`), or
+   the whole desktop would stand still. It is allowed only because the mapping has
+   the no-write bit: the pipe could show foreign memory, but never change it.
 10. Windows is told at every vertical sync what is on screen. If that address has been
     flipped to again since, no address is named: Windows would take the old report
     for the new flip and write into the picture on screen. The test found this one
@@ -245,6 +250,10 @@ touched.
     waits for the next flip. It must not get the last picture that was recorded
     there: that memory may belong to another program by now. The test found this
     one too.
+    **First run: it stays black until the next flip.** An idea only, not built:
+    remember the newest flip also of sources that only the panel shows, and use it
+    while path, size and visibility have not been interrupted since; otherwise
+    report the monitor gone and back once if no flip comes within 1 s.
 12. The interrupt line is level: a message that nobody reads would call the routine for
     ever. So the routine halts the coprocessor and empties the mailbox whenever the
     core does not listen, also right after a reset. Only during the reset pulse does it
@@ -256,6 +265,14 @@ touched.
 
 13. A commit that fails or takes too long is undone by a new commit of the old mode; there
     is no separate abort. The panel is not touched before all pipes are done.
+    **A path that goes off never stops the panel.** Its pipe has the same 2 s; after
+    that the commit goes on without it. The pipe leaves its group, starts again as soon
+    as its worker runs, and what it showed stays counted as in use until then. So the
+    panel's flips keep going through the group until the next commit, and Windows is
+    told that a picture is finished only when the pipe has let go of it, too. Limit:
+    if Windows destroys the old buffers instead of flipping them, there is no way to
+    hold it back; a pipe that is stuck may then show foreign memory until its worker
+    runs, but cannot change it.
 14. If the panel changes from one source to another, it is dark meanwhile. Else it
     would show the old source's picture after Windows has given that memory away.
     For the same reason "visible" is not passed on while the panel has no path.
@@ -270,6 +287,11 @@ touched.
     pulled cable. If the removal is called off, the port is opened again [DOC].
 17. A port's notification is never ended while the port lock is held, except inside
     that notification or after the adapter's own has ended.
+    Microsoft (IoUnregisterPlugPlayNotificationEx): a driver may end a notification from
+    inside its own callback. The one exception is a registration with "include existing
+    interfaces" that has not returned yet. The port's notification has no such flag, and
+    its callback waits for the port lock, which the registering thread holds. Only the
+    adapter's own notification has the flag, and that one is never ended from inside. [DOC]
 
 18. A pipe that is done with its port, or dead, gives it back and looks once more,
     so that a waiting port gets the pipe.
@@ -281,6 +303,26 @@ touched.
     are allowed; the model accepts them.
 20. If no screen at all has a path and Windows still makes source 0 visible, the panel
     shows its last picture. The call is passed on unchanged, as without monitors.
+
+**After the second review**
+
+21. An old mode that is no longer possible, though nobody waits for an answer: the
+    monitor is reported gone and comes back, so that Windows chooses again. Otherwise
+    it would be "connected" and black.
+22. A flip without planes makes the monitor black. The recorded crash EXP955 shows when
+    Windows sends it: `DxgkDestroyAllocation` switches the planes off because the
+    picture's memory goes away. The panel keeps its last picture there, because its
+    broker cannot take a plane off.
+23. A second start without a removal frees the old pipes before the panel's code
+    starts, and only when no processor is in the interrupt routine any more.
+24. When the adapter leaves D0, and at a shutdown, all pipes stop: hidden, coprocessor
+    reset, port given back. We do not rely on a restart resetting this block. It takes
+    2 s at most, writes nothing to the registry (closed by then, EXP2405), and a second
+    call does nothing. The panel's code gets its call unchanged, afterwards. At D0 the
+    pipes start again, with the same ports. A worker that is stuck for longer than 2 s
+    is left behind: then the pipe may still be reading when the machine goes down.
+25. One processor at a time reads a pipe's messages. The two lines need not share one
+    interrupt lock; the second processor leaves, and the level line calls again.
 
 **Model**
 
@@ -305,6 +347,10 @@ fail. 149 did (three of them by a run that did not end). The other eleven:
 - For the same reason two more are not in the list: the memory barrier before the wait
   for the interrupt routine, and that wait before the last DPCs are flushed. Both were
   found by reading, not by a test.
+
+The second review added 21 safeguards; each was removed once, and a test noticed every
+one. The wait before the old pipes are freed is tested with a real second processor (a
+thread). The 160 older ones have not been repeated as a whole on this state.
 
 Besides the written stories, 1000 random stories of each of two kinds passed; the last
 state was run with 300 of each.
