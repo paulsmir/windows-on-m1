@@ -333,8 +333,9 @@ headers and runs them on a model of the kernel, of Windows' display part, of the
 firmware and of the ports, on one deterministic clock. This is a model, not
 recorded behaviour: no recording of the external DCP exists yet (E2_STATE.md).
 
-Each of 160 safeguards of the Windows part was removed once, and the tests had to
-fail. 149 did (three of them by a run that did not end). The other eleven:
+Each of 179 safeguards of the Windows part, those of the second review included, was
+removed once, and the tests had to fail. 168 did (three of them by a run that did not
+end within 900 s of processor time; the normal run needs about 50 s). The other eleven:
 
 - Three only save work: the panel's code is called directly when no monitor has a
   path; the sizes of its source are not listed twice; an idle pipe's registers are not
@@ -350,9 +351,10 @@ fail. 149 did (three of them by a run that did not end). The other eleven:
   for the interrupt routine, and that wait before the last DPCs are flushed. Both were
   found by reading, not by a test.
 
-The second review added 21 safeguards; each was removed once, and a test noticed every
-one. The wait before the old pipes are freed is tested with a real second processor (a
-thread). The 160 older ones have not been repeated as a whole on this state.
+The wait before the old pipes are freed is tested with a real second processor (a
+thread). The removals were made on the code of `aca1e4987`, which also compiles and links
+with MSVC for ARM64 without a compiler or linker warning. One of them was noticed only
+after a test was added for it: the sync reports are off after a new start.
 
 Besides the written stories, 1000 random stories of each of two kinds passed; the last
 state was run with 300 of each.
