@@ -1792,14 +1792,23 @@ static int AdmissionUmdScreenMapBuffer(void *Context, APPLE_AGX_U64 Token,
   {
     /* measure-map-lock2-wait, one per map while the switch is on or a queue has
      * deferred work: {1 locked with pfnLock2Cb, +2 deferred work, +4 waited for
-     * its last use, proof left to the submission, KiB, last use, token} */
-    UINT way[5];
+     * its last use, proof left to the submission, KiB, last use, token,
+     * the way chosen before the lock (ADMISSION_UMD_LOCK2_WAY_*) | memory << 4:
+     * 0 a staging allocation, 1 the pool, 2 native staging, 3 private staging}.
+     * 2 and 3 are never locked. A way that is not 0 without the first word's 1
+     * on other memory is a pfnLock2Cb that Windows refused. */
+    UINT way[6];
     way[0] = (lock2 ? 1u : 0u) | (device->Lock2Ingress ? 2u : 0u) |
         (lockWay == ADMISSION_UMD_LOCK2_WAY_WAIT ? 4u : 0u);
     way[1] = buffer->ProofDeferred;
     way[2] = (UINT)(buffer->Bytes >> 10);
     way[3] = (UINT)buffer->LastUseFence;
     way[4] = (UINT)Token;
+    way[5] = (UINT)lockWay | (buffer->SystemDirect ? 1u << 4 : 0u);
+    if (buffer->PrivateStaging) way[5] = (UINT)lockWay | 3u << 4;
+#ifdef APPLE_AGX_NATIVE_STAGING
+    if (buffer->NativeStagingAddress) way[5] = (UINT)lockWay | 2u << 4;
+#endif
     ReleaseSRWLockExclusive(&device->ScreenBufferLock);
     if ((device->Lock2Mode != ADMISSION_UMD_LOCK2_OFF || device->Lock2Ingress) &&
         AdmissionUmdMeasureEnabled())

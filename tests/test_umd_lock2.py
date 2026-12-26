@@ -11,6 +11,7 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
   or without the submission being told to bring the repairs for it;
 - any change at all while the switch is 0, a switch that does not turn it off, or a
   default other than 2;
+- a receipt that takes a map without a lock for one that Windows refused;
 - once a queue has deferred work, a pfnLockCb of a map or of a staging copy: it
   waits for a Present that only our worker can release, which may be the caller;
 - there, a busy buffer locked before its own work ended, or its map granted after
@@ -28,8 +29,14 @@ from test_umd_deallocated_slot_no_evict import function
 SCREEN = (GPUVA.parent / 'umd_win32_screen.c').read_text()
 
 BODY = '#define _WIN64 1\n' + r'''static unsigned lock2_rejects;
-static void told(const char *name) { if (!strcmp(name, "reject-lock2")) ++lock2_rejects; }
-#define AdmissionUmdDiagnostic(name, ...) told(name)
+#ifdef APPLE_AGX_NATIVE_STAGING
+static int AdmissionUmdGpuvaWaitNativeStaging(ADMISSION_UMD_DEVICE *, uint64_t) { return 1; }
+#endif
+static unsigned way[6]; /* the last measure-map-lock2-wait */
+static void told(const char *name, HRESULT, const UINT *v, UINT n) {
+ if (!strcmp(name, "reject-lock2")) ++lock2_rejects;
+ if (!strcmp(name, "measure-map-lock2-wait")) { assert(n == 6); for (unsigned i = 0; i < 6; ++i) way[i] = v[i]; } }
+#define AdmissionUmdDiagnostic(name, ...) told(name, __VA_ARGS__)
 ''' + residency.EXTRA[:residency.EXTRA.index('int main() {')] + r'''
 static int kind; /* what the kernel holds: 0 none, 1 Lock, 2 Lock2 */
 static unsigned one, two, un1, un2, refuse2, null2, placed_out, unpublished;
@@ -120,6 +127,17 @@ int main() {
  { Bench b(0); refuse1 = 1; assert(!b.map() && one == 1 && !two && !kind && !b.s.Lock2Held); }        /* its own buffer: a plain failure */
  { Bench b(0); b.s.Flags |= AppleAgxWin32BufferShareable; refuse1 = refuse2 = 1; assert(!b.map() && one == 1 && two == 1 && !kind); }
  { Bench b(0); b.d.Lock2Ingress = 1; refuse2 = 1; lock2_rejects = 0; for (int i = 0; i < 1000; ++i) b.way(1, 1); assert(lock2_rejects == 4 + 7); } /* 8 to 512 */
+ /* the receipt: the way chosen before the lock and the memory, whatever the lock then did */
+ const auto row = [&](Bench &b, unsigned first, unsigned last) { memset(way, 0xee, sizeof(way));
+  assert(b.map() && way[0] == first && way[2] == b.s.Bytes >> 10 && way[4] == 10 && way[5] == last && b.unmap()); };
+ { Bench b(2); row(b, 1, 0x11); assert(way[1] == 1); b.s.LastUseFence = busy_until = 101; row(b, 0, 0x10); }  /* idle, then still running */
+ { Bench b(2); refuse2 = 1; row(b, 0, 0x11); }                                                       /* refused by Windows */
+ { Bench b(2); b.d.Lock2Ingress = 1; b.s.LastUseFence = busy_until = 101; row(b, 7, 0x12); }
+ { Bench b(2); b.d.Lock2Ingress = 1; b.s.SystemDirect = FALSE; b.s.StagingAllocation = 0x100; row(b, 3, 0x01); }
+ { Bench b(2); b.d.Lock2Ingress = 1; b.s.SystemDirect = FALSE; b.s.PrivateStaging = (BYTE *)data; row(b, 2, 0x30); assert(!one && !two); }
+#ifdef APPLE_AGX_NATIVE_STAGING
+ { Bench b(2); b.d.Lock2Ingress = 1; b.s.SystemDirect = FALSE; b.s.NativeStagingAddress = (BYTE *)data; row(b, 2, 0x20); assert(!one && !two); }
+#endif
  puts("lock2: PASS");
 }
 '''
@@ -127,7 +145,8 @@ int main() {
 
 class Lock2(unittest.TestCase):
     def test_only_idle_buffers_and_always_the_matching_unlock(self):
-        residency.DirectMapResidency.run_replay(self, BODY)
+        for native in (False, True):
+            residency.DirectMapResidency.run_replay(self, BODY, native=native)
 
     def test_the_submission_brings_two_repairs_for_each_deferred_proof(self):
         ready = function(GPUVA.read_text(), 'native_held_ready')
