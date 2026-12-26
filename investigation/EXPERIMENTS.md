@@ -114058,3 +114058,12 @@ EXP3373 NOTE 2026-12-26 (two traced runs in the same boot, ordered by the archit
 - Refusals NONE over all of it, 0 resets, 0 bugchecks, dwm 1376 unchanged.
 Correction to the ACTUAL above: the statement that the present is never queued holds for the D3D9 case only.
 - Evidence: .local/experiments/EXP3373-vis/evidence/gdi (tr3 D3D9, tr4 D3D11, s0, s1, s2 receipts), local only.
+
+EXP3376 HARDWARE BEFORE 2026-12-26T16:05:08Z:
+Way back from GDI acceleration (EXP3373) and preparation for the owner at 20:00: the brightness image pair of EXP3372, Wom1Brightness=1, Wom1GdiAccel absent. GPU package 30.0.3134.0 (69024fdb0) stays bound as the working package; the STANDING package is 3133, way back 3133, then 3132, then 3119. Started from the Mac only, nothing is written to the boot partition.
+SINGLE VARIABLE against EXP3372: none, it is the same configuration again. Against EXP3373: the image and the two device values.
+HYPOTHESIS: brightness binds as in EXP3372 and Wom1GdiSurface word 1 is 0 again. WHY THIS HYPOTHESIS: 1. EXP3372 passed with the same files; 2. the GDI switch is read only at the start of the device (EXP3344).
+WHAT IS STILL UNKNOWN: whether the light of the panel follows the level. The owner looks at it: lowest levels, quick drag, brightness keys.
+EXPECTED: Wom1BrightnessReceipt [24]=1, [3]=1, [8]=4000, [9]=420000, [20]=0, [27]=0; Wom1GdiSurface word 1 = 0.
+STOP: panel or scan-out fault, DCP crash line, bugcheck, reset, any failed submission or swap. RECOVERY: delete the value, ordered end and start on the standing pair.
+- Launcher launch-kbd3376.sh sha256 bbaa49dc1521769d (launch-kbd.sh 7a1e552094f7eb2c); m1n1 76557cf142bc0fbf1e06833cb381e3fd0ef3b33c46526423517352fef68e5d1c; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 9d954e838.
