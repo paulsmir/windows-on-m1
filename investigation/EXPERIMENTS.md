@@ -113939,3 +113939,8 @@ EXP3368 HARDWARE BEFORE 2026-12-26T14:25:56Z: four Portal 2 replays on 30.0.3134
 - EXPECTED: the sum on the presenting thread falls from 6 to 7 s to below 1 s in L2, fps and gaps over 100 ms not worse. REJECTED if the sum stays within the difference of L0 and L0b.
 - STOP: reject-lock2, a new native allocation refusal, a wrong picture that L0 does not have, any refusal, reset, poison, bugcheck, dwm restarted. RECOVERY: the switch exists only in the game's process; 3133.
 - Tool .local/bench-tools/p2lock2 (SHA256SUMS sha256 6e6aa75a03ebf1f8fada39592238b1cbafff999210ea6a0d58861bb7d6e2f5c9). Evidence .local/experiments/EXP3368-p2lock2/. Saves compared before and after each run.
+
+EXP3365 NOTE 2026-12-26 (rulings of the architect after the owner's decision of today on the GravityMark cadence)
+- KEEP of 3134: INCONCLUSIVE by the rule fixed before the numbers (FULL condition met, worst short run 0.031 below), superseded by the new cadence. It is not a PASS. The control of 3133 on a fresh boot is not made now.
+- 3134 does not become standing. It stays installed as the working package; 3133 stays the standing package and the way back. The standing test comes with 3135.
+- New cadence: a normal package gets one short run after the functional steps (finds a drop of about 1 percent or more, then one FULL). Before a package becomes standing: one FULL of the candidate and one of the last accepted package, same evening, both on a fresh boot with the same preparation, limit control minus 0.2 percent, no condition on short runs.
