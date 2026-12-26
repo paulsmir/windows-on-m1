@@ -15,17 +15,24 @@ one render for each layer. A render with stencil alone, or with a depth buffer s
 than a colour target, needs a kernel driver with `AGX_WIN32_DEVICE_FEATURE_FREE_DEPTH`;
 without it this layer refuses the render (device lost). A colour target 0 smaller than
 the render (another attachment is larger) is still refused by the builder, step 15.
+`AGX_VK_INSPECT=1` (off by default, the guest series sets it) reads the streams, the
+pipelines and the preshaders of every compute job and render before Windows gets the
+job, and refuses one that uses a register, uniform or state nobody has set, or an
+address that is not mapped. What it cannot know, because the CPU never mapped the
+memory or an earlier GPU job may still write it, is counted as not checked and goes
+through; the counts are printed when the device closes. It disassembles under the lock
+of the device, so it is slow.
 One VkDevice at a time in a process, because Windows gives a process one GPU
 address space and the driver uses fixed addresses. Sparse binding is off.
 
 - `scripts/prepare-honeykrisp.py`: pristine Mesa to a Windows source tree; all
-  edits to Mesa are listed there and checked against `upstream.lock.json`.
+  edits to Mesa are listed there and checked against `upstream.lock.json`. The build
+  stops at a shift too wide for its type and at an enumerator of more than 32 bits
+  (`../scripts/enum-value-suppressions.txt` names the headers with a harmless bit 31).
 - `win32/`: the kernel layer behind the Asahi DRM UAPI: `agx_win32_kernel.c`
   (checks, handles, bindings), `agx_win32_submit.c` (a command as the envelope
   of the kernel driver), `agx_win32_judge.c` (the parser and the job builder of the
-  kernel driver, asked before each render), `agx_win32_inspect.c` (reads the stream, the
-  pipelines and the preshaders of a compute job before it is sent; renders are not read
-  this way yet), `agx_win32_sync.c` (DRM syncobjs as points of one
+  kernel driver, asked before each render), `agx_win32_inspect.c` (a diagnostic, below), `agx_win32_sync.c` (DRM syncobjs as points of one
   monitored fence), two backends, and the headers that route libdrm and mmap
   calls to it.
 - `scripts/pregenerated-clc.py`, `pregenerated.lock.json`: the OpenCL C shader

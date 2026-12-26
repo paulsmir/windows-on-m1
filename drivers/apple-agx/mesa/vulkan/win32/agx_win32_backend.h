@@ -138,6 +138,8 @@ enum agx_win32_submit_mode {
    AGX_WIN32_SUBMIT_RENDER,
 };
 enum agx_win32_submit_mode agx_win32_backend_submit_mode(void);
+/* AGX_VK_INSPECT=1: every job goes through agx_win32_inspect.h first. */
+bool agx_win32_backend_inspects(void);
 /* The only sign that a check came to its end: the bench script looks for it. */
 #define AGX_WIN32_CHECKED "the KMD would run this job, AGX_VK_SUBMIT=check does not send it"
 

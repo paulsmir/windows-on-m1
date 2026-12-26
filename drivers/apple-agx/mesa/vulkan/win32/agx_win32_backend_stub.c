@@ -42,6 +42,13 @@ agx_win32_backend_submit_mode(void)
    return AGX_WIN32_SUBMIT_NONE;
 }
 
+bool
+agx_win32_backend_inspects(void)
+{
+   char word[8];
+   return GetEnvironmentVariableA("AGX_VK_INSPECT", word, sizeof(word)) == 1 && word[0] == '1';
+}
+
 struct agx_win32_device {
    volatile LONG64 fence;
    enum agx_win32_submit_mode mode;

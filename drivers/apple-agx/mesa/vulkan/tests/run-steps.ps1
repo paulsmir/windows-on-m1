@@ -12,16 +12,22 @@
 # driver with scenes builds). check asks about each; one also runs each on the GPU
 # with every pixel compared, one after the other; all adds 20 rounds of each.
 # Draws 7 to 9 need a kernel driver with AGX_WIN32_DEVICE_FEATURE_FREE_DEPTH.
-param([Parameter(Mandatory)][int]$Step,[ValidateSet('check','one','all')][string]$Until='check',[string]$Draws='1,2,3,4,5,6,10,11,12,13')
+#
+# -Kernel is the SHA-256 of the .sys that must be running: only a package whose read
+# of the GPU's fault registers is safe (arch/gpu-recovery). Both receipts of a hang
+# (Wom1GpuFaultInfoRead, Wom1GpuHangStream) must be on; the driver reads them at start.
+param([Parameter(Mandatory)][int]$Step,[ValidateSet('check','one','all')][string]$Until='check',[string]$Draws='1,2,3,4,5,6,10,11,12,13',
+  [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$Kernel)
 $ErrorActionPreference='Stop'; Set-Location $PSScriptRoot
 $env:AGX_VK_DEVICE=''
+$env:AGX_VK_INSPECT='1' # every job is looked at before Windows sees it
 # What the kernel driver and Windows write down when a job goes wrong. The driver
 # writes from a worker, so look a little later. A change stops the series.
 $key='HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0002\0\Device Parameters'
 function Notes{
   Start-Sleep -Seconds 3
   $values=Get-ItemProperty $key; $notes=[ordered]@{}
-  foreach($n in 'Wom1GpuFault','Wom1GpuFaultMapping','Wom1GpuFaultMappingLast','Wom1GpuReset','Wom1G4SubmitFailure','Wom1G4BindRefusal','Wom1FirmwareRecovery'){
+  foreach($n in 'Wom1GpuFault','Wom1GpuFaultMapping','Wom1GpuFaultMappingLast','Wom1GpuReset','Wom1G4SubmitFailure','Wom1G4BindRefusal','Wom1FirmwareRecovery','Wom1GpuHangStreamData'){
     $notes[$n]=if($null -eq $values.$n){'none'}else{[BitConverter]::ToString([byte[]]$values.$n) -replace '-'} }
   $f=$values.Wom1G4SubmitFailure
   $notes['refused submits']=if($null -eq $f){0}else{[BitConverter]::ToUInt32([byte[]]$f,56)}
@@ -60,6 +66,15 @@ function Run($exe,$arguments,$seconds,$message,$line){
 foreach($line in Get-Content SHA256SUMS){
   $sum,$file=$line -split '\s+',2
   if((Get-FileHash $file -Algorithm SHA256).Hash -ne $sum){ Write-Output "STEP$Step STOP hash $file"; exit 1 }
+}
+$driver=@(Get-CimInstance Win32_SystemDriver -Filter "Name='AppleAgxAdmission'")
+if($driver.Count -ne 1 -or $driver[0].State -ne 'Running'){ Write-Output "STEP$Step STOP the kernel driver does not run"; exit 1 }
+$file=$driver[0].PathName -replace '^\\\?\?\\','' -replace '^\\SystemRoot',"$env:SystemRoot"
+$sum=(Get-FileHash $file -Algorithm SHA256).Hash
+if($sum -ne $Kernel){ Write-Output "STEP$Step STOP the kernel driver is $sum"; exit 1 }
+$switches=Get-ItemProperty $key
+foreach($n in 'Wom1GpuFaultInfoRead','Wom1GpuHangStream'){
+  if($switches.$n -ne 1){ Write-Output "STEP$Step STOP $n is not 1: set it and restart Windows"; exit 1 }
 }
 $first=Notes
 foreach($n in $first.Keys){ $v="$($first[$n])"; "at the start ${n}: $(if($v.Length -gt 40){$v.Substring(0,40)+'...'}else{$v})" }

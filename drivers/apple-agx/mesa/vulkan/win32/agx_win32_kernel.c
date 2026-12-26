@@ -74,6 +74,9 @@ struct kernel_file {
    uint32_t next_slot;
    APPLE_AGX_G4_PRIVATE_LEASE leases[AGX_WIN32_SLOTS]; /* of renders; SceneId 0: none */
    struct agx_win32_judge *judge;
+
+   bool inspect; /* AGX_VK_INSPECT=1 */
+   uint32_t inspected, unchecked; /* jobs */
 };
 
 static struct kernel_file files[MAX_FILES];
@@ -163,6 +166,7 @@ agx_win32_open(void)
       memset(file, 0, sizeof(*file));
       file->backend = backend;
       if (!backend->open(&file->device, &file->info)) {
+         file->inspect = agx_win32_backend_inspects();
          file->syncs = agx_win32_syncs_create(backend, file->device);
          if (file->syncs) {
             mtx_init(&file->lock, mtx_plain);
@@ -197,6 +201,9 @@ agx_win32_close(int fd)
    if (!file)
       return;
 
+   if (file->inspected)
+      fprintf(stderr, "agx_win32: %u jobs inspected, %u of them not checked completely\n",
+              file->inspected, file->unchecked);
    if (file->attached)
       detach(file);
    for (uint32_t i = 0; i < file->bo_capacity; ++i)
@@ -570,6 +577,31 @@ cpu_view(void *context, uint32_t handle)
    return bo ? bo->map : NULL;
 }
 
+/* EINVAL for a job that could hang the GPU. One that cannot be judged goes on. */
+static int
+inspect(struct kernel_file *file, const struct agx_win32_render *render, uint64_t stream)
+{
+   if (!file->inspect)
+      return 0;
+
+   uint64_t done;
+   const struct agx_win32_inspector inspector = {
+      .vm = &file->vm, .view = cpu_view, .context = file,
+      .settled = !file->backend->fence_done(file->device, &done) && done >= file->last_value};
+   int error;
+   if (render) {
+      struct drm_asahi_cmd_render command;
+      static_assert(sizeof(command) == sizeof(render->render), "the same struct");
+      memcpy(&command, &render->render, sizeof(command));
+      error = agx_win32_inspect_render(&inspector, &command);
+   } else {
+      error = agx_win32_inspect_compute(&inspector, stream);
+   }
+   ++file->inspected;
+   file->unchecked += error == EAGAIN;
+   return error == EAGAIN ? 0 : error;
+}
+
 /* One command. What it waits for is either reached or an earlier job
  * of the same context, which Windows and the firmware run first. */
 static int
@@ -614,13 +646,13 @@ submit(struct kernel_file *file, const struct drm_asahi_submit *submit)
    } else {
       error = agx_win32_compose_compute(submit, &file->vm, file->objects, file->object_count,
                                         job.command_va, &envelope);
-      if (!error)
-         error = agx_win32_inspect_compute(&file->vm, cpu_view, file,
-                                           envelope.Compute.CdmCtrlStreamBase);
       job.command_size = sizeof(envelope.Native) + sizeof(envelope.Compute);
       job.private_data = &envelope;
       job.private_size = sizeof(envelope);
    }
+   if (!error)
+      error = inspect(file, is_render ? &render : NULL,
+                      is_render ? 0 : envelope.Compute.CdmCtrlStreamBase);
    if (error)
       return note(file, "the translation of a command", error);
    error = note(file, "the wait for a command slot",

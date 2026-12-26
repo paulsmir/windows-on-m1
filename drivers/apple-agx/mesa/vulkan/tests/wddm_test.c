@@ -1802,19 +1802,33 @@ closed:
 struct hung_job {
    struct agx_win32_binding items[5];
    uint8_t memory[5][0x4000];
+   unsigned hidden; /* a bit per BO that the CPU never mapped */
+   bool running; /* an earlier job may still write */
 };
 
 static const void *
 hung_view(void *context, uint32_t bo)
 {
-   return ((struct hung_job *)context)->memory[bo - 1];
+   const struct hung_job *job = context;
+   return job->hidden & 1u << (bo - 1) ? NULL : job->memory[bo - 1];
 }
 
 static int
 inspect(struct hung_job *job)
 {
    const struct agx_win32_vm vm = {job->items, 5, 5};
-   return agx_win32_inspect_compute(&vm, hung_view, job, job->items[1].va);
+   const struct agx_win32_inspector by = {&vm, hung_view, job, !job->running};
+   return agx_win32_inspect_compute(&by, job->items[1].va);
+}
+
+/* The programs of `job` for the load and store of the tiles, and the vertex
+ * stream at 0x400 of the stream's BO. */
+static int
+inspect_draws(struct hung_job *job, struct drm_asahi_cmd_render *render)
+{
+   const struct agx_win32_vm vm = {job->items, 5, 5};
+   const struct agx_win32_inspector by = {&vm, hung_view, job, !job->running};
+   return agx_win32_inspect_render(&by, render);
 }
 
 static void
@@ -1855,6 +1869,8 @@ inspections(void)
 
    job = good;
    CHECK(inspect(&job) == EINVAL); /* the job that hung */
+   job.running = true; /* behind its render, as it was */
+   CHECK(inspect(&job) == EINVAL);
    put(&good, 0, LOAD + 7, 0x0c, 1); /* bit 58: the offset 48 is a constant */
    job = good;
    CHECK(!inspect(&job));
@@ -1864,24 +1880,63 @@ inspections(void)
       edit;                                                                    \
       CHECK(inspect(&job) == EINVAL);                                          \
    } while (0)
-   BAD(put(&job, 0, LOAD + 1, 8, 1));                  /* ts8 of 8 */
-   BAD(put(&job, 0, LOAD + 7, 0x14, 1));               /* an unset uniform */
-   BAD(put(&job, 2, 8, 0x2fffb53fc0, 8));              /* 24 bytes end above the mapping */
-   BAD(put(&job, 2, 8, 0, 8));                         /* an empty descriptor set */
-   BAD(put(&job, 0, LOAD + 8, 0, 2));                  /* no stop: runs into zeros */
-   BAD(put(&job, 0, 0x300, 0x1d | 8u << 20, 8));       /* uniforms at 0 */
-   BAD(put(&job, 0, 0x308, 0x9d | 1u << 20, 8));       /* samplers at 0 */
-   BAD(put(&job, 0, 0x316, 0xfdf80000, 4));            /* shader */
-   BAD(put(&job, 0, 0x322, 0xfdf80000, 4));            /* preshader */
-   BAD(put(&job, 0, 0x310, 0, 1));                     /* an unknown pipeline word */
-   BAD(put(&job, 1, 8, 0xfdf80000, 4));                /* pipeline */
-   BAD(put(&job, 1, 4, 3u << 27, 4));                  /* mode 3 */
-   BAD(put(&job, 1, 0, 0xa0000000, 4));                /* an unknown stream word */
-   BAD(put(&job, 1, 0, 0x20000000, 8));                /* a link to 0 */
-   BAD(put(&job, 1, 0, 0x2000002full | 0xffb10000ull << 32, 8)); /* a link to itself */
-   BAD((put(&job, 0, LOAD + 7, 0x10, 1), put(&job, 0, LOAD + 3, 0, 1))); /* the same, offset in r0 */
-   BAD(job.items[1].size = 36);                        /* the launch is cut */
+   /* What the code itself says is wrong whatever memory holds. The rest is wrong
+    * only when no earlier job can still write it. */
+#define STALE(edit)                                                            \
+   do {                                                                        \
+      BAD(edit);                                                               \
+      job.running = true;                                                      \
+      CHECK(inspect(&job) == EAGAIN);                                          \
+   } while (0)
+#define ALWAYS(edit)                                                           \
+   do {                                                                        \
+      BAD(edit);                                                               \
+      job.running = true;                                                      \
+      CHECK(inspect(&job) == EINVAL);                                          \
+   } while (0)
+   ALWAYS(put(&job, 0, LOAD + 1, 8, 1));               /* ts8 of 8 */
+   ALWAYS(put(&job, 0, LOAD + 7, 0x14, 1));            /* an unset uniform */
+   ALWAYS((put(&job, 0, LOAD + 7, 0x10, 1), put(&job, 0, LOAD + 3, 0, 1))); /* the same, offset in r0 */
+   STALE(put(&job, 2, 8, 0x2fffb53fc0, 8));            /* 24 bytes end above the mapping */
+   STALE(put(&job, 2, 8, 0, 8));                       /* an empty descriptor set */
+   STALE(put(&job, 0, 0x300, 0x1d | 8u << 20, 8));     /* uniforms at 0 */
+   STALE(put(&job, 0, 0x308, 0x9d | 1u << 20, 8));     /* samplers at 0 */
+   STALE(put(&job, 0, 0x316, 0xfdf80000, 4));          /* shader */
+   STALE(put(&job, 0, 0x322, 0xfdf80000, 4));          /* preshader */
+   STALE(put(&job, 0, 0x310, 0, 1));                   /* an unknown pipeline word */
+   STALE(put(&job, 1, 8, 0xfdf80000, 4));              /* pipeline */
+   STALE(put(&job, 1, 4, 3u << 27, 4));                /* mode 3 */
+   STALE(put(&job, 1, 0, 0xa0000000, 4));              /* an unknown stream word */
+   STALE(put(&job, 1, 0, 0x20000000, 8));              /* a link to 0 */
+   STALE(put(&job, 1, 0, 0x2000002full | 0xffb10000ull << 32, 8)); /* a link to itself */
+   STALE(job.items[1].size = 32);                      /* the launch is cut */
+   /* An instruction that the disassembler does not know is no proof */
+   job = good;
+   put(&job, 0, LOAD + 8, 0, 2);
+   CHECK(inspect(&job) == EAGAIN);
+   /* Nor is memory that the CPU does not see: in turn code, stream, uniforms and,
+    * which the check does not read, descriptors and samplers. */
+   static const int unseen[5] = {EAGAIN, EAGAIN, EAGAIN, 0, 0};
+   for (unsigned i = 0; i < 5; ++i) {
+      job = good;
+      job.hidden = 1u << i;
+      CHECK(inspect(&job) == unseen[i]);
+   }
+   /* The first launch may write what the second one reads */
+   job = good;
+   memcpy(job.memory[1] + 4 + 32, stream + 1, 4 * 8);
+   put(&job, 1, 4 + 64, 0x40000000, 8);
+   CHECK(!inspect(&job));
+   put(&job, 1, 4 + 32 + 4, 0xfdf80000, 4);
+   CHECK(inspect(&job) == EAGAIN);
+   memcpy(job.memory[0] + 0x800, job.memory[0], 0x400);
+   put(&job, 0, 0x800 + LOAD + 7, 0x08, 1);
+   put(&job, 0, 0x800 + 0x31e, 0x38 | 0xc08000ull << 8 | 0xfde80900ull << 32, 8);
+   put(&job, 1, 4 + 32 + 4, 0xfde80b00, 4);
+   CHECK(inspect(&job) == EINVAL); /* but not the code: r24 again */
 #undef BAD
+#undef STALE
+#undef ALWAYS
    /* an offset in a declared register: only the GPU knows it */
    job = good;
    put(&job, 0, LOAD, 0x1000ed, 4);
@@ -1896,16 +1951,97 @@ inspections(void)
    CHECK(!inspect(&job));
    put(&job, 1, 16, 0xffb23ff8, 4);
    CHECK(inspect(&job) == EINVAL);
-   /* a stream that the GPU writes and that returns is not read */
+   /* a stream that the GPU writes and that returns is not read, what follows is */
    job = good;
    const uint32_t call[] = {0x30000000, 0, 0x40000000, 0};
    memcpy(job.memory[1], call, sizeof(call));
-   CHECK(!inspect(&job));
+   CHECK(inspect(&job) == EAGAIN);
+   put(&job, 1, 8, 0xa0000000, 4);
+   CHECK(inspect(&job) == EAGAIN);
    /* a link to a second stream */
    job = good;
    memcpy(job.memory[1] + 0x200, stream, sizeof(stream));
    put(&job, 1, 0, 0x2000002full | 0xffb10200ull << 32, 8);
    CHECK(!inspect(&job));
+
+   /* Renders with the same programs. The vertex stream: barrier, state (restart
+    * index, both shader words, "unknown": 5 words and one of padding),
+    * a state record, an indexed draw, an indirect one, terminate. The record: one
+    * viewport, output select, both varying counts, cull, the fragment shader,
+    * output size. */
+   const uint32_t vdm[] = {
+      0x20000008,
+      0x40000027, ~0u, 1u << 1 | 1u << 4 | 1u << 9 | 1u << 12, 0xfde80300, 1, 0,
+      0x0000002f | 23u << 8, 0xffb10800,
+      0x61f2062f, 0xffb20100, 3, 1, 0, 64,
+      0x6400062f, 0x2f, 0xffb20200,
+      0xc0000000};
+   uint32_t record[23] = {1u << 8 | 1u << 11 | 1u << 17 | 1u << 18 | 1u << 19 | 1u << 21 |
+                          1u << 23 | 1u << 27};
+   record[1 + 1 + 7 + 4 + 0] = 1u << 1 | 1u << 4 | 1u << 9 | 1u << 12 | 2u << 16;
+   record[1 + 1 + 7 + 4 + 1] = 0xfde80300;
+   record[1 + 1 + 7 + 4 + 2] = 0xfde80400;
+   enum { VDM = 0x400, VERTEX = VDM + 16, RECORD = 0x800, FRAGMENT = RECORD + 4 * 13 + 4 };
+   const uint32_t counts = vdm[3];
+   const struct drm_asahi_cmd_render sound = {
+      .vdm_ctrl_stream_base = bases[1] + VDM, .bg = {0xfde80304, counts},
+      .eot = {0xfde80304, counts}, .partial_bg = {0xfde80304, counts},
+      .partial_eot = {0xfde80304, counts}};
+   struct drm_asahi_cmd_render render = sound;
+   const uint32_t record_words = 1 + 1 + 7 + 4 + 4 + 1;
+   memcpy(good.memory[1] + VDM, vdm, sizeof(vdm));
+   put(&good, 1, VDM + 28, 0x2f | record_words << 8, 4);
+   memcpy(good.memory[1] + RECORD, record, 4 * record_words);
+   /* a second set of programs, with the preshader that hung, for one user at a time */
+   memcpy(good.memory[0] + 0x800, good.memory[0], 0x400);
+   put(&good, 0, 0x800 + LOAD + 7, 0x08, 1);
+   put(&good, 0, 0x800 + 0x31e, 0x38 | 0xc08000ull << 8 | 0xfde80900ull << 32, 8);
+#define DRAWS(result, settled, edit)                                           \
+   do {                                                                        \
+      job = good;                                                              \
+      render = sound;                                                          \
+      edit;                                                                    \
+      CHECK(inspect_draws(&job, &render) == (settled));                        \
+      job.running = true;                                                      \
+      CHECK(inspect_draws(&job, &render) == (result));                         \
+   } while (0)
+   DRAWS(0, 0, (void)0);
+   DRAWS(EINVAL, EINVAL, put(&job, 1, VERTEX, 0xfde80b00, 4));
+   DRAWS(EINVAL, EINVAL, put(&job, 1, FRAGMENT, 0xfde80b00, 4));
+   DRAWS(EINVAL, EINVAL, render.bg.usc = 0xfde80b04);
+   DRAWS(EINVAL, EINVAL, render.eot.usc = 0xfde80b04);
+   DRAWS(EINVAL, EINVAL, render.partial_bg.usc = 0xfde80b04);
+   DRAWS(EINVAL, EINVAL, render.partial_eot.usc = 0xfde80b04);
+   DRAWS(EINVAL, EINVAL, (put(&job, 0, LOAD + 1, 8, 1), put(&job, 1, VERTEX - 4, 2u << 4 | 1u << 12, 4),
+                          put(&job, 1, FRAGMENT - 4, 2u << 4 | 1u << 12, 4),
+                          render.bg.rsrc_spec = render.eot.rsrc_spec = render.partial_bg.rsrc_spec =
+                             2u << 4 | 1u << 12)); /* ts8: too many for the last program alone */
+   DRAWS(0, 0, render.partial_eot.usc = 0);
+   DRAWS(EAGAIN, EINVAL, put(&job, 1, VDM, 0xe0000000, 4));          /* an unknown block */
+   DRAWS(EAGAIN, EINVAL, put(&job, 1, VDM, 0x28000000, 4));          /* a return */
+   DRAWS(EAGAIN, EINVAL, put(&job, 1, VDM + 4, 0x40000067, 4));      /* an unknown state */
+   DRAWS(EAGAIN, EINVAL, put(&job, 1, VERTEX, 0xfdf80000, 4));
+   DRAWS(EAGAIN, EINVAL, put(&job, 1, FRAGMENT, 0xfdf80000, 4));
+   DRAWS(EAGAIN, EINVAL, put(&job, 1, FRAGMENT + 4, 0xfdf80000, 4)); /* coefficients */
+   DRAWS(EAGAIN, EINVAL, put(&job, 1, VDM + 32, 0xfff80000, 4));     /* the record */
+   DRAWS(EAGAIN, EINVAL, put(&job, 1, VDM + 29, record_words + 1, 1)); /* its size */
+   DRAWS(EAGAIN, EINVAL, put(&job, 1, RECORD, record[0] | 1u << 9, 4));
+   DRAWS(EAGAIN, EAGAIN, put(&job, 1, VDM + 29, 0, 1));
+   DRAWS(EAGAIN, EINVAL, put(&job, 1, VDM + 40, 0xfff80000, 4));     /* indices */
+   DRAWS(0, 0, (put(&job, 1, VDM + 40, 0xfff80000, 4), put(&job, 1, VDM + 56, 0, 4))); /* none */
+   DRAWS(EAGAIN, EINVAL, put(&job, 1, VDM + 68, 0xffb23ff8, 4));     /* sizes of a draw */
+   DRAWS(EAGAIN, EINVAL, render.vdm_ctrl_stream_base = bases[1] + 0x3ffc);
+   DRAWS(EAGAIN, EAGAIN, put(&job, 1, VDM + 36, 0xa0000000, 4));     /* tessellation */
+   DRAWS(EAGAIN, EAGAIN, put(&job, 1, VDM + 36, 0x62000000, 4));     /* unknown draw words */
+   DRAWS(EAGAIN, EAGAIN, put(&job, 1, VDM + 36, 0x90000000, 8));     /* a call */
+   DRAWS(EAGAIN, EAGAIN, job.hidden = 1u << 0);
+   DRAWS(EAGAIN, EAGAIN, job.hidden = 1u << 1);
+   DRAWS(EAGAIN, EAGAIN, job.hidden = 1u << 2);
+   /* a link to a second stream, whose vertex shader keeps the counts */
+   DRAWS(EINVAL, EINVAL, (put(&job, 1, VDM + 28, 0x8000002full | 0xffb10700ull << 32, 8),
+                          put(&job, 1, 0x700, 0x40000004ull | 0xfde80b00ull << 32, 8),
+                          put(&job, 1, 0x708, 0xc0000000, 4)));
+#undef DRAWS
 }
 
 /* Jobs that must be refused before Windows sees them. */
@@ -1941,9 +2077,6 @@ submit_refusals(void)
    REFUSE(c.compute.cdm_ctrl_stream_base = a.va + UNIT, EINVAL);
    REFUSE(c.compute.cdm_ctrl_stream_base += 2, EINVAL);
    REFUSE(c.compute.cdm_ctrl_stream_end = a.va, EINVAL);
-   /* no stream there: only agx_win32_inspect.c finds this one */
-   REFUSE((c.compute.cdm_ctrl_stream_base += 0x140, c.compute.cdm_ctrl_stream_end += 0x140),
-          EINVAL);
    /* only the parser of the kernel driver finds these */
    REFUSE((c.compute.sampler_heap = a.va, c.compute.sampler_count = 1025), EINVAL);
    REFUSE((c.compute.sampler_heap = a.va + UNIT - 16, c.compute.sampler_count = 2), EINVAL);
@@ -2053,6 +2186,53 @@ submit_refusals(void)
       agx_win32_close(fd);
       end();
    }
+}
+
+/* AGX_VK_INSPECT: what is wrong is refused, what cannot be judged goes on. */
+static void
+inspected_jobs(void)
+{
+   struct buffer a = {.units = 1}, b = {.units = 5};
+   SetEnvironmentVariableA("AGX_VK_SUBMIT", "render");
+   for (unsigned on = 0; on < 2; ++on) {
+      SetEnvironmentVariableA("AGX_VK_INSPECT", on ? "1" : NULL);
+      begin(1, 0, 0);
+      model.finish_waits = true;
+      int fd = open_queue();
+      CHECK(fd >= 0 && !make_buffer(fd, &a, 0, true) && !make_buffer(fd, &b, 1, true));
+      /* zeros are neither a launch nor a state record */
+      struct command job = make_command(&a);
+      job.compute.cdm_ctrl_stream_base = a.va + UNIT - 4;
+      job.compute.cdm_ctrl_stream_end = a.va + UNIT;
+      struct render_command render = make_render(&a, &b, 64, 64, 4);
+      render.render.vdm_ctrl_stream_base = a.va + UNIT - 4;
+      const int result = on ? -1 : 0;
+      CHECK(send_command(fd, &job, NULL, 0, 0) == result && (!on || errno == EINVAL));
+      model_reach(model.signalled);
+      CHECK(send_render(fd, &render, NULL, 0, 0) == result && (!on || errno == EINVAL));
+      CHECK(model.job_total == (on ? 0 : 2) && !agx_win32_lost(fd));
+      model_reach(model.signalled);
+      const struct command good = make_command(&a);
+      CHECK(!send_command(fd, &good, NULL, 0, 0));
+      /* that one still runs and may write the streams */
+      const unsigned before = model.job_total;
+      CHECK(!send_command(fd, &job, NULL, 0, 0) && !send_render(fd, &render, NULL, 0, 0) &&
+            model.job_total == before + 2);
+      model_reach(model.signalled);
+      CHECK(send_command(fd, &job, NULL, 0, 0) == result);
+      /* a stream that the CPU never saw */
+      struct drm_asahi_gem_create create = {.size = UNIT};
+      CHECK(!agx_win32_ioctl(fd, DRM_IOCTL_ASAHI_GEM_CREATE, &create));
+      const struct buffer unseen = {.units = 1, .handle = create.handle,
+                                    .va = (128ull << 30) + (2ull << 24)};
+      CHECK(!bind_buffer(fd, &unseen, unseen.va, DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE));
+      const struct command dark = make_command(&unseen);
+      model_reach(model.signalled);
+      CHECK(!send_command(fd, &dark, NULL, 0, 0));
+      agx_win32_close(fd);
+      end();
+   }
+   SetEnvironmentVariableA("AGX_VK_INSPECT", NULL);
 }
 
 /* Renders that must be refused before Windows sees them; none keeps its scene. */
@@ -2286,6 +2466,9 @@ main(void)
    freopen("NUL", "w", stderr); /* the refusals below are intended */
    SetEnvironmentVariableA("AGX_VK_SUBMIT", "compute");
    inspections();
+   inspected_jobs();
+   SetEnvironmentVariableA("AGX_VK_SUBMIT", "compute");
+   SetEnvironmentVariableA("AGX_VK_INSPECT", "1");
    submit_refusals();
    printf("refused jobs: none reaches Windows\n");
    unsigned jobs = 0, touches = 0, most = 0;
@@ -2308,6 +2491,7 @@ main(void)
    }
    printf("%u single failures of submissions: ok\n", total);
 
+   SetEnvironmentVariableA("AGX_VK_INSPECT", NULL);
    render_refusals();
    printf("refused renders: none reaches Windows, none keeps a scene\n");
    SetEnvironmentVariableA("AGX_VK_SUBMIT", "render");
