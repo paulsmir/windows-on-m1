@@ -113785,3 +113785,12 @@ EXP3357 CORRECTION 2026-12-26T11:47:25Z: the compile lines are mostly waiting fo
 - On the presenting thread the compile lines hold 6.4 to 6.7 s of such waits in A2, C and E, almost all later than 5 s after the start of the recording. So the statement that the vertex program is processed again about 8 times is withdrawn.
 - In the first 5 s it is different: in E 827 ms of compile lines hold 53 ms of lock waits. There it is real compile work, and with the filled cache it was 323 ms, 106 ms of them lock waits.
 - EXP3356 stands: its 792 ms gap is in this first part, and in its 305 ms gap the thread ran 247 ms.
+
+EXP3358 HARDWARE ACTUAL 2026-12-26 (captures with the disk cache off, on, off; 30.0.3133.0, boot EXP3354-vis, 11:45:49Z to 12:00:55Z)
+- All three replays: 0 resets, dwm 1380 the same, saves unchanged. 33 captures each.
+- The solid green counter box comes back in ALL three. F1 off: captures 8, 9, 20, 21, 23, 28. F2 on: 6, 8, 9, 20, 23. F3 off: 8, 9, 20, 21, 23, 28. Demo times, the same in all runs within 0.2 s: 6 at 33.3 s, 8 at 44.3, 9 at 49.8, 20 at 110.3, 21 at 115.8, 23 at 126.8, 28 at 154.3.
+- Verdict: the hypothesis is rejected, the disk cache is not the cause. The remark on C in EXP3357 is withdrawn as a cache failure.
+- What the wrong captures share, by eye in the captures looked at: the player carries an object and the game shows no crosshair. The missing crosshair is then probably the game's own behaviour. In F2 the box is wrong at capture 6 and right at 21, and the picture shows a carried cube at 6 and none at 21, so it follows the content and not the time.
+- LIKELY, not proven: the counter is drawn by the Steam overlay after the game's last draw, and a state left by the game differs when no crosshair was drawn. Whether our driver, D3D9On12 or the overlay loses the state is open; no other GPU was compared.
+- F3: Wom1G3PrivateAcquireFailure changed, one reject-private-escape with one scene-wait line directly after it on the same thread. By the rule of the architect this is counted and no stop. Refusal receipts unchanged.
+- Information only, the Mac was busy: gaps over 100 / 300 / 700 ms F1 29/6/1, F2 14/2/0, F3 26/4/1; F2 691 hits of 705.
