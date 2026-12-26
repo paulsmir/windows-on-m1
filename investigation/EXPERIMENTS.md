@@ -114327,3 +114327,12 @@ EXP3389 NOTE 2026-12-26 (30.0.3135.0, step 6 of the kit sheet with late pressure
 - The replay itself: CHECK_OK, 48.7 fps, one picture viewed and correct, no reset, no bugcheck, same dwm, no private refusal; after it 827 of 1024 pool units used, largest free run 77.
 - Gaps: 13 over 100 ms, longest 1974 ms at +2.3 s and 933 ms at +1.4 s, both before the holder started; 733 ms at +22.4 s, while it held memory. The disk cache answered 496 of 497. The replay s5w of EXP3386 with the same warm cache had 611 ms as its longest. This was the first start of the game after a restart of the machine, s5w was not; I did not test whether that is the cause.
 Verdict: step 6 stays not proven for 3135. LOCK2 under real memory shortage is still open.
+
+EXP3390 HARDWARE BEFORE 2026-12-26T21:29:40Z:
+Return to the image of tonight's Wi-Fi boots after the two silent headphone boots: m1n1 750619fa + Mu MUWLANMAC01 d911b738, Wi-Fi alone, GPU 30.0.3135.0 (1da348c40) stays bound. Started from the Mac only, nothing is written to the boot partition.
+GPU package 30.0.3135.0 is under test and not accepted; the STANDING package is 30.0.3133.0 with Mu 170a91b4, which is not started without the cable.
+SINGLE VARIABLE against EXP3389: the Mu image, back to MUWLANMAC01.
+HYPOTHESIS: the guest is as in EXP3386. WHY THIS HYPOTHESIS: the same pair with the same GPU package passed there. Nothing was installed for the headphone boots.
+EXPECTED: no APPL0006; no HV audio platform line; contract maps 61 and routes 13; only ACPI\APPL8900\0 with a problem; no ACPI, WHEA or bugcheck event.
+STOP: hang, bugcheck, SError, reset. Not reachable over Wi-Fi 15 minutes after the launch: read the m1n1 log, leave the machine as it is, no hard stop and no second try.
+- Launcher launch-kbd3390.sh sha256 53dffa54e88f26d7 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD a132621e8.
