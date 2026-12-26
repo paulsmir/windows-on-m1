@@ -114124,3 +114124,8 @@ EXP3381 NOTE 2026-12-26T19:13:34Z (S0 not passed, stop before any audible step)
 - Boot, preflight, beat check and steps 1 and 2 passed. S0 ran 19:12:10Z to 19:13:11Z: watch exit 0, RUN COUNTS, MUTE CONFIRMED, played_ms=60095, code 0xc8 on both sides in every line.
 - The judge ended with 1 for one reason: a jump in the samples at chunk 2250, frame 160, both sides. Chunk 2250 is the last completed one (2251 completions). The sheet allows a jump there, the tool only with a negative frame. 1 kHz as calculated: left V 0.2125 I 0.1672, right V 0.2259 I 0.1891 LSB peak.
 - The stop ran as planned: mute confirmed=1 amps_down=1, SpeakerProtection 0, endpoint gone, violations=0 link_faults=0 expiries=0. No audible step was started. The audio session is asked whether this is the harmless end of the stream.
+
+EXP3381 NOTE 2026-12-26T19:21Z (S0 counts, by the audio session and the architect; no second S0)
+- The jump lies 160 frames after the end of the last completed chunk, at 60.030 s, on a 10 ms boundary of Windows: the tone is over, silence fills the period, behind it lies the tone of one ring lap before. Calculated size 0.8530 of full scale, recorded 0.85305 on both sides. EXP3318 run 2 had the same jump at 60.050 s, just before the boundary.
+- This widens the old rule of the tool, but only for a jump whose place and size follow from the tone itself. Corrected judge sha256 21a717d2b04aa97b, commit af6070d4b: S0 RECORDING GOOD, SILENT RUN, exit 0. The old tool runs beside it, both outputs are kept. Decoder on the saved raw data: S-DMA ADDRESSES EQUAL, descriptor 0 at 0x00500000.
+- Scripts from here: KIT-SPK12B (step.sh, one step per start, each with the owner's own yes). Driver, player, watch, levels, limits and stop rules unchanged.
