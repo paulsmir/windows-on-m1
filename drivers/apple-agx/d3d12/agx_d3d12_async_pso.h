@@ -210,7 +210,11 @@ struct AgxD3d12AsyncPso {
         pool = nullptr;
         ReleaseSRWLockExclusive(&lock);
         if (last_work) {
-            WaitForThreadpoolWorkCallbacks(last_work, FALSE);
+            /* Cancelled: a callback whose thread has not begun. In an
+             * application's DllMain that thread cannot begin (it needs the
+             * loader lock), and there is no job left for it. `active` stays
+             * set, but nobody submits any more. */
+            WaitForThreadpoolWorkCallbacks(last_work, TRUE);
             CloseThreadpoolWork(last_work);
         }
         if (last_pool) CloseThreadpool(last_pool);

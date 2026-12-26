@@ -75,6 +75,11 @@ static DWORD WaitForMultipleObjects(DWORD n,const HANDLE*h,BOOL,DWORD ms){
 }
 static DWORD WaitForSingleObject(HANDLE h,DWORD ms){return WaitForMultipleObjects(1,&h,FALSE,ms);}
 static HANDLE CreateThread(void*,size_t,DWORD(*f)(void*),void*c,DWORD,DWORD*){auto*o=(Object*)CreateEventW(nullptr,1,0,nullptr);o->thread=new std::thread([=]{f(c);SetEvent(o);});return o;}
+typedef void*HMODULE;typedef const wchar_t*LPCWSTR;
+#define GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS 4
+static std::atomic<int> modules;static BOOL GetModuleHandleExW(DWORD,LPCWSTR,HMODULE*m){++modules;*m=&modules;return TRUE;}
+static BOOL FreeLibrary(HMODULE){--modules;return TRUE;}
+#define FreeLibraryAndExitThread(m,code) do{FreeLibrary(m);return code;}while(0) /* the last statement of the thread */
 static void forget(Object*); /* the kernel keeps its own reference to an event */
 static void CloseHandle(HANDLE h){auto*o=(Object*)h;forget(o);if(o->thread){o->thread->join();delete o->thread;}delete o;std::lock_guard<std::mutex> l(live_lock);--live;}
 static void Sleep(DWORD ms){std::this_thread::sleep_for(std::chrono::milliseconds(ms));}
@@ -147,6 +152,8 @@ struct D3D12DDI_HCOMMANDLIST{void*pDrvPrivate;}; struct D3D12DDI_HCOMMANDQUEUE{v
 using LONG_=int; static LONG InterlockedExchange(volatile LONG*p,LONG v){return __atomic_exchange_n(p,v,__ATOMIC_SEQ_CST);}
 static LONG InterlockedIncrement(volatile LONG*p){return __atomic_add_fetch(p,1,__ATOMIC_SEQ_CST);}
 static LONG InterlockedCompareExchange(volatile LONG*p,LONG v,LONG c){__atomic_compare_exchange_n(p,&c,v,false,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST);return c;}
+static LONG InterlockedDecrement(volatile LONG*p){return __atomic_sub_fetch(p,1,__ATOMIC_SEQ_CST);}
+#include "agx_d3d12_worker.h"
 struct Runtime{HANDLE handle;}; struct Callbacks{void(*pfnSetErrorCb)(Runtime,HRESULT);HRESULT(*pfnDestroyContextCb)(HANDLE,const D3DDDICB_DESTROYCONTEXT*);};
 struct AgxD3d12Device{const D3DDDI_DEVICECALLBACKS*kernel;Runtime runtime;UINT generation;void*owner;const Callbacks*callbacks;volatile LONG worker_error;};
 static std::vector<HRESULT> errors; static void AgxD3d12OwnerRecordError(AGX_D3D12_OWNER*,HRESULT){}
