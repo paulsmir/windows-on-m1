@@ -114081,3 +114081,9 @@ EXPECTED: MacSource 1, MacAcpiResult 0, CalSource 1, CalLen 2112, nothing staged
 STOP: SError, bugcheck, reset, wrong receipts. RECOVERY: standing Mu 170a91b4 with staging; the driver needs no change.
 Sheet: .local/handoff/wifi-bt/WIFI-FREE-SHEET.md.
 - Launcher launch-kbd3377.sh sha256 4016be0caf6ade71 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD f58dc0296.
+
+EXP3377 HARDWARE ACTUAL 2026-12-26 (Wi-Fi boot B: Mu MUWLANMAC01 d911b738, cable in, nothing staged, 30.0.3134.0 on m1n1 750619fa)
+- Boot PASS, chain end 16:12:07Z rc=0. Address from ACPI (MacSource 1, MacAcpiResult 0), calibration from ACPI (CalSource 1, 2112 bytes), nothing staged in the registry, device OK, driver 0.1.77.0, Bluetooth present, one profile. Wi-Fi disconnected with the cable in, the rule of Windows, as expected.
+- Fault count of the running m1n1 log by the corrected rule (SError, bugcheck, reset): 0. The first script had a wrong pattern for this count; it was corrected by the Wi-Fi line and the step was read again with it.
+- GPU driver code 0, dwm 1384.
+Verdict: confirmed. The staging over the cable is no longer needed. Not tested here: a start without the wired link (boot C) and the automatic connection.
