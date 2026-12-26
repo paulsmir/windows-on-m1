@@ -328,7 +328,11 @@ static void ModeDone(DEX_PIPE *p, DCP_STATUS status) {
   if (asked) {
     EndCommit(p, false);
   } else if (status == DcpInvalid) {
-    p->Want.On = false; /* it was possible once; do not try for ever */
+    /* It was possible once; do not try for ever.  Windows believes that this
+     * mode is on the screen, so the monitor goes and comes back: then Windows
+     * chooses again. */
+    p->Want.On = false;
+    p->Unplugged = true;
   }
 }
 

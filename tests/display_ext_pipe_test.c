@@ -694,7 +694,7 @@ static void NoLink(void) {
 /* A mode that fails, and a caller that does not wait to the end. */
 static void Commits(void) {
   DEX_MODE good, bad;
-  uint32_t done;
+  uint32_t done, starts;
 
   Where = "commits";
   NewWorld(true);
@@ -739,6 +739,20 @@ static void Commits(void) {
   Play(1000 * MS);
   CHECK(Same(&Pipe.Have, &bad));
   Restore();
+  Play(3000 * MS);
+  CHECK(Same(&Pipe.Have, &good) && Pipe.Open);
+  /* The mode that Windows believes in is no longer possible, and nobody waits
+   * for an answer: the monitor goes and comes back, once. */
+  done = W.Arrivals;
+  starts = Starts;
+  CHECK(W.Departures + 1 == W.Arrivals);
+  Pipe.Want.Timing = 9999;
+  Pipe.Known = false;
+  Pipe.Work = true;
+  Play(9000 * MS);
+  CHECK(W.Present && W.Arrivals == done + 1 && W.Departures == done);
+  CHECK(!Pipe.Open && !Pipe.Want.On && Starts == starts);
+  Commit(true); /* Windows chooses again */
   Play(3000 * MS);
   CHECK(Same(&Pipe.Have, &good) && Pipe.Open);
   CHECK(W.MaxGap <= PANEL_BOUND && W.Expired == 0);
