@@ -113624,3 +113624,9 @@ EXP3349 HARDWARE ACTUAL 2026-12-26 (second Portal 2 replay in boot EXP3346-vis, 
 - The driver log has 3 lines reject-private-escape 0x8876017c, each followed within 0.3 ms by a scene-wait line and then by normal frames. EXP3335 on 3132 and EXP3347 have none.
 - Units used in the pool before and after the game rows of this boot: 643, 784, 657, 761 with 7, 9, 8, 9 processes. No steady growth.
 Verdict: load gap explained by cold files. The refusal check did not pass by the letter of the stop rule; the game itself did not fail. No further run until the architect has ruled.
+
+EXP3349 NOTE 2026-12-26 (ruling of the architect on EXP3346 to EXP3349)
+- 30.0.3133.0 stays bound and is the working package. The standing package stays 30.0.3119.0.
+- The refusal is the documented lease reclaim path: 3 refusals, 3 scene-wait lines after them, no error to the game. New rule: Wom1G3PrivateAcquireFailure with decision 3 and as many scene-wait lines after a refusal as refusals is counted and reported, not a stop. Any other decision, a missing scene-wait line, a poison or a batch refusal stays a stop.
+- Limit formula 242 against 246 units held is a separate defect, planned for 3134.
+- Portal 2 speed: 45.8 and 46.5 fps against 46.7, first 60 s 36.5 and 38.8 against 39.2. Two runs, inside the expected spread, and no improvement.
