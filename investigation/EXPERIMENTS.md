@@ -113566,3 +113566,11 @@ EXP3345 HARDWARE BEFORE 2026-12-26T07:01:53Z: five GravityMark runs (three short
 - SINGLE VARIABLE for the comparison: the package. Same script for both sides: PAIR3133/pair.sh and keep.sh (SHA256SUMS sha256 1a8682855366dfc5caf953cf983b568825728623f53f5ca22018e7abf4159580). CPU time per process and the power source are read right before and after every run.
 - LIMITS, set before any 3133 number: FULL mean of 3133 at least this mean minus 0.2 percent, worst short run at least the worst here minus 0.3 percent, all runs on mains.
 - EXPECTED: FULL 10084 to 10170, short 62.4 to 63.0. STOP: reset, bugcheck, dwm restarted, a program opened by the owner. After it the 3133 boot follows. RECOVERY: standing pair, 3132.
+
+EXP3345 HARDWARE ACTUAL 2026-12-26 (same-evening control of 30.0.3132.0 = fc5a6a0bf50017d8525fea5df79bfad79e5d0fd3 for package 3133, boot EXP3344-vis, standing pair 750619fa + 170a91b4)
+- First start 07:02:14Z ended before any run: free memory was 3906 MB at the trim check (no trim at 3900 or more) and fell to 3598 MB before the start gate of 3900. No run was made. Second start 07:09:21Z trimmed once, 3618 to 4016 MB.
+- Second start, all five runs valid: short 62.891, 62.907, 62.753; FULL 10110 and 10121, mean 10115.5. Shader set equal to the reference. On mains at 100 percent before and after every run. 0 resets, 0 bugchecks, dwm the same process 1416.
+- CPU time besides the program, FULL runs: System 38.0 and 35.6 s, MsMpEng 16.5 and 15.9 s, dwm 1.0 and 0.9 s in 346 and 345 s. Host load mean 1.8, highest 3.2.
+- Pool receipt after the runs: commit_calls 2914, commit_us 2717665, commit_us_max 27762, commit_failures 0.
+- LIMITS for 3133 fixed from this control: FULL mean at least 10095.3, worst short run at least 62.565.
+Verdict: valid control. Next: EXP3346, first boot of 30.0.3133.0.
