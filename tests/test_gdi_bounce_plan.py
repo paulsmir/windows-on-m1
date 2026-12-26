@@ -7,7 +7,10 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
   arena, or an old state over what a program drew there meanwhile;
 - a result that is not written back; a job larger than the arena accepted;
 - a job that cannot be moved back when it does not start;
-- a job of many small pieces refused, which then draws on the CPU.
+- a job of many small pieces refused, which then draws on the CPU;
+- a piece that the job reads left out of the copy in, or put to a wrong place
+  (the arena then shows what an earlier job left);
+- the surface between the pieces copied too: megabytes for a line of text.
 Random jobs of every kind run twice through the production drawer: on the
 surfaces, and planned, copied in, moved, drawn in the arena and copied out.
 """
@@ -38,11 +41,12 @@ static unsigned seed = 1;
 static unsigned rnd(unsigned n) { seed = seed * 1103515245u + 12345u; return (seed >> 8) % n; }
 typedef struct { unsigned at, w, h, pitch, bpp, command; } SURFACE;
 static SURFACE surfaces[5];
+static unsigned long long more; /* a surface that is only planned, not drawn */
 static int lookup(void *o, unsigned i, int write, APPLE_AGX_GDI_SURFACE_VIEW *v) {
   const SURFACE *s = &surfaces[i];
   (void)o; (void)write; memset(v, 0, sizeof(*v));
   v->Va = BASE + s->at; v->Width = s->w; v->Height = s->h; v->Pitch = s->pitch;
-  v->BytesPerPixel = s->bpp; v->CommandPitch = s->command; v->Bytes = MEMORY - s->at;
+  v->BytesPerPixel = s->bpp; v->CommandPitch = s->command; v->Bytes = MEMORY - s->at + more;
   return 1;
 }
 static int reach(void *o, unsigned long long va, unsigned long long bytes, int write) {
@@ -54,6 +58,10 @@ static int reach(void *o, unsigned long long va, unsigned long long bytes, int w
         BASE + surfaces[i].at + (partly ? (surfaces[i].h - 1) * surfaces[i].pitch : 0u) < va + bytes) return 0;
   return 1;
 }
+static int reach_far(void *o, unsigned long long va, unsigned long long bytes, int write) {
+  (void)o; (void)bytes; (void)write;
+  return va >= BASE + (1ULL << 32); /* the destination only */
+}
 static unsigned char *map(void *o, unsigned long long va, unsigned role) {
   (void)o;
   if (in_arena && va >= ARENA && va < ARENA + sizeof(arena)) return arena + (va - ARENA);
@@ -63,16 +71,20 @@ static unsigned char *map(void *o, unsigned long long va, unsigned role) {
   return mem + (va - BASE);
 }
 static int stop(void *o) { (void)o; return 0; }
-static void copy(const APPLE_AGX_GDI_BOUNCE *p, int out) {
-  unsigned i, r;
-  for (i = 0; i < p->Count; ++i) {
-    const APPLE_AGX_GDI_BOUNCE_SEGMENT *s = &p->Segments[i];
+static unsigned long long pieces, piece_bytes;
+static void copy(const APPLE_AGX_GDI_JOB *job, const APPLE_AGX_GDI_BOUNCE *p, int out) {
+  unsigned r;
+  APPLE_AGX_GDI_BOUNCE_CURSOR at = {0};
+  APPLE_AGX_GDI_BOUNCE_SEGMENT piece, *s = &piece;
+  while (AppleAgxGdiBounceNext(out ? 0 : job, p, out, &at, &piece)) {
+    if (!out && s->In == APPLE_AGX_GDI_BOUNCE_PIECES) ++pieces;
+    assert(s->Rows && s->RowBytes && (out ? s->Out : s->In));
     assert(((s->Va - s->Offset) & 0xfff) == 0 && s->RowBytes <= s->Pitch);
     assert(s->Offset + (unsigned long long)(s->Rows - 1) * s->Pitch + s->RowBytes <= p->Bytes);
     for (r = 0; r < s->Rows; ++r) {
       unsigned char *a = arena + s->Offset + r * s->Pitch, *b = moved + (s->Va - BASE) + r * s->Pitch;
-      if (out && s->Out) memcpy(b, a, s->RowBytes);
-      if (!out && s->In) memcpy(a, b, s->RowBytes);
+      if (out) memcpy(b, a, s->RowBytes);
+      else memcpy(a, b, s->RowBytes);
     }
   }
 }
@@ -160,13 +172,13 @@ int main(void) {
     assert(AppleAgxGdiJobDrawCpu(&job, map, stop, 0, &at) && !at.Lost);
     /* the arena holds what an earlier job left */
     memset(arena, 0xa5, plan.Bytes);
-    copy(&plan, 0);
+    copy(&job, &plan, 0);
     AppleAgxGdiBounceMove(&job, &plan, ARENA, 0);
     assert(AppleAgxGdiJobReached(&job, reach, 0, ARENA, plan.Bytes));
     assert(!AppleAgxGdiJobReached(&job, reach, 0, 0, 0));
     in_arena = 1; mem = moved; memset(&at, 0, sizeof(at));
     assert(AppleAgxGdiJobDrawCpu(&job, map, stop, 0, &at) && !at.Lost);
-    copy(&plan, 1);
+    copy(&job, &plan, 1);
     if (memcmp(plain, moved, MEMORY)) { printf("round %u differs\n", round); return 1; }
     AppleAgxGdiBounceMove(&job, &plan, ARENA, 1);
     assert(same_job(&job, &back));
@@ -184,6 +196,10 @@ int main(void) {
   }
   printf("planned %u, without copy in %u, without copy out %u, one row %u, kernels %x\n", planned, no_in, in_only, joined, kinds);
   assert(planned > 1500 && no_in > 50 && in_only > 300);
+#ifdef BOUNCE_MAP_COST /* mapping is cheap: pieces wherever they are smaller */
+  printf("pieces %llu\n", pieces);
+  assert(pieces > 300);
+#endif
   /* Only the touched columns and rows of a plain copy are copied. */
   {
     APPLE_AGX_GDI_TRANSLATION t; APPLE_AGX_GDI_JOB_RECT r = {3, 2, 10, 7}; unsigned cursor = 0;
@@ -235,6 +251,33 @@ int main(void) {
       cursor = 0; hidden = 1;
       AppleAgxGdiTranslate(cmd, sizeof(cmd[0]), lookup, 0, &cursor, &job, &t);
     }
+    /* a screen of text, 24 lines of 500 x 16 all over a staging surface of
+     * 2560 x 1600 with 3 words each: about the words, not megabytes */
+    {
+      static APPLE_AGX_GDI_CMD many[24]; static APPLE_AGX_GDI_JOB_RECT word[24][3];
+      APPLE_AGX_GDI_BOUNCE_CURSOR at = {0}; APPLE_AGX_GDI_BOUNCE_SEGMENT piece;
+      unsigned long long spans = 0;
+      surfaces[0] = (SURFACE){0, 2560, 1600, 10240, 4, 1}; surfaces[1] = surfaces[0];
+      for (i = 0; i < 24; ++i) {
+        const int x = (int)(i * 700 % 2000), y = (int)(i * 65);
+        for (k = 0; k < 3; ++k) word[i][k] = (APPLE_AGX_GDI_JOB_RECT){x + (int)k * 170, y, x + (int)k * 170 + 160, y + 16};
+        many[i] = cmd[0]; many[i].u.BitBlt.SrcPitch = many[i].u.BitBlt.DstPitch = 10240;
+        many[i].u.BitBlt.Src = many[i].u.BitBlt.Dst = (APPLE_AGX_GDI_JOB_RECT){x, y, x + 500, y + 16};
+        many[i].u.BitBlt.NumSubRects = 3; many[i].u.BitBlt.SubRects = word[i];
+      }
+      cursor = 0; more = 1ULL << 24;
+      AppleAgxGdiTranslate(many, sizeof(many), lookup, 0, &cursor, &job, &t);
+      more = 0;
+      for (i = 0; i < job.OpCount; ++i) job.Ops[i].Destination.Va += 1ULL << 32;
+      assert(job.OpCount == 24 && AppleAgxGdiBouncePlan(&job, reach_far, 0, &plan) && !plan.Out);
+      for (i = 0; i < plan.Count; ++i) spans += (unsigned long long)plan.Segments[i].Rows * plan.Segments[i].RowBytes;
+      while (AppleAgxGdiBounceNext(&job, &plan, 0, &at, &piece)) piece_bytes += (unsigned long long)piece.Rows * piece.RowBytes;
+      printf("text: %llu bytes of %llu\n", piece_bytes, spans);
+      assert(piece_bytes >= 24 * 3 * 160 * 16 * 4ULL && piece_bytes <= 24 * 500 * 16 * 4ULL && spans > 4 * piece_bytes);
+      surfaces[0] = (SURFACE){0x100, 64, 20, 256, 4, 1}; surfaces[1] = (SURFACE){0x8000, 64, 20, 256, 4, 1};
+      cursor = 0;
+      AppleAgxGdiTranslate(cmd, sizeof(cmd[0]), lookup, 0, &cursor, &job, &t);
+    }
     /* larger than the arena: refused, nothing planned */
     job.Ops[0].Source.Pitch = job.Ops[0].Destination.Pitch = 0x400000u;
     job.Ops[0].Source.Bytes = job.Ops[0].Destination.Bytes = 0xffffffffULL;
@@ -248,13 +291,18 @@ int main(void) {
 
 class GdiBouncePlan(unittest.TestCase):
     def test_a_moved_job_leaves_the_same_memory(self):
+        for cost in ((), ("-DBOUNCE_MAP_COST=16ULL",)):
+            with self.subTest(cost=cost):
+                self.replay(cost)
+
+    def replay(self, cost):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
             (path / "t.c").write_text(FIXTURE)
             built = subprocess.run(
                 [os.environ.get("CC", "clang"), "-O1", "-g", "-std=c11", "-Wall", "-Wextra",
                  "-Werror", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
-                 "-I", str(SHARED / "include"), str(path / "t.c"),
+                 *cost, "-I", str(SHARED / "include"), str(path / "t.c"),
                  str(SHARED / "src/apple_agx_gdi_job.c"),
                  str(SHARED / "src/apple_agx_cdm.c"), "-o", str(path / "t")],
                 capture_output=True, text=True)

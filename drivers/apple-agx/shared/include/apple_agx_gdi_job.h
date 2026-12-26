@@ -251,11 +251,14 @@ unsigned long long AppleAgxGdiJobCpuRest(const APPLE_AGX_GDI_JOB *Job,
  * every address in it. */
 #define APPLE_AGX_GDI_BOUNCE_BYTES 0x1000000u /* one 2560x1600 surface */
 #define APPLE_AGX_GDI_BOUNCE_MAX_SEGMENTS 8u
+enum { APPLE_AGX_GDI_BOUNCE_WHOLE = 1, APPLE_AGX_GDI_BOUNCE_PIECES = 2 };
 typedef struct {
   unsigned long long Va;
   unsigned int Pitch, RowBytes, Rows;
   unsigned int Offset;                 /* of Va, in the arena */
-  unsigned int In, Out;                /* copy before, after the job */
+  unsigned int In, Out;                /* copy before (0, or one of
+                                        * APPLE_AGX_GDI_BOUNCE_WHOLE and
+                                        * _PIECES), after the job */
 } APPLE_AGX_GDI_BOUNCE_SEGMENT;
 typedef struct {
   unsigned int Count, Bytes, Out;      /* Out: any segment has it */
@@ -269,6 +272,19 @@ typedef int (*APPLE_AGX_GDI_REACH)(void *Opaque, unsigned long long Va,
 int AppleAgxGdiBouncePlan(const APPLE_AGX_GDI_JOB *Job,
                           APPLE_AGX_GDI_REACH Reach, void *Opaque,
                           APPLE_AGX_GDI_BOUNCE *Plan);
+/* The next rows to copy, before the job (Out 0) or after it; 0: that was all.
+ * A segment that the job only reads spans the pieces it reads, and often far
+ * more: it is copied piece by piece (_PIECES) where that costs less than the
+ * whole. What lies between the pieces stays old in the arena; no operation
+ * reads it. Before the job, Job is the planned one, not moved; after it, Job
+ * is not used. The cursor starts at zero. */
+typedef struct {
+  unsigned int Step, Rect, Rects;
+} APPLE_AGX_GDI_BOUNCE_CURSOR;
+int AppleAgxGdiBounceNext(const APPLE_AGX_GDI_JOB *Job,
+                          const APPLE_AGX_GDI_BOUNCE *Plan, int Out,
+                          APPLE_AGX_GDI_BOUNCE_CURSOR *At,
+                          APPLE_AGX_GDI_BOUNCE_SEGMENT *Piece);
 /* Move the operations into the arena at ArenaVa (4 KiB aligned), or back. */
 void AppleAgxGdiBounceMove(APPLE_AGX_GDI_JOB *Job,
                            const APPLE_AGX_GDI_BOUNCE *Plan,

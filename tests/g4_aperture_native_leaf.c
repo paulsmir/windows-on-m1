@@ -43,7 +43,7 @@ typedef uintptr_t ULONG_PTR;
 #define RtlZeroMemory(p,n) memset(p,0,n)
 #define RtlCopyMemory(d,s,n) memcpy(d,s,n)
 typedef struct { ULONGLONG GuestIpaAddress, Bytes; } ADMISSION_SCANOUT_MEMORY_VIEW;
-typedef struct { int PoolEvictTrack; } ADMISSION_CONTEXT, ADMISSION_G3_PAGING_FAILURE;
+typedef struct { int PoolEvictTrack, GdiAccel; } ADMISSION_CONTEXT, ADMISSION_G3_PAGING_FAILURE;
 typedef struct {
   UINT Valid, Zero, CacheCoherent, NoExecute, LargePage, PhysicalAdapterIndex;
   UINT PageTablePageSize, SystemReserved0, Reserved, Segment, ReadOnly;

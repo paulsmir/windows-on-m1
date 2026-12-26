@@ -1270,6 +1270,113 @@ static int segment_holds(const APPLE_AGX_GDI_BOUNCE_SEGMENT *s, const TOUCH *t) 
       ? from % s->Pitch + t->RowBytes <= s->RowBytes : 0);
 }
 
+/* What a copy costs, in bytes: those it moves, and the mapping of the surface
+ * pages (256 KiB at a time), taken as 16 KiB. */
+#ifndef BOUNCE_MAP_COST
+#define BOUNCE_MAP_COST 0x4000ULL
+#endif
+static unsigned long long copy_cost(const APPLE_AGX_GDI_BOUNCE_SEGMENT *s) {
+  return (unsigned long long)s->Rows * s->RowBytes +
+         BOUNCE_MAP_COST * (1ULL + (segment_end(s) - s->Va) / 0x40000ULL);
+}
+
+/* Rect r of a 1:1 operation, in its source. */
+static void source_rect(const APPLE_AGX_GDI_JOB *job,
+                        const APPLE_AGX_GDI_JOB_OP *op, unsigned int r,
+                        APPLE_AGX_GDI_BOUNCE_SEGMENT *s) {
+  const APPLE_AGX_GDI_JOB_RECT *d = &job->Rects[op->FirstRect + r];
+  const int x = d->Left + op->SourceRect.Left - op->DestinationRect.Left;
+  const int y = d->Top + op->SourceRect.Top - op->DestinationRect.Top;
+  s->Va = op->Source.Va + (unsigned long long)(unsigned int)y * op->Source.Pitch +
+          (unsigned long long)(unsigned int)x * op->Source.BytesPerPixel;
+  s->Pitch = op->Source.Pitch;
+  s->RowBytes = extent(d->Left, d->Right) * op->Source.BytesPerPixel;
+  s->Rows = extent(d->Top, d->Bottom);
+}
+
+int AppleAgxGdiBounceNext(const APPLE_AGX_GDI_JOB *Job,
+                          const APPLE_AGX_GDI_BOUNCE *Plan, int Out,
+                          APPLE_AGX_GDI_BOUNCE_CURSOR *At,
+                          APPLE_AGX_GDI_BOUNCE_SEGMENT *Piece) {
+  while (At->Step < Plan->Count) {
+    const APPLE_AGX_GDI_BOUNCE_SEGMENT *s = &Plan->Segments[At->Step++];
+    if (Out ? !s->Out : s->In != APPLE_AGX_GDI_BOUNCE_WHOLE) continue;
+    *Piece = *s;
+    return 1;
+  }
+  if (Out) return 0;
+  for (;; ++At->Step, At->Rect = At->Rects = 0u) {
+    const unsigned int o = (At->Step - Plan->Count) / TOUCH_ROLES;
+    const unsigned int role = (At->Step - Plan->Count) % TOUCH_ROLES;
+    const APPLE_AGX_GDI_JOB_OP *op;
+    unsigned int i;
+    if (o >= Job->OpCount) return 0;
+    op = &Job->Ops[o];
+    zero_bytes(Piece, sizeof(*Piece));
+    if (!At->Rects) { /* the box around the rects, or each rect */
+      TOUCH t;
+      if (!touch(Job, o, role, &t) || !t.Read) continue;
+      Piece->Va = t.Low;
+      Piece->Pitch = t.Pitch;
+      Piece->RowBytes = t.RowBytes;
+      Piece->Rows = t.Rows;
+      At->Rects = 1u;
+      if (role == TOUCH_SOURCE && op->Mapping == APPLE_AGX_GDI_MAP_OFFSET &&
+          op->RectCount > 1u) {
+        const unsigned long long box = copy_cost(Piece);
+        unsigned long long rects = 0ULL;
+        APPLE_AGX_GDI_BOUNCE_SEGMENT r;
+        zero_bytes(&r, sizeof(r));
+        for (i = 0u; i < op->RectCount && rects < box; ++i) {
+          source_rect(Job, op, i, &r);
+          rects += copy_cost(&r);
+        }
+        if (rects < box) At->Rects = op->RectCount;
+      }
+    }
+    if (At->Rect == At->Rects) continue;
+    if (At->Rects > 1u) source_rect(Job, op, At->Rect, Piece);
+    ++At->Rect;
+    for (i = 0u; i < Plan->Count; ++i) {
+      const APPLE_AGX_GDI_BOUNCE_SEGMENT *s = &Plan->Segments[i];
+      if (s->In != APPLE_AGX_GDI_BOUNCE_PIECES || Piece->Va < s->Va ||
+          Piece->Va >= segment_end(s))
+        continue;
+      Piece->Offset = s->Offset + (unsigned int)(Piece->Va - s->Va);
+      Piece->In = APPLE_AGX_GDI_BOUNCE_PIECES;
+      return 1;
+    }
+    /* The GPU reaches it, or its segment is copied whole; so for all rects of
+     * this operation: one segment holds the box around them. */
+  }
+}
+
+/* Piece by piece, unless the whole segment costs no more. */
+static void choose_pieces(const APPLE_AGX_GDI_JOB *job,
+                          APPLE_AGX_GDI_BOUNCE *plan) {
+  unsigned long long cost[APPLE_AGX_GDI_BOUNCE_MAX_SEGMENTS];
+  APPLE_AGX_GDI_BOUNCE_CURSOR at;
+  APPLE_AGX_GDI_BOUNCE_SEGMENT piece;
+  unsigned int i, any = 0u;
+  zero_bytes(cost, sizeof(cost));
+  zero_bytes(&at, sizeof(at));
+  for (i = 0u; i < plan->Count; ++i)
+    if (!plan->Segments[i].Out) {
+      plan->Segments[i].In = APPLE_AGX_GDI_BOUNCE_PIECES;
+      any = 1u;
+    }
+  if (!any) return;
+  at.Step = plan->Count; /* only the pieces */
+  while (AppleAgxGdiBounceNext(job, plan, 0, &at, &piece))
+    for (i = 0u; i < plan->Count; ++i)
+      if (piece.Va >= plan->Segments[i].Va &&
+          piece.Va < segment_end(&plan->Segments[i]))
+        cost[i] += copy_cost(&piece);
+  for (i = 0u; i < plan->Count; ++i)
+    if (!plan->Segments[i].Out && cost[i] >= copy_cost(&plan->Segments[i]))
+      plan->Segments[i].In = APPLE_AGX_GDI_BOUNCE_WHOLE;
+}
+
 int AppleAgxGdiBouncePlan(const APPLE_AGX_GDI_JOB *Job,
                           APPLE_AGX_GDI_REACH Reach, void *Opaque,
                           APPLE_AGX_GDI_BOUNCE *Plan) {
@@ -1323,6 +1430,7 @@ int AppleAgxGdiBouncePlan(const APPLE_AGX_GDI_JOB *Job,
     if (!whole) s->In = 1u;
   }
   Plan->Bytes = (unsigned int)at;
+  choose_pieces(Job, Plan);
   return 1;
 refuse:
   zero_bytes(Plan, sizeof(*Plan));

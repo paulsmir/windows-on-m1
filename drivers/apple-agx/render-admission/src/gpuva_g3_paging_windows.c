@@ -1067,7 +1067,10 @@ static NTSTATUS AdmissionG3UpdateLeaf(
     ULONGLONG ipa, offset, allocation_offset;
     if (!pte->Valid) continue;
     ++valid_ptes;
-    if (pte->Zero || pte->CacheCoherent || pte->NoExecute || pte->LargePage ||
+    /* CacheCoherent: only of a cache-coherent segment, which is reported with
+     * Wom1GdiAccel=1. Every leaf published here is coherent. */
+    if (pte->Zero || (pte->CacheCoherent && !adapter->GdiAccel) ||
+        pte->NoExecute || pte->LargePage ||
         pte->PhysicalAdapterIndex || pte->PageTablePageSize ||
         pte->SystemReserved0 || pte->Reserved ||
         !AppleAgxGpuvaG3PteAddressBytes(pte->PageAddress, &offset) ||
@@ -1991,7 +1994,8 @@ static VOID AdmissionG3GdiBounceFlush(ADMISSION_GDI_BOUNCE_MEMORY *memory,
  * rows are read or written. */
 _Use_decl_annotations_ BOOLEAN AdmissionG3GdiBounceCopyLocked(
     ADMISSION_G3_STATE *state, ADMISSION_RENDER_CONTEXT *context,
-    const APPLE_AGX_GDI_BOUNCE *plan, BOOLEAN out) {
+    const APPLE_AGX_GDI_JOB *job, const APPLE_AGX_GDI_BOUNCE *plan,
+    BOOLEAN out) {
   ADMISSION_CONTEXT *adapter = state->Adapter;
   ADMISSION_G3_PROCESS *process =
       (ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
@@ -2004,6 +2008,9 @@ _Use_decl_annotations_ BOOLEAN AdmissionG3GdiBounceCopyLocked(
   const LONGLONG end =
       start + frequency.QuadPart * ADMISSION_GDI_CPU_LIMIT_MS / 1000;
   LONGLONG now = start, sliceEnd = start + slice;
+  APPLE_AGX_GDI_BOUNCE_CURSOR cursor = {0};
+  APPLE_AGX_GDI_BOUNCE_SEGMENT piece;
+  LONGLONG mapping = 0;
   ULONGLONG bytes = 0ULL;
   ULONG i, rows = 0u;
   LONG us;
@@ -2011,12 +2018,11 @@ _Use_decl_annotations_ BOOLEAN AdmissionG3GdiBounceCopyLocked(
       process->BounceMemory != NULL && process->BounceMapped ? TRUE : FALSE;
   if (done && out)
     AdmissionG3GdiBounceFlush(process->BounceMemory, plan->Bytes, TRUE);
-  for (i = 0u; done && i < plan->Count; ++i) {
-    const APPLE_AGX_GDI_BOUNCE_SEGMENT *s = &plan->Segments[i];
+  while (done && AppleAgxGdiBounceNext(job, plan, out, &cursor, &piece)) {
+    const APPLE_AGX_GDI_BOUNCE_SEGMENT *s = &piece;
     const ULONGLONG last =
         s->Va + (ULONGLONG)(s->Rows - 1u) * s->Pitch + s->RowBytes;
     ULONGLONG at = s->Va;
-    if (!(out ? s->Out : s->In)) continue;
     rows += s->Rows;
     bytes += (ULONGLONG)s->Rows * s->RowBytes;
     while (at < last) {
@@ -2024,9 +2030,11 @@ _Use_decl_annotations_ BOOLEAN AdmissionG3GdiBounceCopyLocked(
       const ULONGLONG stop =
           last - page > ADMISSION_GDI_BOUNCE_WINDOW_BYTES ?
               page + ADMISSION_GDI_BOUNCE_WINDOW_BYTES : last;
+      const LONGLONG asked = KeQueryPerformanceCounter(NULL).QuadPart;
       const PUCHAR surface = AdmissionG3GdiBounceMapPages(process, page,
           (ULONG)((stop - page + PAGE_SIZE - 1ULL) / PAGE_SIZE), out);
       ULONGLONG row = (at - s->Va) / s->Pitch;
+      mapping += KeQueryPerformanceCounter(NULL).QuadPart - asked;
       if (surface == NULL) { done = FALSE; break; }
       for (; row < s->Rows; ++row) {
         const ULONGLONG first = s->Va + row * s->Pitch;
@@ -2070,6 +2078,15 @@ _Use_decl_annotations_ BOOLEAN AdmissionG3GdiBounceCopyLocked(
   InterlockedExchangeAdd(&counters[1], (LONG)((bytes + 1023ULL) / 1024ULL));
   InterlockedExchangeAdd(&counters[2], us);
   if (us > counters[3]) InterlockedExchange(&counters[3], us);
+  if (!out) {
+    for (i = 0u, bytes = 0ULL; i < plan->Count; ++i)
+      if (plan->Segments[i].In)
+        bytes += (ULONGLONG)plan->Segments[i].Rows * plan->Segments[i].RowBytes;
+    InterlockedExchangeAdd(&adapter->GdiBounce[AdmissionGdiBounceKiBSpan],
+                           (LONG)((bytes + 1023ULL) / 1024ULL));
+    InterlockedExchangeAdd(&adapter->GdiBounce[AdmissionGdiBounceUsMapIn],
+                           (LONG)(mapping * 1000000 / frequency.QuadPart));
+  }
   return done;
 }
 
@@ -2352,7 +2369,8 @@ static ULONG AdmissionG3LiveUpdateReason(ADMISSION_G3_PROCESS *Process,
     if (shadow && shadow->ResidentPtes && shadow->ResidentPtes[first + i].Flags)
       return AdmissionLiveWaitResidentOccupied;
     if (!pte->Valid) return AdmissionLiveWaitInvalidPte;
-    if (pte->Zero || pte->CacheCoherent || pte->NoExecute || pte->LargePage ||
+    if (pte->Zero || (pte->CacheCoherent && !Adapter->GdiAccel) ||
+        pte->NoExecute || pte->LargePage ||
         pte->PhysicalAdapterIndex || pte->PageTablePageSize ||
         pte->SystemReserved0 || pte->Reserved) return AdmissionLiveWaitPteFlags;
     if (!AppleAgxGpuvaG3PteAddressBytes(pte->PageAddress, &offset))

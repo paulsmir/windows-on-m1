@@ -4899,7 +4899,8 @@ static BOOLEAN AdmissionG3GdiBounceBegin(ADMISSION_G3_STATE *state,
   ADMISSION_G3_PROCESS *process =
       (ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
   if (!AdmissionG3GdiBouncePlan(process, job, &bounce->Plan)) return FALSE;
-  if (!AdmissionG3GdiBounceCopyLocked(state, context, &bounce->Plan, FALSE)) {
+  if (!AdmissionG3GdiBounceCopyLocked(state, context, job, &bounce->Plan,
+                                      FALSE)) {
     InterlockedIncrement(&state->Adapter->GdiBounce[AdmissionGdiBounceNoCopy]);
     return FALSE;
   }
@@ -4935,8 +4936,8 @@ static VOID AdmissionG3GdiBounceEnd(ADMISSION_G3_STATE *state, ULONG fence) {
     InterlockedIncrement(&counters[AdmissionGdiBounceJobsOut]);
     /* After a reset the arena may hold half a picture. */
     if (bounce->Context->GpuvaG3Poisoned ||
-        !AdmissionG3GdiBounceCopyLocked(state, bounce->Context, &bounce->Plan,
-                                        TRUE)) {
+        !AdmissionG3GdiBounceCopyLocked(state, bounce->Context, NULL,
+                                        &bounce->Plan, TRUE)) {
       InterlockedIncrement(&counters[AdmissionGdiBounceLost]);
       InterlockedIncrement(&state->Adapter->GdiJobs[AdmissionGdiJobLost]);
     }

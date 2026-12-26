@@ -59,7 +59,7 @@ typedef void VOID;
 #define MAILBOX_IPA UINT64_C(0xb0000000)
 
 typedef struct { ULONGLONG GuestIpaAddress, Bytes; } ADMISSION_SCANOUT_MEMORY_VIEW;
-typedef struct { int PoolEvictTrack; } ADMISSION_CONTEXT, ADMISSION_G3_PAGING_FAILURE,
+typedef struct { int PoolEvictTrack, GdiAccel; } ADMISSION_CONTEXT, ADMISSION_G3_PAGING_FAILURE,
     ADMISSION_BACKEND_MEMORY_VIEW;
 typedef struct { unsigned Granule; void *Slab; ULONGLONG Ipa; } ADMISSION_POOL_PRIVATE;
 typedef union { long long QuadPart; } LARGE_INTEGER;

@@ -74,6 +74,8 @@ enum {
   AdmissionGdiBounceNoRoom,      /* the job is larger than the arena, */
   AdmissionGdiBounceNoCopy,      /* or a page could not be read */
   AdmissionGdiBounceLost,        /* results not written back */
+  AdmissionGdiBounceKiBSpan,     /* KiBIn, had every segment been copied whole */
+  AdmissionGdiBounceUsMapIn,     /* of UsIn: finding and mapping the pages */
   AdmissionGdiBounceCounters
 };
 
