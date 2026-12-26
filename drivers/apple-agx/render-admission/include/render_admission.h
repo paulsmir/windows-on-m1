@@ -2053,6 +2053,10 @@ void AdmissionRecordG3LiveWait(_In_opt_ ADMISSION_CONTEXT *Context,
 VOID AdmissionPagingProfileAdd(_Inout_ volatile LONG64 *Triplet, LONGLONG Ticks);
 /* TRUE if Windows built paging operations since the profile was written. */
 BOOLEAN AdmissionPagingProfileChanged(_In_opt_ ADMISSION_CONTEXT *Context);
+void AdmissionRecordPagingProfileOnly(_In_opt_ ADMISSION_CONTEXT *Context,
+    _In_opt_ HANDLE Key,
+    _In_opt_ const struct _APPLE_AGX_GPUVA_V5_CLIENT *Client,
+    _In_opt_ const ULONGLONG *PrivateStats);
 /* Caller at PASSIVE_LEVEL outside the paging path; Client may be NULL. */
 void AdmissionRecordPagingProfile(_In_opt_ ADMISSION_CONTEXT *Context,
     _In_opt_ const struct _APPLE_AGX_GPUVA_V5_CLIENT *Client,

@@ -3788,28 +3788,16 @@ _Use_decl_annotations_ BOOLEAN AdmissionPagingProfileChanged(
       InterlockedCompareExchange64(&Context->PagingProfile.PublishedCalls, 0, 0);
 }
 
-_Use_decl_annotations_ void AdmissionRecordPagingProfile(
-    ADMISSION_CONTEXT *Context, const APPLE_AGX_GPUVA_V5_CLIENT *Client,
-    const ULONGLONG *PrivateStats) {
-  ULONGLONG value[3 + ADMISSION_PAGING_PROFILE_OPS * 3 + 1 + 4 * 3 +
-                  3 * APPLE_AGX_GPUVA_V5_TIMED_COMMANDS + 16];
-  LARGE_INTEGER frequency;
-  LONGLONG now, last;
-  HANDLE key = NULL;
+#define ADMISSION_PAGING_PROFILE_WORDS (3u + ADMISSION_PAGING_PROFILE_OPS * 3u + \
+    1u + 4u * 3u + 3u * APPLE_AGX_GPUVA_V5_TIMED_COMMANDS + 16u)
+static void AdmissionPagingProfileFill(ADMISSION_CONTEXT *Context,
+    const APPLE_AGX_GPUVA_V5_CLIENT *Client, const ULONGLONG *PrivateStats,
+    LONGLONG now, LARGE_INTEGER frequency,
+    ULONGLONG value[ADMISSION_PAGING_PROFILE_WORDS]) {
   ULONG i, at;
-  if (Context == NULL || Context->PhysicalDeviceObject == NULL ||
-      KeGetCurrentIrql() != PASSIVE_LEVEL)
-    return;
-  now = KeQueryPerformanceCounter(&frequency).QuadPart;
-  last = Context->PagingProfile.LastPublishedQpc;
-  if (now - last < 2 * frequency.QuadPart ||
-      InterlockedCompareExchange64(&Context->PagingProfile.LastPublishedQpc,
-                                   now, last) != last)
-    return;
-  AdmissionQueueDdiStatus(Context);
   InterlockedExchange64(&Context->PagingProfile.PublishedCalls,
                         AdmissionPagingProfileCalls(Context));
-  RtlZeroMemory(value, sizeof(value));
+  RtlZeroMemory(value, ADMISSION_PAGING_PROFILE_WORDS * sizeof(*value));
   value[0] = 1u;
   value[1] = (ULONGLONG)now;
   value[2] = (ULONGLONG)frequency.QuadPart;
@@ -3833,6 +3821,27 @@ _Use_decl_annotations_ void AdmissionRecordPagingProfile(
   at += 3u * APPLE_AGX_GPUVA_V5_TIMED_COMMANDS;
   if (PrivateStats != NULL)
     for (i = 0u; i < 16u; ++i) value[at + i] = (ULONGLONG)PrivateStats[i];
+}
+
+_Use_decl_annotations_ void AdmissionRecordPagingProfile(
+    ADMISSION_CONTEXT *Context, const APPLE_AGX_GPUVA_V5_CLIENT *Client,
+    const ULONGLONG *PrivateStats) {
+  ULONGLONG value[ADMISSION_PAGING_PROFILE_WORDS];
+  LARGE_INTEGER frequency;
+  LONGLONG now, last;
+  HANDLE key = NULL;
+  if (Context == NULL || Context->PhysicalDeviceObject == NULL ||
+      KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return;
+  now = KeQueryPerformanceCounter(&frequency).QuadPart;
+  last = Context->PagingProfile.LastPublishedQpc;
+  if (now - last < 2 * frequency.QuadPart ||
+      InterlockedCompareExchange64(&Context->PagingProfile.LastPublishedQpc,
+                                   now, last) != last)
+    return;
+  AdmissionQueueDdiStatus(Context);
+  AdmissionPagingProfileFill(Context, Client, PrivateStats, now, frequency,
+                             value);
   if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
           PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key))) return;
   WriteBinary(key, L"Wom1G3PagingProfile", value, sizeof(value));
@@ -3854,6 +3863,26 @@ _Use_decl_annotations_ void AdmissionRecordPagingProfile(
   WriteBinary(key, L"Wom1SubmitPath1135", (const VOID *)&Context->SubmitPath,
               sizeof(Context->SubmitPath));
   ZwClose(key);
+}
+
+/* The same value alone, for the GPU worker's export. DWM's write above comes
+ * every two seconds while it draws; this one steps in only without it, and
+ * leaves DWM's clock alone. */
+_Use_decl_annotations_ void AdmissionRecordPagingProfileOnly(
+    ADMISSION_CONTEXT *Context, HANDLE Key,
+    const APPLE_AGX_GPUVA_V5_CLIENT *Client, const ULONGLONG *PrivateStats) {
+  ULONGLONG value[ADMISSION_PAGING_PROFILE_WORDS];
+  LARGE_INTEGER frequency;
+  LONGLONG now;
+  if (Context == NULL || Key == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return;
+  now = KeQueryPerformanceCounter(&frequency).QuadPart;
+  if (now - InterlockedCompareExchange64(
+          &Context->PagingProfile.LastPublishedQpc, 0, 0) <
+      3 * frequency.QuadPart) return;
+  AdmissionPagingProfileFill(Context, Client, PrivateStats, now, frequency,
+                             value);
+  WriteBinary(Key, L"Wom1G3PagingProfile", value, sizeof(value));
 }
 
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)

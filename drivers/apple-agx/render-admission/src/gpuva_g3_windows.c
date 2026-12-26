@@ -5396,6 +5396,8 @@ VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   UNICODE_STRING name;
   LARGE_INTEGER frequency;
   ULONGLONG words[15], leaf[12], fit[11], evict[5], phases[20], slab[7];
+  ULONGLONG privateStats[RTL_NUMBER_OF(state->PrivateStats)];
+  APPLE_AGX_GPUVA_V5_CLIENT client;
   BOOLEAN grow, buffer, sceneFit, evictGrown, nodeSlab;
   UINT i;
   if (adapter == NULL || key == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
@@ -5479,7 +5481,9 @@ VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   evict[2] = state->SceneFit.EvictGrown;
   evict[3] = state->SceneFit.GrownEvicted;
   evict[4] = state->SceneFit.GrownRefused;
-  ExReleaseFastMutex(&state->Lock);
+  client = state->Client;
+  RtlCopyMemory(privateStats, state->PrivateStats, sizeof(privateStats));
+  ExReleaseFastMutex(&state->Lock); /* StopDevice may free the state now */
   words[12] = (ULONGLONG)adapter->PagingProfile.Build[
       DXGK_OPERATION_UPDATE_PAGE_TABLE][0];
   words[13] = (ULONGLONG)adapter->PagingProfile.Build[
@@ -5500,7 +5504,7 @@ VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, slab, sizeof(slab));
   /* DWM does not arm frames while a game owns the screen (EXP3335). */
   if (AdmissionPagingProfileChanged(adapter))
-    AdmissionRecordPagingProfile(adapter, &state->Client, state->PrivateStats);
+    AdmissionRecordPagingProfileOnly(adapter, key, &client, privateStats);
 }
 
 VOID AdmissionGpuvaG3LockProfileExport(ADMISSION_CONTEXT *adapter, HANDLE key,
