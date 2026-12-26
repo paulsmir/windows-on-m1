@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "apple_agx_g4_submit.h"
 #include "render_submit_path.h"
@@ -730,6 +731,90 @@ static void drop_while_binding(void) {
   KeReleaseSpinLock(&hook_adapter->SchedulerLock, irql);
 }
 
+/* A render no scene can be built for, submitted while another context's job
+ * holds the slot. WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? The submit
+ * parser accepted these words and only the builder refused them: the job was
+ * already queued, the worker's bind failed, and AdmissionG4PendingBindHead's
+ * FALSE faulted the scheduler for every process. Each must be refused by the
+ * submission itself, with nothing queued and no fence kept. */
+static void deferred_bad_word_cases(ADMISSION_CONTEXT *adapter,
+    ADMISSION_RENDER_CONTEXT *b, const DXGKARG_SUBMITCOMMANDVIRTUAL *args) {
+  static const struct { const char *Name; unsigned Rule; } cases[] = {
+    {"colour with a zero-byte sample", 3u}, {"two layers", 5u},
+    {"a 12-byte sample", 7u}, {"vertex clustering", 8u},
+    {"vertex scratch without its helper", 10u}, {"no scissor array", 11u},
+    {"no depth-bias array", 11u}, {"a ZLS control without a buffer", 12u},
+    {"a colour target too small for two samples", 15u},
+    /* refused by validate_render: no rule number */
+    {"a misaligned scissor array", 0u}, {"a misaligned depth-bias array", 0u},
+    {"a sampler count without a heap", 0u}, {"a sampler heap without a count", 0u},
+    {"too many samplers", 0u}, {"bits above ISP_ZLS_PIXELS", 0u},
+    {"a depth width of 16385", 0u}, {"a depth height of 16385", 0u},
+    {"a fragment helper without its argument", 0u},
+    {"a fragment helper argument without its helper", 0u},
+    {"a version 1 envelope", 0u},
+  };
+  struct { APPLE_AGX_G4_PRIVATE_HEADER Header; unsigned char Native[280]; } v1;
+  DXGKARG_SUBMITCOMMANDVIRTUAL bad = *args;
+  const int before = dispatches;
+  adapter->RenderPacket.State = AdmissionRenderPacketQueued;
+  for (unsigned i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    PACKET p;
+    APPLE_AGX_G4_NATIVE_RENDER *r = &p.Render;
+    int unsupported = 0;
+    memcpy(&p, args->pDmaBufferPrivateData, sizeof(p));
+    bad.pDmaBufferPrivateData = &p;
+    bad.SubmissionFenceId = 100u + i;
+    switch (i) {
+    case 0: r->SampleSizeBytes = 0u; break;
+    case 1: r->Layers = 2u; break;
+    case 2: r->SampleSizeBytes = 12u; break;
+    case 3: r->Flags = 0u; break;
+    case 4: r->Flags |= 1u; break;
+    case 5: r->IspScissorBase = 0u; break;
+    case 6: r->IspDbiasBase = 0u; break;
+    case 7: r->ZlsCtrl = 1u; break;
+    case 8: r->Samples = 2u; break;
+    case 9: r->IspScissorBase += 32u; break;
+    case 10: r->IspDbiasBase += 32u; break;
+    case 11: r->SamplerCount = 1u; break;
+    case 12: r->SamplerHeap = 0x30000ULL; break;
+    case 13: r->SamplerHeap = 0x30000ULL; r->SamplerCount = 1025u; break;
+    case 14: r->IspZlsPixels = 1u << 30; break;
+    case 15: r->IspZlsPixels = 16384u; break;
+    case 16: r->IspZlsPixels = 16384u << 15; break;
+    case 17: r->FragmentHelper.Binary = 0x40u; break;
+    case 18: r->FragmentHelper.Data = 0x30000ULL; break;
+    default:
+      memset(&v1, 0, sizeof(v1));
+      v1.Header = p.Header.Base;
+      v1.Header.Version = APPLE_AGX_G4_PRIVATE_VERSION;
+      v1.Header.HeaderBytes = sizeof(v1.Header);
+      v1.Header.Reserved = 0u;
+      memcpy(v1.Native, &p.AttachCommand, sizeof(v1.Native));
+      bad.pDmaBufferPrivateData = &v1;
+      bad.DmaBufferPrivateDataSize = bad.DmaBufferUmdPrivateDataSize = sizeof(v1);
+      unsupported = 1;
+    }
+    adapter->G4SubmitFailureClaim = 0;
+    adapter->G4SubmitFailureCount = 0;
+    memset(&adapter->G4SubmitFailure, 0, sizeof(adapter->G4SubmitFailure));
+    if (AdmissionG4SubmitVirtualEnvelope(adapter, b, &bad) != STATUS_INVALID_PARAMETER) {
+      printf("deferred bad word accepted: %s\n", cases[i].Name);
+      abort();
+    }
+    assert(adapter->G4SubmitFailure.Branch == AdmissionG4RejectParse);
+    assert(adapter->G4SubmitFailure.DownstreamStatus == (unsigned)
+           (unsupported ? AppleAgxG4ParseUnsupported : AppleAgxG4ParseInvalid));
+    assert(adapter->G4SubmitFailure.Ordinal == cases[i].Rule &&
+           adapter->G4SubmitFailure.Subsite ==
+               (cases[i].Rule ? (unsigned)AppleAgxG4FailureRule : 0u));
+    assert(adapter->G4PendingCount == 0u && b->Object.FenceOutstanding == 0u &&
+           !adapter->SchedulerFaulted && dispatches == before);
+  }
+  puts("deferred malformed renders refused at submit: PASS");
+}
+
 /* Phase 5a: with the render slot owned by context A's job (fence 7), a
  * valid submission of context B queues instead of waiting on VidSch's
  * thread, binds in order once the slot empties, and preemption drops it. */
@@ -897,6 +982,7 @@ static void phase5a_cases(ADMISSION_CONTEXT *adapter,
   adapter->BackendImage.G4Native = 0u;
   adapter->BackendImage.BoundFence = 0u;
   b.Object.FenceOutstanding = 0u;
+  deferred_bad_word_cases(adapter, &b, &other);
   /* A bind failure of an accepted job is reported to the caller. The
    * scheduler moved fence 11 to its preempted queue in the real driver. */
   AppleAgxSchedulerInitialize(&adapter->Scheduler);
@@ -1625,6 +1711,8 @@ int main(void) {
   packet.Command.Type = APPLE_AGX_G4_RENDER;
   packet.Command.Size = sizeof(packet.Render);
   packet.Render.VdmCtrlStreamBase = 0x30000;
+  packet.Render.IspScissorBase = 0x30000;
+  packet.Render.IspDbiasBase = 0x30000;
   packet.Render.WidthPx = 32;
   packet.Render.HeightPx = 32;
   packet.Render.Layers = 1;

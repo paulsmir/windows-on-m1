@@ -46,10 +46,13 @@ static int graph_access(void *opaque, unsigned long long va,
         bytes == packet->Header.Process[i].Bytes) return 1;
   if (write && va == packet->Attachment.Pointer &&
       bytes == packet->Attachment.Size) return 1;
+  /* The whole sampler heap, as a compute command's. */
+  if (!write && va == packet->Render.SamplerHeap &&
+      bytes == packet->Render.SamplerCount * APPLE_AGX_G4_SAMPLER_BYTES) return 1;
   if (!write && bytes == 1u) {
     const unsigned long long native[] = {
       packet->Render.VdmCtrlStreamBase, packet->Render.IspScissorBase,
-      packet->Render.IspDbiasBase, packet->Render.SamplerHeap,
+      packet->Render.IspDbiasBase,
       packet->Render.FragmentHelper.Data, 0x1100060000ULL,
       0x1100020000ULL, 0x1100030000ULL,
       0x1100040000ULL, 0x1100050000ULL
@@ -89,6 +92,7 @@ int main(void) {
   render.IspScissorBase = 0x31000000ULL;
   render.IspDbiasBase = 0x32000000ULL;
   render.SamplerHeap = 0x34000000ULL;
+  render.SamplerCount = 3u;
   render.PppMultisampleCtrl = 0x88ULL;
   render.PppCtrl = 0x202u;
   /* Real scene geometry must replace the 16x16 recorded template. */

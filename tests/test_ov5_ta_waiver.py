@@ -69,7 +69,7 @@ PARSER_PROBE = r'''
 #include <string.h>
 #include "apple_agx_g4_submit.h"
 typedef struct {
-  APPLE_AGX_G4_PRIVATE_HEADER header;
+  APPLE_AGX_G4_PRIVATE_HEADER_V2 v2;
   APPLE_AGX_G4_NATIVE_HEADER attachments;
   APPLE_AGX_G4_ATTACHMENT attachment;
   APPLE_AGX_G4_NATIVE_HEADER render;
@@ -88,15 +88,22 @@ static int any(void *c, unsigned long long va, unsigned int bytes, int write,
 }
 static void render(APPLE_AGX_G4_NATIVE_RENDER *r) {
   r->VdmCtrlStreamBase = 0x40000ULL; r->WidthPx = 32u; r->HeightPx = 32u; r->Layers = 1u;
-  r->UtileWidthPx = 32u; r->UtileHeightPx = 32u; r->Samples = 1u; r->SampleSizeBytes = 4u;
+  r->UtileWidthPx = 32u; r->UtileHeightPx = 32u; r->Samples = 1u; r->SampleSizeBytes = 8u;
+  r->Flags = 1u << 2; r->IspScissorBase = 0x40000ULL; r->IspDbiasBase = 0x40000ULL;
 }
 static int plain(unsigned short vdm, unsigned short cdm, unsigned flags, int *ta) {
-  PLAIN p; APPLE_AGX_G4_SUBMIT_VIEW v; APPLE_AGX_G4_FAILURE f; int r;
+  PLAIN p; APPLE_AGX_G4_SUBMIT_VIEW v; APPLE_AGX_G4_FAILURE f; int r; unsigned i;
   memset(&p, 0, sizeof(p));
-  p.header.Magic = APPLE_AGX_G4_PRIVATE_MAGIC; p.header.Version = 1u;
-  p.header.HeaderBytes = sizeof(p.header);
-  p.header.CommandBytes = (unsigned)(sizeof(p) - sizeof(p.header));
-  p.header.CommandVa = 0x20000ULL;
+  p.v2.Base.Magic = APPLE_AGX_G4_PRIVATE_MAGIC;
+  p.v2.Base.Version = APPLE_AGX_G4_PRIVATE_VERSION_PROCESS_VA;
+  p.v2.Base.HeaderBytes = sizeof(p.v2);
+  p.v2.Base.CommandBytes = (unsigned)(sizeof(p) - sizeof(p.v2));
+  p.v2.Base.CommandVa = 0x20000ULL;
+  p.v2.Base.Reserved = APPLE_AGX_G4_COLOR_BGRA8;
+  for (i = 0; i < APPLE_AGX_G4_PROCESS_RANGE_COUNT; ++i) {
+    p.v2.Process[i].Va = 0x100000ULL + i * 0x400000ULL; p.v2.Process[i].Bytes = 0x10000u;
+  }
+  p.v2.Process[2].Bytes = 0x400000u; p.v2.Process[3].Bytes = 0x20000u;
   p.attachments.Type = APPLE_AGX_G4_FRAGMENT_ATTACHMENTS;
   p.attachments.Size = sizeof(p.attachment);
   p.attachments.VdmBarrier = 0xffffu; p.attachments.CdmBarrier = 0xffffu;
@@ -105,12 +112,12 @@ static int plain(unsigned short vdm, unsigned short cdm, unsigned flags, int *ta
   p.render.VdmBarrier = vdm; p.render.CdmBarrier = cdm;
   render(&p.payload);
   r = (int)AppleAgxG4ParseSubmitFlagsEx(&p, sizeof(p), sizeof(p), 0x20000ULL,
-      p.header.CommandBytes, flags, any, 0, &v, &f);
+      p.v2.Base.CommandBytes, flags, any, 0, &v, &f);
   *ta = v.TaIndependent;
   /* the v5 entry point (the KMD's submit and preflight) agrees */
   {
     int r5 = (int)AppleAgxG4ParseSubmitComputeFlagsEx(&p, sizeof(p), sizeof(p),
-        0x20000ULL, p.header.CommandBytes, 0x7fa0u, flags, any, 0, &v, &f);
+        0x20000ULL, p.v2.Base.CommandBytes, 0x7fa0u, flags, any, 0, &v, &f);
     assert(r5 == r && v.TaIndependent == *ta);
   }
   return r;

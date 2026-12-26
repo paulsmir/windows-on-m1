@@ -28,7 +28,8 @@ static void envelope(unsigned width,unsigned height,unsigned long long va) {
   struct agx_batch b={.key={.nr_cbufs=1,.cbufs={{.texture=&color}}}};
   APPLE_AGX_G4_NATIVE_RENDER r={.WidthPx=width,.HeightPx=height,
       .Layers=1,.Samples=1,.SampleSizeBytes=8,.UtileWidthPx=16,
-      .UtileHeightPx=16,.Flags=1u<<2,.VdmCtrlStreamBase=0x900000};
+      .UtileHeightPx=16,.Flags=1u<<2,.VdmCtrlStreamBase=0x900000,
+      .IspScissorBase=0x900040,.IspDbiasBase=0x900080};
   APPLE_AGX_G4_NATIVE_HEADER h={.Type=APPLE_AGX_G4_RENDER,.Size=sizeof(r)};
   APPLE_AGX_G4_PROCESS_RANGE ranges[9]={0};
   unsigned required[9];assert(AppleAgxG4ProcessRequiredBytes(&r,required));

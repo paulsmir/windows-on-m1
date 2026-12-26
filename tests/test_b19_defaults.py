@@ -27,7 +27,10 @@ class Defaults(unittest.TestCase):
         sub = (ROOT / 'drivers/apple-agx/shared/src/apple_agx_g4_submit.c').read_text()
         self.assertIn('(render.Flags & ~((1u << 0) | (1u << 1) | (1u << 2) |', sub)
         bld = (ROOT / 'drivers/apple-agx/shared/src/apple_agx_g4_builder.c').read_text()
-        self.assertIn('G4_REFUSE(9u, (render.Flags & ~APPLE_AGX_G4_RENDER_FLAGS_ALLOWED) != 0u);', bld)
+        rules = (ROOT / 'drivers/apple-agx/shared/include/apple_agx_g4_render_rules.h').read_text()
+        self.assertIn('if ((render->Flags & ~APPLE_AGX_G4_RENDER_FLAGS_ALLOWED) != 0u) return 9u;', rules)
+        for user in (bld, sub):
+            self.assertIn('AppleAgxG4RenderRefusal(&render, ', user)
 
     def test_builder_applies_the_four_fields_unconditionally(self):
         bld = (ROOT / 'drivers/apple-agx/shared/src/apple_agx_g4_builder.c').read_text()

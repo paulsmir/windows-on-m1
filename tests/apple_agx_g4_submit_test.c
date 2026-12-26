@@ -254,6 +254,7 @@ int main(void) {
     r->Stencil.Base = 0x1a000ULL;
     r->Stencil.CompBase = 0x1b000ULL;
     r->SamplerHeap = 0x1c000ULL;
+    r->SamplerCount = 1u;
     r->Bg.Usc = 0x40040u;
     r->Eot.Usc = 0x50040u;
     r->PartialBg.Usc = 0x60040u;
