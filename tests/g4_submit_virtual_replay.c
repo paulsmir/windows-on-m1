@@ -102,7 +102,9 @@ typedef struct _ADMISSION_G3_ALLOC_TRACK {
   ULONG ClassId, Win32Flags, AllocationType, CpuVisible, MetadataValid, LastStatus;
 } ADMISSION_G3_ALLOC_TRACK;
 
+#include "gdi_bounce_replay.h"
 typedef struct _ADMISSION_G3_STATE {
+  ADMISSION_G3_GDI_BOUNCE GdiBounce;
   struct REPLAY_ADAPTER *Adapter;
   struct _ADMISSION_G3_PROCESS *Process;
   APPLE_AGX_G3_PRIVATE_POOL PrivatePool;
@@ -138,6 +140,7 @@ typedef struct _ADMISSION_G3_PROCESS {
   ULONGLONG PrivateVa;
   ULONGLONG TvbVa; /* rc80: 0, no TVB window in this replay */
   APPLE_AGX_G3_PRIVATE_EXTENT PresentArena, GdiArena;
+  GDI_BOUNCE_PROCESS_FIELDS
   APPLE_AGX_G3_PRIVATE_MANAGER PrivateManager;
   APPLE_AGX_RENDER_MANAGER_STATE FirmwareManager;
   ADMISSION_G3_PRIVATE_SCENE *PrivateScenes;
@@ -273,6 +276,7 @@ typedef struct REPLAY_ADAPTER {
   ULONG GdiAccel;
   APPLE_AGX_GDI_JOB GdiBoundJob;
   volatile LONG GdiJobs[AdmissionGdiJobCounters];
+  volatile LONG GdiBounce[AdmissionGdiBounceCounters];
   ULONG G4PendingHead, G4PendingCount, DispatchedFence;
   ULONG G4PrebindFence; /* rc90 */
   volatile int PagingPending;
@@ -689,6 +693,8 @@ static BOOLEAN AdmissionG3DrawGdiLocked(ADMISSION_G3_STATE *state,
     ((ADMISSION_G3_PROCESS *)context->GpuvaG3Process)->Poisoned = TRUE;
   return TRUE;
 }
+#define GDI_BOUNCE_STUBS
+#include "gdi_bounce_replay.h"
 static int gdi_receipts;
 static void AdmissionRecordGdiJobs(ADMISSION_CONTEXT *adapter) {
   (void)adapter; ++gdi_receipts;
