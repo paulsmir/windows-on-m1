@@ -151,7 +151,8 @@ HALT_OBSERVE = struct.Struct('<20I')
 RESET_V6 = RESET_V5 + HALT_OBSERVE.size
 HALT_OBSERVE_STATES = ('off', 'ran', 'skipped')
 HALT_SKIP_REASONS = ('none', 'state', 'status', 'busy', 'worker', 'recover',
-                     'already-halted', 'count-mismatch', 'job-ended')
+                     'already-halted', 'count-mismatch', 'job-ended',
+                     'halt-pending')
 # APPLE_AGX_ASC_RESULT (apple_agx_asc_transport.h)
 ASC_RESULTS = ('ok', 'invalid-argument', 'timeout', 'clock-regression', 'transport-failed')
 HALT_NOT_SENT = 0xffffffff

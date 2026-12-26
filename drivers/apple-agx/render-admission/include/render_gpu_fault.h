@@ -370,6 +370,7 @@ typedef struct _ADMISSION_GPU_FW_RESTART_RECEIPT {
 #define ADMISSION_TDR_HALT_SKIP_HALTED 6u /* halted or resume was not 0 */
 #define ADMISSION_TDR_HALT_SKIP_COUNT 7u  /* halt_count was not N */
 #define ADMISSION_TDR_HALT_SKIP_ENDED 8u  /* every queue of the job retired */
+#define ADMISSION_TDR_HALT_SKIP_PENDING 9u /* an earlier halt is not resumed yet */
 #define ADMISSION_TDR_HALT_NOT_SENT 0xffffffffu
 #define ADMISSION_TDR_HALT_NO_CHANGE 0xffffffffu
 typedef struct _ADMISSION_GPU_TDR_HALT_OBSERVE {
@@ -405,7 +406,12 @@ typedef struct _ADMISSION_GPU_TDR_HALT_OBSERVE {
 #define ADMISSION_TDR_RECOVER_SKIP_NONE 0u
 #define ADMISSION_TDR_RECOVER_SKIP_HALT 1u      /* halt not sent: HaltObserve.SkipReason */
 #define ADMISSION_TDR_RECOVER_SKIP_SEND 2u      /* AppleAgxAscSend failed */
-#define ADMISSION_TDR_RECOVER_SKIP_NOT_ACKED 3u /* no halt_count == N + 1 in time */
+/* No halt_count == N + 1 in time. With Recover = RAN the acknowledgement came
+ * later, in the reset's wait, and was resumed there: RecoverMs then counts
+ * from the halt message (the same with SKIP_HALT when HaltObserve.SkipReason
+ * is SKIP_PENDING: the halt of an earlier reset). One that comes after the reset has returned is
+ * resumed by the next job's worker and shows only in Wom1GpuFault. */
+#define ADMISSION_TDR_RECOVER_SKIP_NOT_ACKED 3u
 /* Outcome. PENDING lasts from the resume until the adapter reset that
  * follows returns; UNOBSERVED: the resume was written but the reset's wait
  * never owned the runtime (no end sample), so nothing classifies it. */

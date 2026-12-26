@@ -334,6 +334,9 @@ static void AdmissionGpuResetCaptureClass(ADMISSION_PLATFORM_RUNTIME *r, ULONG o
 static void AdmissionTdrRecoverQuiesceSample(ADMISSION_PLATFORM_RUNTIME *r,
     ADMISSION_GPU_RESET_RECEIPT *g, ULONG d, BOOLEAN f) {
   (void)r; (void)g; (void)d; (void)f; }
+/* A late host halt: test_render_tdr_halt_recover.py runs it. */
+static void AdmissionTdrRecoverQuiesceLate(ADMISSION_PLATFORM_RUNTIME *r,
+    ADMISSION_GPU_RESET_RECEIPT *g) { (void)r; (void)g; }
 static APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionDrainRuntime(int *s, int *io,
     unsigned limit, APPLE_AGX_RTKIT_U32 *n) { (void)s; (void)io; (void)limit; *n = 0; return AppleAgxRtkitSessionResultOk; }
 APPLE_AGX_G13_QUEUE_RUNTIME_RESULT AppleAgxG13QueueRuntimeForceChannelRecovery(

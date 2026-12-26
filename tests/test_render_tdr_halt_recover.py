@@ -13,13 +13,18 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
   routine's FirmwareRecoveries increment is the count of a resumed host
   halt, so TdrHaltAcked must not count it a second time (N would then run
   ahead of halt_count and the next halt's ack would never match); an
-  acknowledged halt the routine refused is counted once in TdrHaltAcked.
+  acknowledged halt the routine refused is counted by the resume that follows.
+- F1: a halt that is acknowledged after the reset stopped polling is resumed
+  in the reset's wait or by the next worker, also when the hung job ended by
+  itself; until then no second halt is sent. Otherwise the reset reports
+  success and the firmware stays halted for good.
 - Wom1TdrHaltObserve alone stays H0: no routine call, TdrHaltAcked counts
   the ack, the 1000 ms poll, and the v7 block stays all zero.
 - The quiescence sample records only while armed, once at the end, and
   disarms.
 Exercises the production bodies of AdmissionPlatformRuntimeTdrHaltObserve,
-AdmissionTdrRecoverSample and AdmissionTdrRecoverQuiesceSample; the ASC send,
+AdmissionTdrRecoverSample, AdmissionTdrRecoverQuiesceSample,
+AdmissionTdrRecoverQuiesceLate and AdmissionTdrHaltPendingResolve; the ASC send,
 the firmware and the routine itself (AdmissionTransportRecover, covered by
 test_g4_fault_mapping / test_firmware_recover_layout) are modelled.
 """
@@ -76,7 +81,10 @@ typedef struct {
 } TRANSPORT_IO;
 typedef struct _ADMISSION_PLATFORM_RUNTIME {
   BOOLEAN TdrHaltObserve, TdrHaltRecover, TdrRecoverArmed, BackendStarted;
-  ULONGLONG TdrRecoverResumeMs;
+  ULONGLONG TdrRecoverResumeMs, TdrHaltPendingMs;
+  volatile LONG TdrHaltPending;
+  ULONG TdrHaltPendingCount, ResumedHaltCount;
+  BOOLEAN HaltResumed;
   volatile LONG TdrHaltAcked, FirmwareRecoveries, ChannelRecoveries, Stopping, Resetting;
   struct { int Running; } Rtkit;
   struct { APPLE_AGX_MEMORY_OBJECT DataObjects[2]; } Initdata;
@@ -94,7 +102,7 @@ typedef struct { void *PlatformRuntime; ADMISSION_GPU_RESET_RECEIPT GpuReset; } 
 
 static ULONGLONG clock_ms;
 static int irql, worker_idle = 1, ack_after_polls = -1, ack_at_send, routine_result = 1;
-static int sends, routine_calls, delays, step;
+static int sends, routine_calls, delays, step, worker_owns;
 static unsigned long long sent_payload;
 static unsigned sent_endpoint, routine_fence, routine_kind, send_result;
 static ULONG status_words[16];
@@ -141,15 +149,19 @@ APPLE_AGX_ASC_RESULT AppleAgxAscSend(const APPLE_AGX_ASC_IO *io, APPLE_AGX_ASC_U
 static APPLE_AGX_BACKEND_BOOL ModelTransportRecover(void *context,
     APPLE_AGX_BACKEND_U32 fence, APPLE_AGX_BACKEND_U32 kind) {
   ADMISSION_PLATFORM_RUNTIME *r = context;
-  assert(r == model && r->Resetting == 1 && worker_idle && irql == PASSIVE_LEVEL);
-  assert(fence != 0u && fence == r->Provider.QueueProvider.PendingFence);
+  assert(r == model && irql == PASSIVE_LEVEL);
+  assert(worker_owns ? r->Resetting == 0 : r->Resetting == 1 && worker_idle);
+  assert(fence == r->Provider.QueueProvider.PendingFence);
+  assert(fence != 0u || kind == ADMISSION_TDR_HOST_HALT_EVENT_KIND);
   ++routine_calls; step = step * 10 + 2; routine_fence = fence; routine_kind = kind;
   clock_ms += 3u;
   if (!routine_result) return APPLE_AGX_BACKEND_FALSE;
+  r->ResumedHaltCount = status_words[4]; r->HaltResumed = TRUE;
   status_words[8] = 0u; status_words[12] = 1u;
   InterlockedIncrement(&r->FirmwareRecoveries);
   return APPLE_AGX_BACKEND_TRUE;
 }
+#define AdmissionTransportRecover ModelTransportRecover
 static APPLE_AGX_BACKEND_U32 queue_words[3][3]; /* done, write, stamp */
 static APPLE_AGX_BACKEND_BOOL ReadU32(void *c, volatile APPLE_AGX_BACKEND_U32 *a,
                                       APPLE_AGX_BACKEND_U32 *v) {
@@ -196,7 +208,26 @@ static void setup(int observe, int recover) {
   runtime.TransportIo.ReadU32 = ReadU32;
   clock_ms = 1000u; irql = PASSIVE_LEVEL; worker_idle = 1; ack_after_polls = -1;
   ack_at_send = 1; routine_result = 1; send_result = 0u;
-  sends = routine_calls = delays = step = 0;
+  sends = routine_calls = delays = step = worker_owns = 0;
+}
+/* The hung job ended by itself and its completion was taken. */
+static void job_gone(void) {
+  runtime.Provider.QueueProvider.PendingFence = 0u;
+  runtime.Provider.QueueProvider.Runtime.PendingFence = 0u;
+  runtime.Provider.QueueProvider.Runtime.Phase = AppleAgxG13QueueRuntimeReady;
+}
+/* The firmware acts on the halt message now. */
+static void late_ack(void) { ++status_words[4]; status_words[8] = 1u; }
+static void quiesce_pass(void) {
+  runtime.Resetting = 1;
+  AdmissionTdrRecoverQuiesceLate(&runtime, &adapter.GpuReset);
+  runtime.Resetting = 0;
+}
+static ULONG worker_pass(void) {
+  APPLE_AGX_G13_QUEUE_RUNTIME_RESULT queued;
+  ULONG result;
+  worker_owns = 1; result = AdmissionTdrHaltPendingResolve(&runtime, &queued);
+  worker_owns = 0; return result;
 }
 
 static int all_zero(const void *p, size_t n) {
@@ -315,8 +346,78 @@ int main(void) {
   assert(r->QueueResult == ADMISSION_TDR_RECOVER_QUEUE_NOT_CALLED &&
          !runtime.Provider.QueueProvider.Runtime.RecoveryPending);
 
+  /* F1: the acknowledgement comes in the reset's wait, the job still hangs:
+   * one resume through the queue runtime, recorded in the same receipt. */
+  setup(0, 1); ack_at_send = 0; run();
+  assert(runtime.TdrHaltPending == 1 && runtime.TdrHaltPendingCount == 1u);
+  quiesce_pass();
+  assert(routine_calls == 0 && runtime.TdrHaltPending == 1 &&
+         r->Outcome == ADMISSION_TDR_RECOVER_OUTCOME_NOT_ACKED);
+  clock_ms += 7u; late_ack(); quiesce_pass();
+  assert(routine_calls == 1 && routine_fence == 0x51u &&
+         routine_kind == ADMISSION_TDR_HOST_HALT_EVENT_KIND);
+  assert(status_words[8] == 0u && status_words[12] == 1u && runtime.TdrHaltPending == 0);
+  assert(r->Recover == ADMISSION_TDR_HALT_RECOVER_RAN &&
+         r->SkipReason == ADMISSION_TDR_RECOVER_SKIP_NOT_ACKED && r->ResumeWritten == 1u &&
+         r->QueueResult == ADMISSION_TDR_RECOVER_QUEUE_OK &&
+         r->Outcome == ADMISSION_TDR_RECOVER_OUTCOME_PENDING && runtime.TdrRecoverArmed);
+  assert(r->RecoverMs == 900u + 7u + 3u && r->AfterResume[3] == 1u && r->Samples == 1u);
+  assert(runtime.Provider.QueueProvider.Runtime.RecoveryPending);
+  quiesce_pass(); assert(routine_calls == 1 && r->Samples == 1u);
+  /* N stays the firmware's count: the next halt is sent with it. */
+  assert(runtime.FirmwareRecoveries == 1 && runtime.TdrHaltAcked == 0);
+  status_words[12] = 0u; routine_calls = 0; ack_at_send = 1; run();
+  assert(sends == 2 && (sent_payload & 0xffffffffull) == 1u && routine_calls == 1 &&
+         runtime.TdrHaltPending == 0 && runtime.FirmwareRecoveries == 2);
+
+  /* F1: the job ended by itself, then the firmware halts: resumed without a
+   * job, in the reset's wait ... */
+  setup(0, 1); ack_at_send = 0; run(); job_gone(); late_ack(); quiesce_pass();
+  assert(routine_calls == 1 && routine_fence == 0u && status_words[8] == 0u &&
+         status_words[12] == 1u && runtime.TdrHaltPending == 0);
+  assert(r->QueueResult == ADMISSION_TDR_RECOVER_QUEUE_INVALID_STATE &&
+         r->ResumeWritten == 1u && r->Outcome == ADMISSION_TDR_RECOVER_OUTCOME_PENDING &&
+         !runtime.Provider.QueueProvider.Runtime.RecoveryPending);
+  /* ... or after the reset has returned, by the next job's worker. */
+  setup(0, 1); ack_at_send = 0; run(); job_gone(); quiesce_pass();
+  assert(routine_calls == 0 && worker_pass() == ADMISSION_TDR_HALT_PENDING_WAIT);
+  late_ack();
+  assert(worker_pass() == ADMISSION_TDR_HALT_PENDING_RESUMED && routine_calls == 1 &&
+         status_words[8] == 0u && status_words[12] == 1u);
+  assert(worker_pass() == ADMISSION_TDR_HALT_PENDING_NONE && routine_calls == 1);
+  /* It hits the next job while that one runs: recovered as that job's halt. */
+  setup(0, 1); ack_at_send = 0; run();
+  runtime.Provider.QueueProvider.PendingFence =
+      runtime.Provider.QueueProvider.Runtime.PendingFence = 0x52u;
+  late_ack();
+  assert(worker_pass() == ADMISSION_TDR_HALT_PENDING_RESUMED && routine_fence == 0x52u &&
+         runtime.Provider.QueueProvider.Runtime.RecoveryPending);
+
+  /* While a halt is owed no second one is sent, by either switch. */
+  setup(1, 1); ack_at_send = 0; run(); run();
+  assert(sends == 1 && o->SkipReason == ADMISSION_TDR_HALT_SKIP_PENDING &&
+         r->SkipReason == ADMISSION_TDR_RECOVER_SKIP_HALT && runtime.TdrHaltPending == 1);
+  late_ack(); quiesce_pass();
+  assert(routine_calls == 1 && r->Recover == ADMISSION_TDR_HALT_RECOVER_RAN &&
+         r->SkipReason == ADMISSION_TDR_RECOVER_SKIP_HALT && r->RecoverMs >= 900u &&
+         r->Outcome == ADMISSION_TDR_RECOVER_OUTCOME_PENDING);
+  /* The firmware's own Timeout took the number and its event was recovered:
+   * nothing is owed and the running firmware is not touched. */
+  setup(0, 1); ack_at_send = 0; run(); late_ack();
+  runtime.HaltResumed = TRUE; runtime.ResumedHaltCount = 1u; status_words[8] = 0u;
+  quiesce_pass();
+  assert(routine_calls == 0 && runtime.TdrHaltPending == 0 && status_words[12] == 0u);
+  /* A failed channel recovery is not resumed behind the queue runtime. */
+  setup(0, 1); ack_at_send = 0; run(); late_ack();
+  runtime.Provider.QueueProvider.Runtime.ChannelRecoveryFailed = 1;
+  assert(worker_pass() == ADMISSION_TDR_HALT_PENDING_FAILED && routine_calls == 0 &&
+         runtime.TdrHaltPending == 1);
+  /* A message that was not sent, and H0 alone, leave nothing owed. */
+  setup(1, 0); ack_at_send = 0; run(); assert(runtime.TdrHaltPending == 0);
+
   /* Send failed: no routine. */
   setup(0, 1); send_result = AppleAgxAscResultTimeout; run();
+  assert(runtime.TdrHaltPending == 0);
   assert(sends == 1 && routine_calls == 0 && o->Polls == 0u);
   assert(r->SkipReason == ADMISSION_TDR_RECOVER_SKIP_SEND &&
          r->Outcome == ADMISSION_TDR_RECOVER_OUTCOME_SKIPPED);
@@ -376,15 +477,21 @@ int main(void) {
   runtime.Provider.QueueProvider.Runtime.Config.Compute.CpuWritePointer = NULL; run();
   assert(sends == 1);
 
-  /* Acknowledged but the routine refused: counted once, still halted. */
+  /* Acknowledged but the routine refused: still halted and still owed. */
   setup(0, 1); routine_result = 0; run();
-  assert(sends == 1 && routine_calls == 1 && runtime.TdrHaltAcked == 1 &&
-         runtime.FirmwareRecoveries == 0);
+  assert(sends == 1 && routine_calls == 1 && runtime.TdrHaltAcked == 0 &&
+         runtime.FirmwareRecoveries == 0 && runtime.TdrHaltPending == 1);
   assert(r->ResumeWritten == 0u && r->Outcome == ADMISSION_TDR_RECOVER_OUTCOME_STILL_HALTED);
   assert(r->QueueResult == ADMISSION_TDR_RECOVER_QUEUE_RESET_FAILED &&
          !runtime.Provider.QueueProvider.Runtime.RecoveryPending &&
          runtime.Provider.QueueProvider.Runtime.RecoveredFaults == 0u);
   assert(r->AfterResume[2] == 1u && !runtime.TdrRecoverArmed);
+  /* The reset's wait tries again; the halt is counted once, by the resume. */
+  assert(worker_pass() == ADMISSION_TDR_HALT_PENDING_FAILED);
+  routine_result = 1; quiesce_pass();
+  assert(routine_calls == 3 && runtime.TdrHaltPending == 0 && runtime.TdrHaltAcked == 0 &&
+         runtime.FirmwareRecoveries == 1 && r->ResumeWritten == 1u &&
+         r->Outcome == ADMISSION_TDR_RECOVER_OUTCOME_PENDING);
 
   /* Both switches: one halt, one routine call. */
   setup(1, 1); run();
@@ -409,9 +516,13 @@ class TdrHaltRecover(unittest.TestCase):
             define(ADMISSION, 'ADMISSION_REGIONC_PENDING_STAMPS_BYTES'),
             define(ADMISSION, 'ADMISSION_TDR_HALT_OBSERVE_WAIT_MS'),
             define(ADMISSION, 'ADMISSION_TDR_HALT_OBSERVE_POLL_MS'),
-            define(ADMISSION, 'ADMISSION_TDR_HALT_OBSERVE_SEND_MS')])
+            define(ADMISSION, 'ADMISSION_TDR_HALT_OBSERVE_SEND_MS')] + [
+            define(BACKEND, 'ADMISSION_TDR_HALT_PENDING_' + name)
+            for name in ('NONE', 'WAIT', 'RESUMED', 'FAILED')])
         bodies = '\n'.join(body(BACKEND, name) for name in (
+            'AdmissionFirmwareHaltState', 'AdmissionTdrHaltPendingResolve',
             'AdmissionTdrRecoverSample', 'AdmissionTdrRecoverQuiesceSample',
+            'AdmissionTdrRecoverQuiesceLate',
             'AdmissionPlatformRuntimeTdrHaltObserve'))
         source = SHIM.replace('@@DEFINES@@', defines).replace('@@BODIES@@', bodies)
         with tempfile.TemporaryDirectory() as tmp:
@@ -455,7 +566,30 @@ class TdrHaltRecover(unittest.TestCase):
         # recover-only branch, after the recover == NULL return paths.
         self.assertLess(observe.index('if (recover != NULL) {\n    skip ='),
                         observe.index('AppleAgxG13QueueRuntimeRecoverHostHalt('))
-        self.assertEqual(BACKEND.count('AppleAgxG13QueueRuntimeRecoverHostHalt('), 1)
+        resolve = body(BACKEND, 'AdmissionTdrHaltPendingResolve')
+        self.assertEqual(resolve.count('AppleAgxG13QueueRuntimeRecoverHostHalt('), 1)
+        self.assertEqual(BACKEND.count('AppleAgxG13QueueRuntimeRecoverHostHalt('), 2)
+
+    def test_late_halt_is_looked_for_before_every_use_of_the_firmware(self):
+        """F1: each pass of the reset's wait looks for the owed halt before it
+        accepts the job's end; the worker looks before it prepares and submits
+        a job and refuses the job when a halted firmware was not resumed, and
+        again in each poll before a successor is kicked."""
+        quiesce = body(BACKEND, 'AdmissionPlatformRuntimeQuiesceActive')
+        loop = quiesce[quiesce.index('for (;;) {'):]
+        self.assertLess(loop.index('AdmissionTdrRecoverQuiesceLate(runtime, Receipt);'),
+                        loop.index('if (!active) {'))
+        worker = BACKEND[BACKEND.index('ChainNext:\n'):]
+        first = worker.index('AdmissionTdrHaltPendingResolve(runtime, &queued) ==\n'
+                             '        ADMISSION_TDR_HALT_PENDING_FAILED')
+        self.assertRegex(worker[first:], r'^[^}]*SchedulerFaulted[^}]*'
+                                         r'AdmissionPlatformWorkerFinished\(runtime\);\s*return;')
+        self.assertLess(first, worker.index('AdmissionGpuvaG3BeginJob('))
+        self.assertLess(first, worker.index('AppleAgxBackendRuntimeSubmit(&runtime->Backend'))
+        poll = worker[worker.index('while (runtime->Backend.Phase == '
+                                   'AppleAgxBackendRuntimeSubmitted &&\n         !drilled'):]
+        self.assertLess(poll.index('(void)AdmissionTdrHaltPendingResolve(runtime, &queued);'),
+                        poll.index('AdmissionJobWindowKickWindows('))
 
 
 if __name__ == '__main__':

@@ -503,6 +503,9 @@ static void AdmissionPlatformRuntimeTdrHaltObserve(ADMISSION_CONTEXT *c,
 static void AdmissionTdrRecoverQuiesceSample(ADMISSION_PLATFORM_RUNTIME *r,
     ADMISSION_GPU_RESET_RECEIPT *g, ULONG d, BOOLEAN f) {
   (void)r; (void)g; (void)d; (void)f; }
+/* A late host halt: test_render_tdr_halt_recover.py runs it. */
+static void AdmissionTdrRecoverQuiesceLate(ADMISSION_PLATFORM_RUNTIME *r,
+    ADMISSION_GPU_RESET_RECEIPT *g) { (void)r; (void)g; }
 static void AdmissionRecordGpuReset(ADMISSION_CONTEXT *c) {
   assert(!lock_depth); ++recorded; last_recorded = c->GpuReset; }
 '''
