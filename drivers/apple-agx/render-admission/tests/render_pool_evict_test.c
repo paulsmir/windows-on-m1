@@ -176,6 +176,61 @@ static void test_returns(void) {
   assert(S.ReturnedNoIn == 2 && S.Gone == 0 && b.Id == 0);
 }
 
+/* Windows may bring content back to another offset. Without its own counter
+ * all three others stay 0 and the run looks as if nothing had come back. */
+static void test_returns_elsewhere(void) {
+  ADMISSION_POOL_PLACEMENT a = {0}, b = {0};
+  u64 s;
+  reset();
+  place(&a, G, 2 * G);
+  map(&a, G); unmap(G);
+  go(&a, G); /* one of its two granules */
+  place(&a, 4 * G, 2 * G);
+  assert(S.Gone == 0 && S.ReturnedElsewhere == 0);
+  s = build_in(4 * G, 2 * G);
+  done_in(4 * G, 2 * G, s);
+  map(&a, 4 * G); map(&a, 4 * G + 0x1000); map(&a, 5 * G);
+  assert(S.ReturnedElsewhere == 1); /* once, and not more than went GONE */
+  unmap(4 * G); unmap(4 * G + 0x1000); unmap(5 * G);
+  /* a move of what was not GONE is no return */
+  place(&a, 6 * G, 2 * G);
+  map(&a, 6 * G); map(&a, 7 * G);
+  assert(S.ReturnedElsewhere == 1);
+  unmap(6 * G); unmap(7 * G);
+  /* its old place, but another one was there meanwhile */
+  go(&a, 6 * G); go(&a, 7 * G);
+  AdmissionPoolDemandUnplace(&d, &a);
+  place(&b, 6 * G, 2 * G);
+  map(&b, 6 * G); unmap(6 * G);
+  assert(S.ReturnedElsewhere == 1);
+  AdmissionPoolDemandUnplace(&d, &b);
+  place(&a, 6 * G, 2 * G);
+  map(&a, 6 * G); map(&a, 6 * G + 0x1000);
+  assert(S.ReturnedElsewhere == 2); /* only the first entry of a granule */
+  map(&a, 7 * G);
+  assert(S.ReturnedElsewhere == 3 && S.ReturnedNoIn == 0);
+  unmap(6 * G); unmap(6 * G + 0x1000); unmap(7 * G);
+  /* a return at the same place is counted there and leaves nothing over */
+  for (unsigned lost = 0; lost < 2; ++lost) {
+    go(&a, 6 * G);
+    if (lost) AdmissionPoolDemandUnplace(&d, &a);
+    place(&a, 6 * G, 2 * G);
+    s = build_in(6 * G, G);
+    done_in(6 * G, G, s);
+    map(&a, 6 * G); unmap(6 * G);
+  }
+  assert(S.ReturnedInDone == 2 && S.ReturnedElsewhere == 3);
+  /* back to a place where it was mapped before */
+  place(&a, 4 * G, 2 * G);
+  map(&a, 4 * G); map(&a, 5 * G);
+  assert(S.ReturnedElsewhere == 3);
+  unmap(4 * G); unmap(5 * G);
+  go(&a, 5 * G);
+  place(&a, 6 * G, 2 * G);
+  map(&a, 6 * G); map(&a, 7 * G);
+  assert(S.ReturnedElsewhere == 4 && S.ReturnedNoIn == 0 && a.Away == 0 && a.Left == 0);
+}
+
 static void test_tail_and_hold(void) {
   ADMISSION_POOL_PLACEMENT a = {0};
   u64 s;
@@ -282,6 +337,7 @@ int main(void) {
   test_dropped_and_later_records();
   test_content_changes();
   test_returns();
+  test_returns_elsewhere();
   test_tail_and_hold();
   for (unsigned seed = 1; seed <= 40; ++seed) {
     test_random(seed, 0);

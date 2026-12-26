@@ -495,11 +495,12 @@ static VOID AdmissionPagingWorker(_In_ PDEVICE_OBJECT DeviceObject,
     if (direction > 0) pagedIn += context->PagingRecords[index].Bytes;
   }
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  /* index: how many executed. Under the G3 lock, if held: no page table entry
+   * changes between a copy and its report. Before the fence, since the next
+   * batch may replace the records after it. */
+  AdmissionMemoryPoolRecordsExecuted(context, context->PagingRecords, index);
   if (mutationHeld)
     ExReleaseFastMutex(&((ADMISSION_G3_STATE *)context->GpuvaG3State)->Lock);
-  /* index: how many executed. Before the fence, since the next batch may
-   * replace the records after it. */
-  AdmissionMemoryPoolRecordsExecuted(context, context->PagingRecords, index);
 #endif
   if (context->PresentCopyBytes != 0u)
     AdmissionRecordPresentTransfer(context, context->PagingFence,

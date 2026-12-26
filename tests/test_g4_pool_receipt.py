@@ -55,7 +55,7 @@ int main(void) {
                    "v17 prefix changed");
     _Static_assert(offsetof(ADMISSION_POOL_DEMAND_RECEIPT, CommitZeroGranules) == 808,
                    "v18 prefix changed");
-    _Static_assert(sizeof(r) == 1072, "v20 wire ABI changed");
+    _Static_assert(sizeof(r) == 1080, "v20 wire ABI changed");
     r.Version = ADMISSION_POOL_DEMAND_RECEIPT_VERSION; r.Bytes = sizeof(r);
     r.GranuleBytes = 65536; r.LastWindowResult = 9;
     r.SegmentBytes = 1409286144ULL;

@@ -547,7 +547,7 @@ def decode_pool(data):
     if len(data) < 16:
         raise ValueError('truncated Wom1M2PoolDemand header')
     version, size, granule, last_window = struct.unpack_from('<4I', data)
-    if size != {7: 304, 8: 360, 9: 432, 10: 448, 11: 576, 12: 608, 13: 640, 14: 704, 15: 752, 16: 808, 17: 776, 18: 808, 19: 864, 20: 1072}.get(version) or len(data) != size or granule != 65536:
+    if size != {7: 304, 8: 360, 9: 432, 10: 448, 11: 576, 12: 608, 13: 640, 14: 704, 15: 752, 16: 808, 17: 776, 18: 808, 19: 864, 20: 1080}.get(version) or len(data) != size or granule != 65536:
         raise ValueError('unsupported Wom1M2PoolDemand version, length or granule')
     names = (
         'segment_bytes', 'committed_granules', 'peak_granules', 'commits',
@@ -695,13 +695,14 @@ def decode_pool(data):
                  'out_mapped', 'out_unmapped', 'gone_by_pte', 'gone_by_out', 'late_outs',
                  'held', 'held_peak', 'held_ms_max', 'no_copy', 'partial', 'no_copy_ms_max',
                  'discards', 'physical', 'uncertain_leaves', 'poisoned_processes',
-                 'user_ref_underflows')
+                 'user_ref_underflows', 'returned_elsewhere')
         track = dict(zip(names, struct.unpack_from('<%dQ' % len(names), data, 864)))
         first = track.pop('first_return')
         track['first_return_offset'] = first - 1 if first else None
         track['meaning'] = ('granules of 64 KiB. returned_no_in above 0: Windows mapped content again '
                             'that was proven paged out, without a page-in (the plan to release such '
-                            'memory fails). physical, user_ref_underflows: must be 0. no_copy: '
+                            'memory fails). returned_elsewhere: it came back at another place. '
+                            'physical, user_ref_underflows: must be 0. no_copy: '
                             'unmapped for at most no_copy_ms_max without a complete page-out')
         result['evict_track'] = track
     result['pool_ladder'] = None

@@ -63,7 +63,7 @@ static unsigned mapped_count(void)
 
 static void test_place_commits_once_and_destroy_releases(void)
 {
-    ADMISSION_POOL_PLACEMENT a = {0, 0, 0};
+    ADMISSION_POOL_PLACEMENT a = {0};
     reset();
     assert(AdmissionPoolDemandPlace(&pool, &a, 2 * G, 3 * G) == AdmissionPoolPlaced);
     assert(a.Base == 2 * G && a.Bytes == 3 * G);
@@ -85,7 +85,7 @@ static void test_place_commits_once_and_destroy_releases(void)
 
 static void test_invalid_placements(void)
 {
-    ADMISSION_POOL_PLACEMENT a = {0, 0, 0};
+    ADMISSION_POOL_PLACEMENT a = {0};
     reset();
     assert(AdmissionPoolDemandPlace(&pool, &a, 0x1000, G) == AdmissionPoolPlaceInvalid);
     assert(AdmissionPoolDemandPlace(&pool, &a, 0, G + 0x1000) == AdmissionPoolPlaceInvalid);
@@ -107,7 +107,7 @@ static void test_large_placement_backs_the_tail(void)
 {
     static const unsigned counts[] = {257u, 400u, 1024u, 1025u};
     for (unsigned c = 0; c < sizeof(counts) / sizeof(counts[0]); ++c) {
-        ADMISSION_POOL_PLACEMENT a = {0, 0, 0};
+        ADMISSION_POOL_PLACEMENT a = {0};
         unsigned n = counts[c];
         reset();
         pool.MaxRun = 1024u;
@@ -123,7 +123,7 @@ static void test_large_placement_backs_the_tail(void)
     }
     /* A failure in the second run never advertises a partial placement. */
     {
-        ADMISSION_POOL_PLACEMENT a = {0, 0, 0};
+        ADMISSION_POOL_PLACEMENT a = {0};
         reset();
         pool.MaxRun = 1024u;
         fail_commit_call = 2u;
@@ -135,7 +135,7 @@ static void test_large_placement_backs_the_tail(void)
 
 static void test_commit_failure_owns_nothing(void)
 {
-    ADMISSION_POOL_PLACEMENT a = {0, 0, 0}, b = {0, 0, 0};
+    ADMISSION_POOL_PLACEMENT a = {0}, b = {0};
     reset();
     /* A failed run commits nothing. */
     fail_commit_call = 1;
@@ -156,7 +156,7 @@ static void test_commit_failure_owns_nothing(void)
  * MmAllocatePagesForMdlEx per 64 KiB cost 460-875 us). */
 static void test_commit_runs(void)
 {
-    ADMISSION_POOL_PLACEMENT a = {0, 0, 0}, b = {0, 0, 0}, c = {0, 0, 0};
+    ADMISSION_POOL_PLACEMENT a = {0}, b = {0}, c = {0};
     reset();
     assert(AdmissionPoolDemandPlace(&pool, &a, 2 * G, 6 * G) == AdmissionPoolPlaced);
     assert(commit_calls == 1 && commits == 6 && pool.Stats.CommitCalls == 1 &&
@@ -178,7 +178,7 @@ static void test_commit_runs(void)
 
 static void test_reused_range_kills_the_stale_placement(void)
 {
-    ADMISSION_POOL_PLACEMENT a = {0, 0, 0}, b = {0, 0, 0};
+    ADMISSION_POOL_PLACEMENT a = {0}, b = {0};
     reset();
     /* VidMm freed A's range without telling us and placed B over part of it. */
     assert(AdmissionPoolDemandPlace(&pool, &a, 4 * G, 4 * G) == AdmissionPoolPlaced);
@@ -195,7 +195,7 @@ static void test_reused_range_kills_the_stale_placement(void)
 
 static void test_move_releases_the_old_range(void)
 {
-    ADMISSION_POOL_PLACEMENT a = {0, 0, 0};
+    ADMISSION_POOL_PLACEMENT a = {0};
     reset();
     assert(AdmissionPoolDemandPlace(&pool, &a, 0, 2 * G) == AdmissionPoolPlaced);
     assert(AdmissionPoolDemandPlace(&pool, &a, 10 * G, 2 * G) == AdmissionPoolPlaced);
@@ -208,7 +208,7 @@ static void test_move_releases_the_old_range(void)
 
 static void test_paging_refs_and_records_hold_a_released_range(void)
 {
-    ADMISSION_POOL_PLACEMENT a = {0, 0, 0};
+    ADMISSION_POOL_PLACEMENT a = {0};
     reset();
     assert(AdmissionPoolDemandPlace(&pool, &a, 0, 2 * G) == AdmissionPoolPlaced);
     /* Eviction: the paging process maps the source, a transfer reads it, and the
@@ -244,7 +244,7 @@ static void test_pin_and_ref_underflow(void)
 
 static void test_busy_and_failed_releases(void)
 {
-    ADMISSION_POOL_PLACEMENT a = {0, 0, 0};
+    ADMISSION_POOL_PLACEMENT a = {0};
     reset();
     assert(AdmissionPoolDemandPlace(&pool, &a, 0, 3 * G) == AdmissionPoolPlaced);
     AdmissionPoolDemandUnplace(&pool, &a);
@@ -280,7 +280,7 @@ static void test_busy_and_failed_releases(void)
 
 static void test_recommit_after_release(void)
 {
-    ADMISSION_POOL_PLACEMENT a = {0, 0, 0}, b = {0, 0, 0};
+    ADMISSION_POOL_PLACEMENT a = {0}, b = {0};
     reset();
     assert(AdmissionPoolDemandPlace(&pool, &a, 0, G) == AdmissionPoolPlaced);
     AdmissionPoolDemandRecord(&pool, 0, G, 5);
@@ -304,7 +304,7 @@ static void test_recommit_after_release(void)
  * costs nothing; only granules idle that long go back to Windows. */
 static void test_aged_release(void)
 {
-    ADMISSION_POOL_PLACEMENT a = {0, 0, 0}, b = {0, 0, 0};
+    ADMISSION_POOL_PLACEMENT a = {0}, b = {0};
     reset();
     pool.ReleaseDelay = 100;
     assert(AdmissionPoolDemandPlace(&pool, &a, 0, 2 * G) == AdmissionPoolPlaced);
@@ -326,7 +326,7 @@ static void test_aged_release(void)
 
 static void test_reuse_between_passes_restarts_the_clock(void)
 {
-    ADMISSION_POOL_PLACEMENT a = {0, 0, 0}, b = {0, 0, 0};
+    ADMISSION_POOL_PLACEMENT a = {0}, b = {0};
     reset();
     pool.ReleaseDelay = 100;
     assert(AdmissionPoolDemandPlace(&pool, &a, 0, G) == AdmissionPoolPlaced);

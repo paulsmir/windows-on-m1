@@ -23,6 +23,10 @@ FAULTS = {
                                    "  e->UnmappedAt"),
     'new owner ends the proof': ("      if (Pool->Evict != 0) ContentEnds(Pool, i);", "      ;"),
     'unused tail': ("~PagesOf(i, Owner->Base, Owner->Base + Size, 0)", "(unsigned)(Size * 0u)"),
+    'return at another place': ("  Owner->Left += Owner->Away;\n", ""),
+    'only the first entry returns': ("  e->New = 0u;\n", ""),
+    'return at the old place': ("    if (own != 0 && own->Away != 0u) --own->Away;\n    else if", "    if"),
+    'entries end with the owner': ("  e->UnmappedAt = 0u;\n  e->New = 1u;\n", "  e->UnmappedAt = 0u;\n"),
     'half page-in': ("if (((e->InDone | e->Unused) & ALL_PAGES) == ALL_PAGES) {",
                      "if (e->InDone) {"),
 }

@@ -238,6 +238,9 @@ def test_report(self):
     source=source.replace(ok,'return r->FenceValue==100?STATUS_INVALID_PARAMETER:0;')
     call='  AdmissionMemoryPoolRecordsExecuted(context, context->PagingRecords, index);\n'
     self.assertEqual(source.count(call),1)
+    # After the lock is released an unmap can come between the copy and its
+    # report: out_mapped would then not describe the moment of the copy.
+    self.assertIn(call+'  if (mutationHeld)\n    ExReleaseFastMutex(',source)
     source=source.replace(call,'#endif\n'+call+'#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)\n')
     at=source.index('static VOID AdmissionPagingWorker(')
     source=source[:at]+'''static unsigned notices, reports, reported, report_notices;

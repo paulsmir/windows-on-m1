@@ -75,15 +75,17 @@ static void ContentEnds(ADMISSION_POOL_DEMAND *Pool, unsigned long long Index) {
   if (e->Epoch < Pool->BuiltSeq) e->Epoch = Pool->BuiltSeq;
   e->InBuilt = e->InDone = 0u;
   e->UnmappedAt = 0u;
+  e->New = 1u;
 }
 
 static void Evaluate(ADMISSION_POOL_DEMAND *Pool, unsigned long long Index, int ByOut) {
-  const ADMISSION_POOL_GRANULE *g = &Pool->Granules[Index];
+  ADMISSION_POOL_GRANULE *g = &Pool->Granules[Index];
   ADMISSION_POOL_EVICT *e = &Pool->Evict[Index];
   if (e->Gone || g->Owner == 0 || e->OutMask == 0u) return;
   if ((e->OutMask | e->Unused) != ALL_PAGES) return;
   if (e->UserRefs != 0u) return;
   if (g->Recorded && g->RecordSeq > e->OutSeq) return;
+  if (!e->Owed) ++g->Owner->Away;
   e->Gone = e->Owed = 1u;
   e->GoneAt = Pool->NowMs + 1u;
   e->InBuilt = e->InDone = 0u;
@@ -141,6 +143,7 @@ void AdmissionPoolEvictUserRef(ADMISSION_POOL_DEMAND *Pool, unsigned long long O
                                unsigned long long Process, int Delta) {
   ADMISSION_POOL_EVICT *e;
   ADMISSION_POOL_EVICT_STATS *stats;
+  ADMISSION_POOL_PLACEMENT *own;
   unsigned long long index = Offset / G;
   if (Pool == 0 || Pool->Evict == 0 || index >= Pool->Count || Delta == 0) return;
   e = &Pool->Evict[index];
@@ -155,7 +158,11 @@ void AdmissionPoolEvictUserRef(ADMISSION_POOL_DEMAND *Pool, unsigned long long O
     Evaluate(Pool, index, 0);
     return;
   }
+  own = Pool->Granules[index].Owner;
+  if (own != Owner || own == 0 || own->Id != e->Id) own = 0;
   if (e->Owed && Owner != 0 && Owner->Id == e->Id) {
+    if (own != 0 && own->Away != 0u) --own->Away;
+    else if (own != 0 && own->Left != 0u) --own->Left;
     if (((e->InDone | e->Unused) & ALL_PAGES) == ALL_PAGES) {
       ++stats->ReturnedInDone;
     } else if (((e->InBuilt | e->Unused) & ALL_PAGES) == ALL_PAGES) {
@@ -166,7 +173,11 @@ void AdmissionPoolEvictUserRef(ADMISSION_POOL_DEMAND *Pool, unsigned long long O
       stats->FirstReturnProcess = Process;
     }
     e->Owed = 0u;
+  } else if (own != 0 && e->New && own->Left != 0u) {
+    --own->Left;
+    ++stats->ReturnedElsewhere;
   }
+  e->New = 0u;
   ContentMayChange(Pool, index);
   e->UnmappedAt = 0u;
   ++e->UserRefs;
@@ -273,6 +284,8 @@ static void Disown(ADMISSION_POOL_DEMAND *Pool, ADMISSION_POOL_PLACEMENT *Owner)
       if (Pool->Evict != 0) ContentEnds(Pool, i);
       Consider(Pool, i);
     }
+  Owner->Left += Owner->Away;
+  Owner->Away = 0u;
   Owner->Base = Owner->Bytes = 0u;
 }
 

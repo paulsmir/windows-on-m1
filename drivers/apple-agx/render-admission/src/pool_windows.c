@@ -1070,23 +1070,27 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
   ULONGLONG pressure = pool->Pressure.Waits + pool->Pressure.FastFails;
   ULONGLONG paged = pool->PageFlow.OutBytes + pool->PageFlow.InBytes;
   ULONGLONG cleared = pool->CommitZeroGranules + pool->AheadZeroGranules;
+  /* For the change test: the two longest times grow while nothing happens. */
+  ADMISSION_POOL_EVICT_STATS evict = pool->Demand.EvictStats;
+  BOOLEAN exact, stage;
+  evict.HeldMsMax = evict.NoCopyMsMax = 0ULL;
   /* rc104: the periodic worker stages any change, so the receipt read after
    * an app has exited holds exact values (EXP2033 compared post-app values
    * that could each be up to one step stale). */
-  BOOLEAN exact = pool->StageExact &&
+  exact = pool->StageExact &&
       (moved != 0ULL || reserved != 0ULL || paged != pool->StagedPaged ||
        cleared != pool->StagedCleared ||
        (pool->Evict != NULL &&
-        RtlCompareMemory(&pool->StagedEvict, &pool->Demand.EvictStats,
-                         sizeof(pool->StagedEvict)) != sizeof(pool->StagedEvict)) ||
+        RtlCompareMemory(&pool->StagedEvict, &evict, sizeof(evict)) !=
+            sizeof(evict)) ||
        pool->Slabs.Stats.Slabs != pool->StagedSlabs);
-  BOOLEAN stage = moved >= ADMISSION_POOL_DEMAND_RECEIPT_STEP ||
-                  reserved >= ADMISSION_POOL_DEMAND_RECEIPT_STEP ||
-                  pool->NativeStagingBytes != pool->StagedNativeBytes ||
-                  failures != pool->StagedFailures ||
-                  pressure != pool->StagedPressure ||
-                  paged - pool->StagedPaged >= ADMISSION_POOL_DEMAND_RECEIPT_STEP *
-                      ADMISSION_POOL_DEMAND_GRANULE || exact;
+  stage = moved >= ADMISSION_POOL_DEMAND_RECEIPT_STEP ||
+          reserved >= ADMISSION_POOL_DEMAND_RECEIPT_STEP ||
+          pool->NativeStagingBytes != pool->StagedNativeBytes ||
+          failures != pool->StagedFailures ||
+          pressure != pool->StagedPressure ||
+          paged - pool->StagedPaged >= ADMISSION_POOL_DEMAND_RECEIPT_STEP *
+              ADMISSION_POOL_DEMAND_GRANULE || exact;
   pool->StageExact = FALSE;
   if (stage) {
     receipt.Version = ADMISSION_POOL_DEMAND_RECEIPT_VERSION;
@@ -1180,8 +1184,10 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
     receipt.AheadZeroFailures = pool->AheadZeroFailures;
     receipt.DirtyFreeGranules = pool->Slabs.DirtyFree;
     pool->StagedPaged = paged;
-    if (pool->Evict != NULL)
-      receipt.Evict = pool->StagedEvict = pool->Demand.EvictStats;
+    if (pool->Evict != NULL) {
+      receipt.Evict = pool->Demand.EvictStats;
+      pool->StagedEvict = evict;
+    }
     pool->StagedCleared = cleared;
     pool->StagedPressure = pressure;
     pool->StagedSlabs = pool->Slabs.Stats.Slabs;

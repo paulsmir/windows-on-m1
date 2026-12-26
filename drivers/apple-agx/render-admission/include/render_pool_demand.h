@@ -17,6 +17,9 @@ typedef struct _ADMISSION_POOL_PLACEMENT {
   unsigned long long Bytes;
   /* Eviction tracking: a number no other allocation ever had; 0 not yet. */
   unsigned long long Id;
+  /* Granules of it that went GONE where it is placed now, and where it was
+   * before, without a user PTE since. */
+  unsigned long long Away, Left;
 } ADMISSION_POOL_PLACEMENT;
 
 typedef struct _ADMISSION_POOL_GRANULE {
@@ -94,6 +97,7 @@ typedef struct _ADMISSION_POOL_EVICT {
   unsigned short InBuilt, InDone; /* written again since GONE */
   unsigned char Gone;
   unsigned char Owed;        /* was GONE; no user PTE has come back since */
+  unsigned char New;         /* no user PTE since its last owner came or went */
 } ADMISSION_POOL_EVICT;
 
 /* Receipt v20 in this order. Granules unless named otherwise. */
@@ -121,6 +125,10 @@ typedef struct _ADMISSION_POOL_EVICT_STATS {
   /* Leaf updates that left both PTE sets referenced; poisoned processes. */
   unsigned long long UncertainLeaves, PoisonedProcesses;
   unsigned long long UserRefUnderflows;
+  /* A user PTE of an allocation with GONE granules came to a granule that did
+   * not hold them: it returned at another place, or someone else was at the old
+   * one meanwhile. At most as many as went GONE. */
+  unsigned long long ReturnedElsewhere;
 } ADMISSION_POOL_EVICT_STATS;
 
 typedef struct _ADMISSION_POOL_DEMAND {
