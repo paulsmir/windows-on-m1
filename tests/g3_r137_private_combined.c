@@ -227,7 +227,7 @@ static void r137_private_combined(void) {
   context.GpuvaG3MappingGeneration=p->Graph.MappingGeneration;
   context.GpuvaG3DmaBufferVa=0x10000;context.GpuvaG3DmaBufferBytes=bytes;
   ++a.BackendImage.G4Lease.SceneGeneration;
-  assert(!NT_SUCCESS(AdmissionGpuvaG3BeginJob(&a,&context,41)));
+  assert(AdmissionGpuvaG3BeginJob(&a,&context,41)==STATUS_INVALID_ADDRESS);
   --a.BackendImage.G4Lease.SceneGeneration;
   expect_ok("R137 private BeginJob",AdmissionGpuvaG3BeginJob(&a,&context,41));
   assert(scene->Started && p->Graph.JobInFlight);
@@ -323,6 +323,23 @@ static void r137_private_combined(void) {
     puts("R154 suspended private lifetime: PASS");
     return;
   }
+  /* A refused job lets go of its real scene, and only of its own: the memory
+   * stays the client's, which releases it as after any job. */
+  scene->Queued=1;scene->Fence=42;context.GpuvaG3PrivateFence=42;
+  a.BackendImage.G4Native=1;a.BackendImage.BoundFence=42;
+  a.BackendImage.G4Lease=batch.Lease; /* The scene of the job before. */
+  assert(AdmissionGpuvaG3BeginJob(&a,&context,42)==STATUS_INVALID_ADDRESS);
+  assert(!scene->Started && !p->Graph.JobInFlight && !state.ActiveProcess);
+  AdmissionGpuvaG3RefuseJob(&a,&context,141);
+  assert(scene->Queued && context.GpuvaG3PrivateFence==42);
+  AdmissionGpuvaG3RefuseJob(&a,&context,42);
+  assert(context.GpuvaG3Poisoned && !p->Poisoned && !context.GpuvaG3PrivateFence);
+  assert(p->PrivateScenes==scene && !scene->Queued && !scene->Quarantined);
+  assert(state.PrivatePool.Blocks[scratch_offset>>16].Owner);
+  assert(!AdmissionGpuvaG3PrivateContextBusy(&context));
+  assert(AdmissionGpuvaG3PrivateReported(&a,&context,42));
+  context.GpuvaG3Poisoned=FALSE; /* The rest is another context's life. */
+  a.BackendImage.G4Native=0;a.BackendImage.BoundFence=0;
   scene->Queued=1;scene->Submitting=1;scene->Fence=42;context.GpuvaG3PrivateFence=42;
   release.SceneId=next.Lease.SceneId;release.SceneGeneration=next.Lease.SceneGeneration;
   assert(r137_escape_transport(&t,&release));

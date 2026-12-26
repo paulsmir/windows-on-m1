@@ -460,9 +460,20 @@ NTSTATUS AdmissionG3ExecuteVirtualPaging(
 NTSTATUS AdmissionGpuvaG3SubmitVirtualPaging(
     ADMISSION_CONTEXT *Adapter, ADMISSION_RENDER_CONTEXT *Context,
     const DXGKARG_SUBMITCOMMANDVIRTUAL *Args);
+/* STATUS_INVALID_ADDRESS: this one job is at fault (its process or context is
+ * poisoned, its image or a range of it is no longer good: refusals 3 to 7)
+ * and the backend image is still bound to its fence, so that
+ * AdmissionGpuvaG3RefuseJob may end it alone. Any other failure is a broken
+ * state of the driver and stops the scheduler. */
 NTSTATUS AdmissionGpuvaG3BeginJob(ADMISSION_CONTEXT *Adapter,
                                   ADMISSION_RENDER_CONTEXT *Context,
                                   ULONG Fence);
+/* The job of this fence, refused as above, will never start: poisons its
+ * context and lets go of its private scene, which the GPU never saw. The
+ * fence itself is ended by the caller. PASSIVE, takes the graph lock. */
+VOID AdmissionGpuvaG3RefuseJob(ADMISSION_CONTEXT *Adapter,
+                               ADMISSION_RENDER_CONTEXT *Context,
+                               ULONG Fence);
 BOOLEAN AdmissionGpuvaG3CompleteJob(ADMISSION_CONTEXT *Adapter, ULONG Fence);
 /* rc102: BeginJob for a job kicked behind the active one: the same
  * re-proof of the bound image under the graph lock, but the job joins the

@@ -65,6 +65,9 @@ typedef struct {
 typedef struct { int SchedulerFaulted; } ADAPTER;
 typedef struct { void *GpuvaG3Process; } ADMISSION_RENDER_CONTEXT;
 #define NT_SUCCESS(s) ((s) >= 0)
+typedef int NTSTATUS;
+#define STATUS_INVALID_ADDRESS (-7)
+#define AdmissionPlatformEndRefusedJob(r, c, f) ((void)(r), (void)(c), (void)(f), 0)
 #define STATUS_INVALID_BUFFER_SIZE (-1)
 #define FALSE 0
 #define AppleAgxRtkitSessionResultOk 0
