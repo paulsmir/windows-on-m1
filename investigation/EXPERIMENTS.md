@@ -114041,3 +114041,12 @@ SINGLE VARIABLE against EXP3365: the device value Wom1GdiAccel=1. The brightness
 HYPOTHESIS: GDI acceleration of 3134 gives right pictures and no refusal. WHY THIS HYPOTHESIS: the sheet .local/handoff/gdi-accel/SHEET.md names what 3134 changed since the arm EXP3342.
 EXPECTED and STOP: as in that sheet. RECOVERY: delete the value, ordered end and start.
 - Launcher launch-kbd3373.sh sha256 03db41fb0f9d98b4 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 3c5cf73b9.
+
+EXP3373 HARDWARE ACTUAL 2026-12-26 (GDI acceleration, Wom1GdiAccel=1, 30.0.3134.0 on the standing pair)
+- Boot PASS, chain end 15:58:41Z rc=0; both brightness values deleted and read back before it. Desktop, network and Wi-Fi alive, dwm 1376, driver code 0.
+- First case of the order, dx-visible d3d9-discard-x8-win, x86, 15:58:50Z to 15:59:26Z: process-hung at the stage present, 0 presents, 15172 ms. The suite ended the process; none was left in the process list at 15:59:4xZ.
+- Wom1GdiSurface word 1 = 3 (switch effective), word 37 = 2001 staging groups left out, word 38 = 1 present built, 39 = 0 refused, 40 = 0 queued, 41 = 0 converted, 43 = 0 failed. In EXP3342 (3132) word 38 stayed 0. So with the new code a present that names the surface of the window reaches the driver, is built, and is never queued.
+- Wom1GdiJobs: 180 calls, 30 GPU jobs, 156 drawn by the CPU (word 16 = 7), words 5, 7, 8, 11, 17 = 0. No GPU reset, no bugcheck.
+- Bench errors: the refusal counter before the case was not read (a shell mistake), so no refusal comparison exists; no UMD trace of the hung case.
+- Stopped here by the order at the first hang. Not run: D3D11, D3D12, resize and close during presents, classic drawing, smoke. The value was deleted afterwards and read back empty; it stays effective in the running driver until the next start.
+Verdict: rejected as a switch for users in 3134. D3D9 windows still hang.
