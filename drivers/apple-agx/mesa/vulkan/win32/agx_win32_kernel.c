@@ -10,6 +10,7 @@
  * device is refused while the first one lives. */
 #include "agx_win32_kernel.h"
 #include "agx_win32_backend.h"
+#include "agx_win32_inspect.h"
 #include "agx_win32_judge.h"
 #include "agx_win32_submit.h"
 #include "agx_win32_sync.h"
@@ -562,6 +563,13 @@ submit_render(struct kernel_file *file, struct agx_win32_job *job,
    return error;
 }
 
+static const void *
+cpu_view(void *context, uint32_t handle)
+{
+   const struct kernel_bo *bo = bo_get(context, handle);
+   return bo ? bo->map : NULL;
+}
+
 /* One command. What it waits for is either reached or an earlier job
  * of the same context, which Windows and the firmware run first. */
 static int
@@ -606,6 +614,9 @@ submit(struct kernel_file *file, const struct drm_asahi_submit *submit)
    } else {
       error = agx_win32_compose_compute(submit, &file->vm, file->objects, file->object_count,
                                         job.command_va, &envelope);
+      if (!error)
+         error = agx_win32_inspect_compute(&file->vm, cpu_view, file,
+                                           envelope.Compute.CdmCtrlStreamBase);
       job.command_size = sizeof(envelope.Native) + sizeof(envelope.Compute);
       job.private_data = &envelope;
       job.private_size = sizeof(envelope);

@@ -24,6 +24,7 @@
 
 #include "agx_win32_backend.h"
 #include "agx_win32_backend_wddm.h"
+#include "agx_win32_inspect.h"
 #include "agx_win32_kernel.h"
 #include "agx_win32_submit.h"
 #include "agx_win32_sync.h"
@@ -1485,6 +1486,12 @@ make_buffer(int fd, struct buffer *b, unsigned slot, bool shadow)
    struct drm_asahi_gem_bind_object bind = {
       .op = DRM_ASAHI_BIND_OBJECT_OP_BIND, .handle = b->handle,
       .flags = DRM_ASAHI_BIND_OBJECT_USAGE_TIMESTAMPS, .range = create.size};
+   /* An empty stream at both places where the tests start one */
+   static const uint32_t stream[] = {0x60000168, 0x600fffff, 0x40000000, 0};
+   if (map != MAP_FAILED) {
+      memcpy(map, stream, sizeof(stream));
+      memcpy((uint8_t *)map + 0x100, stream, sizeof(stream));
+   }
    if (map != MAP_FAILED &&
        !bind_buffer(fd, b, b->va, DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE) &&
        (!shadow || !bind_buffer(fd, b, b->va + (64ull << 30), DRM_ASAHI_BIND_READ)) &&
@@ -1789,6 +1796,118 @@ closed:
    return calls;
 }
 
+/* The compute job that hung the GPU in EXP3322 (vkCmdCopyImageToBuffer), with
+ * its addresses: 0 stream, 1 uniforms, 2 descriptors, 3 sampler, 4 pipeline and
+ * code. The bytes of the preshader are those of the driver that ran. */
+struct hung_job {
+   struct agx_win32_binding items[5];
+   uint8_t memory[5][0x4000];
+};
+
+static const void *
+hung_view(void *context, uint32_t bo)
+{
+   return ((struct hung_job *)context)->memory[bo - 1];
+}
+
+static int
+inspect(struct hung_job *job)
+{
+   const struct agx_win32_vm vm = {job->items, 5, 5};
+   return agx_win32_inspect_compute(&vm, hung_view, job, job->items[1].va);
+}
+
+static void
+put(struct hung_job *job, unsigned bo, unsigned at, uint64_t value, unsigned bytes)
+{
+   memcpy(job->memory[bo] + at, &value, bytes);
+}
+
+static void
+inspections(void)
+{
+   static const uint8_t preshader[] = {
+      0x05, 0x01, 0xf0, 0x0d, 0x03, 0xc4, 0x72, 0x00, 0x38, 0x00,             /* load, wait */
+      0xc5, 0x00, 0xe0, 0x3d, 0x01, 0x80, 0xf0, 0x00,                         /* mov du15, dr0 */
+      0x2e, 0x01, 0x00, 0x00, 0x2c, 0x05, 0x00, 0x00,                         /* shl r0, r0, 5 */
+      0xed, 0x00, 0x10, 0xc0, 0x00, 0x00, 0x00, 0x08,                         /* load ts0 */
+      0x88, 0x00};
+   enum { LOAD = 0x100 + 26, SHADER = 4, STREAM = 1 };
+   static struct hung_job good, job;
+   static const uint64_t bases[5] = {AGX_WIN32_USC_BASE + 0xfde80000, 0x2fffb10000, 0x2fffb20000,
+                                     0x2fffb50000, 0x2ffff30000};
+   for (unsigned i = 0; i < 5; ++i)
+      good.items[i] = (struct agx_win32_binding){.va = bases[i], .size = 0x4000, .bo = i + 1};
+
+   /* stream: barrier, launch 256x256x1 by 32x32x1, barrier, terminate */
+   const uint32_t stream[] = {0x60000168, 1u << 1 | 1u << 4 | 1u << 9 | 1u << 12,
+                              0xfde80300, 256, 256, 1, 32, 32, 1, 0x600fffff, 0x40000000, 0};
+   memcpy(good.memory[1], stream, sizeof(stream));
+   put(&good, 2, 0, 0x2fffb20000, 8);
+   put(&good, 2, 8, 0x2fffb50c40, 8);
+   put(&good, 0, 0x300, 0x1d | 8u << 20 | 0x2fffb20000ull >> 2 << 26, 8);
+   put(&good, 0, 0x308, 0x9d | 1u << 20 | 0x2ffff30000ull >> 3 << 27, 8);
+   put(&good, 0, 0x310, 0x4d, 4);
+   put(&good, 0, 0x314, 0x0d | 3u << 10 | 0xfde80000ull << 16, 6);
+   put(&good, 0, 0x31a, 0x8d | 3u << 8, 4);
+   put(&good, 0, 0x31e, 0x38 | 0xc08000ull << 8 | 0xfde80100ull << 32, 8);
+   memcpy(good.memory[0] + 0x100, preshader, sizeof(preshader));
+
+   job = good;
+   CHECK(inspect(&job) == EINVAL); /* the job that hung */
+   put(&good, 0, LOAD + 7, 0x0c, 1); /* bit 58: the offset 48 is a constant */
+   job = good;
+   CHECK(!inspect(&job));
+#define BAD(edit)                                                              \
+   do {                                                                        \
+      job = good;                                                              \
+      edit;                                                                    \
+      CHECK(inspect(&job) == EINVAL);                                          \
+   } while (0)
+   BAD(put(&job, 0, LOAD + 1, 8, 1));                  /* ts8 of 8 */
+   BAD(put(&job, 0, LOAD + 7, 0x14, 1));               /* an unset uniform */
+   BAD(put(&job, 2, 8, 0x2fffb53fc0, 8));              /* 24 bytes end above the mapping */
+   BAD(put(&job, 2, 8, 0, 8));                         /* an empty descriptor set */
+   BAD(put(&job, 0, LOAD + 8, 0, 2));                  /* no stop: runs into zeros */
+   BAD(put(&job, 0, 0x300, 0x1d | 8u << 20, 8));       /* uniforms at 0 */
+   BAD(put(&job, 0, 0x308, 0x9d | 1u << 20, 8));       /* samplers at 0 */
+   BAD(put(&job, 0, 0x316, 0xfdf80000, 4));            /* shader */
+   BAD(put(&job, 0, 0x322, 0xfdf80000, 4));            /* preshader */
+   BAD(put(&job, 0, 0x310, 0, 1));                     /* an unknown pipeline word */
+   BAD(put(&job, 1, 8, 0xfdf80000, 4));                /* pipeline */
+   BAD(put(&job, 1, 4, 3u << 27, 4));                  /* mode 3 */
+   BAD(put(&job, 1, 0, 0xa0000000, 4));                /* an unknown stream word */
+   BAD(put(&job, 1, 0, 0x20000000, 8));                /* a link to 0 */
+   BAD(put(&job, 1, 0, 0x2000002full | 0xffb10000ull << 32, 8)); /* a link to itself */
+   BAD((put(&job, 0, LOAD + 7, 0x10, 1), put(&job, 0, LOAD + 3, 0, 1))); /* the same, offset in r0 */
+   BAD(job.items[1].size = 36);                        /* the launch is cut */
+#undef BAD
+   /* an offset in a declared register: only the GPU knows it */
+   job = good;
+   put(&job, 0, LOAD, 0x1000ed, 4);
+   put(&job, 0, LOAD + 3, 0, 1);
+   put(&job, 0, LOAD + 7, 0x08, 1);
+   CHECK(!inspect(&job));
+   /* sizes that the GPU reads from a buffer: from a mapped one only */
+   const uint32_t indirect[] = {stream[0], stream[1] | 1u << 27, stream[2], 0x2f, 0xffb20000,
+                                32, 32, 1, stream[9], stream[10], 0};
+   job = good;
+   memcpy(job.memory[1], indirect, sizeof(indirect));
+   CHECK(!inspect(&job));
+   put(&job, 1, 16, 0xffb23ff8, 4);
+   CHECK(inspect(&job) == EINVAL);
+   /* a stream that the GPU writes and that returns is not read */
+   job = good;
+   const uint32_t call[] = {0x30000000, 0, 0x40000000, 0};
+   memcpy(job.memory[1], call, sizeof(call));
+   CHECK(!inspect(&job));
+   /* a link to a second stream */
+   job = good;
+   memcpy(job.memory[1] + 0x200, stream, sizeof(stream));
+   put(&job, 1, 0, 0x2000002full | 0xffb10200ull << 32, 8);
+   CHECK(!inspect(&job));
+}
+
 /* Jobs that must be refused before Windows sees them. */
 static void
 submit_refusals(void)
@@ -1822,6 +1941,9 @@ submit_refusals(void)
    REFUSE(c.compute.cdm_ctrl_stream_base = a.va + UNIT, EINVAL);
    REFUSE(c.compute.cdm_ctrl_stream_base += 2, EINVAL);
    REFUSE(c.compute.cdm_ctrl_stream_end = a.va, EINVAL);
+   /* no stream there: only agx_win32_inspect.c finds this one */
+   REFUSE((c.compute.cdm_ctrl_stream_base += 0x140, c.compute.cdm_ctrl_stream_end += 0x140),
+          EINVAL);
    /* only the parser of the kernel driver finds these */
    REFUSE((c.compute.sampler_heap = a.va, c.compute.sampler_count = 1025), EINVAL);
    REFUSE((c.compute.sampler_heap = a.va + UNIT - 16, c.compute.sampler_count = 2), EINVAL);
@@ -2163,6 +2285,7 @@ main(void)
 
    freopen("NUL", "w", stderr); /* the refusals below are intended */
    SetEnvironmentVariableA("AGX_VK_SUBMIT", "compute");
+   inspections();
    submit_refusals();
    printf("refused jobs: none reaches Windows\n");
    unsigned jobs = 0, touches = 0, most = 0;

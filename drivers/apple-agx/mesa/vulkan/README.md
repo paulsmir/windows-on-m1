@@ -2,9 +2,10 @@
 
 Builds Mesa's Honeykrisp (`src/asahi/vulkan`) from the pinned Mesa commit as a
 Windows ICD. Present state: memory, GPU mappings and sync objects over WDDM ran on
-the J313 (EXP3300). Compute and render submission are written and tested against a
-model of the D3DKMT calls and with the parser and the job builder of the kernel
-driver, **not yet on the GPU**. `AGX_VK_DEVICE` selects the device: `wddm` the
+the J313 (EXP3300), and so did one compute job and one render. The copy after that
+render hung the GPU (EXP3322): a 64-bit constant written with `ul` lost its bit on
+Windows, and a preshader took a descriptor offset from a register nobody had written.
+That is corrected and tested on a host only, **not yet on the GPU**. `AGX_VK_DEVICE` selects the device: `wddm` the
 AppleAgx adapter, `stub` host memory only, unset no device. `AGX_VK_SUBMIT` selects
 what a submission does: unset it fails, `check` asks the kernel driver and does not
 send the job, `compute` sends compute jobs only, `render` sends both.
@@ -22,7 +23,9 @@ address space and the driver uses fixed addresses. Sparse binding is off.
 - `win32/`: the kernel layer behind the Asahi DRM UAPI: `agx_win32_kernel.c`
   (checks, handles, bindings), `agx_win32_submit.c` (a command as the envelope
   of the kernel driver), `agx_win32_judge.c` (the parser and the job builder of the
-  kernel driver, asked before each render), `agx_win32_sync.c` (DRM syncobjs as points of one
+  kernel driver, asked before each render), `agx_win32_inspect.c` (reads the stream, the
+  pipelines and the preshaders of a compute job before it is sent; renders are not read
+  this way yet), `agx_win32_sync.c` (DRM syncobjs as points of one
   monitored fence), two backends, and the headers that route libdrm and mmap
   calls to it.
 - `scripts/pregenerated-clc.py`, `pregenerated.lock.json`: the OpenCL C shader

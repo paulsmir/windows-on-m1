@@ -48,7 +48,7 @@ NO_SPARSE = ['sparseBinding', 'sparseResidencyAliased', 'sparseResidencyImage2D'
 # The layer under win32/, and the driver's own description of an allocation.
 # abi/apple_agx_g4_submit is the KMD's parser: the stub backend judges with it.
 WIN32_SOURCES = ('agx_win32_kernel', 'agx_win32_vm', 'agx_win32_sync', 'agx_win32_submit',
-                 'agx_win32_judge',
+                 'agx_win32_judge', 'agx_win32_inspect',
                  'agx_win32_backend_stub', 'agx_win32_backend_wddm',
                  'agx_win32_module', 'abi/render_allocation', 'abi/apple_agx_g4_submit',
                  # the builder of the firmware job, with its template
