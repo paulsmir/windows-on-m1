@@ -113721,3 +113721,13 @@ HYPOTHESIS: the boot is equal to EXP3346, the switches only write receipts when 
 EXPECTED: desktop, SSH, 3133 bound, both values read back as 1, no GPU reset, no new refusal.
 STOP: a bugcheck, a GPU reset, no network, a value that does not read back. RECOVERY: hang-receipts.ps1 off and a restart, then 3132 with all 8 files, then 3119.
 - Launcher launch-kbd3352.sh sha256 8fe22672aa52b13e (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 2a8fbcb61.
+
+EXP3353 HARDWARE BEFORE 2026-12-26T10:59:51Z: Vulkan step 4c, first draws on 3133, one command each in the order check of 14, 15, 1, then 14 (copy alone), 15, 1, 6, 5, 2, 3, 4 (order of the architect). Boot EXP3352-vis, no install. GPU package 30.0.3133.0 (3c80239f3) stays bound; it is the STANDING package since 2026-12-26, way back 3132, then 3119. Pair m1n1 750619fa + Mu 170a91b4. Started from the Mac only, nothing is written to the boot partition. The owner is at the machine and said yes: experiments/PAVEL-OK-VK5.txt.
+- SINGLE VARIABLE against EXP3322: the Vulkan library built from c1bde4d03, with the corrected flag of the texture descriptor in the preshader of the copy. Known differences: package 3133 instead of 3131, the two receipt switches on.
+- HYPOTHESIS: draw 1 of EXP3322 hung because the compute copy read its texture descriptor from a random address.
+- WHY THIS HYPOTHESIS: 1. the hung job of EXP3322 was the compute job, the TA and 3D queues were empty; 2. the flag 1ul shifted by 58 is 0 on Windows, where long has 32 bits; 3. the preshader built with that flag loads from the wrong register offset, the corrected one does not.
+- WINDOWS CONTRACT, AGX/ASAHI CONTRACT, TRANSLATION: SHEET-step4c.md. WHAT IS STILL UNKNOWN: whether the copy alone finishes on the GPU and gives the right pixels; no offline test can show it.
+- EXPECTED: every command ends with STEP4 PASS and every pixel right. Meaning of a stop: 14 hangs, the copy is guilty; 14 passes and 15 hangs, render plus copy or the tiled image; both pass and 1 hangs, the second command buffer.
+- STOP at the first anomaly: a changed receipt, an unchecked job, a wrong pixel, an error, a timeout, dwm restarted. No second try.
+- A hang is expected to end in bugcheck 0x116 and a power cycle by hand, because the KMD cannot end such a job. RECOVERY: recover.sh, evidence first (dump, Wom1GpuHangStreamData, fault receipt), then chain with the switches off, back on 3133.
+- Run: experiments/KIT-VK5-3133/series.sh. Evidence experiments/EXP3353-vk5/.
