@@ -113820,3 +113820,5 @@ EXP3361 HARDWARE BEFORE 2026-12-26T12:08:47Z: draw lines around a right and a wr
 - READ: per draw the pixel shader tag, vertices, instances, targets, topology and refusal. LIMIT: 3133 writes no descriptor, texture, sampler, blend or constant per draw. A different tag settles the question, an equal tag leaves it open and needs a new receipt.
 - STOP: reset, bugcheck, dwm restarted, saves changed, refusal receipt changed. RECOVERY: end the game; 3132, then 3119.
 - Tool .local/experiments/KIT-P2DRAW, SHA256SUMS sha256 b5f94be80d87909920eef7be2aa2396658e32ed84d9f2abc80b84389a069a2b4. Evidence .local/experiments/EXP3361-p2draw/ (pictures and log local only).
+
+EXP3359 HARDWARE ACTUAL 2026-12-26 (plain restart on the standing pair, 30.0.3133.0 bound, no install): chain end 12:06:12Z rc 0, BOOT PASS. Guest boot 12:03:47Z. No bugcheck, no GPU reset, dwm unchanged to 12:10:45Z; display, Wi-Fi SSH and storage alive. USB input and the count of processors were not read. VERDICT: healthy boot, base of EXP3360 and EXP3361.
