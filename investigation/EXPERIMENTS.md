@@ -114131,3 +114131,12 @@ EXP3381 NOTE 2026-12-26T19:21Z (S0 counts, by the audio session and the architec
 - Scripts from here: KIT-SPK12B (step.sh, one step per start, each with the owner's own yes). Driver, player, watch, levels, limits and stop rules unchanged.
 
 EXP3381 CORRECTION 2026-12-26: the time in the heading of the note above is wrong, it was written at 19:17Z, not 19:21Z.
+
+EXP3382 HARDWARE BEFORE 2026-12-26T19:31:49Z:
+Way back from the speaker session EXP3381 to the working profile: m1n1 750619fa + Mu 170a91b4, the standing pair. GPU package 30.0.3134.0 (69024fdb0) stays bound as the working package; the STANDING package is 30.0.3133.0. Every audio package is removed first. Started from the Mac only, nothing is written to the boot partition.
+SINGLE VARIABLE against EXP3376: m1n1 image back to the standing one, Wom1Brightness absent. The audio package was installed in between and is removed here.
+HYPOTHESIS: the machine comes back as it was in EXP3365. WHY THIS HYPOTHESIS: 1. the pair and the package are unchanged; 2. the same way back worked in EXP3338.
+Used afterwards for the lid step A2 of PWR12_LID_AND_SLEEP.md with the owner, which has its own BEFORE.
+EXPECTED: package bound, launch contract equal to the reference, no audio package, desktop and network up.
+STOP: a bugcheck, a GPU reset, no network. RECOVERY: 3133 through KIT-VIS3134, then 3132, then 3119.
+- Launcher launch-kbd3382.sh sha256 aaf2da9c827f0b07 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD fb0c2b5a1.
