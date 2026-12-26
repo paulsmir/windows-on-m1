@@ -113308,3 +113308,12 @@ EXP3331 NOTE 2026-12-26 (observation, no planned run): Portal 2 played by the ow
 - Same game on 3131, two logs of the owner of 2026-12-25 (18302 and 5095 presents): largest gap 2.2 s. Differences of this run: package 3132, the demo recording and its network console. After the demo closes the recorder sends a new record command every 2 s; this falls together with the start of the gap and is not excluded as a trigger.
 - Frame times of the whole run: median 17.9 ms, p99 54.6 ms, 30 frames over 100 ms.
 Verdict: a real defect in the path below our lock call, cause open. Evidence: .local/experiments/EXP3331-p2hang.
+
+EXP3332 HARDWARE BEFORE 2026-12-26T01:52:30Z: one replay of the owner's Portal 2 recording on 30.0.3132.0 (fc5a6a0bf50017d8525fea5df79bfad79e5d0fd3) to name the wait of EXP3331. Boot EXP3327-vis, standing pair 750619fa + 170a91b4, no install, 3132 by order over the base 3119. FULL GRAPHICS.
+- The owner allowed replays of his own recording through his Steam. No level start, no save touched (hash and time of the saves compared before and after).
+- Recording pavel1.dem, map sp_a2_pull_the_rug, 174.9 s. Its 5070 frames are the demo's own counter; the driver log has 8348 presents in the same time, 47.2 per second.
+- SINGLE VARIABLE against EXP3331: the recorder's new record command after the close is gone; a replay instead of a played level comes with it. Same package, same boot, normal settings, the same driver log setting.
+- PROCEDURE: a watcher on the guest holds a trace in memory (DxgKrnl, context switches with stacks). The game script starts Steam and the game, sends playdemo, after 170 s disconnect while the level still runs, waits 90 s in the menu, quits. If the driver log does not grow for 10 s: stack dump, driver receipts, trace saved, new trace, second dump. The Mac does not touch the guest from the start to the end of the watcher.
+- HYPOTHESIS: leaving the level blocks one pfnLockCb for many seconds. WHY THIS HYPOTHESIS: 1. the receipt of EXP3331 names one lock call of 76.5 s; 2. GPU, resets and pool counters were quiet. Candidates: a fence the kernel sees as open, paging of the allocation, a lock held by another thread.
+- WHAT IS STILL UNKNOWN: what the kernel waits for. PASS: no lock over 1 s. No stall means not reproduced by replay, and the recorder command is the next variable.
+- STOP: reset, bugcheck, dwm restarted, a Steam window that asks for something. RECOVERY: end of the game, 3131 by the kit with a restart.
