@@ -113881,3 +113881,11 @@ EXP3364 HARDWARE BEFORE 2026-12-26T12:44:14Z: five GravityMark runs (three short
 - EXPECTED: FULL 10100 to 10160, short 62.7 to 63.0. This boot is 40 minutes old and ran the cache checks of EXP3363 before.
 - STOP: a refusal, reset, bugcheck, dwm restarted, a program opened by the owner. After it EXP3365, the first boot of 3134. RECOVERY: standing pair, 3132.
 - Evidence .local/experiments/EXP3364-c3133/.
+
+EXP3364 HARDWARE ACTUAL 2026-12-26 (same-evening control of 30.0.3133.0 = 3c80239f31793fcacd0440405cd095c7be295c67 for package 3134, boot EXP3359-vis, 12:44Z to 13:18Z)
+- All five runs valid: short 62.610, 62.461, 62.320; FULL 10092 and 10080, mean 10086.0. This is below the expected 10100 to 10160 and falls from run to run. The boot was 52 minutes old at the first run and had run the cache checks of EXP3363; 3134 will be measured in a fresh boot, so up to about 0.5 percent in favour of 3134 may come from the boot and not from the package.
+- Shader set equal to the reference in the first run. On mains before and after every run. Refusal receipts NONE after each of the five runs, 0 resets, 0 bugchecks, dwm the same process 1364.
+- Mac load from the first start on: mean 1.8, highest 2.4. Test programs of another session were ended at 12:49Z; the first GravityMark start was 12:55:35Z, so none overlapped.
+- Page table times of the first short run: 2942 calls, copy_back 58.88 us per call, under_lock 859.09, publish 237.25, pool_placement 235.93. commit_us_max 50166 us, the longest since the driver start in this used boot (EXP3346: 27633 in a fresh one).
+- LIMITS for 3134 fixed from this control: FULL mean at least 10065.8, worst short run at least 62.133.
+Verdict: valid control with the limit named above. Next: EXP3365, first boot of 30.0.3134.0.
