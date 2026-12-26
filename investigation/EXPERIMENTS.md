@@ -113384,3 +113384,9 @@ EXP3336 HARDWARE BEFORE 2026-12-26T04:56:35Z: one run of the owner's recorded Co
 - The Mac is held quiet only for the length of the run.
 - HYPOTHESIS: 3132 gives about the same cold figure as 3131. WHY THIS HYPOTHESIS: its changes are in D3D12 and memory paths, and the 32-bit OpenGL window case passed in EXP3329. One run is a reference, no verdict on speed.
 - FAIL: no result line, reset, bugcheck, dwm restarted, a Steam window that asks for something. RECOVERY: end of the game, 3131 by the kit with a restart.
+
+EXP3336 HARDWARE ACTUAL 2026-12-26 (Counter-Strike 1.6 recorded walk, one cold run, 30.0.3132.0 = fc5a6a0bf50017d8525fea5df79bfad79e5d0fd3, boot EXP3327-vis, 04:56:53Z to 04:58:56Z)
+- 3771 frames in 70.150 s = 53.756 fps. The cold run of 3131 in EXP3319 gave 52.366 fps, those of EXP2896 53.529 fps.
+- Least free memory in the run 2058 MB. Mac load mean 3.04 before and 1.96 after. The game was ended by the bench script as always, Steam closed in order.
+- 0 resets, 0 bugchecks, dwm the same process.
+Verdict: valid as a cold reference for 3133. In the range of earlier cold runs, no verdict on speed from one run.
