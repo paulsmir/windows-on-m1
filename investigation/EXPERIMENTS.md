@@ -113768,3 +113768,14 @@ EXP3357 HARDWARE ACTUAL 2026-12-26 (disk cache and background compile in Portal 
 - COLD START: the first replay after the restart has a 1906 ms gap and a 936 ms gap without any compile or wait line of the presenting thread, the later replays 598 to 922 ms at the same place. That is like the 1590 ms gap of EXP3355 with 1588 ms unmeasured. Cold files are the likely cause, not measured.
 - LIMITS: one run per arm; A and B on another boot than the rest; captures say nothing about objects late in the measured part.
 - Verdict: neither switch is ready to be on by default.
+
+EXP3358 HARDWARE BEFORE 2026-12-26T11:45:34Z: does the wrong frame of EXP3357 C come back, three replays of the owner's pavel1.dem with 30 captures each on STANDING 30.0.3133.0 (3c80239f3), boot EXP3354-vis, pair 750619fa + 170a91b4, no install (order of the architect, replay permission PAVEL-OK-P2REPLAY.txt).
+- Order, one variable: F1 switches absent, F2 APPLE_AGX_D3D12_DISK_CACHE=1 for the game process only, F3 absent. The rule that the switch is absent in KEEP and normal games stays.
+- HYPOTHESIS: the solid green counter and the missing crosshair come from the disk cache.
+- WHY THIS HYPOTHESIS: 1. of 12 captures only one was wrong, and it was in the run with the cache filled; 2. the wrong parts are flat 2D draws, which look like a texture or alpha result left out, and programs from the cache are not checked before use; 3. against it: the same process drew both right 12 and 22 s before.
+- METHOD: a copy of the whole screen every 5.5 s of the first replay, 30 in all, then the three captures of EXP3357 in a second replay. The counter box is judged by a script (EXP3357: 8 right captures 0.21 to 0.24 green, the wrong one 1.00), the crosshair by eye.
+- The cache files stay as EXP3357 C left them. Copy before the run in EXP3358-p2pics/cache-keep, main file 7872512 bytes, sha256 eb0e5c4171bcd2befa5c5272b2c5cd276d438b98b30ad778473af57c240edac2.
+- EXPECTED if true: a wrong frame in F2, none in F1 and F3. No wrong frame at all leaves the cause open; a wrong frame in F1 or F3 clears the cache.
+- LIMITS: the Mac runs a test suite and the captures cost time, so frame rates are information only. A fault of single frames can fall between two captures.
+- STOP: reset, bugcheck, dwm restarted, saves changed, refusal receipt changed. RECOVERY: end the game, the switch ends with it; 3132, then 3119.
+- Tool .local/bench-tools/p2cache, SHA256SUMS sha256 67a34f16d414230df3a80060d95d9f96ec651beea8bff0e0e3f528ee233f94f1. Evidence .local/experiments/EXP3358-p2pics/ (pictures local only).
