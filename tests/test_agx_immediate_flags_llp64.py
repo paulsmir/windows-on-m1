@@ -151,6 +151,19 @@ class AgxImmediateFlagsLlp64(unittest.TestCase):
         for file, stops in (("other.h", True), ("src/compiler/nir/nir.h", False), ("src/vulkan/runtime/vk_meta.h", False)):
             self.assertEqual(self.stops("enum e { E = 1u << 31 };", file=file), stops, file)
 
+    def test_the_drivers_own_receipt_passes_the_stop_on_x86(self):
+        """the x86 UMD and OpenGL ICD take over the closure's flags: a pointer-sized value has 32 bits there"""
+        text = (ROOT / "drivers/apple-agx/render-admission/umd/src/umd_draw_composer.c").read_text()
+        start = re.search(r"\n    \w+ context=\(\w+\)render\.hContext;", text).start()
+        body = text[start:text.index('    AdmissionUmdDiagnostic("native-render-callback"', start)]
+        unit = ("typedef unsigned UINT; typedef unsigned long long ULONGLONG;\ntypedef __UINTPTR_TYPE__ UINT_PTR, ULONG_PTR;\n"
+                "struct { void *hContext; UINT RenderCBSequence, NumAllocations, CommandLength; } render;\n"
+                "UINT f(void) {%s return values[2]; }\n" % body)
+        for target in ("i686", "x86_64", "aarch64"):
+            result = subprocess.run(["clang", "--target=%s-pc-windows-msvc" % target, "-ffreestanding", "-fsyntax-only",
+                                     "-Werror=shift-count-overflow", "-xc", "-"], input=unit, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, target + result.stderr)
+
     def test_the_two_headers_have_no_enumerator_above_bit_31(self):
         for name in ("src/compiler/nir/nir.h", "src/vulkan/runtime/vk_meta.h"):
             text = re.sub(r"/\*.*?\*/|//[^\n]*", "", (local("reference", "mesa") / name).read_text(), flags=re.S)
