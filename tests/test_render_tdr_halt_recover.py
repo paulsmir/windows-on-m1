@@ -568,7 +568,10 @@ class TdrHaltRecover(unittest.TestCase):
                         observe.index('AppleAgxG13QueueRuntimeRecoverHostHalt('))
         resolve = body(BACKEND, 'AdmissionTdrHaltPendingResolve')
         self.assertEqual(resolve.count('AppleAgxG13QueueRuntimeRecoverHostHalt('), 1)
-        self.assertEqual(BACKEND.count('AppleAgxG13QueueRuntimeRecoverHostHalt('), 2)
+        # The third caller resumes a halt of the firmware itself in the job poll.
+        late = body(BACKEND, 'AdmissionLateHaltPoll')
+        self.assertEqual(late.count('AppleAgxG13QueueRuntimeRecoverHostHalt('), 1)
+        self.assertEqual(BACKEND.count('AppleAgxG13QueueRuntimeRecoverHostHalt('), 3)
 
     def test_late_halt_is_looked_for_before_every_use_of_the_firmware(self):
         """F1: each pass of the reset's wait looks for the owed halt before it

@@ -102,7 +102,8 @@ RAW_NAMES = NAMES + (POOL_NAME,)
 FAULT_INFO_NOT_READ = 0xacce5515abad1dea
 # 0x85: the TDR-3H-R1 host halt (ADMISSION_TDR_HOST_HALT_EVENT_KIND), recorded
 # by the recovery routine like a firmware event; never a firmware event kind.
-EVENT_KINDS = {0: 'fault', 1: 'flag', 4: 'timeout', 0x85: 'host_halt'}
+# 0x86: a halt resumed by the job poll (ADMISSION_LATE_HALT_EVENT_KIND).
+EVENT_KINDS = {0: 'fault', 1: 'flag', 4: 'timeout', 0x85: 'host_halt', 0x86: 'late_halt'}
 # ADMISSION_GPU_FAULT_SKIP_*: why FAULT_INFO was not read; 0 also in packages
 # that did not record it.
 INFO_SKIPS = ('none', 'host-halt', 'not-halted', 'resume-given', 'switch-off', 'no-sgx',

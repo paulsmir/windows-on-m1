@@ -48,11 +48,13 @@ typedef struct { ULONG State; struct { ULONG Fence; ULONGLONG ContextToken; } De
 typedef struct { int SchedulerLock; PACKET RenderPacket; } ADMISSION_CONTEXT;
 typedef struct {
   ADMISSION_CONTEXT *Adapter;
-  struct { struct { ULONG PendingFence; } QueueProvider; } Provider;
+  struct { struct { ULONG PendingFence; APPLE_AGX_G13_QUEUE_RUNTIME Runtime; } QueueProvider; } Provider;
   struct { APPLE_AGX_MEMORY_OBJECT DataObjects[2]; } Initdata;
   ADMISSION_GPU_FAULT_RECEIPT GpuFault;
-  BOOLEAN GpuFaultUnpublished, FirmwareRecoveryUnpublished, ReadFaultInfo, HaltResumed;
-  ULONG ResumedHaltCount;
+  BOOLEAN GpuFaultUnpublished, FirmwareRecoveryUnpublished, ReadFaultInfo, HaltResumed,
+      HaltEventTakenAsOld;
+  ULONG ResumedHaltCount, LateHaltCount;
+  ULONGLONG LateHaltSinceMs;
   UCHAR *SgxBase;
   volatile LONG FirmwareRecoveries, Resetting;
   ULONG LastFirmwareRecoveryKind, LastFirmwareRecoveryFence;
@@ -95,7 +97,7 @@ static ULONG64 READ_REGISTER_ULONG64(volatile ULONG64 *a) {
 @@BODIES@@
 static ADMISSION_PLATFORM_RUNTIME rt;
 static ADMISSION_CONTEXT adapter;
-static APPLE_AGX_G13_QUEUE_RUNTIME q;
+#define q rt.Provider.QueueProvider.Runtime
 static APPLE_AGX_BACKEND_U32 done, written, stamp;
 static APPLE_AGX_BACKEND_BOOL QRead(void *c, const volatile APPLE_AGX_BACKEND_U32 *a,
                                     APPLE_AGX_BACKEND_U32 *v) {
@@ -119,7 +121,7 @@ static void job(ULONG fence) {
   q.ComputePending.ExpectedDonePointer = 2u; q.ComputePending.ExpectedStamp = 0x81u;
 }
 static void setup(int read_on) {
-  memset(&rt, 0, sizeof(rt)); memset(&adapter, 0, sizeof(adapter)); memset(&q, 0, sizeof(q));
+  memset(&rt, 0, sizeof(rt)); memset(&adapter, 0, sizeof(adapter));
   memset(fw, 0, sizeof(fw)); memset(region_c, 0, sizeof(region_c));
   rt.Adapter = &adapter; rt.ReadFaultInfo = read_on; rt.SgxBase = sgx;
   rt.Initdata.DataObjects[0].CpuAddress = fw; rt.Initdata.DataObjects[0].Length = sizeof(fw);
@@ -138,6 +140,10 @@ static APPLE_AGX_G13_QUEUE_RUNTIME_RESULT send(unsigned kind, unsigned counter) 
 }
 /* The firmware halts itself now. */
 static void halt_now(void) { fw[8] = 1u; ++fw[4]; }
+/* One look of the job poll, ms after the last one. */
+static void poll_after(unsigned ms) {
+  clock_us += ms * 1000u; firmware(); AdmissionLateHaltPoll(&rt);
+}
 #define LAST rt.GpuFault.Last
 #define OK AppleAgxG13QueueRuntimeResultOk
 #define FAULT ((unsigned)AppleAgxG13EventFault)
@@ -228,6 +234,45 @@ int main(void) {
     assert(LAST.InfoSkip == ADMISSION_GPU_FAULT_SKIP_RESETTING &&
            LAST.FaultInfo == ADMISSION_GPU_FAULT_INFO_NOT_READ);
   }
+  /* The halt of an event shows up after the 100 ms wait: the event was taken
+   * as old, no other comes. The poll resumes the halt once it has stood for
+   * 100 ms, without a read, and the job ends as recovered, not as good. */
+  setup(1); halt_now(); assert(send(FAULT, 0u) == OK); consume_resume(); job(0x52u);
+  poll_after(1u); assert(!rt.LateHaltSinceMs);
+  assert(send(FAULT, 0u) == OK && reads == 1 && !q.RecoveryPending);
+  poll_after(50u); assert(!q.RecoveryPending && !rt.LateHaltSinceMs);
+  halt_now(); poll_after(1u); poll_after(99u);
+  assert(!q.RecoveryPending && fw[8] == 1u && fw[12] == 0u && rt.FirmwareRecoveries == 1);
+  poll_after(1u);
+  assert(q.RecoveryPending && q.RecoveredFaults == 2u && fw[8] == 0u && fw[12] == 1u);
+  assert(reads == 1 && LAST.EventKind == ADMISSION_LATE_HALT_EVENT_KIND &&
+         LAST.InfoSkip == ADMISSION_GPU_FAULT_SKIP_HOST_HALT && LAST.HaltCount == 2u &&
+         rt.ResumedHaltCount == 2u && rt.FirmwareRecoveries == 2 && !rt.LateHaltSinceMs);
+  /* Once only, also with the resume not consumed yet. */
+  poll_after(200u); poll_after(200u); consume_resume(); poll_after(200u); poll_after(200u);
+  assert(rt.FirmwareRecoveries == 2 && fw[12] == 0u);
+  /* The next halt has its own time; its event is handled first, with a read. */
+  job(0x53u); halt_now(); poll_after(1u); poll_after(60u);
+  assert(send(FAULT, 0u) == OK && reads == 2); consume_resume();
+  job(0x54u); halt_now(); poll_after(60u);
+  assert(!q.RecoveryPending && fw[8] == 1u && rt.FirmwareRecoveries == 3);
+  /* No event was taken as old: the poll leaves every halt to its event. */
+  setup(1); halt_now(); poll_after(1u); poll_after(500u); poll_after(500u);
+  assert(fw[8] == 1u && fw[12] == 0u && rt.FirmwareRecoveries == 0);
+  /* Halted again but the count has not moved: not judged yet. */
+  setup(1); halt_now(); assert(send(FAULT, 0u) == OK); consume_resume(); job(0x52u);
+  assert(send(FAULT, 0u) == OK); fw[8] = 1u; poll_after(1u); poll_after(200u);
+  assert(fw[8] == 1u && !q.RecoveryPending);
+  /* A new count without halted, and a halt whose resume is already written:
+   * nothing to resume. */
+  for (kind = 0u; kind < 2u; ++kind) {
+    setup(1); halt_now(); assert(send(FAULT, 0u) == OK); consume_resume(); job(0x52u);
+    assert(send(FAULT, 0u) == OK); halt_now();
+    if (kind) fw[12] = 1u; else fw[8] = 0u;
+    poll_after(1u); poll_after(200u);
+    assert(!rt.LateHaltSinceMs && !q.RecoveryPending && rt.FirmwareRecoveries == 1 &&
+           LAST.EventKind == FAULT);
+  }
   /* A platform without the comparison keeps the old verdict. */
   setup(1); halt_now(); assert(send(FAULT, 0u) == OK); consume_resume(); job(0x52u);
   q.Io.HaltResumed = NULL;
@@ -247,7 +292,8 @@ class SafeFaultInfoRead(unittest.TestCase):
                                 ('ADMISSION_REGIONC_PENDING_STAMPS_BYTES', HEADER)))
         bodies = '\n'.join(body(BACKEND, name) for name in (
             'AdmissionFirmwareHaltState', 'AdmissionGpuFaultCapture',
-            'AdmissionTransportRecover', 'AdmissionTransportHaltResumed'))
+            'AdmissionTransportRecover', 'AdmissionTransportHaltResumed',
+            'AdmissionLateHaltPoll'))
         with tempfile.TemporaryDirectory() as tmp:
             tmp = pathlib.Path(tmp)
             (tmp / 'read.c').write_text(
@@ -271,8 +317,12 @@ class SafeFaultInfoRead(unittest.TestCase):
         self.assertIn('runtime->QueueIo.HaltResumed = AdmissionTransportHaltResumed;', BACKEND)
         provider = (SHARED / 'src/apple_agx_platform_provider.c').read_text()
         self.assertIn('queue_io.HaltResumed = AppleAgxPlatformQueueHaltResumed;', provider)
-        self.assertIn('runtime->HaltResumed = FALSE;',
-                      body(BACKEND, 'AdmissionFwRestartResetKmdState'))
+        reset = body(BACKEND, 'AdmissionFwRestartResetKmdState')
+        self.assertIn('runtime->HaltResumed = FALSE;', reset)
+        self.assertIn('runtime->HaltEventTakenAsOld = FALSE;', reset)
+        poll = BACKEND[BACKEND.index('AdmissionTdrDrillTake(adapter, &description)'):]
+        self.assertLess(poll.index('AdmissionLateHaltPoll(runtime);'),
+                        poll.index('AppleAgxPlatformProviderPoll('))
 
 
 if __name__ == '__main__':
