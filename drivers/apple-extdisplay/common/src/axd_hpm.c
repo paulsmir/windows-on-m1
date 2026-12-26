@@ -187,6 +187,8 @@ const AXD_HPM_PROFILE AxdHpmProfileCd321x = {
     AXD_HPM_INT_STATUS_UPDATE,
     AXD_HPM_INT_POWER_STATUS_UPDATE,
     AXD_HPM_INT_DATA_STATUS_UPDATE,
+    6, /* AXD_HPM_STATUS_HOST */
+    7, /* AXD_HPM_DATA_DEVICE */
 };
 
 static bool Bit(uint32_t value, uint8_t bit) {
@@ -204,6 +206,7 @@ void AxdHpmDecodeStatus(const AXD_HPM_PROFILE *profile, uint32_t status,
   if (profile == NULL || profile->DataPinShift > 30u) {
     out->PlugPresent = out->Flipped = out->Usb3 = out->Dp = false;
     out->HpdLevel = out->HpdIrq = out->Thunderbolt = out->Usb4 = false;
+    out->WeAreHost = false;
     out->PinLetter = 0;
     return;
   }
@@ -219,6 +222,8 @@ void AxdHpmDecodeStatus(const AXD_HPM_PROFILE *profile, uint32_t status,
   out->HpdIrq = out->Dp && Bit(dataStatus, profile->DataHpdIrq);
   out->Thunderbolt = Bit(dataStatus, profile->DataThunderbolt);
   out->Usb4 = Bit(dataStatus, profile->DataUsb4);
+  out->WeAreHost = Bit(status, profile->StatusHost) &&
+                   !Bit(dataStatus, profile->DataDevice);
 }
 
 static uint32_t Push(AXD_EVENT *events, uint32_t n, uint32_t max,

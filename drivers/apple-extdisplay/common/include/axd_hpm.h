@@ -21,9 +21,10 @@
  * Status registers and Apple (CD321x) interrupt bits (source: Asahi Linux
  * drivers/usb/typec/tipd/{core.c,tps6598x.h} at 77cb8f2, GPL-2.0, read for
  * behaviour only; register facts, no code):
- *   - STATUS 0x1a (4 bytes): bit 0 plug present, bit 4 plug upside down;
- *   - DATA_STATUS 0x5f (4 bytes): bit 5 USB3, bit 8 DP connection, bits 11:10
- *     DP pin assignment, bit 14 HPD IRQ, bit 15 HPD level (CD321x), bit 16
+ *   - STATUS 0x1a (4 bytes): bit 0 plug present, bit 4 plug upside down,
+ *     bit 6 our data role is host;
+ *   - DATA_STATUS 0x5f (4 bytes): bit 5 USB3, bit 7 we are the device,
+ *     bit 8 DP connection, bits 11:10 DP pin assignment, bit 14 HPD IRQ, bit 15 HPD level (CD321x), bit 16
  *     Thunderbolt, bit 23 USB4 (CD321x); the spec pin assignment is
  *     (bits 11:10 << 1) | bit 5: 0 = E, 1 = F, 2 = C, 3 = D, 4 = A, 6 = B;
  *   - DP_SID_STATUS 0x58 (17 bytes): mode status, status TX/RX, configure,
@@ -63,7 +64,9 @@
 
 #define AXD_HPM_STATUS_PLUG_PRESENT (1u << 0)
 #define AXD_HPM_STATUS_UPSIDE_DOWN (1u << 4)
+#define AXD_HPM_STATUS_HOST (1u << 6)
 #define AXD_HPM_DATA_USB3 (1u << 5)
+#define AXD_HPM_DATA_DEVICE (1u << 7)
 #define AXD_HPM_DATA_DP_CONNECTION (1u << 8)
 #define AXD_HPM_DATA_DP_PIN_SHIFT 10u
 #define AXD_HPM_DATA_DP_PIN_MASK 0x3u
@@ -165,6 +168,8 @@ typedef struct AXD_HPM_PROFILE {
   uint8_t IntStatus;
   uint8_t IntPowerStatus;
   uint8_t IntDataStatus;
+  uint8_t StatusHost;   /* our data role is host */
+  uint8_t DataDevice;   /* our USB data role is device */
 } AXD_HPM_PROFILE;
 
 /* CD321x (Apple "usbc,cd3217", hpm-class-type 10): the AXD_HPM_* values above. */
@@ -181,6 +186,7 @@ typedef struct AXD_HPM_PORT_STATUS {
   bool HpdIrq;
   bool Thunderbolt;
   bool Usb4;
+  bool WeAreHost; /* for USB data */
 } AXD_HPM_PORT_STATUS;
 
 void AxdHpmDecodeStatus(const AXD_HPM_PROFILE *profile, uint32_t status,
