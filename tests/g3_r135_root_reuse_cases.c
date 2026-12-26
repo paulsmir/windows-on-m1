@@ -191,7 +191,12 @@ static void r135_root_reuse_cases(void) {
     present->Destination=(APPLE_AGX_PRESENT_SURFACE){0x18000ULL,64u,16u,16u};
     a.BackendImage.PresentCompute=1u; a.BackendImage.BoundFence=93u;
     expect_ok("HW2b present job",AdmissionGpuvaG3BeginJob(&a,context,93));
+    /* its results were in the GDI bounce arena: out before it has ended, once */
+    ADMISSION_G3_STATE *bouncing=a.GpuvaG3State;
+    bouncing->GdiBounce.Fence=93u;bouncing->GdiBounce.Process=p;bouncing->GdiBounce.Context=context;
+    bouncing->GdiBounce.Plan.Count=1u;bouncing->GdiBounce.Plan.Out=1u;
     assert(p->Graph.JobInFlight && AdmissionGpuvaG3CompleteJob(&a,93));
+    assert(gdi_bounce_out==1u && !bouncing->GdiBounce.Fence);
     a.BackendImage.BoundFence=94u;
     present->Destination.Va=0x40000ULL;               /* not mapped */
     assert(!NT_SUCCESS(AdmissionGpuvaG3BeginJob(&a,context,94)));
@@ -206,7 +211,9 @@ static void r135_root_reuse_cases(void) {
   }
   assert(!AppleAgxGpuvaG3GraphRegisterTable(&p->Graph,p->Graph.RootIpa,1));
   expect_ok("R135 destroy context",AdmissionDdiDestroyContext(cc.hContext));
+  p->BounceMemory=(void *)&a;a.GdiBounce[AdmissionGdiBounceArenas]=1;
   expect_ok("R135 destroy process",AdmissionDdiDestroyProcess(&a,p));
+  assert(gdi_bounce_freed==(void *)&a && !a.GdiBounce[AdmissionGdiBounceArenas]);
   free(local_cpu);local_cpu=NULL;
   puts("R135 empty root reuse: PASS");
 }
