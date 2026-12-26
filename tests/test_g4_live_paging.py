@@ -207,3 +207,43 @@ static void AdmissionGpuvaG3DrawGdi(ADMISSION_CONTEXT *c,ADMISSION_GDI_SUBMISSIO
     self.compile_run(source+GDI_CASE,[SHARED/'src/apple_agx_scheduler.c',
         RENDER/'src/render_submission.c',RENDER/'src/render_paging.c'],[RENDER/'include',SHARED/'include'])
 LivePaging.test_gdi_job_is_drawn_before_its_fence=test_gdi_worker
+
+# Eviction tracking calls memory free when its page-out executed. The worker
+# may report only the records before the one that failed, and before the fence:
+# after it, the next batch may replace them.
+REPORT_CASE=WORKER_CASE.split('int main(void) {')[0].replace(
+    'assert(n->InterruptType==DXGK_INTERRUPT_DMA_COMPLETED);','')+r'''  /* a failed batch reports a fault */
+int main(void) {
+ for(unsigned bad=0;bad<2;++bad){
+ ADMISSION_CONTEXT *c=calloc(1,sizeof(*c));DXGKARG_SUBMITCOMMAND a={0};ADMISSION_PAGING_RECORD r[3]={{0}};
+ current=c;early_dpc=cpu_launches=notices=execute_count=reports=0;
+ c->Started=c->SchedulerInitialized=c->InterfaceValid=1;c->PagingWorkItem=c;c->LiveAdditivePaging=1;
+ c->Interface=(WORKER_INTERFACE){c,synchronize,notify,queue_dpc};
+ AppleAgxSchedulerInitialize(&c->Scheduler);AppleAgxSchedulerInitialize(&c->PagingScheduler);
+ AdmissionRenderPacketInitialize(&c->RenderPacket);
+ for(unsigned i=0;i<3;++i){r[i].Kind=AdmissionPagingMonitoredFence;r[i].Bytes=8;r[i].FenceValue=i==1&&bad?100:99;r[i].Seq=i+1;}
+ a.NodeOrdinal=1;a.SubmissionFenceId=61;
+ assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_PAGING,r,sizeof(r))==0);
+ AdmissionPagingWorker(NULL,c);
+ assert(reports==1 && reported==(bad?1u:3u) && report_notices==0 && notices==1);
+ free(c);}
+ return 0;
+}
+'''
+
+def test_report(self):
+    source=worker_source()
+    ok='assert(r->FenceValue==99||r->FenceValue==100);return 0;'
+    self.assertEqual(source.count(ok),1)
+    source=source.replace(ok,'return r->FenceValue==100?STATUS_INVALID_PARAMETER:0;')
+    call='  AdmissionMemoryPoolRecordsExecuted(context, context->PagingRecords, index);\n'
+    self.assertEqual(source.count(call),1)
+    source=source.replace(call,'#endif\n'+call+'#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)\n')
+    at=source.index('static VOID AdmissionPagingWorker(')
+    source=source[:at]+'''static unsigned notices, reports, reported, report_notices;
+static void AdmissionMemoryPoolRecordsExecuted(ADMISSION_CONTEXT *c,const ADMISSION_PAGING_RECORD *r,ULONG n){
+ assert(r==c->PagingRecords);++reports;reported=n;report_notices=notices;}
+'''+source[at:]
+    self.compile_run(source+REPORT_CASE,[SHARED/'src/apple_agx_scheduler.c',
+        RENDER/'src/render_submission.c',RENDER/'src/render_paging.c'],[RENDER/'include',SHARED/'include'])
+LivePaging.test_only_executed_records_are_reported=test_report

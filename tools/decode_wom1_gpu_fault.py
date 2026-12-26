@@ -542,11 +542,12 @@ def decode_pool(data):
     v16 (POOL-LADDER) appends the opt-in 256 KiB slab rung (removed again);
     v17 appends the slabs held for a refused creation to v15;
     v18 appends what Windows paged out of the pool and back;
-    v19 appends the used slots that were cleared before their next use."""
+    v19 appends the used slots that were cleared before their next use;
+    v20 appends the eviction tracking (Wom1PoolEvictTrack)."""
     if len(data) < 16:
         raise ValueError('truncated Wom1M2PoolDemand header')
     version, size, granule, last_window = struct.unpack_from('<4I', data)
-    if size != {7: 304, 8: 360, 9: 432, 10: 448, 11: 576, 12: 608, 13: 640, 14: 704, 15: 752, 16: 808, 17: 776, 18: 808, 19: 864}.get(version) or len(data) != size or granule != 65536:
+    if size != {7: 304, 8: 360, 9: 432, 10: 448, 11: 576, 12: 608, 13: 640, 14: 704, 15: 752, 16: 808, 17: 776, 18: 808, 19: 864, 20: 1072}.get(version) or len(data) != size or granule != 65536:
         raise ValueError('unsupported Wom1M2PoolDemand version, length or granule')
     names = (
         'segment_bytes', 'committed_granules', 'peak_granules', 'commits',
@@ -571,7 +572,7 @@ def decode_pool(data):
                                 12: 'admission_decision', 13: 'admission_decision',
                                 14: 'admission_decision', 15: 'admission_decision',
                                 16: 'admission_decision', 17: 'admission_decision',
-                                18: 'admission_decision', 19: 'admission_decision'}[version])
+                                18: 'admission_decision', 19: 'admission_decision', 20: 'admission_decision'}[version])
     if version >= 8:
         result['floor_refusals'], = struct.unpack_from('<Q', data, 304)
         fields = ('request_bytes', 'reserved_bytes', 'held_bytes', 'committed_bytes',
@@ -687,6 +688,22 @@ def decode_pool(data):
                               '(the time is part of commit_us); ahead: cleared by the 500 ms '
                               'worker; dirty_free: free slots not cleared yet')
         result['cleared_slots'] = cleared
+    result['evict_track'] = None
+    if version >= 20:
+        names = ('mode', 'gone', 'gone_peak', 'gone_total', 'returned_no_in', 'returned_in_built',
+                 'returned_in_done', 'first_return', 'first_return_seq', 'first_return_process',
+                 'out_mapped', 'out_unmapped', 'gone_by_pte', 'gone_by_out', 'late_outs',
+                 'held', 'held_peak', 'held_ms_max', 'no_copy', 'partial', 'no_copy_ms_max',
+                 'discards', 'physical', 'uncertain_leaves', 'poisoned_processes',
+                 'user_ref_underflows')
+        track = dict(zip(names, struct.unpack_from('<%dQ' % len(names), data, 864)))
+        first = track.pop('first_return')
+        track['first_return_offset'] = first - 1 if first else None
+        track['meaning'] = ('granules of 64 KiB. returned_no_in above 0: Windows mapped content again '
+                            'that was proven paged out, without a page-in (the plan to release such '
+                            'memory fails). physical, user_ref_underflows: must be 0. no_copy: '
+                            'unmapped for at most no_copy_ms_max without a complete page-out')
+        result['evict_track'] = track
     result['pool_ladder'] = None
     if version == 16:
         names = ('rung256_calls', 'rung256_ok', 'rung256_us', 'rung256_us_max',

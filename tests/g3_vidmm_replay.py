@@ -45,7 +45,7 @@ FUNCTIONS = {
         "AdmissionGpuvaG3CompleteJob",
     ],
     "gpuva_g3_paging_windows.c": [
-        "AdmissionG3RejectPaging", "AdmissionG3RecordTableEvent", "AdmissionG3PoolPagingRefs", "AdmissionG3RetireSystemSubtree",
+        "AdmissionG3RejectPaging", "AdmissionG3RecordTableEvent", "AdmissionG3PoolPagingRefs", "AdmissionG3PoolUserRefs", "AdmissionG3RetireSystemSubtree",
         "AdmissionG3ActivateSystemSubtree", "AdmissionG3ResetTableShadow", "AdmissionG3RegisterTable", "AdmissionG3PrepareTableReuse", "AdmissionG3UpdateParent",
         "AdmissionG3CountLeaf64K", "AdmissionG3NoteSystemShape", "AdmissionG3PoolPlace", "AdmissionG3NoteLocalPlacement", "AdmissionG3RecordOmitted", "AdmissionG3RecordUnmapOwners",
         "AdmissionG3LeafHandle", "AdmissionG3GcSegment", "AdmissionG3GcCount", "AdmissionG3LeafGpuPrivate", "AdmissionG3GroupComplete", "AdmissionG3MapGroupRun", "AdmissionG3UpdateLeaf", "AdmissionG3RecordLeaf", "AdmissionG3RecordLeafEarly", "AdmissionG3FindPagingEdge",

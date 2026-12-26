@@ -387,6 +387,7 @@ typedef struct _ADMISSION_POOL_RUNTIME {
   ADMISSION_CONTEXT *Context;
   ADMISSION_POOL_DEMAND Demand;
   ADMISSION_POOL_GRANULE *Granules;
+  ADMISSION_POOL_EVICT *Evict; /* Wom1PoolEvictTrack=1, else NULL */
   ULONGLONG *Candidates;
   /* M2-f3e: pages come in 2 MiB slabs of 32 granule slots. */
   ADMISSION_POOL_SLABS Slabs;
@@ -419,6 +420,7 @@ typedef struct _ADMISSION_POOL_RUNTIME {
   ULONGLONG CommitZeroGranules, CommitZeroUs;
   ULONGLONG AheadZeroGranules, AheadZeroUs, AheadZeroUsMax, AheadZeroFailures;
   ULONGLONG StagedCleared;
+  ADMISSION_POOL_EVICT_STATS StagedEvict;
   ULONGLONG CacheDrops;
   /* rc86: time of the last reservation; the empty-slab cache ages from it. */
   ULONGLONG LastReserveMs;
@@ -1038,6 +1040,13 @@ _Use_decl_annotations_ ADMISSION_POOL_DEMAND *AdmissionMemoryPoolLock(
   if (Context == NULL || Context->PoolDemand == NULL) return NULL;
   pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
   ExAcquireFastMutex(&pool->Lock);
+  if (pool->Evict != NULL) {
+    pool->Demand.NowMs = AdmissionPoolNowMs();
+    pool->Demand.BuiltSeq = (ULONGLONG)InterlockedCompareExchange64(
+        &Context->PagingRecordSeq, 0, 0);
+    pool->Demand.EvictStats.PoisonedProcesses =
+        (ULONGLONG)InterlockedCompareExchange64(&Context->PoisonedProcesses, 0, 0);
+  }
   return &pool->Demand;
 }
 
@@ -1067,6 +1076,9 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
   BOOLEAN exact = pool->StageExact &&
       (moved != 0ULL || reserved != 0ULL || paged != pool->StagedPaged ||
        cleared != pool->StagedCleared ||
+       (pool->Evict != NULL &&
+        RtlCompareMemory(&pool->StagedEvict, &pool->Demand.EvictStats,
+                         sizeof(pool->StagedEvict)) != sizeof(pool->StagedEvict)) ||
        pool->Slabs.Stats.Slabs != pool->StagedSlabs);
   BOOLEAN stage = moved >= ADMISSION_POOL_DEMAND_RECEIPT_STEP ||
                   reserved >= ADMISSION_POOL_DEMAND_RECEIPT_STEP ||
@@ -1168,6 +1180,8 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
     receipt.AheadZeroFailures = pool->AheadZeroFailures;
     receipt.DirtyFreeGranules = pool->Slabs.DirtyFree;
     pool->StagedPaged = paged;
+    if (pool->Evict != NULL)
+      receipt.Evict = pool->StagedEvict = pool->Demand.EvictStats;
     pool->StagedCleared = cleared;
     pool->StagedPressure = pressure;
     pool->StagedSlabs = pool->Slabs.Stats.Slabs;
@@ -1179,7 +1193,7 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
   /* Idle granules, cached empty slabs and uncleared slots wait for the
    * periodic worker. */
   if ((pool->Demand.Candidates != 0u || pool->Slabs.HoldSlots != 0u ||
-       pool->Slabs.DirtyFree != 0ULL ||
+       pool->Slabs.DirtyFree != 0ULL || pool->Evict != NULL ||
        AdmissionPoolSlabHasSurplus(&pool->Slabs, ADMISSION_POOL_SPARE_SLABS)) &&
       InterlockedCompareExchange(&pool->Stopping, 0, 0) == 0 &&
       InterlockedCompareExchange(&pool->TimerArmed, 1, 0) == 0) {
@@ -1208,6 +1222,10 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolNoteRecord(
       Record->SourceIpa >= Context->PoolIpa)
     AdmissionPoolDemandRecord(demand, Record->SourceIpa - Context->PoolIpa,
                               Record->Bytes, Record->Seq);
+  if (Record->DestinationSegment == ADMISSION_MEMORY_POOL_SEGMENT &&
+      Record->DestinationIpa >= Context->PoolIpa)
+    AdmissionPoolEvictWriteBuilt(demand, Record->DestinationIpa - Context->PoolIpa,
+                                 Record->Bytes, Record->Seq);
   if (AdmissionPagingPoolDirection(Record) > 0)
     AdmissionPoolPageInEncoded(&((ADMISSION_POOL_RUNTIME *)Context->PoolDemand)->PageFlow,
                                Record->Bytes);
@@ -1223,6 +1241,39 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolExecuted(
   AdmissionPoolPageExecuted(&((ADMISSION_POOL_RUNTIME *)Context->PoolDemand)->PageFlow,
                             PagedOut, PagedIn);
   AdmissionPoolReclaimLocked((ADMISSION_POOL_RUNTIME *)Context->PoolDemand);
+  AdmissionMemoryPoolUnlock(Context);
+}
+
+_Use_decl_annotations_ VOID AdmissionMemoryPoolRecordsExecuted(
+    ADMISSION_CONTEXT *Context, const ADMISSION_PAGING_RECORD *Records,
+    ULONG Count) {
+  ADMISSION_POOL_DEMAND *demand;
+  ULONG i;
+  if (Context == NULL || !Context->PoolEvictTrack || Count == 0u) return;
+  demand = AdmissionMemoryPoolLock(Context);
+  if (demand == NULL) return;
+  for (i = 0u; i < Count; ++i) {
+    const ADMISSION_PAGING_RECORD *r = &Records[i];
+    if (r->Kind == AdmissionPagingPhysical) continue;
+    if (AdmissionPagingPoolDirection(r) < 0 && r->SourceIpa >= Context->PoolIpa)
+      AdmissionPoolEvictExecuted(demand, r->SourceIpa - Context->PoolIpa,
+                                 r->Bytes, r->Seq, 1);
+    if (r->DestinationSegment == ADMISSION_MEMORY_POOL_SEGMENT &&
+        r->DestinationIpa >= Context->PoolIpa)
+      AdmissionPoolEvictExecuted(demand, r->DestinationIpa - Context->PoolIpa,
+                                 r->Bytes, r->Seq, 0);
+  }
+  AdmissionMemoryPoolUnlock(Context);
+}
+
+_Use_decl_annotations_ VOID AdmissionMemoryPoolNotePhysical(
+    ADMISSION_CONTEXT *Context, BOOLEAN Discard) {
+  ADMISSION_POOL_DEMAND *demand;
+  if (Context == NULL || !Context->PoolEvictTrack) return;
+  demand = AdmissionMemoryPoolLock(Context);
+  if (demand == NULL) return;
+  if (Discard) ++demand->EvictStats.Discards;
+  else ++demand->EvictStats.Physical;
   AdmissionMemoryPoolUnlock(Context);
 }
 
@@ -2166,6 +2217,7 @@ static VOID AdmissionPoolReclaimWork(_In_ PDEVICE_OBJECT Device,
   if (InterlockedCompareExchange(&pool->Stopping, 0, 0) == 0) {
     ADMISSION_POOL_DEMAND *demand = AdmissionMemoryPoolLock(pool->Context);
     if (demand != NULL) {
+      AdmissionPoolEvictScan(demand, ADMISSION_POOL_EVICT_SCAN);
       /* A process graph can drop the last broker hold without executing a
        * newer paging record. Give Busy candidates one retry per timer wake
        * (500 ms), otherwise they can keep dead allocations' backing forever.
@@ -2316,6 +2368,7 @@ static VOID AdmissionPoolDemandFree(ADMISSION_POOL_RUNTIME *Pool) {
   if (Pool->SlabOf) ExFreePoolWithTag(Pool->SlabOf, ADMISSION_POOL_TAG);
   if (Pool->Candidates) ExFreePoolWithTag(Pool->Candidates, ADMISSION_POOL_TAG);
   if (Pool->Granules) ExFreePoolWithTag(Pool->Granules, ADMISSION_POOL_TAG);
+  if (Pool->Evict) ExFreePoolWithTag(Pool->Evict, ADMISSION_POOL_TAG);
   ExFreePoolWithTag(Pool, ADMISSION_POOL_TAG);
 }
 
@@ -3196,6 +3249,15 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
                                count, &ops)) {
     AdmissionPoolDemandFree(pool);
     return FALSE;
+  }
+  /* Wom1PoolEvictTrack: 0 or absent = off, 1 = observe. Without the memory
+   * for it the pool runs untracked (receipt Evict.Mode 0). */
+  Context->PoolEvictTrack = FALSE;
+  if (AdmissionStartSwitch(Context, L"Wom1PoolEvictTrack")) {
+    pool->Evict = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+        (SIZE_T)(count * sizeof(*pool->Evict)), ADMISSION_POOL_TAG);
+    AdmissionPoolEvictStart(&pool->Demand, pool->Evict);
+    Context->PoolEvictTrack = pool->Evict != NULL ? TRUE : FALSE;
   }
   pool->Work = IoAllocateWorkItem(Context->PhysicalDeviceObject);
   if (pool->Work == NULL) {

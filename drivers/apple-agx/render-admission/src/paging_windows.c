@@ -101,6 +101,9 @@ static NTSTATUS AdmissionBuildPagingBuffer(
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
     AdmissionGpuvaG3NoteAllocationPaging(context, Args->Transfer.hAllocation,
         2u, Args->Transfer.Destination.SegmentId);
+    if (Args->Transfer.Source.SegmentId == ADMISSION_MEMORY_POOL_SEGMENT ||
+        Args->Transfer.Destination.SegmentId == ADMISSION_MEMORY_POOL_SEGMENT)
+      AdmissionMemoryPoolNotePhysical(context, FALSE);
 #endif
     systemOffset = (ULONGLONG)Args->Transfer.MdlOffset << PAGE_SHIFT;
     result = AdmissionMemoryPlanTransfer(
@@ -115,6 +118,8 @@ static NTSTATUS AdmissionBuildPagingBuffer(
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
     AdmissionGpuvaG3NoteAllocationPaging(context, Args->Fill.hAllocation,
         1u, Args->Fill.Destination.SegmentId);
+    if (Args->Fill.Destination.SegmentId == ADMISSION_MEMORY_POOL_SEGMENT)
+      AdmissionMemoryPoolNotePhysical(context, FALSE);
 #endif
     result = AdmissionMemoryPlanFill(
         &context->Memory, Args->Fill.Destination.SegmentId,
@@ -125,6 +130,10 @@ static NTSTATUS AdmissionBuildPagingBuffer(
   case DXGK_OPERATION_DISCARD_CONTENT:
     if (Args->DiscardContent.Flags.Reserved != 0u)
       return STATUS_INVALID_PARAMETER;
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+    if (Args->DiscardContent.SegmentId == ADMISSION_MEMORY_POOL_SEGMENT)
+      AdmissionMemoryPoolNotePhysical(context, TRUE);
+#endif
     result = AdmissionMemoryPlanDiscard(
         &context->Memory, Args->DiscardContent.SegmentId,
         (ULONGLONG)Args->DiscardContent.SegmentAddress.QuadPart, &plan);
@@ -488,6 +497,9 @@ static VOID AdmissionPagingWorker(_In_ PDEVICE_OBJECT DeviceObject,
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   if (mutationHeld)
     ExReleaseFastMutex(&((ADMISSION_G3_STATE *)context->GpuvaG3State)->Lock);
+  /* index: how many executed. Before the fence, since the next batch may
+   * replace the records after it. */
+  AdmissionMemoryPoolRecordsExecuted(context, context->PagingRecords, index);
 #endif
   if (context->PresentCopyBytes != 0u)
     AdmissionRecordPresentTransfer(context, context->PagingFence,

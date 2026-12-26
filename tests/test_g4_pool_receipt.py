@@ -3,6 +3,7 @@ import importlib.util
 import base64
 import json
 import os
+import re
 from pathlib import Path
 import struct
 import subprocess
@@ -54,7 +55,7 @@ int main(void) {
                    "v17 prefix changed");
     _Static_assert(offsetof(ADMISSION_POOL_DEMAND_RECEIPT, CommitZeroGranules) == 808,
                    "v18 prefix changed");
-    _Static_assert(sizeof(r) == 864, "v19 wire ABI changed");
+    _Static_assert(sizeof(r) == 1072, "v20 wire ABI changed");
     r.Version = ADMISSION_POOL_DEMAND_RECEIPT_VERSION; r.Bytes = sizeof(r);
     r.GranuleBytes = 65536; r.LastWindowResult = 9;
     r.SegmentBytes = 1409286144ULL;
@@ -99,6 +100,8 @@ int main(void) {
     r.PagedOutBytes = 11; r.PagedInBytes = 12; r.PageInFlightMax = 13; r.PageInNeedMax = 14;
     r.CommitZeroGranules = 4; r.CommitZeroUs = 30; r.AheadZeroGranules = 8; r.AheadZeroUs = 50;
     r.AheadZeroUsMax = 45; r.AheadZeroFailures = 1; r.DirtyFreeGranules = 2;
+    { unsigned long long *e = (unsigned long long *)&r.Evict; unsigned i;
+      for (i = 0; i < sizeof(r.Evict) / 8; ++i) e[i] = 100 + i; }
     return fwrite(&r, sizeof(r), 1, stdout) == 1 ? 0 : 1;
 }
 '''
@@ -110,11 +113,26 @@ int main(void) {
                             str(src), '-o', str(exe)], check=True)
             raw = subprocess.check_output([str(exe)])
         got = decoder.decode_pool(raw)
-        self.assertEqual(got['version'], 19)
+        self.assertEqual(got['version'], 20)
         self.assertEqual({k: v for k, v in got['cleared_slots'].items() if k != 'meaning'},
                          dict(commit_granules=4, commit_us=30, ahead_granules=8, ahead_us=50,
                               ahead_us_max=45, ahead_failures=1, dirty_free_granules=2,
                               commit_us_per_granule=7.5, ahead_us_per_granule=6.25))
+        # Field by field from the header, so that a changed order is seen.
+        struct_text = (RENDER / 'include/render_pool_demand.h').read_text().split(
+            'typedef struct _ADMISSION_POOL_EVICT_STATS {')[1].split('}')[0]
+        struct_text = re.sub(r'/\*.*?\*/', '', struct_text, flags=re.S)
+        fields = re.findall(r'\w+', struct_text.replace('unsigned long long', ''))
+        track = got['evict_track']
+        snake = [re.sub(r'(?<!^)([A-Z])', r'_\1', f).lower() for f in fields]
+        for number, name in enumerate(snake):
+            if name != 'first_return':
+                self.assertEqual(track[name], 100 + number, name)
+        self.assertEqual(track['first_return_offset'], 100 + snake.index('first_return') - 1)
+        v19 = bytearray(raw[:864])
+        struct.pack_into('<II', v19, 0, 19, 864)
+        self.assertIsNone(decoder.decode_pool(v19)['evict_track'])
+        self.assertEqual(decoder.decode_pool(v19)['cleared_slots']['commit_granules'], 4)
         v18 = bytearray(raw[:808])
         struct.pack_into('<II', v18, 0, 18, 808)
         self.assertIsNone(decoder.decode_pool(v18)['cleared_slots'])
