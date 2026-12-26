@@ -114172,3 +114172,14 @@ Verdict: hypothesis confirmed for one sleep of 34 s by the lid. Longer sleep and
 EXP3381 NOTE 2026-12-26 (run 1 is a good recording)
 - The audio session: the receipt keeps only the last register read. It came 60.117 s after the amplifiers went on, 25 ms before they went off, behind the mute. All reads of the player before it were 0x8c. The judge was corrected (commit b5f0e50e9, sha256 b108f299654d7e54) and accepted by the architect: run 1 RECORDING GOOD, exit 0, S0 good as before. The first output of the old judge stays above.
 - Run 2 was not played; it becomes step B3 of the next speaker package in another session.
+
+EXP3384 HARDWARE BEFORE 2026-12-26T19:44:35Z:
+Wi-Fi without the cable, boot B again: standing m1n1 750619fa with Mu MUWLANMAC01 d911b738 (standing Mu 170a91b4 plus the Wi-Fi device in ACPI), nothing staged. The wired adapter is on and stays the control path. GPU package 30.0.3134.0 (69024fdb0) stays bound as the working package; the STANDING package is 3133, way back 3133, then 3132, then 3119. Started from the Mac only, nothing is written to the boot partition.
+SINGLE VARIABLE against EXP3382: the Mu image, and with it no staged address and calibration.
+HYPOTHESIS: as in EXP3377, address and calibration come from ACPI and the Wi-Fi device starts without staging. WHY THIS HYPOTHESIS: EXP3377 passed with the same images. The boot is repeated because the standing pair ran in between; the rehearsal and boot C start from it.
+AFTER THE BOOT, in the same boot, with the yes of the owner of 2026-12-26 about 20:41 local: 1. proof that the task that switches the adapter on again exists and works; 2. rehearsal: wired adapter off in Windows, Windows must connect to Wi-Fi by itself, SSH over Wi-Fi.
+WHAT IS STILL UNKNOWN: whether Windows connects by itself after the switch-off in this configuration, and whether the timer task works on this machine.
+EXPECTED: MacSource 1, CalSource 1, nothing staged; timer proof with result 0 and a log; WIFIFREE_END step=rehearse verdict=PASS.
+STOP: SError, bugcheck, reset; no proof of the timer = no switch-off. RECOVERY: the adapter comes back 12 minutes after the switch-off; next boot the standing Mu 170a91b4 with staging.
+Sheet: .local/handoff/wifi-bt/WIFI-FREE-SHEET.md.
+- Launcher launch-kbd3384.sh sha256 4c8b46fda5e9d0f4 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 40684cbee.
