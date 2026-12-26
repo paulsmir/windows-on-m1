@@ -114283,3 +114283,13 @@ Verdict: step 6 not passed.
 EXP3386 STATE at the end 2026-12-26T21:14Z: steps 1 to 4, 8 and 9 passed; step 5 not passed (first of three replays with nothing set lost its device, the other two and the replay of step 8 clean); step 6 not passed; steps 7 and 10 not run. 3135 is not accepted and stays bound for the two silent headphone boots.
 
 EXP3386 CORRECTION 2026-12-26: the state line above says 21:14Z; it was written at 21:12Z.
+
+EXP3388 HARDWARE BEFORE 2026-12-26T21:13:58Z:
+Headphone firmware table, silent boot 1 of 2 (HEADPHONE_BOOT_STA.md at 738a14139), without the cable: m1n1 a41c5572 (the standing source with the three audio commits, audio blocks powered, speaker amplifiers held in hardware shutdown) + Mu MUWLANAUDHP001 9a198bb5. Started from the Mac only, nothing is written to the boot partition. No audio driver is installed and nothing can be heard. Order of the architect of 2026-12-26: allowed after 3135 over Wi-Fi alone.
+GPU package 30.0.3135.0 (1da348c40) stays bound, it is the package under test and not accepted; the STANDING package is 30.0.3133.0. It is left in place to save restarts and is the same in both boots and in EXP3386.
+SINGLE VARIABLE against EXP3386: audio on both sides, m1n1 and one ACPI table, as the sheet defines boot 1. GPU, Wi-Fi and SSD are unchanged.
+HYPOTHESIS: Windows shows ACPI\APPL0006 once, without a driver (code 28), and everything else is as in EXP3386. WHY THIS HYPOTHESIS: 1. the table's _STA method reads the power words of the audio blocks; 2. the compiled table was compared offline and differs from MUWLANMAC01 in this one table; 3. MUWLANMAC01 passed in EXP3384 to EXP3386.
+WHAT IS STILL UNKNOWN: whether the power words read from Windows as m1n1 leaves them. This image has not run on hardware.
+EXPECTED: APPL0006 present with CM_PROB_FAILED_INSTALL; HV audio platform line with failed_mask=0x0; contract maps 61 and routes 15. Other devices with a problem: only ACPI\APPL8900\0, as read in EXP3386. ACPI, WHEA and bugcheck events: none.
+STOP: hang, bugcheck, SError, reset. Not reachable over Wi-Fi 15 minutes after the launch: read the m1n1 log, leave the machine as it is, no hard stop and no second try. RECOVERY: 750619fa + MUWLANMAC01 d911b738; nothing has to be removed.
+- Launcher launch-kbd3388.sh sha256 d6d00978dacfd7a5 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 a41c5572451b7d3885b07cc774b059bf7572e09cf6b87d436046614cf0e2a64c; Mu 9a198bb5a564369405609b75ef1e1da236f2cd5ab209c3e2359245436c8d1322; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 94de7f318.
