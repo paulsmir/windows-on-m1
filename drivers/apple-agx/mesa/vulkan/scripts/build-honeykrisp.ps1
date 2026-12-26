@@ -33,7 +33,7 @@ if(-not (Test-Path "$Build\build.ninja")){
   $triple=if($Architecture -eq 'arm64'){ 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
   $compilers=@("c = ['$bin/clang-cl.exe', '--target=$triple']","cpp = ['$bin/clang-cl.exe', '--target=$triple']",
     "ar = '$bin/llvm-lib.exe'","strip = '$bin/llvm-strip.exe'")
-  $flags="['/FI$(& $slash "$root\uatomic_clang_compat.h")', '/FI$(& $slash "$Source\src\asahi\win32\include\agx_win32_compat.h")', '/I$(& $slash "$Source\src\asahi\win32\include")', '-Wsigned-enum-bitfield', '-Werror=shift-count-overflow']"
+  $flags="['/FI$(& $slash "$root\uatomic_clang_compat.h")', '/FI$(& $slash "$Source\src\asahi\win32\include\agx_win32_compat.h")', '/I$(& $slash "$Source\src\asahi\win32\include")', '-Wsigned-enum-bitfield', '-Werror=shift-count-overflow', '-Werror=microsoft-enum-value', '/clang:--warning-suppression-mappings=$(& $slash "$Source\src\asahi\win32\enum-value-suppressions.txt")']"
   $options=@('[built-in options]',"c_args = $flags","cpp_args = $flags")
   $native=@('[binaries]')+$programs
   $machine=@()

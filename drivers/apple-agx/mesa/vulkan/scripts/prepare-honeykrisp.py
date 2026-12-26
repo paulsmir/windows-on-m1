@@ -480,9 +480,6 @@ OVERLAID = ('src/asahi/compiler/agx_compiler.h', 'src/asahi/compiler/agx_pack.c'
 
 
 LOST_BITS = (
-    ('src/asahi/compiler/agx_pack.c',
-     '((I->src[1].type == AGX_INDEX_IMMEDIATE) ? (1ul << 58) : 0)',
-     '((I->src[1].type == AGX_INDEX_IMMEDIATE) ? (1ull << 58) : 0)'),
     ('src/asahi/compiler/agx_opcodes.h.py',
      'enum agx_immediate {\n% for i, imm in enumerate(immediates):\n'
      '   AGX_IMMEDIATE_${imm.upper()} = (1ull << ${i}),\n% endfor\n};\n',
@@ -726,10 +723,10 @@ def main():
         once(text, old, name)
         text = text.replace(old, new)
     (args.output / name).write_bytes(text.encode('utf-8'))
-    # Two values that need 64 bits and lose them here, where long and an
-    # enumerator have 32. Without bit 58 the preshader takes the offset of a
-    # descriptor from a register that nothing writes (EXP3322, a hung GPU);
-    # without bit 32 every subgroup reduction is an AND (EXP1306).
+    # A value that needs 64 bits and loses them here, where an enumerator has
+    # 32: without bit 32 every subgroup reduction is an AND (EXP1306). The other
+    # one, bit 58 in agx_pack.c (EXP3322), is corrected in the overlay itself.
+    # The build stops at both kinds (build-honeykrisp.ps1).
     for name, old, new in LOST_BITS:
         text = read(args.output / name)
         once(text, old, name)
@@ -748,6 +745,7 @@ def main():
     layer = args.output / 'src/asahi/win32'
     shutil.copytree(VULKAN / 'win32', layer)
     shutil.copytree(VULKAN / 'tests', layer / 'tests')
+    shutil.copy2(VULKAN.parent / 'scripts/enum-value-suppressions.txt', layer)
     (layer / 'abi').mkdir()
     for name in ABI:
         shutil.copyfile(VULKAN.parent.parent / name, layer / 'abi' / Path(name).name)
