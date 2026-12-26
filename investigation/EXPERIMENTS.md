@@ -113651,3 +113651,10 @@ Verdict: detector and files work, the trace profile had to be corrected. The slo
 EXP3351 HARDWARE BEFORE 2026-12-26T09:12:25Z: the rehearsal of EXP3350 with the corrected trace profile, 30.0.3133.0, boot EXP3346-vis, no install.
 - SINGLE VARIABLE for the replay: the trace profile, now with DxgKrnl events. The pause in the menu is 40 s instead of 25 s, after the measured part.
 - EXPECTED: replay within 3 percent of EXP3349 (46.5 fps); queue packet and DMA packet events in both traces; a second set of stacks. FAIL, STOP and RECOVERY as EXP3350.
+
+EXP3351 HARDWARE ACTUAL 2026-12-26 (rehearsal of the stall watcher with the corrected trace profile, 30.0.3133.0, boot EXP3346-vis, 09:12:43Z to 09:20:20Z)
+- Replay 46.1 fps, first 60 s 38.5, rest 50.3, p99 55.5 ms (EXP3349 without the watcher: 46.5, 38.8, 50.7, 53.3). That is 0.9 percent less in one run each, inside the limit of 3 percent.
+- The standstill of 40.0 s was seen at 10 s. Saved: two sets of kernel stacks (27 of 27 threads, 38 ms each), two dumps of the game, driver receipts, trace before the stall (353 MB) and trace of its end (63 MB). Guest disk 11083 MB free before, 10638 after.
+- Read on the builder: the trace before the stall holds the last 41 s of context switches with stacks and DxgKrnl events from the start of the level on, among them queue packets, DMA packets, processor waits, adapter lock and paging worker. The second trace holds the end of the standstill.
+- dwm 1384, 0 resets, 0 bugchecks, saves unchanged, no new or changed refusal, 0 reject-private-escape.
+Verdict: PASS. The watcher is ready for the owner's own run with the exit through the game's menu. Page: .local/bench-tools/p2stall/PAVEL-PORTAL2.md. Start file on the guest's desktop: P2-watch.cmd.
