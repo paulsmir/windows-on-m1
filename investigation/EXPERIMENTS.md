@@ -114336,3 +114336,8 @@ HYPOTHESIS: the guest is as in EXP3386. WHY THIS HYPOTHESIS: the same pair with 
 EXPECTED: no APPL0006; no HV audio platform line; contract maps 61 and routes 13; only ACPI\APPL8900\0 with a problem; no ACPI, WHEA or bugcheck event.
 STOP: hang, bugcheck, SError, reset. Not reachable over Wi-Fi 15 minutes after the launch: read the m1n1 log, leave the machine as it is, no hard stop and no second try.
 - Launcher launch-kbd3390.sh sha256 53dffa54e88f26d7 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD a132621e8.
+
+EXP3390 ACTUAL 2026-12-26: return boot, m1n1 750619fa + Mu MUWLANMAC01 d911b738, GPU 30.0.3135.0 still bound, over Wi-Fi alone. Chain rc=0, ended 21:32:05Z, SSH 28 s after the launch.
+- As EXP3386: no APPL0006, no audio platform line, contract maps 61 and routes 13 equal to the reference, only ACPI\APPL8900\0 with a problem, no ACPI, WHEA or bugcheck event, no SError. Wi-Fi up, dwm 1344.
+Verdict: confirmed. The guest stays up in this boot over Wi-Fi. 30.0.3135.0 is not accepted; STANDING stays 30.0.3133.0.
+CORRECTION to the launcher line in the BEFORE: GPU 30.0.3135.0 was bound, the text about an absent AppleAgx package is a fixed text of the launcher.
