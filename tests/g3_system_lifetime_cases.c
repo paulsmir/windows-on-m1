@@ -479,6 +479,7 @@ static void system_lifetime_cases(void) {
   command.rh.Type=APPLE_AGX_G4_RENDER;command.rh.Size=sizeof(command.render);
   command.render.VdmCtrlStreamBase=0x18000;command.render.WidthPx=32;
   command.render.HeightPx=32;command.render.Layers=1;
+  command.render.IspScissorBase=command.render.IspDbiasBase=0x18000;
   command.render.UtileWidthPx=command.render.UtileHeightPx=32;
   command.render.Samples=1;command.render.SampleSizeBytes=8;command.render.Flags=1u<<2;
   a.BackendImage.G4Native=1;a.BackendImage.BoundFence=91;

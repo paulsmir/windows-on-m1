@@ -1,4 +1,5 @@
 #include "apple_agx_g4_submit.h"
+#include "apple_agx_g4_render_rules.h"
 #include <string.h>
 
 typedef char agx4_header_size[(sizeof(APPLE_AGX_G4_PRIVATE_HEADER) == 24u) ? 1 : -1];
@@ -47,13 +48,45 @@ static int check_access(AGX4_ACCESS_STATE *state, unsigned long long va,
   return accepted;
 }
 
+/* A rule no scene can be built against: named in the submit receipt. */
+static APPLE_AGX_G4_PARSE_RESULT refuse_rule(AGX4_ACCESS_STATE *state,
+    APPLE_AGX_G4_ACCESS_KIND kind, unsigned int rule) {
+  if (state->Failure) {
+    state->Failure->Subsite = AppleAgxG4FailureRule;
+    state->Failure->Kind = kind;
+    state->Failure->Ordinal = rule;
+  }
+  return AppleAgxG4ParseInvalid;
+}
+
+/* The rules only the parser has: words the builder copies unseen. */
+static unsigned int parser_rule(const APPLE_AGX_G4_NATIVE_RENDER *render) {
+  /* Mesa and hk upload the scissor and depth-bias arrays at 64 bytes. */
+  if (render->IspScissorBase & 63ULL) return AppleAgxG4RuleScissorAlign;
+  if (render->IspDbiasBase & 63ULL) return AppleAgxG4RuleDbiasAlign;
+  /* ISP_ZLS_PIXELS: two 15-bit fields, size - 1, nothing above them. */
+  if ((render->IspZlsPixels & 0x7fffu) >= 16384u ||
+      ((render->IspZlsPixels >> 15) & 0x7fffu) >= 16384u ||
+      (render->IspZlsPixels >> 30) != 0u) return AppleAgxG4RuleZlsPixels;
+  /* The sampler heap as a compute command names it. */
+  if (render->SamplerCount > APPLE_AGX_G4_MAX_SAMPLERS)
+    return AppleAgxG4RuleSamplerCount;
+  if ((render->SamplerCount != 0u) != (render->SamplerHeap != 0ULL))
+    return AppleAgxG4RuleSamplerPair;
+  /* A helper program and its scratch argument come together. */
+  if ((render->FragmentHelper.Binary == 0u) !=
+      (render->FragmentHelper.Data == 0ULL))
+    return AppleAgxG4RuleFragmentHelper;
+  return 0u;
+}
+
 static APPLE_AGX_G4_PARSE_RESULT validate_render(
     const unsigned char *data, AGX4_ACCESS_STATE *access) {
   APPLE_AGX_G4_NATIVE_RENDER render;
   struct address {
     unsigned long long Va; unsigned int Bytes; int Write;
   } addresses[19];
-  unsigned int index, count = 0u;
+  unsigned int index, count = 0u, rule;
   unsigned long long timestamp_va;
 #define AGX4_RANGE(value, bytes, write) do { \
   addresses[count].Va = (value); addresses[count].Bytes = (bytes); \
@@ -74,6 +107,8 @@ static APPLE_AGX_G4_PARSE_RESULT validate_render(
       /* EXP1287: zero bytes only for a single-sampled render (Mesa). */
       (!render.SampleSizeBytes && render.Samples != 1u))
     return AppleAgxG4ParseInvalid;
+  rule = parser_rule(&render);
+  if (rule) return refuse_rule(access, AppleAgxG4AccessRender, rule);
   if (render.TimestampsVertex.StartHandle ||
       render.TimestampsVertex.EndHandle)
     return AppleAgxG4ParseUnsupported;
@@ -106,7 +141,8 @@ static APPLE_AGX_G4_PARSE_RESULT validate_render(
   AGX4_ADDRESS(render.Depth.CompBase, 1);
   AGX4_ADDRESS(render.Stencil.Base, 1);
   AGX4_ADDRESS(render.Stencil.CompBase, 1);
-  AGX4_ADDRESS(render.SamplerHeap, 0);
+  AGX4_RANGE(render.SamplerHeap,
+             render.SamplerCount * APPLE_AGX_G4_SAMPLER_BYTES, 0);
   AGX4_ADDRESS(usc_va(render.Bg.Usc), 0);
   AGX4_ADDRESS(usc_va(render.Eot.Usc), 0);
   AGX4_ADDRESS(usc_va(render.PartialBg.Usc), 0);
@@ -236,6 +272,11 @@ static APPLE_AGX_G4_PARSE_RESULT parse_submit(
   /* D3D-G1: only the v5 entry point (which knows the KMD's preemption
    * requirement) admits a render carrying a compute command. */
   if (header.Magic == APPLE_AGX_G4_PRIVATE_MAGIC && with_compute && !preempt_bytes)
+    return AppleAgxG4ParseUnsupported;
+  /* No scene can be built from a version 1 envelope: it names no colour class
+   * and no process ranges. The KMD's submit entry refuses it here. */
+  if (header.Magic == APPLE_AGX_G4_PRIVATE_MAGIC && preempt_bytes &&
+      header.Version == APPLE_AGX_G4_PRIVATE_VERSION)
     return AppleAgxG4ParseUnsupported;
   if (header.Magic != APPLE_AGX_G4_PRIVATE_MAGIC ||
       (header.Version != APPLE_AGX_G4_PRIVATE_VERSION &&
@@ -374,6 +415,19 @@ static APPLE_AGX_G4_PARSE_RESULT parse_submit(
     for (index = 0u; index < APPLE_AGX_G4_PROCESS_RANGE_COUNT; ++index)
       if (header_v2.Process[index].Bytes < required[index])
         return AppleAgxG4ParseInvalid;
+    if (header_v2.Process[APPLE_AGX_G4_HEAP_RANGE].Bytes !=
+        APPLE_AGX_G4_HEAP_RANGE_BYTES)
+      return refuse_rule(access, AppleAgxG4AccessProcess,
+                         APPLE_AGX_G4_HEAP_RANGE);
+    /* The scene is built around attachment 0. A count of 0 or above the
+     * firmware's list is the caller's refusal, as before. */
+    if (attachments != 0u && attachments <= APPLE_AGX_G4_MAX_ATTACHMENTS) {
+      APPLE_AGX_G4_ATTACHMENT first;
+      unsigned int rule;
+      memcpy(&first, attachment_base, sizeof(first));
+      rule = AppleAgxG4RenderRefusal(&render, header.Reserved, &first);
+      if (rule) return refuse_rule(access, AppleAgxG4AccessRender, rule);
+    }
   }
   view->Lease = header_v3.Lease;
   view->Native = bytes;

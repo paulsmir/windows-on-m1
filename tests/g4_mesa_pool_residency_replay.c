@@ -272,7 +272,7 @@ static void run(unsigned fail,unsigned many,unsigned scenario,unsigned sampler) 
   APPLE_AGX_G4_NATIVE_RENDER render={.WidthPx=31,.HeightPx=17,.Layers=1,
     .Samples=1,.SampleSizeBytes=8,.UtileWidthPx=16,.UtileHeightPx=16,
     .VdmCtrlStreamBase=bos[2].view.Va,
-    .IspScissorBase=bos[5].view.Va+(many?0x12340:0xe40)};
+    .IspScissorBase=bos[5].view.Va+(many?0x12340:0xe40),.Flags=1u<<2};
   if(scenario==1) {
     batch.pool.bos.size=batch.pipeline_pool.bos.size=0;
     render.IspScissorBase=bos[2].view.Va+128;
@@ -297,6 +297,7 @@ static void run(unsigned fail,unsigned many,unsigned scenario,unsigned sampler) 
     if(sampler==2) batch.bo_list.handles[batch.bo_list.count++]=12;
     if(sampler==3) bos[12].refs=0;
   }
+  render.IspDbiasBase=render.IspScissorBase+64; /* the same upload pool */
   /* Set aliases at the actual ABI offsets, checked by the wrapper below. */
   struct drm_asahi_cmd_render native;memcpy(&native,&render,sizeof(render));
   int result=AgxWin32AsahiBatchFinish(&batch,&native,NULL);

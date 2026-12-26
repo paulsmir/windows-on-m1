@@ -203,6 +203,7 @@ int main(void) {
   packet.Render.IspDbiasBase = next_va;
   map_range(graph, next_va, 0x10000ULL, 0); next_va += 0x10000ULL;
   packet.Render.SamplerHeap = next_va;
+  packet.Render.SamplerCount = 1024u;
   map_range(graph, next_va, 0x10000ULL, 0); next_va += 0x10000ULL;
   packet.Attachment.Pointer = next_va;
   packet.Attachment.Size = 2560ULL * 1600ULL * 4ULL;
@@ -222,10 +223,17 @@ int main(void) {
       packet.Header.Base.CommandVa, packet.Header.Base.CommandBytes,
       broker_access, graph, &view) == AppleAgxG4ParseUnsupported);
   packet.Header.Base.Reserved = APPLE_AGX_G4_COLOR_BGRA8;
+  /* The attachment holds one sample per pixel: the parser refuses four, and
+   * so does the builder if it is given the view of a render that changed. */
   packet.Render.Samples = 4u;
   assert(AppleAgxG4ParseSubmit(&packet, sizeof(packet), sizeof(packet),
       packet.Header.Base.CommandVa, packet.Header.Base.CommandBytes,
+      broker_access, graph, &view) == AppleAgxG4ParseInvalid);
+  packet.Render.Samples = 1u;
+  assert(AppleAgxG4ParseSubmit(&packet, sizeof(packet), sizeof(packet),
+      packet.Header.Base.CommandVa, packet.Header.Base.CommandBytes,
       broker_access, graph, &view) == AppleAgxG4ParseOk);
+  packet.Render.Samples = 4u;
   assert(!AppleAgxG4BindNativeObjects(&view, objects,
       APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT));
   packet.Render.Samples = 1u;

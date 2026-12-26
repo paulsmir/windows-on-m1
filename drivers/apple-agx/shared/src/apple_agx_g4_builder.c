@@ -1,4 +1,5 @@
 #include "apple_agx_g4_builder.h"
+#include "apple_agx_g4_render_rules.h"
 #include "apple_agx_relocation.h"
 #include "apple_agx_render_template_vm_slot.h"
 #include <string.h>
@@ -14,11 +15,6 @@ static APPLE_AGX_BOOL g4_range_valid(
       range->Bytes <= (1ULL << 39) - range->Va;
 }
 
-/* D3D-G4: Asahi queue/render.rs accepts 1, 2 and 4 samples. */
-static APPLE_AGX_BOOL g4_samples_valid(unsigned int samples) {
-  return samples == 1u || samples == 2u || samples == 4u;
-}
-
 APPLE_AGX_BOOL AppleAgxG4BindProcessObjects(
     const APPLE_AGX_G4_NATIVE_RENDER *Render,
     const APPLE_AGX_G4_PROCESS_RANGE
@@ -30,7 +26,7 @@ APPLE_AGX_BOOL AppleAgxG4BindProcessObjects(
   if (Render == 0 || Process == 0 || Objects == 0 ||
       ObjectCount < APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT ||
       !AppleAgxG4ProcessRequiredBytes(Render, required) ||
-      Render->Layers != 1u || !g4_samples_valid(Render->Samples) ||
+      Render->Layers != 1u || !AppleAgxG4SamplesValid(Render->Samples) ||
       (Render->Flags & (1u << 2)) == 0u)
     return APPLE_AGX_FALSE;
   for (i = 0u; i < APPLE_AGX_G4_PROCESS_RANGE_COUNT; ++i) {
@@ -44,7 +40,7 @@ APPLE_AGX_BOOL AppleAgxG4BindProcessObjects(
   /* UMD emits the complete page/block lists. The retained relocations
    * name only the first 16 descriptors; BM Info gives firmware the full
    * 32-block extent. */
-  if (Process[2].Bytes != 32u * G4_HEAP_BLOCK ||
+  if (Process[APPLE_AGX_G4_HEAP_RANGE].Bytes != APPLE_AGX_G4_HEAP_RANGE_BYTES ||
       required[2] > 32u * G4_HEAP_BLOCK ||
       Process[7].Bytes < G4_PREEMPT_CLUSTER_UPPER_BOUND *
           (0x540ULL + 0x280ULL + 0x20ULL))
@@ -108,50 +104,15 @@ APPLE_AGX_BOOL AppleAgxG4ApplySceneRelocations(
   return APPLE_AGX_TRUE;
 }
 
-/* CS 1.6 ICD (EXP1149): G13 depth/stencil (ZLS) attachments. Each buffer
- * description is all zero or has a base; compression needs a base; the ZLS
- * control and ZLS pixel words are present exactly when a buffer is. The
- * parser has already proved every base is mapped and writable for the
- * submitting process (apple_agx_g4_submit.c AGX4_ADDRESS(..., 1)). */
-static APPLE_AGX_BOOL g4_zls_attachment_valid(const APPLE_AGX_G4_ZLS *Zls) {
-  if (!Zls->Base)
-    return !Zls->CompBase && !Zls->Stride && !Zls->CompStride;
-  return Zls->Base >= 0x10000ULL &&
-      (Zls->CompBase ? Zls->CompBase >= 0x10000ULL : !Zls->CompStride);
-}
-
-static APPLE_AGX_BOOL g4_has_zls(const APPLE_AGX_G4_NATIVE_RENDER *Render) {
-  return Render->Depth.Base || Render->Stencil.Base;
-}
-
-static APPLE_AGX_BOOL g4_zls_valid(const APPLE_AGX_G4_NATIVE_RENDER *Render) {
-  if (!g4_zls_attachment_valid(&Render->Depth) ||
-      !g4_zls_attachment_valid(&Render->Stencil))
-    return APPLE_AGX_FALSE;
-  if (!g4_has_zls(Render))
-    return !Render->ZlsCtrl && !Render->IspZlsPixels;
-  /* ISP_ZLS_PIXELS = (width - 1) | ((height - 1) << 15), the render size
-   * (Asahi agx_pipe.c CR_ISP_ZLS_PIXELS) -- zero for a 1x1 render. The ZLS
-   * control word may be zero too: a 32F depth buffer that is neither loaded
-   * nor stored (cleared, then discarded) packs to 0 (agx_pack_zls_control);
-   * EXP1904N, Night Raid GT2 (BindFailure 332). */
-  return Render->WidthPx && Render->HeightPx &&
-      Render->WidthPx <= 0x8000u && Render->HeightPx <= 0x8000u &&
-      Render->IspZlsPixels == ((APPLE_AGX_U64)(Render->WidthPx - 1u) |
-                               ((APPLE_AGX_U64)(Render->HeightPx - 1u) << 15));
-}
-
 /* EXP1903N: Night Raid GT2's scene failed here (BindFailure 23); *Refused
- * names the first failing predicate, in the order checked below. */
+ * names the first failing rule (AppleAgxG4RenderRefusal; 1 = arguments). */
 APPLE_AGX_BOOL AppleAgxG4BindNativeObjectsEx(
     const APPLE_AGX_G4_SUBMIT_VIEW *View,
     APPLE_AGX_EXP208_RELOCATION_OBJECT *Objects,
     APPLE_AGX_U32 ObjectCount, APPLE_AGX_U32 *Refused) {
   APPLE_AGX_G4_NATIVE_RENDER render;
   APPLE_AGX_G4_ATTACHMENT color;
-  APPLE_AGX_U64 minimum;
-  APPLE_AGX_U32 refused = 0u;
-#define G4_REFUSE(n, expression) if (!refused && (expression)) refused = (n)
+  APPLE_AGX_U32 refused;
   if (View == 0 || Objects == 0 || View->Render == 0 ||
       View->RenderBytes != sizeof(render) || View->Attachments == 0 ||
       View->AttachmentCount == 0u ||
@@ -163,37 +124,7 @@ APPLE_AGX_BOOL AppleAgxG4BindNativeObjectsEx(
   }
   memcpy(&render, View->Render, sizeof(render));
   memcpy(&color, View->Attachments, sizeof(color));
-  /* A multisampled colour target holds every sample. D3D-G7: a depth-only
-   * render's attachment 0 is the buffer holding its depth (the template
-   * names object 40 only in the firmware attachment list). D3D-G11: a
-   * render without colour and depth/stencil (stream output, UAV-only pixel
-   * shaders) names the device scratch page as its attachment 0 -- the sink
-   * Asahi gives every unbound output (AGX_SCRATCH_PAGE_ADDRESS). */
-  minimum = View->ColorFormat == APPLE_AGX_G4_COLOR_NONE ? 1u :
-      (APPLE_AGX_U64)render.WidthPx * render.HeightPx *
-      AppleAgxG4ColorBytes(View->ColorFormat) * render.Samples;
-  G4_REFUSE(2u, View->ColorFormat == APPLE_AGX_G4_COLOR_NONE && g4_has_zls(&render) &&
-      (!render.Depth.Base || render.Depth.Base < color.Pointer ||
-       render.Depth.Base - color.Pointer >= color.Size));
-  /* EXP1287: only a render without colour has a zero-byte sample. */
-  G4_REFUSE(3u, !render.SampleSizeBytes && View->ColorFormat != APPLE_AGX_G4_COLOR_NONE);
-  G4_REFUSE(4u, !render.WidthPx || !render.HeightPx || !minimum);
-  G4_REFUSE(5u, render.Layers != 1u);
-  G4_REFUSE(6u, !g4_samples_valid(render.Samples));
-  G4_REFUSE(7u, !AppleAgxG4TileBufferValid(render.SampleSizeBytes, render.Samples,
-          render.UtileWidthPx, render.UtileHeightPx));
-  G4_REFUSE(8u, (render.Flags & (1u << 2)) == 0u);
-  G4_REFUSE(9u, (render.Flags & ~APPLE_AGX_G4_RENDER_FLAGS_ALLOWED) != 0u);
-  /* A vertex-stage scratch render runs the vertex helper program. */
-  G4_REFUSE(10u, (render.Flags & (1u << 0)) != 0u && render.VertexHelper.Binary == 0u);
-  G4_REFUSE(11u, !render.VdmCtrlStreamBase || !render.IspScissorBase ||
-      !render.IspDbiasBase || (render.IspOclQryBase & 7ULL));
-  G4_REFUSE(12u, !g4_zls_valid(&render));
-  G4_REFUSE(13u, color.Pad || color.Flags);
-  G4_REFUSE(14u, color.Pointer < 0x10000ULL);
-  G4_REFUSE(15u, color.Size < minimum);
-  G4_REFUSE(16u, color.Size > 0xffffffffULL);
-#undef G4_REFUSE
+  refused = AppleAgxG4RenderRefusal(&render, View->ColorFormat, &color);
   if (Refused != 0) *Refused = refused;
   if (refused) return APPLE_AGX_FALSE;
   Objects[37].GpuVa = render.VdmCtrlStreamBase;
@@ -283,7 +214,7 @@ APPLE_AGX_BOOL AppleAgxG4PatchRenderScalars(
       Objects[18].Data == 0 || Objects[18].Size < 0x900u ||
       Objects[19].Data == 0 || Objects[19].Size < 0x56cu ||
       !Render->WidthPx || !Render->HeightPx || Render->Layers != 1u ||
-      !g4_samples_valid(Render->Samples) || !Render->UtileWidthPx ||
+      !AppleAgxG4SamplesValid(Render->Samples) || !Render->UtileWidthPx ||
       !Render->UtileHeightPx ||
       (Render->Flags & (1u << 2)) == 0u)
     return APPLE_AGX_FALSE;
@@ -409,7 +340,7 @@ APPLE_AGX_BOOL AppleAgxG4PatchRenderScalars(
    * words (unk_550[6]) between sampler_max and stamp1. EXP1319: the vertex
    * helper needs it to run with the scratch it was given. */
   g4_put32(ta + 0x568u, (Render->Flags & (1u << 0)) ? 1u : 0u);
-  if (g4_has_zls(Render)) {
+  if (AppleAgxG4HasZls(Render)) {
     /* G13 (< G14X: no register array), V13_5. Asahi queue/render.rs fills
      * JobParameters1 (work+0x80) and JobParameters3 (work+0x4b8); field
      * order from Asahi fw/fragment.rs, offsets agree with m1n1

@@ -308,7 +308,8 @@ int main(void) {
   g->Timestamp = &bos[7];
   APPLE_AGX_G4_NATIVE_RENDER render = {.WidthPx = 31, .HeightPx = 17, .Layers = 1,
     .Samples = 1, .SampleSizeBytes = 8, .UtileWidthPx = 16, .UtileHeightPx = 16,
-    .VdmCtrlStreamBase = bos[2].view.Va, .IspScissorBase = bos[5].view.Va + 0xe40};
+    .VdmCtrlStreamBase = bos[2].view.Va, .IspScissorBase = bos[5].view.Va + 0xe40,
+    .IspDbiasBase = bos[5].view.Va + 0xe80, .Flags = 1u << 2};
   struct drm_asahi_cmd_render native; memcpy(&native, &render, sizeof(render));
   struct drm_asahi_cmd_compute compute = {0};
   compute.cdm_ctrl_stream_base = bos[6].view.Va;

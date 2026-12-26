@@ -553,7 +553,10 @@ typedef enum {
 typedef enum {
   AppleAgxG4FailureNone = 0,
   AppleAgxG4FailureAccess = 1,
-  AppleAgxG4FailureOutput = 2
+  AppleAgxG4FailureOutput = 2,
+  /* Ordinal = the rule number of apple_agx_g4_render_rules.h (Kind render),
+   * or the process range of the wrong size (Kind process). */
+  AppleAgxG4FailureRule = 3
 } APPLE_AGX_G4_FAILURE_SUBSITE;
 typedef struct {
   unsigned int Subsite, Kind, Ordinal;
@@ -564,9 +567,9 @@ typedef int (*APPLE_AGX_G4_ACCESS_EX)(void *Context,
     unsigned long long GpuVa, unsigned int Bytes, int Write,
     APPLE_AGX_G4_ACCESS_KIND Kind, unsigned int Ordinal);
 
-/* Parsing proves envelope framing and attachment access only. The render
- * payload's native VA fields still need a separate validator before any GPU
- * access or success return from SubmitCommandVirtual. */
+/* A parsed envelope is framed and mapped, and a render in it (version 2 and
+ * later, 1..10 attachments) meets every rule a scene is built against
+ * (apple_agx_g4_render_rules.h). */
 typedef struct {
   const unsigned char *Native;
   const unsigned char *Render;

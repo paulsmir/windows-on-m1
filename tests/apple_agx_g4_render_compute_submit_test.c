@@ -67,7 +67,9 @@ static void make(PACKET *p, SPACE *s) {
   p->Render.VdmCtrlStreamBase = 0x40000ULL;
   p->Render.WidthPx = 32u; p->Render.HeightPx = 32u; p->Render.Layers = 1u;
   p->Render.UtileWidthPx = 32u; p->Render.UtileHeightPx = 32u;
-  p->Render.Samples = 1u; p->Render.SampleSizeBytes = 4u;
+  p->Render.Samples = 1u; p->Render.SampleSizeBytes = 8u;
+  p->Render.Flags = 1u << 2;
+  p->Render.IspScissorBase = 0x40000ULL; p->Render.IspDbiasBase = 0x40000ULL;
   memset(s, 0, sizeof(*s));
   s->Map[s->Count++] = (MAPPING){DMA_VA, 0x10000, 0};          /* envelope */
   s->Map[s->Count++] = (MAPPING){0x30000ULL, 0x4000, 1};      /* attachment */
@@ -154,6 +156,9 @@ int main(void) {
   bad = p; bad.Header.V3.Lease.SceneId = 0u;
   assert(parse(&bad, &s, &v) == AppleAgxG4ParseInvalid);
   bad = p; bad.Render.WidthPx = 0u;
+  assert(parse(&bad, &s, &v) == AppleAgxG4ParseInvalid);
+  /* ... and every rule its scene is built against. */
+  bad = p; bad.Render.Layers = 2u;
   assert(parse(&bad, &s, &v) == AppleAgxG4ParseInvalid);
   /* The plain v3 entry point does not admit a v5 envelope. */
   assert(AppleAgxG4ParseSubmitEx(&p, sizeof(p), sizeof(p), DMA_VA, DMA_BYTES,

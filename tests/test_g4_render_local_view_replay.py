@@ -26,7 +26,7 @@ class G4RenderLocalViewReplay(unittest.TestCase):
         memory=(ROOT/'drivers/apple-agx/render-admission/src/memory_runtime_windows.c').read_text()
         branches=source.split('/* Branch IDs are a stable diagnostic ABI',1)[1]
         functions='enum {'+branches.split('enum {',1)[1].split('};',1)[0]+'};\n'
-        names=('AdmissionG4ObserveEnvelopeReject','AdmissionG4SubmitRejectDetail','AdmissionG4SubmitReject',
+        names=('AdmissionG4ObserveEnvelopeReject','AdmissionG4SubmitRejectDetail','AdmissionG4RecordRefusal','AdmissionG4SubmitReject',
           'AdmissionG4GraphAccess','AdmissionG4LogicalEnvelopeAccess','AdmissionG4GraphAccessTyped','AdmissionG3PresentSurfaceBytes','AdmissionG3GdiSurfaceAccessible','AdmissionG3GdiArenaProven','AdmissionG3GdiProve','AdmissionG3PresentAccessible',
           'AdmissionG3PrivateSlotPreempted','AdmissionG3PrivateSlotCancelled',
           'AdmissionG4FindPrivateScene','AdmissionG4FindPrivateResubmission','AdmissionG4ResubmissionRefusal',
