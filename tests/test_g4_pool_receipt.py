@@ -52,7 +52,9 @@ int main(void) {
                    "v15 prefix changed");
     _Static_assert(offsetof(ADMISSION_POOL_DEMAND_RECEIPT, PagedOutBytes) == 776,
                    "v17 prefix changed");
-    _Static_assert(sizeof(r) == 808, "v18 wire ABI changed");
+    _Static_assert(offsetof(ADMISSION_POOL_DEMAND_RECEIPT, CommitZeroGranules) == 808,
+                   "v18 prefix changed");
+    _Static_assert(sizeof(r) == 864, "v19 wire ABI changed");
     r.Version = ADMISSION_POOL_DEMAND_RECEIPT_VERSION; r.Bytes = sizeof(r);
     r.GranuleBytes = 65536; r.LastWindowResult = 9;
     r.SegmentBytes = 1409286144ULL;
@@ -95,6 +97,8 @@ int main(void) {
     r.HeadroomRefusals = 6;
     r.HoldBytes = 1441792; r.PressureWindowWaits = 10; r.PressureDropRetries = 3;
     r.PagedOutBytes = 11; r.PagedInBytes = 12; r.PageInFlightMax = 13; r.PageInNeedMax = 14;
+    r.CommitZeroGranules = 4; r.CommitZeroUs = 30; r.AheadZeroGranules = 8; r.AheadZeroUs = 50;
+    r.AheadZeroUsMax = 45; r.AheadZeroFailures = 1; r.DirtyFreeGranules = 2;
     return fwrite(&r, sizeof(r), 1, stdout) == 1 ? 0 : 1;
 }
 '''
@@ -106,7 +110,15 @@ int main(void) {
                             str(src), '-o', str(exe)], check=True)
             raw = subprocess.check_output([str(exe)])
         got = decoder.decode_pool(raw)
-        self.assertEqual(got['version'], 18)
+        self.assertEqual(got['version'], 19)
+        self.assertEqual({k: v for k, v in got['cleared_slots'].items() if k != 'meaning'},
+                         dict(commit_granules=4, commit_us=30, ahead_granules=8, ahead_us=50,
+                              ahead_us_max=45, ahead_failures=1, dirty_free_granules=2,
+                              commit_us_per_granule=7.5, ahead_us_per_granule=6.25))
+        v18 = bytearray(raw[:808])
+        struct.pack_into('<II', v18, 0, 18, 808)
+        self.assertIsNone(decoder.decode_pool(v18)['cleared_slots'])
+        self.assertEqual(decoder.decode_pool(v18)['page_flow']['need_max'], 14)
         self.assertEqual({k: v for k, v in got['page_flow'].items() if k != 'meaning'},
                          dict(paged_out_bytes=11, paged_in_bytes=12, in_flight_max=13, need_max=14))
         v17 = bytearray(raw[:776])

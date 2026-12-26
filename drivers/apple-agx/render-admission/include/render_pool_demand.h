@@ -43,8 +43,11 @@ typedef enum _ADMISSION_POOL_RELEASE {
 
 typedef struct _ADMISSION_POOL_DEMAND_OPS {
   void *Context;
-  /* Backs granules [First, First + Count) with fresh zeroed pages and maps
-   * them, all or nothing; nonzero on success. M2-f3c: one call per run
+  /* Backs granules [First, First + Count) with pages that hold only zeros and
+   * maps them, all or nothing; nonzero on success. VidMm takes a range that
+   * the same process used last without a Fill, but the frames behind it may
+   * have served any other process since; a slot does not say whose content it
+   * holds, so there is no exception. M2-f3c: one call per run
    * (EXP1258: one page allocation per 64 KiB cost 460-875 us). */
   int (*Commit)(void *Context, unsigned long long First,
                 unsigned long long Count);
@@ -111,7 +114,7 @@ typedef struct _ADMISSION_POOL_RESERVE_FAILURE {
   unsigned long long PrivateGranules;
 } ADMISSION_POOL_RESERVE_FAILURE;
 
-#define ADMISSION_POOL_DEMAND_RECEIPT_VERSION 18u /* v18: paging flow */
+#define ADMISSION_POOL_DEMAND_RECEIPT_VERSION 19u /* v19: cleared slots */
 #define ADMISSION_POOL_DEMAND_RECEIPT_STEP 256u /* 16 MiB */
 typedef struct _ADMISSION_POOL_DEMAND_RECEIPT {
   unsigned int Version, Bytes, GranuleBytes, LastWindowResult;
@@ -194,6 +197,13 @@ typedef struct _ADMISSION_POOL_DEMAND_RECEIPT {
   /* v18: ADMISSION_POOL_PAGE_FLOW. */
   unsigned long long PagedOutBytes, PagedInBytes;
   unsigned long long PageInFlightMax, PageInNeedMax;
+  /* v19: granules that got a used slot and were cleared in the commit (Us:
+   * included in CommitUs), used slots the periodic worker cleared before their
+   * next use, its time and its longest hold of the pool lock for it, clears it
+   * could not do (no mapping), and free slots not cleared yet. */
+  unsigned long long CommitZeroGranules, CommitZeroUs;
+  unsigned long long AheadZeroGranules, AheadZeroUs, AheadZeroUsMax;
+  unsigned long long AheadZeroFailures, DirtyFreeGranules;
 } ADMISSION_POOL_DEMAND_RECEIPT;
 
 /* POOL-PROBE diagnostic receipt Wom1PoolAllocProbe (pool_windows.c,

@@ -397,6 +397,7 @@ typedef struct _ADMISSION_POOL_RUNTIME {
   /* Scratch for one commit run (under Lock). */
   ADMISSION_POOL_SLAB *RunSlab[1024];
   unsigned int RunSlot[1024];
+  UCHAR RunZero[1024];
   ULONGLONG CommitUs, CommitUsMax, ReleaseUs, ReleaseUsMax;
   ULONG LastWindowResult;
   /* Receipt staging: committed granules and failure total last staged. */
@@ -414,6 +415,10 @@ typedef struct _ADMISSION_POOL_RUNTIME {
   ULONGLONG SlabFreeUs, SlabFreeUsMax;
   ULONGLONG ReserveCalls, ReserveUs, ReserveUsMax;
   ULONGLONG LeaseZeroCount, LeaseZeroUs, LeaseZeroSkips;
+  /* Receipt v19. */
+  ULONGLONG CommitZeroGranules, CommitZeroUs;
+  ULONGLONG AheadZeroGranules, AheadZeroUs, AheadZeroUsMax, AheadZeroFailures;
+  ULONGLONG StagedCleared;
   ULONGLONG CacheDrops;
   /* rc86: time of the last reservation; the empty-slab cache ages from it. */
   ULONGLONG LastReserveMs;
@@ -843,6 +848,28 @@ static VOID AdmissionPoolFreeSlab(void *Opaque, ADMISSION_POOL_SLAB *Slab) {
   if (us > pool->SlabFreeUsMax) pool->SlabFreeUsMax = us;
 }
 
+/* Used slots among the granules just mapped are cleared through the window's
+ * write-combined view, before the caller can publish a PTE for them. Every CPU
+ * view of a slot is write-combined (the page allocation, this window and the
+ * lease mapping), so no cache holds a line that could later overwrite what the
+ * GPU writes; the barrier completes the stores first. */
+static VOID AdmissionPoolZeroRun(ADMISSION_POOL_RUNTIME *Pool, ULONGLONG First,
+                                 ULONGLONG Count) {
+  LARGE_INTEGER start = {0};
+  ULONGLONG i, cleared = 0ULL;
+  for (i = 0ULL; i < Count; ++i) {
+    if (Pool->RunZero[i] != 0u) continue;
+    if (cleared++ == 0ULL) start = KeQueryPerformanceCounter(NULL);
+    RtlZeroMemory((PUCHAR)Pool->Context->PoolCpu +
+                      (SIZE_T)((First + i) * ADMISSION_POOL_DEMAND_GRANULE),
+                  (SIZE_T)ADMISSION_POOL_DEMAND_GRANULE);
+  }
+  if (cleared == 0ULL) return;
+  KeMemoryBarrier();
+  Pool->CommitZeroGranules += cleared;
+  Pool->CommitZeroUs += AdmissionPoolElapsedUs(start);
+}
+
 /* Granules [First, First + Count) take slab slots and are mapped (adjacent
  * slots of adjacent granules in one MAP_AT). All or nothing. */
 static int AdmissionPoolCommitRun(void *Opaque, unsigned long long First,
@@ -851,7 +878,8 @@ static int AdmissionPoolCommitRun(void *Opaque, unsigned long long First,
   LARGE_INTEGER start = KeQueryPerformanceCounter(NULL);
   ULONGLONG i, mapped = 0ULL, us;
   if (Count == 0ULL || Count > ADMISSION_POOL_MAX_RUN ||
-      !AdmissionPoolSlabTake(&pool->Slabs, Count, pool->RunSlab, pool->RunSlot))
+      !AdmissionPoolSlabTakeZero(&pool->Slabs, Count, pool->RunSlab,
+                                 pool->RunSlot, pool->RunZero))
     return 0;
   while (mapped < Count) {
     ULONGLONG run = 1ULL;
@@ -866,6 +894,7 @@ static int AdmissionPoolCommitRun(void *Opaque, unsigned long long First,
     if (pool->LastWindowResult != AgxPoolWindowOk) goto Unmap;
     mapped += run;
   }
+  AdmissionPoolZeroRun(pool, First, Count);
   for (i = 0ULL; i < Count; ++i) {
     pool->SlabOf[First + i] = pool->RunSlab[i];
     pool->SlotOf[First + i] = (UCHAR)pool->RunSlot[i];
@@ -1031,11 +1060,13 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
       pool->StagedReserved - pool->Slabs.Reserved;
   ULONGLONG pressure = pool->Pressure.Waits + pool->Pressure.FastFails;
   ULONGLONG paged = pool->PageFlow.OutBytes + pool->PageFlow.InBytes;
+  ULONGLONG cleared = pool->CommitZeroGranules + pool->AheadZeroGranules;
   /* rc104: the periodic worker stages any change, so the receipt read after
    * an app has exited holds exact values (EXP2033 compared post-app values
    * that could each be up to one step stale). */
   BOOLEAN exact = pool->StageExact &&
       (moved != 0ULL || reserved != 0ULL || paged != pool->StagedPaged ||
+       cleared != pool->StagedCleared ||
        pool->Slabs.Stats.Slabs != pool->StagedSlabs);
   BOOLEAN stage = moved >= ADMISSION_POOL_DEMAND_RECEIPT_STEP ||
                   reserved >= ADMISSION_POOL_DEMAND_RECEIPT_STEP ||
@@ -1129,7 +1160,15 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
     receipt.PagedInBytes = pool->PageFlow.InBytes;
     receipt.PageInFlightMax = pool->PageFlow.InFlightMax;
     receipt.PageInNeedMax = pool->PageFlow.NeedMax;
+    receipt.CommitZeroGranules = pool->CommitZeroGranules;
+    receipt.CommitZeroUs = pool->CommitZeroUs;
+    receipt.AheadZeroGranules = pool->AheadZeroGranules;
+    receipt.AheadZeroUs = pool->AheadZeroUs;
+    receipt.AheadZeroUsMax = pool->AheadZeroUsMax;
+    receipt.AheadZeroFailures = pool->AheadZeroFailures;
+    receipt.DirtyFreeGranules = pool->Slabs.DirtyFree;
     pool->StagedPaged = paged;
+    pool->StagedCleared = cleared;
     pool->StagedPressure = pressure;
     pool->StagedSlabs = pool->Slabs.Stats.Slabs;
     pool->StagedGranules = stats->CommittedGranules;
@@ -1137,8 +1176,10 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
     pool->StagedReserved = pool->Slabs.Reserved;
     pool->StagedNativeBytes = pool->NativeStagingBytes;
   }
-  /* Idle granules and cached empty slabs wait for the periodic reclaim. */
+  /* Idle granules, cached empty slabs and uncleared slots wait for the
+   * periodic worker. */
   if ((pool->Demand.Candidates != 0u || pool->Slabs.HoldSlots != 0u ||
+       pool->Slabs.DirtyFree != 0ULL ||
        AdmissionPoolSlabHasSurplus(&pool->Slabs, ADMISSION_POOL_SPARE_SLABS)) &&
       InterlockedCompareExchange(&pool->Stopping, 0, 0) == 0 &&
       InterlockedCompareExchange(&pool->TimerArmed, 1, 0) == 0) {
@@ -1956,39 +1997,48 @@ VOID AdmissionMemoryPoolUnchargeNative(ADMISSION_CONTEXT *Context,
 }
 #endif
 
-/* rc80: a lease granule is slot `Slot` of its slab, bytes [Slot * 64 KiB,
- * +64 KiB) of the slab's page MDL in both slab shapes (AdmissionPoolNewSlab:
- * Pa[i] is frame i * 16). Map exactly those pages write-combined, as they
- * were allocated, and clear them. */
-static BOOLEAN AdmissionPoolZeroLease(const ADMISSION_POOL_PRIVATE *Lease) {
+/* Slot `Slot` of a slab is bytes [Slot * 64 KiB, + 64 KiB) of its page MDL in
+ * both slab shapes (AdmissionPoolNewSlab: Pa[i] is frame i * 16). Map exactly
+ * the pages of slots [Slot, Slot + Count) write-combined, as they were
+ * allocated, and clear them. The slots must be the caller's alone. */
+static BOOLEAN AdmissionPoolZeroSlots(const ADMISSION_POOL_SLAB *Slab, ULONG Slot,
+                                      ULONG Count) {
+  const ULONG bytes = Count * (ULONG)ADMISSION_POOL_DEMAND_GRANULE;
   PMDL source, part;
   PUCHAR base;
   PVOID cpu;
-  if (Lease == NULL || Lease->Slab == NULL || Lease->Slab->Handle == NULL ||
-      Lease->Slot >= ADMISSION_POOL_SLAB_SLOTS) return FALSE;
-  source = (PMDL)Lease->Slab->Handle;
+  ULONG i;
+  if (Slab == NULL || Slab->Handle == NULL || Count == 0u ||
+      Slot >= ADMISSION_POOL_SLAB_SLOTS ||
+      Count > ADMISSION_POOL_SLAB_SLOTS - Slot) return FALSE;
+  source = (PMDL)Slab->Handle;
   base = (PUCHAR)MmGetMdlVirtualAddress(source) +
-         (SIZE_T)Lease->Slot * (SIZE_T)ADMISSION_POOL_DEMAND_GRANULE;
-  part = IoAllocateMdl(base, (ULONG)ADMISSION_POOL_DEMAND_GRANULE, FALSE,
-                       FALSE, NULL);
+         (SIZE_T)Slot * (SIZE_T)ADMISSION_POOL_DEMAND_GRANULE;
+  part = IoAllocateMdl(base, bytes, FALSE, FALSE, NULL);
   if (part == NULL) return FALSE;
-  IoBuildPartialMdl(source, part, base, (ULONG)ADMISSION_POOL_DEMAND_GRANULE);
-  if (((ULONGLONG)MmGetMdlPfnArray(part)[0] << PAGE_SHIFT) !=
-      Lease->Slab->Pa[Lease->Slot]) {
-    IoFreeMdl(part);
-    return FALSE;
-  }
+  IoBuildPartialMdl(source, part, base, bytes);
+  for (i = 0u; i < Count; ++i)
+    if (((ULONGLONG)MmGetMdlPfnArray(part)[
+             i * (ULONG)(ADMISSION_POOL_DEMAND_GRANULE / PAGE_SIZE)] << PAGE_SHIFT) !=
+        Slab->Pa[Slot + i]) {
+      IoFreeMdl(part);
+      return FALSE;
+    }
   cpu = MmMapLockedPagesSpecifyCache(part, KernelMode, MmWriteCombined, NULL,
       FALSE, NormalPagePriority | MdlMappingNoExecute);
   if (cpu == NULL) {
     IoFreeMdl(part);
     return FALSE;
   }
-  RtlZeroMemory(cpu, (SIZE_T)ADMISSION_POOL_DEMAND_GRANULE);
+  RtlZeroMemory(cpu, (SIZE_T)bytes);
   KeMemoryBarrier();
   MmUnmapLockedPages(cpu, part);
   IoFreeMdl(part);
   return TRUE;
+}
+
+static BOOLEAN AdmissionPoolZeroLease(const ADMISSION_POOL_PRIVATE *Lease) {
+  return Lease != NULL && AdmissionPoolZeroSlots(Lease->Slab, Lease->Slot, 1u);
 }
 
 /* Counters are approximate: lease zeroing runs outside the pool lock. */
@@ -2063,6 +2113,48 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolReclaim(ADMISSION_CONTEXT *Contex
   AdmissionMemoryPoolUnlock(Context);
 }
 
+/* Clears used free slots before their next use, so that a commit, which runs
+ * inside a page-table update, seldom has to. One short run per hold of the
+ * pool lock: a free slot is always either available or being cleared under the
+ * lock, so a waiting commit never misses it. The lock is not fair: whoever
+ * asks first gets it, so without a gap this loop could take it again and again
+ * past a page-table update that waits for it and holds the G3 lock. */
+#define ADMISSION_POOL_CLEAN_RUN 8u       /* 512 KiB per hold */
+#define ADMISSION_POOL_CLEAN_GAP_US 50u   /* without the lock, after each */
+#define ADMISSION_POOL_CLEAN_GRANULES 512u /* 32 MiB per wake */
+static VOID AdmissionPoolCleanAhead(ADMISSION_POOL_RUNTIME *Pool) {
+  ULONG left = ADMISSION_POOL_CLEAN_GRANULES;
+  while (left != 0u && InterlockedCompareExchange(&Pool->Stopping, 0, 0) == 0) {
+    ADMISSION_POOL_SLAB *slab = NULL;
+    unsigned int slot = 0u, count;
+    BOOLEAN cleared = FALSE;
+    if (AdmissionMemoryPoolLock(Pool->Context) == NULL) return;
+    count = AdmissionPoolSlabNextDirty(&Pool->Slabs,
+        left < ADMISSION_POOL_CLEAN_RUN ? left : ADMISSION_POOL_CLEAN_RUN,
+        &slab, &slot);
+    if (count != 0u) {
+      LARGE_INTEGER start = KeQueryPerformanceCounter(NULL);
+      ULONGLONG us;
+      cleared = AdmissionPoolZeroSlots(slab, slot, count);
+      us = AdmissionPoolElapsedUs(start);
+      Pool->AheadZeroUs += us;
+      if (us > Pool->AheadZeroUsMax) Pool->AheadZeroUsMax = us;
+      if (cleared) {
+        AdmissionPoolSlabNoteZero(&Pool->Slabs, slab, slot, count);
+        Pool->AheadZeroGranules += count;
+      } else {
+        ++Pool->AheadZeroFailures; /* the commit clears them instead */
+      }
+    }
+    if (Pool->Slabs.DirtyFree == 0ULL) Pool->StageExact = TRUE;
+    AdmissionMemoryPoolUnlock(Pool->Context);
+    if (!cleared) return;
+    left -= count;
+    if (left == 0u || InterlockedCompareExchange(&Pool->Stopping, 0, 0) != 0) return;
+    KeStallExecutionProcessor(ADMISSION_POOL_CLEAN_GAP_US);
+  }
+}
+
 static IO_WORKITEM_ROUTINE AdmissionPoolReclaimWork;
 static VOID AdmissionPoolReclaimWork(_In_ PDEVICE_OBJECT Device,
                                      _In_opt_ PVOID Opaque) {
@@ -2095,6 +2187,7 @@ static VOID AdmissionPoolReclaimWork(_In_ PDEVICE_OBJECT Device,
       }
       pool->StageExact = TRUE;
       AdmissionMemoryPoolUnlock(pool->Context);
+      AdmissionPoolCleanAhead(pool);
     }
   }
   InterlockedDecrement(&pool->WorkPending);

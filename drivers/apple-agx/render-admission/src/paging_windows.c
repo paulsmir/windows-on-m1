@@ -523,6 +523,9 @@ static VOID AdmissionPagingWorker(_In_ PDEVICE_OBJECT DeviceObject,
   /* M2-f3: after the fence is signalled; the batch ran in record order. */
   if (executedSeq != 0ULL) 
     AdmissionMemoryPoolExecuted(context, executedSeq, pagedOut, pagedIn);
+#else
+  UNREFERENCED_PARAMETER(pagedOut);
+  UNREFERENCED_PARAMETER(pagedIn);
 #endif
   KeAcquireSpinLock(&context->PagingLock, &oldIrql);
   if (!NT_SUCCESS(status) || !synchronized) {
