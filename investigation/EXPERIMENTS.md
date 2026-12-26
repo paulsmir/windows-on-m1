@@ -114376,3 +114376,13 @@ EXP3391 NOTE 2026-12-26 (steps 3, 4 and 5 of the sheet for 30.0.3136.0, same boo
 - Step 5, switches: none set, Wom1GdiAccel absent, Wom1GdiSurface word 1 is 0, Wom1GdiJobs and Wom1GdiBounce absent, no refusal since the start of the boot. PASS.
 - 0 resets, 0 bugchecks. Steps 1 to 5 are clean. NEXT: step 6 in a boot of its own (EXP3392).
 - Evidence: .local/experiments/EXP3391-vis/evidence/gm, suites, after.
+
+EXP3392 HARDWARE BEFORE 2026-12-26T23:07:42Z:
+Step 6 of the kit sheet of 3136: the switch Wom1GdiAccel=1 in a boot of its own. GPU 30.0.3136.0 (fed53ad56) stays bound, it is under test and not accepted; the STANDING package is 30.0.3133.0. Pair m1n1 750619fa + Mu MUWLANMAC01 d911b738, over Wi-Fi alone. Order of the architect 2026-12-26.
+SINGLE VARIABLE against EXP3391: Wom1GdiAccel=1 (REG_DWORD in the device key of APPL0002), read by the driver at its start.
+HYPOTHESIS: a D3D9 window presents and its process ends by itself, and classic drawing is right. WHY THIS HYPOTHESIS: 1. in EXP3373 such windows hung at the first present with this switch on 3134; 2. in 3136 a blt present on a bridged queue waits after the runtime's list and before the kernel's present; 3. with the switch absent this code does not act.
+WHAT IS STILL UNKNOWN: the bounce arena and the new wait on real hardware.
+STEPS: Wom1GdiSurface word 1 must be 3 two minutes after the start; tr3 (d3d9-discard-x8-win, x86, with driver log) first; then bltfps with present interval 1 and once with 0; then classic drawing by phase.sh scene. gdiread.py on after each part.
+STOP: the D3D9 case hangs again (dump, log and receipts are kept, the process is ended, no second try), a lost, rejected or refused job, pixels not written back, wrong pictures, GPU reset, bugcheck, dwm restarted. Not reachable over Wi-Fi 15 minutes after the launch: leave the machine as it is.
+RECOVERY: remove the value, read back that it is absent, restart. No desktop 5 minutes after the start: remove the value by SSH and restart.
+- Launcher launch-kbd3392.sh sha256 a055ecfeeee3ec30 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 9e691225b.
