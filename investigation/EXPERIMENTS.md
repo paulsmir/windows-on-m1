@@ -113462,3 +113462,11 @@ EXP3340 HARDWARE BEFORE 2026-12-26T05:35:56Z (read-only dump of the GPU firmware
 - SINGLE VARIABLE: the dump itself; one run, no second try. Moment: after the ordered end of EXP3337, fresh start through iBoot, before any chainload. Environment as EXP2928: resident m1n1, client LCV2-pc-81c450e2. Kit KIT-BACKSTD-3132/chain3338.sh.
 - EXPECTED: two sha256, uuid matches the ADT, zero=False. FAILURE: STOP line, zero=True or no answer for 60 s; then no launch until the proxy state is known.
 - Evidence: EXP3340-gfxfwdump, only local; the ledger gets hashes and sizes. RECOVERY: nothing is changed; a normal restart of the machine.
+
+EXP3338 HARDWARE BEFORE 2026-12-26T05:37:23Z:
+Way back from the silent speaker boot EXP3337 to the working profile: m1n1 750619fa + Mu 170a91b4, the standing pair. GPU package 30.0.3132.0 (fc5a6a0bf) stays bound, by order of the architect; base of the driver line is STANDING 30.0.3119.0. Every audio package is removed first. Started from the Mac only, nothing is written to the boot partition.
+SINGLE VARIABLE against EXP3327: none by intent; the same package and pair, without a restage. The audio package was installed in between and is removed here.
+HYPOTHESIS: the machine comes back as it was in EXP3327. WHY THIS HYPOTHESIS: 1. the pair and the package are unchanged; 2. the same way back worked after EXP3318.
+EXPECTED: package bound, launch contract equal to the reference, no audio package, desktop and network up.
+STOP: a bugcheck, a GPU reset, no network. RECOVERY: 3131 with all 8 files and a restart, then 3123; emergency only 3113.
+- Launcher launch-kbd3338.sh sha256 64398d48aaf5b007 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 067ad81d1.
