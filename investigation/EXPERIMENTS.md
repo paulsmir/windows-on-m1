@@ -114293,3 +114293,12 @@ WHAT IS STILL UNKNOWN: whether the power words read from Windows as m1n1 leaves 
 EXPECTED: APPL0006 present with CM_PROB_FAILED_INSTALL; HV audio platform line with failed_mask=0x0; contract maps 61 and routes 15. Other devices with a problem: only ACPI\APPL8900\0, as read in EXP3386. ACPI, WHEA and bugcheck events: none.
 STOP: hang, bugcheck, SError, reset. Not reachable over Wi-Fi 15 minutes after the launch: read the m1n1 log, leave the machine as it is, no hard stop and no second try. RECOVERY: 750619fa + MUWLANMAC01 d911b738; nothing has to be removed.
 - Launcher launch-kbd3388.sh sha256 d6d00978dacfd7a5 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 a41c5572451b7d3885b07cc774b059bf7572e09cf6b87d436046614cf0e2a64c; Mu 9a198bb5a564369405609b75ef1e1da236f2cd5ab209c3e2359245436c8d1322; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 94de7f318.
+
+EXP3386 NOTE 2026-12-26 (step 6, ruling of the architect): the refused 153 MB heap at about 280 MB available is no defect. The low-memory floor refuses it on purpose, and locked memory cannot be paged out, so the holder is harsher than real use. That a new game does not start in that state is a known limit of the present memory design. No LOCK2 comparison, because the refusal came before any LOCK2 code. One further run is ordered: the holder starts only while the recording plays.
+
+EXP3388 ACTUAL 2026-12-26: silent boot 1 of HEADPHONE_BOOT_STA.md, m1n1 a41c5572 + Mu MUWLANAUDHP001 9a198bb5, over Wi-Fi alone. Chain rc=0, 21:13:14Z to 21:16:23Z, SSH 29 s after the launch.
+- ACPI\APPL0006\0 is present with CM_PROB_FAILED_INSTALL (no driver), as expected. The only other device with a problem is ACPI\APPL8900\0, as in EXP3386.
+- m1n1: one audio platform line with failed_mask=0x0; contract maps 61, routes 15, 4 records; no error line, no SError, no bugcheck.
+- No ACPI, WHEA or bugcheck event; no audio driver package installed; GPU 30.0.3135.0 OK, Wi-Fi up, dwm 1336. Nothing was played.
+- Not checked: the picture on the panel by eye.
+Verdict: confirmed for boot 1. Next: EXP3389, the same Mu with the standing m1n1.
