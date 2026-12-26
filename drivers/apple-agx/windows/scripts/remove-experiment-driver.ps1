@@ -156,7 +156,8 @@ function Assert-Hash([string]$Path, [string]$Expected) {
 
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
-    $env:COMPUTERNAME -ne 'J313-WIN') { throw 'wrong host or privilege' }
+    # a 32-bit PowerShell sees SysWOW64 under the name System32
+    ![Environment]::Is64BitProcess -or $env:COMPUTERNAME -ne 'J313-WIN') { throw 'wrong host or privilege' }
 $earlier = @(Clear-LeftFile)
 if ($ExpectedPublishedName -notmatch '^oem[0-9]+\.inf$') { throw 'invalid exact published name' }
 foreach ($hash in @($ExpectedInfSha256, $ExpectedSysSha256, $ExpectedUmdSha256)) { Assert-Hex $hash 64 }

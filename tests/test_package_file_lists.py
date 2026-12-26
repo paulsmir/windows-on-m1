@@ -105,6 +105,7 @@ class PackageFileLists(unittest.TestCase):
                                               'exact driver files remain')]
             self.assertEqual(order, sorted(order))
             self.assertEqual(re.findall(r'Remove-Item (\S+)', after), ['$cert'])
+            self.assertRegex(text, r"!\[Environment\]::Is64BitProcess -or [^{]*\{ throw 'wrong host or privilege' \}")
             self.assertNotIn('ProgramData', text)  # ordinary users write there
             self.assertLess(text.index('$earlier = @(Clear-LeftFile)'), text.index('Get-PnpDevice -InstanceId'))
 
