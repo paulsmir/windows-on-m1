@@ -1449,6 +1449,9 @@ static NTSTATUS APIENTRY DexSetVidPnSourceAddressWithMultiPlaneOverlay3(
         Args->ppPlanes[0]->LayerIndex != 0u)))
     return STATUS_INVALID_PARAMETER;
   Args->OutputFlags.Value = 0u;
+  /* No plane at all: Windows destroys the picture that is on the screen
+   * (EXP955: DxgkDestroyAllocation calls this).  So the monitor lets go of
+   * it.  The panel's broker cannot and keeps the last picture. */
   if (Args->PlaneCount != 0u) {
     plane = Args->ppPlanes[0];
     plane->OutputFlags.Value = 0u;

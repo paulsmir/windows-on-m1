@@ -4081,6 +4081,46 @@ static VOID PowerStates(VOID) {
   End();
 }
 
+/* Windows destroys the picture on the screen: it switches the planes off, and
+ * a moment later the memory belongs to somebody else. */
+static VOID NoPlanes(VOID) {
+  static const ULONG shows[2][TARGETS] = {{0, 0, DEX_NO_SOURCE}, {0, 1, 1}};
+
+  Begin(22, 12);
+  for (ULONG i = 0; i < 8; i++) {
+    const ULONG n = i & 1;
+    DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 a;
+
+    Describe("no planes, round %u", i);
+    Settle();
+    CHECK(Show(shows[n], FALSE) == STATUS_SUCCESS);
+    Play(1500 * MS);
+    Alive(300, 20);
+    Holding = n;
+    Play(200 * MS);
+    CHECK(Machine[0]->Showing());
+    RtlZeroMemory(&a, sizeof(a));
+    a.VidPnSourceId = n;
+    a.OutputFlags.Value = 0xff;
+    CHECK(Ddi.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3(Panel, &a) ==
+          STATUS_SUCCESS);
+    CHECK(a.VidPnSourceId == n && a.OutputFlags.Value == 0);
+    Play(100 * MS);
+    CHECK(!Machine[0]->Showing() && (n == 0 || !Machine[1]->Showing()));
+    if (n != 0) { /* the panel keeps its last picture */
+      for (ULONG b = 0; b < BUFFERS; b++)
+        Source[n].Buffer[b].Sequence = 0;
+      Source[n].Complete = Source[n].Newest;
+      Source[n].Waiting = 0;
+      CheckReads();
+    }
+    Play(200 * MS);
+    Holding = DEX_NO_SOURCE;
+    Alive(500, 20); /* the next picture is an ordinary one */
+  }
+  End();
+}
+
 /* The monitor says something, but it is the same one. */
 static VOID SameMonitor(VOID) {
   ULONG before;
@@ -4270,6 +4310,7 @@ int main(int argc, char **argv) {
   Sleepers();
   PanelBack();
   PowerStates();
+  NoPlanes();
   SameMonitor();
   OnePipe();
   Race();
