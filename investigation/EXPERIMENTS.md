@@ -113666,3 +113666,15 @@ EXP3355 NOTE 2026-12-26: Portal 2 played by the owner on 30.0.3133.0 (3c80239f3)
 - 0 GPU resets, 0 bugchecks, dwm the same process 1384, no batch refusal, no handled quota refusal, Wom1G3PrivateAcquireFailure unchanged, word 14 of Wom1NativeReadyReceipt 0. 16 owner-state lines and 123 retried mappings as in EXP3347, EXP3349 and EXP3351.
 - New recording pavel2.dem, 1188182 bytes, sha256 57abf01081858fdd84a43db6a30cfc79f2b7bf0c7b01b0d37c635a5f9cd816b0, local only. No kernel trace was kept, the watcher keeps one only at a stall.
 - Evidence .local/experiments/EXP3355-p2owner/, copies equal to the guest by sha256. Steam closed in order afterwards.
+
+EXP3355 NOTE 2026-12-26 (second): the three gaps after the level start, read from the driver log only. The watcher drops its kernel trace when no long stall is seen, so there is no trace of this run.
+- Gap of 1590 ms at 10:28:08.861Z: 1588 ms of the presenting thread show no measured wait, translation or compilation. The second thread has 119 ms of buffer waits inside it.
+- Gap of 1441 ms at 10:28:11.435Z: 114 ms waits for memory pages (44 of 60 for index buffers), 111 ms buffer locks, 1215 ms not measured.
+- Gap of 1157 ms at 10:28:13.047Z: 588 ms compilation of 46 graphics states, 120 ms of it translation of 45 new programs; 28 ms waits for pages; 541 ms not measured, 458 ms of that in one piece at the start.
+- Sum of 4188 ms: compilation 588, pages 144, locks 112, not measured 3344 (80 percent). Not measured can be work of the game, file reading, or driver work without a receipt; single waits below 1 ms are not logged. The log cannot separate these, a trace with thread switches and file reads can.
+- Tool .local/experiments/EXP3355-p2owner/gaps.py.
+
+EXP3355 NOTE 2026-12-26 (third): 30.0.3133.0 (3c80239f31793fcacd0440405cd095c7be295c67) is the STANDING package from now, decision of the architect under the owner's rule that improvements become the standard. m1n1 750619fa and Mu 170a91b4 unchanged, nothing written to the boot partition. Way back 3132, then 3119.
+- Basis: KEEP PASS EXP3346, games EXP3347 to EXP3349, owner's run EXP3355.
+- The 76.5 s stall of EXP3331 (seen on 3132) is unexplained and was not seen on 3133. P2-watch.cmd stays on the guest desktop, so that a later run of the owner can catch it.
+- STANDING.json updated, base folder BASE-3133-bench with 11 files, hashes equal to the sheet.
