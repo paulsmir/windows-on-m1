@@ -114034,3 +114034,10 @@ EXP3372 HARDWARE ACTUAL 2026-12-26 (as EXP3371, plus Wom1Brightness=1; nobody at
 - Levels 50, 75, 100, 75, 50, then back to 75: each read back the same through WMI. Submitted values 111269, 239906 and 420000 millinits. SetRefusals 0, Failed 0, SwapFailures 0. Latches 7 with pending number 8 at the end: the receipt is written before the latch of its own swap arrives, so it always shows one less.
 - dwm 1388 unchanged, 0 resets, 0 bugchecks, no display firmware crash line.
 Verdict: confirmed for binding, range and swaps. NOT shown: that the light of the panel follows. Only an eye can see that; the owner looks tonight, together with the lowest levels, the quick drag and the keys.
+
+EXP3373 HARDWARE BEFORE 2026-12-26T15:55:49Z:
+Boot 3: back on the standing pair m1n1 750619fa + Mu 170a91b4, Wom1Brightness and the saved level Wom1BrightnessLevel deleted and read back; in the same boot Wom1GdiAccel=1 alone (order of the architect: last run of 3134, own boot). GPU package 30.0.3134.0 (69024fdb0) stays bound as the working package; the STANDING package is 3133, way back 3133, then 3132, then 3119. Started from the Mac only, nothing is written to the boot partition.
+SINGLE VARIABLE against EXP3365: the device value Wom1GdiAccel=1. The brightness values are absent again as in EXP3365.
+HYPOTHESIS: GDI acceleration of 3134 gives right pictures and no refusal. WHY THIS HYPOTHESIS: the sheet .local/handoff/gdi-accel/SHEET.md names what 3134 changed since the arm EXP3342.
+EXPECTED and STOP: as in that sheet. RECOVERY: delete the value, ordered end and start.
+- Launcher launch-kbd3373.sh sha256 03db41fb0f9d98b4 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 3c5cf73b9.
