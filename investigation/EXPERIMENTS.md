@@ -114227,3 +114227,8 @@ EXP3386 HARDWARE ACTUAL 2026-12-26 (first run of 30.0.3135.0, on Wi-Fi alone, Mu
 - 3134 removed and 3135 staged over Wi-Fi; launcher READY; SSH over Wi-Fi 28 s after the launch, WIFIFREE_END step=cold verdict=PASS, wire=silent wifi=ok. Installed files equal the sheet, guard ACCEPT, first-run steps done, steps_rc=0, chain rc=0 at 20:09:57Z. 3135 stays bound as the package under test.
 - Picture cases, short GravityMark and suites follow in this boot and are written separately.
 Verdict: the package installs, starts and runs its first steps. No statement yet about pictures and speed.
+
+EXP3386 NOTE 2026-12-26 (30.0.3135.0, steps 2 and 3 of the kit sheet, on Wi-Fi alone)
+- Smoke: 18 cases, the same result as 3134 in EXP3365 in every case (OLD 18 NEW 18 DIFFERENT 0), G4_REFUSAL NONE, health OK.
+- Short GravityMark: 62.836 fps_frames, 207 s, busy 113.0; 3134 had 62.842, 62.694 and 62.630 in EXP3365. G4_REFUSAL NONE, dwm unchanged, no reset. This run also differs in the Mu image (d911b738) and in the link (Wi-Fi only): no loss from the three together, below the limit of 1 percent for a FULL run.
+Verdict: steps 2 and 3 passed.
