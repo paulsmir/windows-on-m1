@@ -258,8 +258,9 @@ static BOOLEAN Offer(DEX_ADAPTER *a, DEX_UNIT *unit) {
   DEX_PICTURE *next = &unit->Next;
 
   source = &a->Source[unit->Joined];
-  if (source->Sequence == 0ull)
-    return FALSE; /* no picture of this size yet */
+  if (source->Sequence == 0ull ||
+      (source->Group.Members >> unit->Target & 1u) == 0u)
+    return FALSE; /* no picture of this size yet, or it has been left behind */
   RtlZeroMemory(next, sizeof(*next));
   next->Sequence = source->Sequence;
   next->Black = source->Surface.Address == 0ull;
@@ -348,7 +349,17 @@ NTSTATUS DexFlip(DEX_ADAPTER *Adapter, ULONG Source, const DEX_SURFACE *Surface,
   return status;
 }
 
-VOID DexFlipsRoute(DEX_ADAPTER *Adapter, const DEX_PATH *Paths) {
+/* A pipe that Windows did not wait for may go on reading the last picture. */
+static BOOLEAN StillRead(const DEX_ADAPTER *a, ULONG source) {
+  ULONG t;
+
+  for (t = 1u; t <= a->Units; ++t)
+    if (a->Unit[t - 1u]->Joined == source)
+      return TRUE;
+  return FALSE;
+}
+
+VOID DexFlipsRoute(DEX_ADAPTER *Adapter, const DEX_PATH *Paths, ULONG Done) {
   const uint64_t now = Now();
   LONG shared = 0;
   ULONG t, s;
@@ -383,7 +394,8 @@ VOID DexFlipsRoute(DEX_ADAPTER *Adapter, const DEX_PATH *Paths) {
   for (t = 0u; t <= Adapter->Units; ++t)
     Adapter->Path[t] = Paths[t];
   if (Paths[0].Source != DEX_NO_SOURCE &&
-      (DexTargets(Adapter, Paths[0].Source) & ~1u) != 0u)
+      ((DexTargets(Adapter, Paths[0].Source) & ~1u) != 0u ||
+       StillRead(Adapter, Paths[0].Source)))
     shared = (LONG)Paths[0].Source + 1;
   if (shared != Adapter->Shared) {
     if (Adapter->Shared != 0) {
@@ -415,7 +427,8 @@ VOID DexFlipsRoute(DEX_ADAPTER *Adapter, const DEX_PATH *Paths) {
       if (unit->Clock.Period != DEX_TICK_SECOND * 65536ull / rate)
         DexClockStart(&unit->Clock, rate, DEX_TICK_SECOND, now);
     }
-    unit->Held = FALSE;
+    if ((Done >> t & 1u) != 0u)
+      unit->Held = FALSE; /* else the next commit does it */
     Attach(Adapter, unit);
   }
   DexFlipUnlock(Adapter, irql);
@@ -427,6 +440,18 @@ VOID DexFlipsHold(DEX_UNIT *Unit) {
 
   Unit->Held = TRUE;
   DexFlipUnlock(Unit->Adapter, irql);
+}
+
+/* Windows goes on without it.  What it shows stays held until it is released. */
+VOID DexFlipsLeave(DEX_UNIT *Unit) {
+  DEX_ADAPTER *a = Unit->Adapter;
+  KIRQL irql = DexFlipLock(a);
+
+  if (Unit->Joined != DEX_NO_SOURCE) {
+    DexGroupLeave(&a->Source[Unit->Joined].Group, Unit->Target);
+    InterlockedExchange(&Unit->Late, 1);
+  }
+  DexFlipUnlock(a, irql);
 }
 
 VOID DexFlipsResume(DEX_UNIT *Unit) {

@@ -408,6 +408,7 @@ typedef struct PORT {
   ULONG Torn; /* the listener left while it held the port */
   BOOLEAN RefuseAcquire, RefuseLink;
   ULONGLONG Deadline;
+  ULONGLONG Blocked; /* until then its driver does not come back from Release */
 } PORT;
 static PORT Port[2];
 static BOOLEAN PortsRace; /* the ports' own thread is still there */
@@ -490,6 +491,8 @@ static NTSTATUS PortRelease(PVOID Context, ULONG Epoch) {
   if (p->Held != Epoch)
     return STATUS_REQUEST_NOT_ACCEPTED;
   CHECK(p->Deadline == 0 || K.Clock <= p->Deadline);
+  while (K.Clock < p->Blocked)
+    Others();
   p->Held = 0;
   p->Released++;
   return STATUS_SUCCESS;
@@ -3874,6 +3877,71 @@ static VOID Sleepers(VOID) {
   End();
 }
 
+/* "Second screen only", and back to the panel while nobody works for the
+ * monitor: the panel comes back, and no picture is free before its time. */
+static VOID PanelBack(VOID) {
+  static const ULONG second[TARGETS] = {DEX_NO_SOURCE, 0, DEX_NO_SOURCE},
+                     both[TARGETS] = {0, 0, DEX_NO_SOURCE},
+                     panel[TARGETS] = {0, DEX_NO_SOURCE, DEX_NO_SOURCE};
+  ULONG stuck = 0;
+
+  Begin(19, 12);
+  for (ULONG i = 0; i < 24; i++) {
+    const DEX_UNIT *unit;
+    ULONGLONG begin, last;
+    ULONG restarts;
+
+    Describe("back to the panel, round %u", i);
+    Settle();
+    unit = Attached[0];
+    Legacy = i / 8 == 1;
+    Want = (DEX_SIZE){1920, 1080}; /* the same buffers on both */
+    CHECK(Show(i % 3 == 2 ? both : second, FALSE) == STATUS_SUCCESS);
+    Play(1500 * MS);
+    Alive(300, 20);
+    if (i % 2 == 0) { /* pulled, and the port's driver holds the worker */
+      PORT *p = Port[0].Held != 0 && Port[0].Pipe == 1 ? &Port[0] : &Port[1];
+
+      p->Blocked = K.Clock + 3000 * MS;
+      Cable((ULONG)(p - Port), FALSE);
+      Play(50 * MS);
+      CHECK(!Child.Connected[1]);
+    } else { /* it still shows its picture */
+      K.Asleep = K.Clock + 3000 * MS;
+    }
+    begin = K.Clock;
+    restarts = StartsAgain(0);
+    CHECK(Show(panel, FALSE) == STATUS_SUCCESS);
+    CHECK(K.Clock - begin > 1900 * MS && K.Clock - begin < 3000 * MS);
+    CHECK(S.Visible && Shows[0] == 0 && unit->Held);
+    stuck += unit->Joined != DEX_NO_SOURCE;
+    Play(20 * MS);
+    last = unit->Pipe.Last.Sequence;
+    Play(80 * MS);
+    CHECK(S.Now != 0);
+    CHECK(unit->Pipe.Last.Sequence == last); /* no news for the one left behind */
+    if (i % 4 == 3) { /* and to the monitor again before it is over */
+      /* It starts again, so this may fail; the monitor comes back by itself. */
+      if (!NT_SUCCESS(Show(both, FALSE)))
+        Visibility(0, TRUE);
+      Play(5000 * MS);
+      CHECK(Child.Connected[1] && S.Visible);
+    } else {
+      Play(1200 * MS);
+    }
+    K.Asleep = 0;
+    CHECK(unit->Late == 0 && (i % 2 == 0 || StartsAgain(0) == restarts + 1));
+    Alive(300, 20);
+    Want = (DEX_SIZE){0, 0};
+    Port[0].Blocked = Port[1].Blocked = 0;
+  }
+  printf("%u times a picture was still read\n", stuck);
+  CHECK(stuck >= 8);
+  Legacy = FALSE;
+  Settle();
+  End();
+}
+
 /* The monitor says something, but it is the same one. */
 static VOID SameMonitor(VOID) {
   ULONG before;
@@ -4060,6 +4128,7 @@ int main(int argc, char **argv) {
   Moves();
   Commits();
   Sleepers();
+  PanelBack();
   SameMonitor();
   OnePipe();
   Race();

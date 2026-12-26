@@ -240,7 +240,10 @@ VOID DexFlipsInit(_Inout_ DEX_ADAPTER *Adapter);
 VOID DexFlipsHold(_Inout_ DEX_UNIT *Unit);
 VOID DexFlipsResume(_Inout_ DEX_UNIT *Unit);
 /* The new routes in one step.  The pipes that change were held before. */
-VOID DexFlipsRoute(_Inout_ DEX_ADAPTER *Adapter, _In_ const DEX_PATH *Paths);
+/* Done: the targets whose commit has ended. */
+VOID DexFlipsRoute(_Inout_ DEX_ADAPTER *Adapter, _In_ const DEX_PATH *Paths,
+                   ULONG Done);
+VOID DexFlipsLeave(_Inout_ DEX_UNIT *Unit);
 NTSTATUS DexFlip(_Inout_ DEX_ADAPTER *Adapter, ULONG Source,
                  _In_ const DEX_SURFACE *Surface, BOOLEAN HasId,
                  ULONGLONG PresentId,

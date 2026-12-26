@@ -1147,7 +1147,7 @@ static NTSTATUS CommitPaths(DEX_ADAPTER *a, const DXGKARG_COMMITVIDPN *Args) {
       (LONGLONG)KeQueryInterruptTime() + DEX_COMMIT_LIMIT;
   DEX_PATH paths[DEX_MAX_TARGETS];
   ULONG id[DEX_MAX_TARGETS] = {0u};
-  ULONG t, changed = 0u;
+  ULONG t, changed = 0u, done;
   BOOLEAN panel;
   NEEDS needs;
   NTSTATUS status = Read(a, Args->hFunctionalVidPn, &needs);
@@ -1198,10 +1198,18 @@ static NTSTATUS CommitPaths(DEX_ADAPTER *a, const DXGKARG_COMMITVIDPN *Args) {
       DexFlipsHold(a->Unit[t - 1u]);
       id[t] = DexUnitCommit(a->Unit[t - 1u], &paths[t].Mode);
     }
+  done = changed;
   for (t = 1u; t <= a->Units; ++t)
     if ((changed >> t & 1u) != 0u &&
-        !NT_SUCCESS(DexUnitWait(a->Unit[t - 1u], id[t], until)))
-      status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+        !NT_SUCCESS(DexUnitWait(a->Unit[t - 1u], id[t], until))) {
+      if (paths[t].Mode.On) {
+        status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+      } else {
+        /* A monitor that goes off never stops the others: it does so later. */
+        DexFlipsLeave(a->Unit[t - 1u]);
+        done &= ~(1u << t);
+      }
+    }
 
   /* 3. The panel, which has not noticed anything so far. */
   if (NT_SUCCESS(status) && panel)
@@ -1217,7 +1225,7 @@ static NTSTATUS CommitPaths(DEX_ADAPTER *a, const DXGKARG_COMMITVIDPN *Args) {
   for (t = 1u; t <= a->Units; ++t)
     if (paths[t].Source != DEX_NO_SOURCE)
       DexUnitVisible(a->Unit[t - 1u], a->Source[paths[t].Source].Visible);
-  DexFlipsRoute(a, paths);
+  DexFlipsRoute(a, paths, done);
   return STATUS_SUCCESS;
 }
 
@@ -1342,8 +1350,13 @@ static BOOLEAN Surface(const DEX_ADAPTER *a, ULONG source, HANDLE allocation,
   for (t = 1u; path == NULL && t <= a->Units; ++t)
     if (a->Path[t].Source == source)
       path = &a->Path[t];
-  if (path == NULL || segment != ADMISSION_MEMORY_LOCAL_SEGMENT ||
-      address.QuadPart <= 0 || handle == NULL ||
+  if (path == NULL) { /* only the panel shows it, and judges it itself */
+    surface->Address = (ULONGLONG)address.QuadPart;
+    surface->Stride = surface->Format = 0u;
+    return TRUE;
+  }
+  if (segment != ADMISSION_MEMORY_LOCAL_SEGMENT || address.QuadPart <= 0 ||
+      handle == NULL ||
       handle->Object.Magic != ADMISSION_ALLOCATION_OBJECT_MAGIC)
     return FALSE;
   is = &handle->Object.Description;
@@ -1354,6 +1367,12 @@ static BOOLEAN Surface(const DEX_ADAPTER *a, ULONG source, HANDLE allocation,
   surface->Address = (ULONGLONG)address.QuadPart;
   surface->Stride = is->Pitch;
   return TRUE;
+}
+
+/* Flips of this source are counted here, not only by the panel's code. */
+static BOOLEAN Counted(const DEX_ADAPTER *a, ULONG source) {
+  return (DexTargets(a, source) & ~1u) != 0u ||
+         ReadAcquire(&a->Shared) == (LONG)source + 1;
 }
 
 static NTSTATUS APIENTRY DexSetVidPnSourceAddress(
@@ -1371,7 +1390,7 @@ static NTSTATUS APIENTRY DexSetVidPnSourceAddress(
   if (source > a->Units)
     return STATUS_INVALID_PARAMETER;
   panel = PanelSource(a) == source;
-  if ((DexTargets(a, source) & ~1u) == 0u) {
+  if (!Counted(a, source)) {
     if (!panel)
       return STATUS_SUCCESS; /* nobody shows it */
     if (source == 0u)
@@ -1412,7 +1431,7 @@ static NTSTATUS APIENTRY DexSetVidPnSourceAddressWithMultiPlaneOverlay3(
   if (source > a->Units)
     return STATUS_INVALID_PARAMETER;
   panel = PanelSource(a) == source;
-  if ((DexTargets(a, source) & ~1u) == 0u) {
+  if (!Counted(a, source)) {
     if (!panel) {
       Args->OutputFlags.Value = 0u;
       return STATUS_SUCCESS;
@@ -1466,7 +1485,7 @@ static NTSTATUS APIENTRY DexGetMultiPlaneOverlayCaps(
   source = Caps->VidPnSourceId;
   if (source > a->Units)
     return STATUS_INVALID_PARAMETER;
-  if ((DexTargets(a, source) & ~1u) == 0u && PanelSource(a) == source) {
+  if (!Counted(a, source) && PanelSource(a) == source) {
     Caps->VidPnSourceId = 0u;
     status = DexPanel->DxgkDdiGetMultiPlaneOverlayCaps(Context, Caps);
     Caps->VidPnSourceId = source;
@@ -1577,12 +1596,12 @@ static NTSTATUS APIENTRY DexCheckMultiPlaneOverlaySupport3(
         (DexTargets(a, 0u) & ~1u) != 0u)
       others |= 1u << plane->VidPnSourceId;
     seen |= 1u << plane->VidPnSourceId;
-    if ((DexTargets(a, plane->VidPnSourceId) & ~1u) == 0u)
+    if (!Counted(a, plane->VidPnSourceId))
       continue;
     for (j = 0u; j < i; ++j)
       if (Args->ppPlanes[j]->VidPnSourceId == plane->VidPnSourceId)
         return STATUS_SUCCESS; /* a second plane */
-    if (!PlaneOk(a, plane))
+    if ((DexTargets(a, plane->VidPnSourceId) & ~1u) != 0u && !PlaneOk(a, plane))
       return STATUS_SUCCESS;
   }
   if (others == 0u) /* only the panel: as Windows has asked it */
