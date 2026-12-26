@@ -544,7 +544,6 @@ void DexPipeGoing(DEX_PIPE *p, uint32_t epoch, uint64_t deadline) {
 
 void DexPipeCommit(DEX_PIPE *p, uint32_t id, const DEX_MODE *mode) {
   EndCommit(p, false);
-  p->Before = p->Want;
   p->CommitId = id;
   p->Commit = *mode;
   p->CommitPending = true;
@@ -553,18 +552,6 @@ void DexPipeCommit(DEX_PIPE *p, uint32_t id, const DEX_MODE *mode) {
   p->Work = true;
   if (!Usable(p)) /* off is always true then */
     EndCommit(p, !mode->On);
-}
-
-void DexPipeAbort(DEX_PIPE *p, uint32_t id) {
-  if (id != p->CommitId)
-    return;
-  if (p->CommitPending) {
-    p->CommitPending = false;
-    p->Counts.Aborted++;
-  } else {
-    p->Want = p->Before; /* it was done, but nobody has heard of it */
-  }
-  p->Work = true;
 }
 
 void DexPipeVisible(DEX_PIPE *p, bool visible) {

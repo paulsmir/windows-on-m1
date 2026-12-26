@@ -68,7 +68,7 @@ static size_t Allocated(void) {
 
 /* ---- registers ------------------------------------------------------------ */
 
-#define TLB 65536u
+#define TLB 262144u
 typedef struct FAKE_DART {
   uint32_t Streams, Enabled, Config, Command;
   uint32_t Tcr[16], Ttbr[64];
@@ -323,9 +323,12 @@ static bool Walk(uint32_t which, uint32_t stream, uint64_t address,
 
 /* ---- what the boot firmware left behind ------------------------------------ */
 
-#define TABLES 0x9e0000000ull /* 8 pages: root, then second level */
-#define IMAGE 0x9e2338000ull
-#define DATA 0x9e2400000ull
+#ifndef BOOT_BASE
+#define BOOT_BASE 0x9e0000000ull
+#endif
+#define TABLES BOOT_BASE /* 8 pages: root, then second level */
+#define IMAGE (BOOT_BASE + 0x2338000ull)
+#define DATA (BOOT_BASE + 0x2400000ull)
 #define FOREIGN 0x877770000ull /* a table of somebody who is gone */
 #define ADDRESS_BASE 0xf00000000ull
 

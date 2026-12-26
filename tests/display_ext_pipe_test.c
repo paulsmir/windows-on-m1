@@ -53,6 +53,7 @@ static struct {
   DCP_TIMING Timing;
   uint32_t CommitId;
   uint64_t CommitBy;
+  DEX_MODE Before;
   uint32_t Commits, Refused, Expired, Released, Shown;
   bool PortHeld;
   uint32_t PortEpoch, PortFrees;
@@ -247,7 +248,13 @@ static void Commit(bool on) {
   if (on)
     CHECK(W.Present && W.Mode.On);
   W.CommitBy = Clock + COMMIT_LIMIT;
+  W.Before = Pipe.Want;
   DexPipeCommit(&Pipe, ++W.CommitId, on ? &W.Mode : &off);
+}
+/* The caller has left: the old mode comes back. */
+static void Restore(void) {
+  W.CommitBy = 0;
+  DexPipeCommit(&Pipe, ++W.CommitId, &W.Before);
 }
 
 /* ---- what the pipe asks for -------------------------------------------------- */
@@ -413,9 +420,8 @@ static void Play(uint64_t limit) {
       busy = true;
     }
     if (W.CommitBy != 0 && Clock >= W.CommitBy) {
-      W.CommitBy = 0;
       W.Refused++;
-      DexPipeAbort(&Pipe, W.CommitId);
+      Restore();
       busy = true;
     }
     if (Clock >= W.PanelDue)
@@ -732,7 +738,7 @@ static void Commits(void) {
   Commit(true);
   Play(1000 * MS);
   CHECK(Same(&Pipe.Have, &bad));
-  DexPipeAbort(&Pipe, W.CommitId);
+  Restore();
   Play(3000 * MS);
   CHECK(Same(&Pipe.Have, &good) && Pipe.Open);
   CHECK(W.MaxGap <= PANEL_BOUND && W.Expired == 0);

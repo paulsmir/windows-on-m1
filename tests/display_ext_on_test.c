@@ -1,0 +1,3225 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * The external display in the GPU driver with the switch on: the real sources
+ * (driver.c, display.c, mpo_windows.c, display_ext_*.c, the core and its
+ * backend) with the real Windows headers.  Around them a model of what they
+ * talk to: the kernel (wdk_kernel.h), dxgkrnl with its VidPN objects and its
+ * flips, the panel's scan-out, the USB-C ports, and for each pipe the
+ * coprocessor model behind registers and page tables (display_ext_machine.c).
+ *
+ * Watched all the time: a picture that Windows may write to again is read by no
+ * screen, every object of a VidPN is given back, IRQL and locks.
+ */
+#include <initguid.h>
+
+#include "display_ext.h"
+
+#include "render_allocation.h"
+
+#include <acpiioct.h>
+#include <wdmguid.h>
+
+#include "wdk_kernel.h"
+#include "display_ext_machine.h"
+
+DRIVER_INITIALIZE DriverEntry;
+
+#define PIPES 2
+#define TARGETS (PIPES + 1)
+#define MS 1000ull
+#define PANEL_PERIOD 16666ull
+#define SEGMENT_BASE 0x10000000ull /* as Windows counts */
+#define SEGMENT_GUEST 0x40000000ull
+#define SEGMENT_PHYSICAL 0xc00000000ull
+#define SEGMENT_SIZE 0x18000000ull /* 384 MiB */
+#define DEVICE ((HANDLE)0x4711)
+
+static const MACHINE *const Machine[PIPES] = {&Machine0, &Machine1};
+static DRIVER_INITIALIZATION_DATA Ddi;
+static ADMISSION_CONTEXT *Panel; /* the adapter */
+
+/* ---- receipts ---------------------------------------------------------------- */
+
+static struct {
+  WCHAR Name[40];
+  ULONG Value;
+} Receipts[32];
+static BOOLEAN SameName(const WCHAR *a, const WCHAR *b) {
+  while (*a != 0 && *a == *b)
+    a++, b++;
+  return *a == *b;
+}
+VOID AdmissionRecordService(PUNICODE_STRING Path, PCWSTR Name, ULONG Value) {
+  ULONG i, n;
+
+  CHECK(K.Irql == 0);
+  for (i = 0; Receipts[i].Name[0] != 0; i++)
+    if (SameName(Receipts[i].Name, Name))
+      break;
+  CHECK(i < 31);
+  for (n = 0; Name[n] != 0; n++)
+    Receipts[i].Name[n] = Name[n];
+  Receipts[i].Value = Value;
+}
+static ULONG Receipt(const WCHAR *name) {
+  for (ULONG i = 0; Receipts[i].Name[0] != 0; i++)
+    if (SameName(Receipts[i].Name, name))
+      return Receipts[i].Value;
+  return 0xffffffffu;
+}
+
+/* ---- firmware table --------------------------------------------------------------- */
+
+static struct {
+  DCP_TABLE_HEADER H;
+  DCP_TABLE_PIPE P[PIPES];
+  DCP_TABLE_RANGE R[2];
+} T;
+static ULONG Switch;
+
+static VOID MakeTable(VOID) {
+  UCHAR sum = 0;
+
+  RtlZeroMemory(&T, sizeof(T));
+  T.H.Signature = DCP_TABLE_SIGNATURE;
+  T.H.Length = sizeof(T);
+  T.H.Version = DCP_TABLE_VERSION;
+  T.H.HeaderSize = sizeof(T.H);
+  T.H.PipeCount = PIPES;
+  T.H.PipeSize = sizeof(T.P[0]);
+  T.H.RangeCount = 2;
+  T.H.RangeSize = sizeof(T.R[0]);
+  for (ULONG n = 0; n < PIPES; n++) {
+    DCP_TABLE_PIPE *p = &T.P[n];
+    const ULONGLONG base = 0x270000000ull + n * 0x100000000ull;
+    const ULONGLONG boot = Machine[n]->BootBase;
+
+    p->Pipe = 1 + n;
+    RtlCopyMemory(p->Name, "dcpext,t8103", 12);
+    p->LineCount = 2;
+    p->SegmentCount = 2;
+    p->RegisterCount = 7;
+    p->AddressBase = 0xf00000000ull;
+    p->TableStart = boot;
+    p->TableEnd = boot + 0x20000;
+    p->FirmwareFirst = 0x10000000;
+    p->FirmwareEnd = 0x20000000;
+    p->FrameFirst = 0x4000;
+    p->FrameEnd = 0xfc000000;
+    p->Block[DcpBlockCpu].Base = base + 0xe400000;
+    p->Block[DcpBlockCpu].Size = 0x10000;
+    p->Block[DcpBlockFirmwareDart].Base = base + 0xe30c000;
+    p->Block[DcpBlockFirmwareDart].Size = 0x4000;
+    p->Block[DcpBlockDisplayDart].Base = base + 0xd304000;
+    p->Block[DcpBlockDisplayDart].Size = 0x4000;
+    p->Segments[0].Physical = boot + 0x2338000;
+    p->Segments[0].Size = 0x8000;
+    p->Segments[0].Text = 1;
+    p->Segments[1].Address = 0x2000000;
+    p->Segments[1].Physical = boot + 0x2400000;
+    p->Segments[1].Size = 0x8000;
+    for (ULONG i = 0; i < 7; i++) {
+      p->Registers[i].Base = base + i * 0x1000000ull;
+      p->Registers[i].Size = i == 0 ? 0x118000 : 0x4000;
+    }
+  }
+  T.R[0].Guest = SEGMENT_GUEST;
+  T.R[0].Physical = SEGMENT_PHYSICAL;
+  T.R[0].Size = SEGMENT_SIZE;
+  T.R[1].Guest = 0x80000000;
+  T.R[1].Physical = 0x850000000ull;
+  T.R[1].Size = 0x40000000;
+  for (ULONG i = 0; i < sizeof(T); i++)
+    sum = (UCHAR)(sum + ((PUCHAR)&T)[i]);
+  T.H.Checksum = (UCHAR)-sum;
+}
+
+NTSTATUS AuxKlibInitialize(VOID) { return STATUS_SUCCESS; }
+NTSTATUS AuxKlibGetSystemFirmwareTable(ULONG Provider, ULONG Id, PVOID Buffer,
+                                       ULONG Length, PULONG Got) {
+  *Got = sizeof(T);
+  if (Length < sizeof(T))
+    return STATUS_BUFFER_TOO_SMALL;
+  RtlCopyMemory(Buffer, &T, sizeof(T));
+  return STATUS_SUCCESS;
+}
+VOID RtlInitUnicodeString(PUNICODE_STRING S, PCWSTR Text) {
+  S->Buffer = (PWSTR)Text;
+  for (S->Length = 0; Text[S->Length / 2] != 0; S->Length += 2) {
+  }
+  S->MaximumLength = S->Length + 2;
+}
+NTSTATUS ZwOpenKey(PHANDLE Key, ACCESS_MASK Access, POBJECT_ATTRIBUTES A) {
+  *Key = (HANDLE)1;
+  return STATUS_SUCCESS;
+}
+NTSTATUS ZwQueryValueKey(HANDLE Key, PUNICODE_STRING Name,
+                         KEY_VALUE_INFORMATION_CLASS Class, PVOID Data,
+                         ULONG Length, PULONG Got) {
+  KEY_VALUE_PARTIAL_INFORMATION *value = Data;
+
+  value->Type = REG_DWORD;
+  value->DataLength = 4;
+  *(ULONG *)value->Data = Switch;
+  return STATUS_SUCCESS;
+}
+NTSTATUS ZwClose(HANDLE Handle) {
+  if ((THREAD *)Handle >= Thread && (THREAD *)Handle < Thread + THREADS)
+    Unreference(Handle);
+  return STATUS_SUCCESS;
+}
+LONG_PTR ObfDereferenceObject(PVOID Object) {
+  if ((THREAD *)Object >= Thread && (THREAD *)Object < Thread + THREADS)
+    Unreference(Object);
+  else
+    K.Files--;
+  return 0;
+}
+
+/* ---- the panel's side of DriverEntry ------------------------------------------------- */
+
+VOID AdmissionBugcheckDisplayRegister(PUNICODE_STRING Path,
+                                      DRIVER_INITIALIZATION_DATA *Data) {}
+VOID AdmissionRememberDriverObject(PDRIVER_OBJECT DriverObject) {}
+VOID AdmissionRememberServicePath(PUNICODE_STRING Path) {}
+NTSTATUS AdmissionNativeStagingInitialize(VOID) { return STATUS_SUCCESS; }
+BOOLEAN AdmissionRecordDdiStatus(ULONG Id, NTSTATUS Status, ULONG Operation,
+                                 ULONGLONG Allocation, ULONGLONG Object) {
+  return FALSE;
+}
+NTSTATUS DxgkInitialize(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Path,
+                        PDRIVER_INITIALIZATION_DATA Data) {
+  Ddi = *Data;
+  return STATUS_SUCCESS;
+}
+
+/* ---- registers and memory of the pipes --------------------------------------------------- */
+
+#define WINDOWS_VIEWS 32
+static struct {
+  UCHAR *Cpu;
+  SIZE_T Size;
+  ULONG Pipe, Block;
+  BOOLEAN Used, Registers;
+} Mapped[WINDOWS_VIEWS];
+static LONG Mappings, Contiguous;
+
+PVOID MmMapIoSpaceEx(PHYSICAL_ADDRESS Base, SIZE_T Size, ULONG Protect) {
+  const ULONGLONG base = (ULONGLONG)Base.QuadPart;
+  ULONG n, b, i;
+
+  CHECK(K.Irql == 0);
+  if (++K.Allocations == K.FailAt)
+    return NULL;
+  for (i = 0; Mapped[i].Used; i++)
+    CHECK(i + 1 < WINDOWS_VIEWS);
+  for (n = 0; n < PIPES; n++) {
+    for (b = 0; b < DcpBlockCount; b++)
+      if (T.P[n].Block[b].Base == base) {
+        CHECK(Size == T.P[n].Block[b].Size &&
+              Protect == (PAGE_READWRITE | PAGE_NOCACHE));
+        Mapped[i].Cpu = malloc(Size); /* its content is never used */
+        Mapped[i].Registers = TRUE;
+        goto Found;
+      }
+    if (Machine[n]->Reserved(base, Size) != NULL) {
+      CHECK(Protect == (PAGE_READWRITE | PAGE_WRITECOMBINE));
+      Mapped[i].Cpu = Machine[n]->Reserved(base, Size);
+      Mapped[i].Registers = FALSE;
+      b = 0;
+      goto Found;
+    }
+  }
+  CHECK(FALSE && "maps something that is not its own");
+Found:
+  Mapped[i].Used = TRUE;
+  Mapped[i].Size = Size;
+  Mapped[i].Pipe = n;
+  Mapped[i].Block = b;
+  Mappings++;
+  return Mapped[i].Cpu;
+}
+VOID MmUnmapIoSpace(PVOID Cpu, SIZE_T Size) {
+  for (ULONG i = 0; i < WINDOWS_VIEWS; i++)
+    if (Mapped[i].Used && Mapped[i].Cpu == Cpu && Mapped[i].Size == Size) {
+      Mapped[i].Used = FALSE;
+      Mappings--;
+      if (Mapped[i].Registers)
+        free(Cpu);
+      return;
+    }
+  CHECK(FALSE && "not mapped");
+}
+
+/* Register accesses take the driver's lines from the headers' macros to here. */
+#define FIND(at)                                                               \
+  ULONG i;                                                                     \
+  for (i = 0;                                                                  \
+       !Mapped[i].Used || !Mapped[i].Registers ||                              \
+       (const UCHAR *)Register < Mapped[i].Cpu ||                              \
+       (const UCHAR *)Register >= Mapped[i].Cpu + Mapped[i].Size;              \
+       i++)                                                                    \
+    CHECK(i + 1 < WINDOWS_VIEWS);                                              \
+  const ULONG at = (ULONG)((const UCHAR *)Register - Mapped[i].Cpu)
+
+static VOID Attach(VOID);
+unsigned int NtRead32(const volatile VOID *Register) {
+  FIND(at);
+  Attach();
+  Preempt();
+  return Machine[Mapped[i].Pipe]->Read32(Mapped[i].Block, at);
+}
+unsigned __int64 NtRead64(const volatile VOID *Register) {
+  FIND(at);
+  Attach();
+  return Machine[Mapped[i].Pipe]->Read64(Mapped[i].Block, at);
+}
+VOID NtWrite32(volatile VOID *Register, unsigned int Value) {
+  FIND(at);
+  Attach();
+  Machine[Mapped[i].Pipe]->Write32(Mapped[i].Block, at, Value);
+}
+VOID NtWrite64(volatile VOID *Register, unsigned __int64 Value) {
+  FIND(at);
+  Attach();
+  Machine[Mapped[i].Pipe]->Write64(Mapped[i].Block, at, Value);
+}
+
+static struct {
+  UCHAR *Cpu;
+  ULONGLONG Guest;
+  SIZE_T Size;
+} Ram[600];
+static ULONGLONG NextHigh, NextLow;
+PVOID MmAllocateContiguousNodeMemory(SIZE_T Size, PHYSICAL_ADDRESS Lowest,
+                                     PHYSICAL_ADDRESS Highest,
+                                     PHYSICAL_ADDRESS Boundary, ULONG Protect,
+                                     NODE_REQUIREMENT Node) {
+  static ULONG n;
+  ULONG i;
+
+  CHECK(K.Irql == 0 && Protect == (PAGE_READWRITE | PAGE_WRITECOMBINE));
+  if (++K.Allocations == K.FailAt)
+    return NULL;
+  for (i = 0; Ram[i].Cpu != NULL; i++)
+    CHECK(i + 1 < 600);
+  Ram[i].Size = Size;
+  Ram[i].Cpu = aligned_alloc(0x4000, (Size + 0x7fff) & ~(SIZE_T)0x3fff);
+  RtlFillMemory(Ram[i].Cpu, Size, 0xa5);
+  /* Below 4 GiB guest and physical address differ (T.R[1]). */
+  if (n++ % 2 != 0) {
+    Ram[i].Guest = 0x80000000ull + NextLow + 0x1000;
+    NextLow = (NextLow + Size + 0x5000) % 0x30000000;
+    NextLow &= ~0xfffull;
+  } else {
+    Ram[i].Guest = 0x900000000ull + NextHigh + 0x1000 * (n % 4);
+    NextHigh = (NextHigh + Size + 0x5000) % 0x40000000;
+    NextHigh &= ~0xfffull;
+  }
+  /* The device sees whole 16 KiB pages only, so the piece it can use. */
+  Contiguous++;
+  {
+    const ULONGLONG physical = Ram[i].Guest < 0x100000000ull
+                                   ? Ram[i].Guest + 0x7d0000000ull
+                                   : Ram[i].Guest;
+    for (ULONG p = 0; p < PIPES; p++)
+      Machine[p]->AddRam(Ram[i].Cpu, physical, Size);
+  }
+  return Ram[i].Cpu;
+}
+VOID MmFreeContiguousMemory(PVOID Base) {
+  for (ULONG i = 0; i < 600; i++)
+    if (Ram[i].Cpu == Base && Base != NULL) {
+      const ULONGLONG physical = Ram[i].Guest < 0x100000000ull
+                                     ? Ram[i].Guest + 0x7d0000000ull
+                                     : Ram[i].Guest;
+      Attach();
+      for (ULONG p = 0; p < PIPES; p++)
+        Machine[p]->RemoveRam(physical);
+      free(Base);
+      Ram[i].Cpu = NULL;
+      Contiguous--;
+      return;
+    }
+  CHECK(FALSE && "not allocated");
+}
+PHYSICAL_ADDRESS MmGetPhysicalAddress(PVOID Base) {
+  PHYSICAL_ADDRESS p;
+
+  p.QuadPart = 0;
+  for (ULONG i = 0; i < 600; i++)
+    if (Ram[i].Cpu == Base)
+      p.QuadPart = (LONGLONG)Ram[i].Guest;
+  CHECK(p.QuadPart != 0);
+  return p;
+}
+
+/* The models check the driver's own tables. */
+static PUCHAR Attached[PIPES];
+static VOID PoolFreed(PVOID memory, SIZE_T size) {
+  for (ULONG p = 0; p < PIPES; p++)
+    if (Attached[p] >= (PUCHAR)memory && Attached[p] < (PUCHAR)memory + size) {
+      Attached[p] = NULL;
+      Machine[p]->Attach(NULL, NULL);
+    }
+}
+static VOID Attach(VOID) {
+  const DEX_ADAPTER *a = Panel != NULL ? DexFind(Panel) : NULL;
+
+  if (a == NULL) {
+    for (ULONG p = 0; p < PIPES; p++)
+      if (Attached[p] != NULL)
+        Machine[p]->Leave();
+    return;
+  }
+  for (ULONG i = 0; i < a->Units; i++) {
+    DEX_UNIT *u = a->Unit[i];
+
+    Attached[u->Row - DexTable->Pipes] = (PUCHAR)u;
+    Machine[u->Row - DexTable->Pipes]->Attach(&u->Backend, &u->Core);
+  }
+}
+
+/* ---- the USB-C ports ------------------------------------------------------------------------ */
+
+typedef struct PORT {
+  FILE_OBJECT File;
+  DEVICE_OBJECT Device;
+  BOOLEAN Exists, Cable, Plugged, Inside;
+  LONG References; /* of the interface */
+  APPLE_PORT_CALLBACK Callback;
+  PVOID Listener;
+  PDRIVER_NOTIFICATION_CALLBACK_ROUTINE Leaves;
+  PVOID LeavesContext;
+  ULONG Epoch, Held; /* epoch it was acquired in, 0 = free */
+  ULONG Pipe, Acquired, Released, Links;
+  ULONG Torn; /* the listener left while it held the port */
+  BOOLEAN RefuseAcquire, RefuseLink;
+  ULONGLONG Deadline;
+} PORT;
+static PORT Port[2];
+static struct {
+  PDRIVER_NOTIFICATION_CALLBACK_ROUTINE Routine;
+  PVOID Context;
+} Arrivals;
+static ULONG Epochs;
+
+static VOID Event(PORT *p, APPLE_PORT_EVENT_KIND kind, ULONG value) {
+  APPLE_PORT_EVENT e;
+
+  if (p->Callback == NULL)
+    return;
+  RtlZeroMemory(&e, sizeof(e));
+  e.Kind = kind;
+  e.Epoch = p->Epoch;
+  e.Value = value;
+  e.Port = (ULONG)(p - Port);
+  e.Deadline = p->Deadline;
+  p->Inside = TRUE;
+  p->Callback(p->Listener, &e);
+  p->Inside = FALSE;
+}
+static NTSTATUS PortListen(PVOID Context, APPLE_PORT_CALLBACK Callback,
+                           PVOID Listener) {
+  PORT *p = Context;
+
+  CHECK(K.Irql == 0 && !p->Inside && p->References != 0);
+  p->Callback = Callback;
+  p->Listener = Listener;
+  if (Callback == NULL && p->Held != 0) {
+    p->Held = 0;
+    p->Torn++;
+  }
+  if (Callback != NULL && p->Cable) {
+    Event(p, ApplePortEventAvailable, 2);
+    if (p->Plugged)
+      Event(p, ApplePortEventHpd, 1);
+  }
+  return STATUS_SUCCESS;
+}
+static NTSTATUS PortAcquire(PVOID Context, ULONG Epoch, ULONG Pipe) {
+  PORT *p = Context;
+
+  Preempt();
+  CHECK(K.Irql == 0 && !p->Inside && p->References != 0 && p->Exists);
+  CHECK(Pipe >= 1 && Pipe <= PIPES);
+  if (Epoch != p->Epoch || !p->Cable || p->RefuseAcquire)
+    return STATUS_REQUEST_NOT_ACCEPTED;
+  CHECK(p->Held == 0);
+  for (ULONG i = 0; i < 2; i++)
+    CHECK(&Port[i] == p || Port[i].Held == 0 || Port[i].Pipe != Pipe);
+  p->Held = Epoch;
+  p->Pipe = Pipe;
+  p->Acquired++;
+  Machine[Pipe - 1]->Port((ULONG)(p - Port));
+  return STATUS_SUCCESS;
+}
+static NTSTATUS PortLink(PVOID Context, ULONG Epoch, ULONG Kind, ULONG Value,
+                         ULONG Value2) {
+  PORT *p = Context;
+
+  CHECK(K.Irql == 0 && !p->Inside && p->References != 0);
+  if (Epoch != p->Epoch || p->Held != Epoch || p->RefuseLink)
+    return STATUS_REQUEST_NOT_ACCEPTED;
+  p->Links++;
+  return STATUS_SUCCESS;
+}
+static NTSTATUS PortRelease(PVOID Context, ULONG Epoch) {
+  PORT *p = Context;
+
+  CHECK(K.Irql == 0 && !p->Inside && p->References != 0);
+  if (p->Held != Epoch)
+    return STATUS_REQUEST_NOT_ACCEPTED;
+  CHECK(p->Deadline == 0 || K.Clock <= p->Deadline);
+  p->Held = 0;
+  p->Released++;
+  return STATUS_SUCCESS;
+}
+static VOID PortReference(PVOID Context) { ((PORT *)Context)->References++; }
+static VOID PortDereference(PVOID Context) { ((PORT *)Context)->References--; }
+
+/* The cable to the monitor. */
+static VOID Play(ULONGLONG microseconds);
+static VOID Cable(ULONG n, BOOLEAN there) {
+  PORT *p = &Port[n];
+
+  if (there == p->Cable)
+    return;
+  if (there) {
+    if (p->Held != 0 && K.Clock < p->Deadline)
+      Play(p->Deadline - K.Clock); /* the port waits for the old user */
+    p->Cable = TRUE;
+    p->Epoch = ++Epochs;
+    p->Deadline = 0;
+    CHECK(p->Held == 0);
+    Event(p, ApplePortEventAvailable, 2);
+  } else {
+    p->Plugged = FALSE;
+    p->Deadline = K.Clock + 200 * MS;
+    Event(p, ApplePortEventGoing, 0);
+    p->Cable = FALSE; /* also if nobody listens */
+  }
+}
+static VOID Plug(ULONG n, BOOLEAN in) {
+  Port[n].Plugged = in;
+  Event(&Port[n], ApplePortEventHpd, in);
+}
+static VOID Pulse(ULONG n) { Event(&Port[n], ApplePortEventHpdPulse, 0); }
+
+static VOID Arrive(PORT *p) {
+  DEVICE_INTERFACE_CHANGE_NOTIFICATION n;
+  UNICODE_STRING name;
+
+  p->Exists = TRUE;
+  if (Arrivals.Routine == NULL)
+    return;
+  RtlZeroMemory(&n, sizeof(n));
+  n.Event = GUID_DEVICE_INTERFACE_ARRIVAL;
+  n.InterfaceClassGuid = GUID_APPLE_PORT_INTERFACE;
+  name.Buffer = (PWSTR)p; /* only this model reads it */
+  name.Length = name.MaximumLength = 2;
+  n.SymbolicLinkName = &name;
+  Arrivals.Routine(&n, Arrivals.Context);
+}
+static VOID Leave(PORT *p, BOOLEAN surprise) {
+  TARGET_DEVICE_REMOVAL_NOTIFICATION n;
+
+  if (p->Leaves == NULL) {
+    p->Exists = FALSE;
+    return;
+  }
+  RtlZeroMemory(&n, sizeof(n));
+  n.FileObject = &p->File;
+  if (!surprise) {
+    n.Event = GUID_TARGET_DEVICE_QUERY_REMOVE;
+    CHECK(p->Leaves(&n, p->LeavesContext) == STATUS_SUCCESS);
+    CHECK(p->References == 0 && p->Callback == NULL); /* else it must stay */
+  }
+  p->Exists = FALSE;
+  p->Cable = p->Plugged = FALSE;
+  p->Held = 0;
+  p->Torn = 0; /* here it is right: it is like a pulled cable */
+  n.Event = GUID_TARGET_DEVICE_REMOVE_COMPLETE;
+  CHECK(p->Leaves(&n, p->LeavesContext) == STATUS_SUCCESS);
+  CHECK(p->References == 0 && p->Callback == NULL && p->Leaves == NULL);
+}
+
+NTSTATUS IoRegisterPlugPlayNotification(
+    IO_NOTIFICATION_EVENT_CATEGORY Category, ULONG Flags, PVOID Data,
+    PDRIVER_OBJECT Driver, PDRIVER_NOTIFICATION_CALLBACK_ROUTINE Routine,
+    PVOID Context, PVOID *Entry) {
+  CHECK(K.Irql == 0 && Driver == (PDRIVER_OBJECT)0x1234);
+  if (++K.Allocations == K.FailAt)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  if (Category == EventCategoryDeviceInterfaceChange) {
+    CHECK(Flags == PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES);
+    CHECK(IsEqualGUID((const GUID *)Data, &GUID_APPLE_PORT_INTERFACE));
+    CHECK(Arrivals.Routine == NULL);
+    Arrivals.Routine = Routine;
+    Arrivals.Context = Context;
+    *Entry = &Arrivals;
+    for (ULONG i = 0; i < 2; i++)
+      if (Port[i].Exists)
+        Arrive(&Port[i]);
+    return STATUS_SUCCESS;
+  }
+  CHECK(Category == EventCategoryTargetDeviceChange);
+  for (ULONG i = 0; i < 2; i++)
+    if (Data == &Port[i].File) {
+      CHECK(Port[i].Leaves == NULL);
+      Port[i].Leaves = Routine;
+      Port[i].LeavesContext = Context;
+      *Entry = &Port[i];
+      return STATUS_SUCCESS;
+    }
+  CHECK(FALSE);
+  return STATUS_UNSUCCESSFUL;
+}
+NTSTATUS IoUnregisterPlugPlayNotificationEx(PVOID Entry) {
+  if (Entry == &Arrivals) {
+    Arrivals.Routine = NULL;
+  } else {
+    CHECK(((PORT *)Entry)->Leaves != NULL);
+    ((PORT *)Entry)->Leaves = NULL;
+  }
+  return STATUS_SUCCESS;
+}
+NTSTATUS IoGetDeviceObjectPointer(PUNICODE_STRING Name, ACCESS_MASK Access,
+                                  PFILE_OBJECT *File, PDEVICE_OBJECT *Device) {
+  PORT *p = (PORT *)Name->Buffer;
+
+  if (++K.Allocations == K.FailAt || !p->Exists)
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+  *File = &p->File;
+  *Device = &p->Device;
+  K.Files++;
+  return STATUS_SUCCESS;
+}
+typedef struct REQUEST {
+  IRP Irp;
+  IO_STACK_LOCATION Stack[2];
+  PKEVENT Event;
+  PIO_STATUS_BLOCK Status;
+} REQUEST;
+static REQUEST Request;
+PIRP IoBuildSynchronousFsdRequest(ULONG Major, PDEVICE_OBJECT Device,
+                                  PVOID Buffer, ULONG Length,
+                                  PLARGE_INTEGER Offset, PKEVENT Event,
+                                  PIO_STATUS_BLOCK Status) {
+  if (++K.Allocations == K.FailAt)
+    return NULL;
+  RtlZeroMemory(&Request, sizeof(Request));
+  Request.Irp.Tail.Overlay.CurrentStackLocation = &Request.Stack[1];
+  Request.Stack[0].MajorFunction = (UCHAR)Major;
+  Request.Event = Event;
+  Request.Status = Status;
+  return &Request.Irp;
+}
+NTSTATUS IofCallDriver(PDEVICE_OBJECT Device, PIRP Irp) {
+  IO_STACK_LOCATION *s = &Request.Stack[0];
+  APPLE_PORT_INTERFACE *t;
+  PORT *p = NULL;
+
+  CHECK(Irp == &Request.Irp && Irp->IoStatus.Status == STATUS_NOT_SUPPORTED);
+  CHECK(s->MajorFunction == IRP_MJ_PNP &&
+        s->MinorFunction == IRP_MN_QUERY_INTERFACE);
+  for (ULONG i = 0; i < 2; i++)
+    if (Device == &Port[i].Device)
+      p = &Port[i];
+  CHECK(p != NULL);
+  t = (APPLE_PORT_INTERFACE *)s->Parameters.QueryInterface.Interface;
+  CHECK(s->Parameters.QueryInterface.Size == sizeof(*t) &&
+        s->Parameters.QueryInterface.Version == 1);
+  t->Header.Size = sizeof(*t);
+  t->Header.Version = 1;
+  t->Header.Context = p;
+  t->Header.InterfaceReference = PortReference;
+  t->Header.InterfaceDereference = PortDereference;
+  t->Listen = PortListen;
+  t->Acquire = PortAcquire;
+  t->Link = PortLink;
+  t->Release = PortRelease;
+  PortReference(p);
+  Request.Status->Status = STATUS_SUCCESS;
+  KeSetEvent(Request.Event, 0, FALSE);
+  return Random(2) != 0 ? STATUS_PENDING : STATUS_SUCCESS;
+}
+
+/* ---- pictures ------------------------------------------------------------------------------------- */
+
+#define BUFFERS 4
+typedef struct BUFFER {
+  ADMISSION_ALLOCATION_HANDLE Handle;
+  ULONGLONG Address; /* in the segment */
+  ULONGLONG Sequence; /* flip that uses it, 0 = Windows writes there */
+} BUFFER;
+
+typedef struct SOURCE {
+  BUFFER Buffer[BUFFERS];
+  ULONG Width, Height, Format;
+  BOOLEAN Ready, Visible;
+  ULONGLONG Newest;   /* sequence of the last flip */
+  ULONGLONG Complete; /* the newest one that Windows knows to be shown */
+  struct {
+    ULONGLONG Sequence, Id, Address;
+    BOOLEAN HasId;
+  } Flip[64];
+  ULONGLONG Reported[TARGETS];
+  ULONG Completions, Syncs[TARGETS];
+  ULONGLONG Waiting, MaxGap; /* the oldest flip that waits, since when */
+} SOURCE;
+static SOURCE Source[TARGETS];
+static ULONG Shows[TARGETS]; /* source per target, DEX_NO_SOURCE = dark */
+static ULONGLONG Sequence, PresentIds;
+static BOOLEAN Flipping;
+static BOOLEAN Legacy; /* flips without planes */
+
+static struct { /* the panel's scan-out */
+  BOOLEAN Started, Visible, Committed;
+  ULONG Width, Height;
+  LONGLONG Now, Next;
+  LONGLONG Kept; /* the picture before it was hidden */
+  BOOLEAN HasNext, Tagged, NextTagged;
+  BOOLEAN NextReported; /* told while it was hidden */
+  ULONGLONG Tag, NextTag;
+  BOOLEAN Off; /* a plane-off flip that completes at the next sync */
+  ULONGLONG OffId;
+  ULONGLONG Due;
+  BOOLEAN Vsync;
+  ULONG Refuse; /* flips that it refuses */
+  ULONG FailCommit;
+} S;
+
+static struct { /* every access of the panel's code, for comparison */
+  ULONG Count;
+  ULONGLONG Hash;
+  ULONGLONG Entry[4096];
+} PanelTrace;
+static VOID Note(ULONG what, ULONGLONG a, ULONGLONG b) {
+  const ULONGLONG v = (ULONGLONG)what << 56 ^ a * 0x9e3779b97f4a7c15ull ^
+                      b * 0xc2b2ae3d27d4eb4full;
+
+  PanelTrace.Entry[PanelTrace.Count % 4096] = v;
+  PanelTrace.Count++;
+  PanelTrace.Hash = (PanelTrace.Hash ^ v) * 0x100000001b3ull;
+}
+
+/* A picture that Windows writes to must be on no screen. */
+static VOID CheckOne(ULONGLONG address, const char *screen) {
+  for (ULONG s = 0; s < TARGETS; s++)
+    for (ULONG b = 0; b < BUFFERS; b++) {
+      const BUFFER *p = &Source[s].Buffer[b];
+
+      if (p->Address != 0 && address >= p->Address &&
+          address < p->Address + p->Handle.Object.Description.Size) {
+        if (p->Sequence == 0)
+          printf("source %u buffer %u is read by %s\n", s, b, screen);
+        CHECK(p->Sequence != 0);
+        return;
+      }
+    }
+  CHECK(FALSE && "reads what is no picture");
+}
+static BOOLEAN Expired; /* a pipe could not be proved to have stopped */
+static VOID CheckReads(VOID) {
+  ULONGLONG found[MACHINE_READS];
+
+  if (S.Visible && S.Now != 0)
+    CheckOne((ULONGLONG)S.Now, "the panel");
+  for (ULONG p = 0; p < PIPES; p++) {
+    const ULONG n = Machine[p]->Reads(found);
+
+    for (ULONG i = 0; i < n; i++) {
+      CHECK(found[i] >= SEGMENT_PHYSICAL &&
+            found[i] < SEGMENT_PHYSICAL + SEGMENT_SIZE);
+      if (!Expired)
+        CheckOne(found[i] - SEGMENT_PHYSICAL + SEGMENT_BASE, "a monitor");
+    }
+  }
+}
+
+/* ---- the panel's scan-out ---------------------------------------------------------------------------- */
+
+static const DEX_SIZE PanelSizes[] = {
+    {2560, 1600}, {1920, 1200}, {1920, 1080}, {1680, 1050}, {1440, 900}, {1280, 800}};
+#define PANEL_SIZES (sizeof(PanelSizes) / sizeof(PanelSizes[0]))
+
+BOOLEAN AdmissionScanoutSourceModeAt(ADMISSION_CONTEXT *C, ULONG Index,
+                                     ULONG *Width, ULONG *Height,
+                                     ULONG *Stride) {
+  CHECK(C == Panel);
+  if (Index >= PANEL_SIZES)
+    return FALSE;
+  *Width = PanelSizes[Index].Width;
+  *Height = PanelSizes[Index].Height;
+  *Stride = *Width * 4;
+  return TRUE;
+}
+BOOLEAN AdmissionScanoutSourceModeSupported(ADMISSION_CONTEXT *C, ULONG Width,
+                                            ULONG Height, ULONG Stride) {
+  for (ULONG i = 0; i < PANEL_SIZES; i++)
+    if (PanelSizes[i].Width == Width && PanelSizes[i].Height == Height)
+      return Stride == Width * 4;
+  return FALSE;
+}
+BOOLEAN AdmissionScanoutFormatSupported(ADMISSION_CONTEXT *C, D3DDDIFORMAT F) {
+  return F == D3DDDIFMT_A8R8G8B8 || F == D3DDDIFMT_A8B8G8R8;
+}
+ULONG AdmissionScanoutFormatCode(ADMISSION_CONTEXT *C, D3DDDIFORMAT F) {
+  return F == D3DDDIFMT_A8R8G8B8 ? 1 : F == D3DDDIFMT_A8B8G8R8 ? 2 : 0;
+}
+ULONG AdmissionScanoutScalingSupport(ADMISSION_CONTEXT *C, ULONG Width,
+                                     ULONG Height) {
+  if (!AdmissionScanoutSourceModeSupported(C, Width, Height, Width * 4))
+    return 0;
+  return Width == 2560 && Height == 1600
+             ? 1u << D3DKMDT_VPPS_IDENTITY
+             : 1u << D3DKMDT_VPPS_CENTERED | 1u << D3DKMDT_VPPS_STRETCHED |
+                   1u << D3DKMDT_VPPS_ASPECTRATIOCENTEREDMAX;
+}
+BOOLEAN AdmissionScanoutResolveScaling(
+    ADMISSION_CONTEXT *C, ULONG Width, ULONG Height,
+    D3DKMDT_VIDPN_PRESENT_PATH_SCALING Requested,
+    D3DKMDT_VIDPN_PRESENT_PATH_SCALING *Resolved) {
+  const ULONG support = AdmissionScanoutScalingSupport(C, Width, Height);
+
+  if (support == 0)
+    return FALSE;
+  if (Requested == D3DKMDT_VPPS_UNPINNED ||
+      Requested == D3DKMDT_VPPS_UNINITIALIZED ||
+      Requested == D3DKMDT_VPPS_NOTSPECIFIED) {
+    *Resolved = (support & 1u << D3DKMDT_VPPS_IDENTITY) != 0
+                    ? D3DKMDT_VPPS_IDENTITY
+                    : D3DKMDT_VPPS_ASPECTRATIOCENTEREDMAX;
+    return TRUE;
+  }
+  *Resolved = Requested;
+  return Requested < 32 && (support >> Requested & 1u) != 0;
+}
+NTSTATUS AdmissionScanoutCommit(ADMISSION_CONTEXT *C, ULONG Width, ULONG Height,
+                                ULONG Stride, D3DDDIFORMAT Format,
+                                D3DKMDT_VIDPN_PRESENT_PATH_SCALING Scaling) {
+  CHECK(K.Irql == 0);
+  Note(1, (ULONGLONG)Width << 32 | Height, (ULONGLONG)Format << 32 | Scaling);
+  if (S.FailCommit != 0) {
+    S.FailCommit--;
+    return STATUS_DEVICE_HARDWARE_ERROR;
+  }
+  if (!S.Visible) { /* what waits has the size of the old mode */
+    S.HasNext = FALSE;
+    S.Kept = 0;
+  }
+  S.Committed = TRUE;
+  S.Width = Width;
+  S.Height = Height;
+  return STATUS_SUCCESS;
+}
+NTSTATUS AdmissionScanoutSetVisible(ADMISSION_CONTEXT *C, BOOLEAN Visible) {
+  CHECK(K.Irql == 0);
+  Note(2, Visible, 0);
+  if (S.Visible && !Visible) { /* its black picture; the last one is kept */
+    S.Kept = S.HasNext ? 0 : S.Now;
+    S.Now = 0;
+  } else if (!S.Visible && Visible) {
+    if (!S.HasNext)
+      S.Now = S.Kept;
+    S.Kept = 0;
+  }
+  S.Visible = Visible;
+  return STATUS_SUCCESS;
+}
+VOID AdmissionScanoutColorTestRefresh(ADMISSION_CONTEXT *C) {}
+NTSTATUS AdmissionScanoutQueueDeferred(ADMISSION_CONTEXT *C) {
+  Note(3, 0, 0);
+  return STATUS_SUCCESS;
+}
+VOID AdmissionScanoutTagMpoFlip(ADMISSION_CONTEXT *C, ULONGLONG PresentId) {
+  S.Tagged = TRUE;
+  S.Tag = PresentId;
+}
+VOID AdmissionScanoutClearMpoFlip(ADMISSION_CONTEXT *C) { S.Tagged = FALSE; }
+NTSTATUS AdmissionScanoutMpoPlaneOff(ADMISSION_CONTEXT *C, ULONGLONG Id) {
+  Note(4, Id, 0);
+  S.Off = Id != 0;
+  S.OffId = Id;
+  return STATUS_SUCCESS;
+}
+NTSTATUS AdmissionScanoutQueuePresent(ADMISSION_CONTEXT *C,
+                                      const DXGKARG_SETVIDPNSOURCEADDRESS *A) {
+  CHECK(A->VidPnSourceId == 0 && A->PrimarySegment == 2);
+  Note(5, (ULONGLONG)A->PrimaryAddress.QuadPart, A->Flags.Value);
+  if (S.Refuse != 0) {
+    S.Refuse--;
+    return STATUS_DEVICE_BUSY;
+  }
+  if (S.HasNext && S.Visible)
+    return STATUS_DEVICE_BUSY; /* one at a time */
+  S.HasNext = TRUE;
+  S.NextReported = FALSE;
+  S.Kept = 0;
+  S.Next = A->PrimaryAddress.QuadPart;
+  S.NextTagged = S.Tagged;
+  S.NextTag = S.Tag;
+  S.Tagged = FALSE;
+  return STATUS_SUCCESS;
+}
+ULONG AdmissionScanoutReceiptState(ADMISSION_CONTEXT *C) { return 0; }
+BOOLEAN AdmissionScanoutMpoEffective(ADMISSION_CONTEXT *C) { return FALSE; }
+BOOLEAN AdmissionScanoutMpoScaledSource(ADMISSION_CONTEXT *C) { return FALSE; }
+BOOLEAN AdmissionScanoutMpoModeMap(ADMISSION_CONTEXT *C,
+                                   ADMISSION_MPO_MODE_MAP *Map) {
+  return FALSE;
+}
+BOOLEAN AdmissionScanoutMpoPool(ADMISSION_CONTEXT *C, ULONGLONG *Base,
+                                ULONGLONG *Bytes) {
+  *Base = SEGMENT_BASE;
+  *Bytes = SEGMENT_SIZE;
+  return TRUE;
+}
+NTSTATUS AdmissionScanoutReleasePostDisplay(ADMISSION_CONTEXT *C,
+                                            D3DDDI_VIDEO_PRESENT_TARGET_ID Id,
+                                            PDXGK_DISPLAY_INFORMATION Info) {
+  Note(6, Id, 0);
+  S.Started = S.Visible = FALSE;
+  return STATUS_SUCCESS;
+}
+
+/* The panel's vertical sync at device level. */
+static VOID PanelSync(VOID) {
+  DXGKARGCB_NOTIFY_INTERRUPT_DATA data;
+  DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 plane;
+  BOOLEAN tagged = FALSE;
+  ULONGLONG id = 0;
+  LONGLONG told = 0;
+  const KIRQL old = K.Irql;
+
+  S.Due = K.Clock + PANEL_PERIOD;
+  if (!S.Started)
+    return;
+  if (S.HasNext && S.Visible) {
+    S.HasNext = FALSE;
+    S.Now = S.Next;
+    tagged = S.NextTagged && !S.NextReported;
+    id = S.NextTag;
+  } else if (S.HasNext && !S.NextReported) {
+    /* A flip to a hidden source is told at once and kept for later. */
+    S.NextReported = TRUE;
+    tagged = S.NextTagged;
+    id = S.NextTag;
+    told = S.Next;
+  } else if (S.Off) {
+    tagged = TRUE;
+    id = S.OffId;
+    S.Off = S.HasNext = FALSE;
+    S.Now = S.Kept = 0;
+  }
+  CheckReads();
+  if (!S.Vsync)
+    return;
+  RtlZeroMemory(&data, sizeof(data));
+  if (tagged) {
+    RtlZeroMemory(&plane, sizeof(plane));
+    plane.PresentId = id;
+    data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2;
+    data.CrtcVsyncWithMultiPlaneOverlay2.MultiPlaneOverlayVsyncInfoCount = 1;
+    data.CrtcVsyncWithMultiPlaneOverlay2.pMultiPlaneOverlayVsyncInfo = &plane;
+  } else {
+    data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
+    data.CrtcVsync.PhysicalAddress.QuadPart = told != 0 ? told : S.Now;
+  }
+  K.Irql = DEVICE_LEVEL;
+  Panel->Interface.DxgkCbNotifyInterrupt(DEVICE, &data);
+  K.Irql = old;
+}
+
+/* ---- the rest of the panel's code ----------------------------------------------------------------------- */
+
+NTSTATUS AdmissionDdiStartDeviceGated(PVOID Context, PDXGK_START_INFO Info,
+                                      PDXGKRNL_INTERFACE Interface,
+                                      PULONG Sources, PULONG Children) {
+  ADMISSION_CONTEXT *c = Context;
+
+  c->Interface = *Interface;
+  c->Memory.Topology.Local.Base = SEGMENT_BASE;
+  c->Started = TRUE;
+  *Sources = *Children = 1;
+  S.Started = TRUE;
+  return Interface->DxgkCbGetDeviceInformation(Interface->DeviceHandle,
+                                               &c->DeviceInformation);
+}
+static ULONGLONG ViewPhysical;
+NTSTATUS AdmissionMemoryRuntimeScanoutView(ADMISSION_CONTEXT *C,
+                                           ADMISSION_SCANOUT_MEMORY_VIEW *View) {
+  RtlZeroMemory(View, sizeof(*View));
+  View->GuestIpaAddress = SEGMENT_GUEST;
+  View->HostPhysicalAddress = ViewPhysical;
+  View->Bytes = SEGMENT_SIZE;
+  return STATUS_SUCCESS;
+}
+NTSTATUS AdmissionMemoryRuntimeResolveLocal(ADMISSION_CONTEXT *C,
+                                            ULONGLONG Address, ULONGLONG Bytes,
+                                            ULONGLONG Offset,
+                                            ADMISSION_LOCAL_MEMORY_VIEW *View) {
+  return STATUS_INVALID_ADDRESS; /* only a receipt asks */
+}
+NTSTATUS AdmissionDdiStopDevice(PVOID Context) {
+  Note(7, 0, 0);
+  /* The memory of the pictures ends here. */
+  for (ULONG p = 0; p < PIPES && !Expired; p++) {
+    ULONGLONG found[MACHINE_READS];
+
+    CHECK(Machine[p]->Reads(found) == 0);
+  }
+  S.Started = S.Visible = FALSE;
+  ((ADMISSION_CONTEXT *)Context)->Started = FALSE;
+  return STATUS_SUCCESS;
+}
+NTSTATUS AdmissionDdiRemoveDevice(PVOID Context) {
+  free(Context);
+  return STATUS_SUCCESS;
+}
+NTSTATUS AdmissionDdiSetPowerState(PVOID Context, ULONG Uid,
+                                   DEVICE_POWER_STATE State,
+                                   POWER_ACTION Action) {
+  CHECK(Uid == 0 || Uid == DISPLAY_ADAPTER_HW_ID);
+  Note(8, Uid, State);
+  return STATUS_SUCCESS;
+}
+BOOLEAN AdmissionDdiInterruptRoutine(PVOID Context, ULONG Message) {
+  CHECK(Message <= 1 && K.Irql == DEVICE_LEVEL);
+  return FALSE;
+}
+NTSTATUS AdmissionDdiControlInterrupt(CONST HANDLE Context,
+                                      CONST DXGK_INTERRUPT_TYPE Type,
+                                      BOOLEAN Enable) {
+  Note(9, Type, Enable);
+  S.Vsync = Enable;
+  return STATUS_SUCCESS;
+}
+NTSTATUS AdmissionDdiGetStandardAllocationDriverData(
+    HANDLE Adapter, DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA *Args) {
+  const D3DKMDT_SHAREDPRIMARYSURFACEDATA *p =
+      Args->pCreateSharedPrimarySurfaceData;
+
+  Note(10, Args->StandardAllocationType, 0);
+  if (Args->StandardAllocationType ==
+          D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE &&
+      Args->pAllocationPrivateDriverData != NULL)
+    CHECK(p->VidPnSourceId == 0 &&
+          AdmissionScanoutSourceModeSupported(Panel, p->Width, p->Height,
+                                              p->Width * 4));
+  Args->AllocationPrivateDriverDataSize = sizeof(ADMISSION_ALLOCATION_DESCRIPTION);
+  return STATUS_SUCCESS;
+}
+VOID AdmissionRecordDisplayDdi(PDEVICE_OBJECT Pdo, ULONG Id, ULONG Stage,
+                               NTSTATUS Status) {}
+VOID AdmissionRecordDisplayModes(ADMISSION_CONTEXT *C) {}
+VOID AdmissionFlushSourceAddressReceipt(ADMISSION_CONTEXT *C) {}
+VOID AdmissionDwmDdiProbeRecordWindows(ADMISSION_CONTEXT *C,
+                                       const ADMISSION_DWM_DDI_EVENT *Event) {}
+VOID AdmissionRecordMpoGate(ADMISSION_CONTEXT *C) {}
+LONGLONG AdmissionMpoGateQpc(ADMISSION_CONTEXT *C) { return 0; }
+
+/* ---- VidPN objects ------------------------------------------------------------------------------------------ */
+
+#define MODES 200
+typedef struct SOURCE_SET {
+  ULONG Count, Pinned; /* index + 1 */
+  D3DKMDT_VIDPN_SOURCE_MODE Mode[MODES];
+  D3DKMDT_VIDPN_SOURCE_MODE *New; /* made by the driver, not added yet */
+  LONG Held;
+  BOOLEAN Panel;
+} SOURCE_SET;
+typedef struct TARGET_SET {
+  ULONG Count, Pinned;
+  D3DKMDT_VIDPN_TARGET_MODE Mode[MODES];
+  D3DKMDT_VIDPN_TARGET_MODE *New;
+  LONG Held;
+  BOOLEAN Panel; /* of target 0 */
+} TARGET_SET;
+typedef struct VIDPN {
+  ULONG Magic, Paths;
+  D3DKMDT_VIDPN_PRESENT_PATH Path[TARGETS + 1];
+  LONG PathHeld[TARGETS + 1];
+  SOURCE_SET *Source[TARGETS];
+  TARGET_SET *Target[TARGETS];
+} VIDPN;
+static LONG Objects; /* that the driver has to give back */
+static ULONG ModeIds;
+#define VIDPN_OF(h) ((VIDPN *)(h))
+static ULONG Calls, FailCall; /* the call into Windows that fails */
+#define WINDOWS_CALL()                                                         \
+  do {                                                                         \
+    CHECK(K.Irql == 0);                                                        \
+    if (++Calls == FailCall)                                                   \
+      return STATUS_NO_MEMORY;                                                 \
+  } while (0)
+
+static VIDPN *TheVidPn;
+
+static NTSTATUS APIENTRY WNumPaths(IN_CONST_D3DKMDT_HVIDPNTOPOLOGY H,
+                                   OUT_PSIZE_T N) {
+  *N = VIDPN_OF(H)->Paths;
+  return STATUS_SUCCESS;
+}
+static NTSTATUS APIENTRY WNumFrom(IN_CONST_D3DKMDT_HVIDPNTOPOLOGY H,
+                                  IN_CONST_D3DDDI_VIDEO_PRESENT_SOURCE_ID Id,
+                                  OUT_PSIZE_T N) {
+  WINDOWS_CALL();
+  *N = 0;
+  for (ULONG i = 0; i < VIDPN_OF(H)->Paths; i++)
+    *N += VIDPN_OF(H)->Path[i].VidPnSourceId == Id;
+  return *N != 0 ? STATUS_SUCCESS : STATUS_GRAPHICS_SOURCE_NOT_IN_TOPOLOGY;
+}
+static NTSTATUS PathAt(VIDPN *v, ULONG i, const D3DKMDT_VIDPN_PRESENT_PATH **p) {
+  if (i >= v->Paths) {
+    *p = NULL;
+    return STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET;
+  }
+  v->PathHeld[i]++;
+  Objects++;
+  *p = &v->Path[i];
+  return STATUS_SUCCESS;
+}
+static NTSTATUS APIENTRY WAcquirePath(
+    IN_CONST_D3DKMDT_HVIDPNTOPOLOGY H,
+    IN_CONST_D3DDDI_VIDEO_PRESENT_SOURCE_ID S0,
+    IN_CONST_D3DDDI_VIDEO_PRESENT_TARGET_ID T0,
+    DEREF_OUT_CONST_PPD3DKMDT_VIDPN_PRESENT_PATH P) {
+  VIDPN *v = VIDPN_OF(H);
+
+  WINDOWS_CALL();
+  for (ULONG i = 0; i < v->Paths; i++)
+    if (v->Path[i].VidPnSourceId == S0 && v->Path[i].VidPnTargetId == T0)
+      return PathAt(v, i, P);
+  return STATUS_GRAPHICS_PATH_NOT_IN_TOPOLOGY;
+}
+static NTSTATUS APIENTRY WFirstPath(
+    IN_CONST_D3DKMDT_HVIDPNTOPOLOGY H,
+    DEREF_OUT_CONST_PPD3DKMDT_VIDPN_PRESENT_PATH P) {
+  WINDOWS_CALL();
+  return PathAt(VIDPN_OF(H), 0, P);
+}
+static ULONG IndexOf(VIDPN *v, const D3DKMDT_VIDPN_PRESENT_PATH *p) {
+  const ULONG i = (ULONG)(p - v->Path);
+
+  CHECK(i < v->Paths && v->PathHeld[i] > 0);
+  return i;
+}
+static NTSTATUS APIENTRY WNextPath(
+    IN_CONST_D3DKMDT_HVIDPNTOPOLOGY H,
+    IN_CONST_PD3DKMDT_VIDPN_PRESENT_PATH_CONST Of,
+    DEREF_OUT_CONST_PPD3DKMDT_VIDPN_PRESENT_PATH P) {
+  WINDOWS_CALL();
+  return PathAt(VIDPN_OF(H), IndexOf(VIDPN_OF(H), Of) + 1, P);
+}
+static NTSTATUS APIENTRY WReleasePath(
+    IN_CONST_D3DKMDT_HVIDPNTOPOLOGY H,
+    IN_CONST_PD3DKMDT_VIDPN_PRESENT_PATH_CONST P) {
+  VIDPN_OF(H)->PathHeld[IndexOf(VIDPN_OF(H), P)]--;
+  Objects--;
+  return STATUS_SUCCESS;
+}
+static NTSTATUS APIENTRY WUpdatePath(IN_CONST_D3DKMDT_HVIDPNTOPOLOGY H,
+                                     IN_CONST_PD3DKMDT_VIDPN_PRESENT_PATH P) {
+  VIDPN *v = VIDPN_OF(H);
+
+  WINDOWS_CALL();
+  for (ULONG i = 0; i < v->Paths; i++)
+    if (v->Path[i].VidPnSourceId == P->VidPnSourceId &&
+        v->Path[i].VidPnTargetId == P->VidPnTargetId) {
+      v->Path[i].ContentTransformation.ScalingSupport =
+          P->ContentTransformation.ScalingSupport;
+      v->Path[i].ContentTransformation.RotationSupport =
+          P->ContentTransformation.RotationSupport;
+      return STATUS_SUCCESS;
+    }
+  CHECK(FALSE && "updates a path that does not exist");
+  return STATUS_GRAPHICS_PATH_NOT_IN_TOPOLOGY;
+}
+static const DXGK_VIDPNTOPOLOGY_INTERFACE Topology = {
+    .pfnGetNumPaths = WNumPaths,
+    .pfnGetNumPathsFromSource = WNumFrom,
+    .pfnAcquirePathInfo = WAcquirePath,
+    .pfnAcquireFirstPathInfo = WFirstPath,
+    .pfnAcquireNextPathInfo = WNextPath,
+    .pfnUpdatePathSupportInfo = WUpdatePath,
+    .pfnReleasePathInfo = WReleasePath,
+};
+
+/* Source and target mode sets have the same functions. */
+#define MODE_SET(NAME, SET, HSET, MODE, CHECK_MODE)                            \
+  static NTSTATUS APIENTRY W##NAME##Pinned(HSET H, const MODE **P) {           \
+    SET *s = (SET *)H;                                                         \
+    WINDOWS_CALL();                                                            \
+    CHECK(s->Held > 0);                                                        \
+    if (s->Pinned == 0) {                                                      \
+      *P = NULL;                                                               \
+      return STATUS_GRAPHICS_MODE_NOT_PINNED;                                  \
+    }                                                                          \
+    *P = &s->Mode[s->Pinned - 1];                                              \
+    Objects++;                                                                 \
+    return STATUS_SUCCESS;                                                     \
+  }                                                                            \
+  static NTSTATUS APIENTRY W##NAME##Release(HSET H, const MODE *P) {           \
+    SET *s = (SET *)H;                                                         \
+    CHECK(P != NULL);                                                          \
+    if (P == s->New) {                                                         \
+      free(s->New);                                                            \
+      s->New = NULL;                                                           \
+    } else {                                                                   \
+      CHECK(P >= s->Mode && P < s->Mode + s->Count);                           \
+    }                                                                          \
+    Objects--;                                                                 \
+    return STATUS_SUCCESS;                                                     \
+  }                                                                            \
+  static NTSTATUS APIENTRY W##NAME##New(HSET H, MODE **P) {                    \
+    SET *s = (SET *)H;                                                         \
+    WINDOWS_CALL();                                                            \
+    CHECK(s->New == NULL);                                                     \
+    s->New = malloc(sizeof(MODE));                                             \
+    RtlFillMemory(s->New, sizeof(MODE), 0xcd);                                 \
+    s->New->Id = ++ModeIds;                                                    \
+    Objects++;                                                                 \
+    *P = s->New;                                                               \
+    return STATUS_SUCCESS;                                                     \
+  }                                                                            \
+  static NTSTATUS APIENTRY W##NAME##Add(HSET H, MODE *const P) {               \
+    SET *s = (SET *)H;                                                         \
+    WINDOWS_CALL();                                                            \
+    CHECK(P == s->New && P->Id == ModeIds && s->Count < MODES);                \
+    CHECK_MODE(P, s->Panel);                                                          \
+    for (ULONG i = 0; i < s->Count; i++)                                       \
+      if (Same##NAME(&s->Mode[i], P))                                          \
+        return STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET;                        \
+    s->Mode[s->Count++] = *P;                                                  \
+    free(s->New);                                                              \
+    s->New = NULL;                                                             \
+    Objects--;                                                                 \
+    return STATUS_SUCCESS;                                                     \
+  }
+
+static VOID CheckSourceMode(const D3DKMDT_VIDPN_SOURCE_MODE *m,
+                            BOOLEAN panel) {
+  const D3DKMDT_GRAPHICS_RENDERING_FORMAT *g = &m->Format.Graphics;
+
+  CHECK(m->Type == D3DKMDT_RMT_GRAPHICS && g->PrimSurfSize.cx != 0 &&
+        g->PrimSurfSize.cy != 0 && g->Stride >= g->PrimSurfSize.cx * 4 &&
+        g->VisibleRegionSize.cx == g->PrimSurfSize.cx &&
+        g->VisibleRegionSize.cy == g->PrimSurfSize.cy);
+}
+static BOOLEAN SameSource(const D3DKMDT_VIDPN_SOURCE_MODE *a,
+                          const D3DKMDT_VIDPN_SOURCE_MODE *b) {
+  return a->Format.Graphics.PrimSurfSize.cx == b->Format.Graphics.PrimSurfSize.cx &&
+         a->Format.Graphics.PrimSurfSize.cy == b->Format.Graphics.PrimSurfSize.cy &&
+         a->Format.Graphics.PixelFormat == b->Format.Graphics.PixelFormat;
+}
+static BOOLEAN Near(ULONGLONG a, ULONGLONG b) {
+  return a > b ? (a - b) * 1000 <= a : (b - a) * 1000 <= b;
+}
+/* The numbers of a signal must belong together. */
+static VOID CheckSignal(const D3DKMDT_VIDEO_SIGNAL_INFO *s) {
+  ULONGLONG lines;
+
+  CHECK(s->TotalSize.cx > s->ActiveSize.cx && s->TotalSize.cy > s->ActiveSize.cy);
+  CHECK(s->VSyncFreq.Denominator != 0 && s->HSyncFreq.Denominator != 0 &&
+        s->VSyncFreq.Numerator != 0);
+  CHECK(s->ScanLineOrdering == D3DDDI_VSSLO_PROGRESSIVE);
+  lines = (ULONGLONG)s->HSyncFreq.Numerator / s->HSyncFreq.Denominator;
+  CHECK(Near(lines, (ULONGLONG)s->VSyncFreq.Numerator * s->TotalSize.cy /
+                        s->VSyncFreq.Denominator));
+  CHECK(Near(s->PixelRate, lines * s->TotalSize.cx));
+}
+#define PREFERENCE(m) ((ULONG)(m)->WireFormatAndPreference.Value & 3u)
+static VOID CheckTargetMode(const D3DKMDT_VIDPN_TARGET_MODE *m,
+                            BOOLEAN panel) {
+  const ULONG wire = m->WireFormatAndPreference.Value >> 2;
+
+  CheckSignal(&m->VideoSignalInfo);
+  /* One format is sent; the panel's code has never said which. */
+  CHECK(panel || (wire != 0 && (wire & (wire - 1)) == 0));
+  /* What Windows has set there means "none"; the driver must not touch it. */
+  CHECK(m->MinimumVSyncFreq.Numerator == 0xcdcdcdcd);
+  CHECK(PREFERENCE(m) == D3DKMDT_MP_PREFERRED ||
+        PREFERENCE(m) == D3DKMDT_MP_NOTPREFERRED);
+}
+static BOOLEAN SameSignal(const D3DKMDT_VIDEO_SIGNAL_INFO *a,
+                          const D3DKMDT_VIDEO_SIGNAL_INFO *b) {
+  return a->ActiveSize.cx == b->ActiveSize.cx &&
+         a->ActiveSize.cy == b->ActiveSize.cy &&
+         a->TotalSize.cx == b->TotalSize.cx &&
+         a->TotalSize.cy == b->TotalSize.cy &&
+         (ULONGLONG)a->VSyncFreq.Numerator * b->VSyncFreq.Denominator ==
+             (ULONGLONG)b->VSyncFreq.Numerator * a->VSyncFreq.Denominator;
+}
+static BOOLEAN SameTarget(const D3DKMDT_VIDPN_TARGET_MODE *a,
+                          const D3DKMDT_VIDPN_TARGET_MODE *b) {
+  return SameSignal(&a->VideoSignalInfo, &b->VideoSignalInfo);
+}
+MODE_SET(Source, SOURCE_SET, D3DKMDT_HVIDPNSOURCEMODESET CONST,
+         D3DKMDT_VIDPN_SOURCE_MODE, CheckSourceMode)
+MODE_SET(Target, TARGET_SET, D3DKMDT_HVIDPNTARGETMODESET CONST,
+         D3DKMDT_VIDPN_TARGET_MODE, CheckTargetMode)
+
+static const DXGK_VIDPNSOURCEMODESET_INTERFACE SourceModes = {
+    .pfnAcquirePinnedModeInfo = (PVOID)WSourcePinned,
+    .pfnReleaseModeInfo = (PVOID)WSourceRelease,
+    .pfnCreateNewModeInfo = (PVOID)WSourceNew,
+    .pfnAddMode = (PVOID)WSourceAdd,
+};
+static const DXGK_VIDPNTARGETMODESET_INTERFACE TargetModes = {
+    .pfnAcquirePinnedModeInfo = (PVOID)WTargetPinned,
+    .pfnReleaseModeInfo = (PVOID)WTargetRelease,
+    .pfnCreateNewModeInfo = (PVOID)WTargetNew,
+    .pfnAddMode = (PVOID)WTargetAdd,
+};
+
+static NTSTATUS APIENTRY WTopology(
+    IN_CONST_D3DKMDT_HVIDPN H, OUT_PD3DKMDT_HVIDPNTOPOLOGY T0,
+    DEREF_OUT_CONST_PPDXGK_VIDPNTOPOLOGY_INTERFACE I) {
+  WINDOWS_CALL();
+  *T0 = (D3DKMDT_HVIDPNTOPOLOGY)H;
+  *I = &Topology;
+  return STATUS_SUCCESS;
+}
+#define VIDPN_SETS(NAME, FIELD, SET, HSET, IDTYPE, ITYPE, TABLE)               \
+  static BOOLEAN In##NAME(const VIDPN *v, ULONG id) {                          \
+    for (ULONG i = 0; i < v->Paths; i++)                                       \
+      if (v->Path[i].VidPn##NAME##Id == id)                                    \
+        return TRUE;                                                           \
+    return FALSE;                                                              \
+  }                                                                            \
+  static NTSTATUS APIENTRY WAcquire##NAME(const D3DKMDT_HVIDPN H,              \
+                                          const IDTYPE Id, HSET *Set,          \
+                                          const ITYPE **I) {                   \
+    VIDPN *v = VIDPN_OF(H);                                                    \
+    WINDOWS_CALL();                                                            \
+    CHECK(In##NAME(v, Id));                                                    \
+    v->FIELD[Id]->Held++;                                                      \
+    Objects++;                                                                 \
+    *Set = (HSET)v->FIELD[Id];                                                 \
+    *I = &TABLE;                                                               \
+    return STATUS_SUCCESS;                                                     \
+  }                                                                            \
+  static NTSTATUS APIENTRY WRelease##NAME(const D3DKMDT_HVIDPN H,              \
+                                          const HSET Set) {                    \
+    VIDPN *v = VIDPN_OF(H);                                                    \
+    SET *s = (SET *)Set;                                                       \
+    CHECK(s->Held > 0 && s->New == NULL);                                      \
+    s->Held--;                                                                 \
+    Objects--;                                                                 \
+    for (ULONG i = 0; i < TARGETS; i++)                                        \
+      if (v->FIELD[i] == s)                                                    \
+        return STATUS_SUCCESS;                                                 \
+    free(s); /* never assigned */                                              \
+    return STATUS_SUCCESS;                                                     \
+  }                                                                            \
+  static NTSTATUS APIENTRY WCreate##NAME(const D3DKMDT_HVIDPN H,               \
+                                         const IDTYPE Id, HSET *Set,           \
+                                         const ITYPE **I) {                    \
+    SET *s;                                                                    \
+    WINDOWS_CALL();                                                            \
+    CHECK(In##NAME(VIDPN_OF(H), Id));                                          \
+    s = calloc(1, sizeof(*s));                                                 \
+    s->Held = 1;                                                               \
+    s->Panel = Id == 0;                                                        \
+    Objects++;                                                                 \
+    *Set = (HSET)s;                                                            \
+    *I = &TABLE;                                                               \
+    return STATUS_SUCCESS;                                                     \
+  }                                                                            \
+  static NTSTATUS APIENTRY WAssign##NAME(const D3DKMDT_HVIDPN H,               \
+                                         const IDTYPE Id, const HSET Set) {    \
+    VIDPN *v = VIDPN_OF(H);                                                    \
+    SET *s = (SET *)Set;                                                       \
+    WINDOWS_CALL();                                                            \
+    CHECK(In##NAME(v, Id) && s->Held == 1 && s->New == NULL &&                 \
+          s->Count != 0);                                                      \
+    CHECK(v->FIELD[Id]->Pinned == 0 && v->FIELD[Id]->Held == 0);               \
+    free(v->FIELD[Id]);                                                        \
+    v->FIELD[Id] = s;                                                          \
+    s->Held = 0;                                                               \
+    Objects--;                                                                 \
+    return STATUS_SUCCESS;                                                     \
+  }
+VIDPN_SETS(Source, Source, SOURCE_SET, D3DKMDT_HVIDPNSOURCEMODESET,
+           D3DDDI_VIDEO_PRESENT_SOURCE_ID, DXGK_VIDPNSOURCEMODESET_INTERFACE,
+           SourceModes)
+VIDPN_SETS(Target, Target, TARGET_SET, D3DKMDT_HVIDPNTARGETMODESET,
+           D3DDDI_VIDEO_PRESENT_TARGET_ID, DXGK_VIDPNTARGETMODESET_INTERFACE,
+           TargetModes)
+
+static const DXGK_VIDPN_INTERFACE VidPnFunctions = {
+    .Version = DXGK_VIDPN_INTERFACE_VERSION_V1,
+    .pfnGetTopology = WTopology,
+    .pfnAcquireSourceModeSet = (PVOID)WAcquireSource,
+    .pfnReleaseSourceModeSet = (PVOID)WReleaseSource,
+    .pfnCreateNewSourceModeSet = (PVOID)WCreateSource,
+    .pfnAssignSourceModeSet = (PVOID)WAssignSource,
+    .pfnAcquireTargetModeSet = (PVOID)WAcquireTarget,
+    .pfnReleaseTargetModeSet = (PVOID)WReleaseTarget,
+    .pfnCreateNewTargetModeSet = (PVOID)WCreateTarget,
+    .pfnAssignTargetModeSet = (PVOID)WAssignTarget,
+};
+static NTSTATUS APIENTRY WindowsVidPnInterface(
+    IN_CONST_D3DKMDT_HVIDPN H, IN_CONST_DXGK_VIDPN_INTERFACE_VERSION Version,
+    DEREF_OUT_CONST_PPDXGK_VIDPN_INTERFACE I) {
+  WINDOWS_CALL();
+  CHECK(VIDPN_OF(H)->Magic == 0x11d1 && Version == DXGK_VIDPN_INTERFACE_VERSION_V1);
+  *I = &VidPnFunctions;
+  return STATUS_SUCCESS;
+}
+
+static VOID FreeVidPn(VIDPN *v) {
+  for (ULONG i = 0; i < TARGETS; i++) {
+    free(v->Source[i]);
+    free(v->Target[i]);
+  }
+  free(v);
+}
+/* shows: source per target. */
+static VIDPN *NewVidPn(const ULONG *shows) {
+  VIDPN *v = calloc(1, sizeof(*v));
+
+  v->Magic = 0x11d1;
+  for (ULONG t = 0; t < TARGETS; t++) {
+    v->Source[t] = calloc(1, sizeof(SOURCE_SET));
+    v->Target[t] = calloc(1, sizeof(TARGET_SET));
+  }
+  for (ULONG k = 0; k < TARGETS; k++) {
+    const ULONG t = (k + 1) % TARGETS; /* the panel is not the first path */
+
+    if (shows[t] != DEX_NO_SOURCE) {
+      D3DKMDT_VIDPN_PRESENT_PATH *p = &v->Path[v->Paths++];
+
+      p->VidPnSourceId = shows[t];
+      p->VidPnTargetId = t;
+      p->ContentTransformation.Scaling = D3DKMDT_VPPS_UNPINNED;
+      p->ContentTransformation.Rotation = D3DKMDT_VPPR_UNPINNED;
+      p->GammaRamp.Type = D3DDDI_GAMMARAMP_DEFAULT;
+    }
+  }
+  return v;
+}
+static D3DKMDT_VIDPN_PRESENT_PATH *PathTo(VIDPN *v, ULONG t) {
+  for (ULONG i = 0; i < v->Paths; i++)
+    if (v->Path[i].VidPnTargetId == t)
+      return &v->Path[i];
+  return NULL;
+}
+
+/* ---- what the driver tells Windows ---------------------------------------------------------------------------- */
+
+static struct {
+  BOOLEAN Known[TARGETS], Connected[TARGETS], Changed;
+  ULONG Indications;
+  ULONG Dpcs;
+} Child;
+
+static NTSTATUS APIENTRY WIndicate(HANDLE Device, PDXGK_CHILD_STATUS Status) {
+  CHECK(Device == DEVICE && K.Irql <= DISPATCH_LEVEL && K.Spins == 0);
+  CHECK(Status->Type == StatusConnection && Status->ChildUid >= 1 &&
+        Status->ChildUid < TARGETS && Child.Known[Status->ChildUid]);
+  Child.Indications++;
+  Child.Changed = TRUE;
+  Child.Connected[Status->ChildUid] = Status->HotPlug.Connected != 0;
+  return STATUS_SUCCESS;
+}
+static NTSTATUS APIENTRY WAcpi(HANDLE Device, ULONG Uid,
+                               PACPI_EVAL_INPUT_BUFFER_COMPLEX In, ULONG InSize,
+                               PACPI_EVAL_OUTPUT_BUFFER Out, ULONG OutSize) {
+  CHECK(K.Irql == 0 && Device == DEVICE && Uid == 0xffffffffu);
+  CHECK(In->Signature == ACPI_EVAL_INPUT_BUFFER_COMPLEX_SIGNATURE &&
+        In->MethodName[0] == 'D' && In->MethodName[1] == 'R' &&
+        In->MethodName[2] == 'S' && In->MethodName[3] == 'T' &&
+        In->ArgumentCount == 1 && In->Size <= InSize &&
+        In->Argument[0].Argument >= 1 && In->Argument[0].Argument <= PIPES &&
+        OutSize >= sizeof(*Out));
+  Out->Signature = ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE;
+  Out->Length = sizeof(*Out);
+  Out->Count = 1;
+  Out->Argument[0].Type = ACPI_METHOD_ARGUMENT_INTEGER;
+  Out->Argument[0].DataLength = 4;
+  Out->Argument[0].Argument =
+      (ULONG)Machine[In->Argument[0].Argument - 1]->Pulse();
+  return STATUS_SUCCESS;
+}
+static BOOLEAN APIENTRY WQueueDpc(HANDLE Device) {
+  Child.Dpcs++;
+  return TRUE;
+}
+static NTSTATUS APIENTRY WSynchronize(HANDLE Device,
+                                      PKSYNCHRONIZE_ROUTINE Routine,
+                                      PVOID Context, ULONG Message,
+                                      PBOOLEAN Value) {
+  const KIRQL old = K.Irql;
+
+  CHECK(old <= DISPATCH_LEVEL && Message == 0 && K.Spins == 0);
+  K.Irql = DEVICE_LEVEL;
+  *Value = Routine(Context);
+  CHECK(K.Irql == DEVICE_LEVEL);
+  K.Irql = old;
+  return STATUS_SUCCESS;
+}
+
+/* A flip is shown on a target: every older picture of the source is free. */
+static VOID Completed(ULONG target, ULONGLONG sequence) {
+  SOURCE *s = &Source[Shows[target]];
+
+  if (sequence <= s->Reported[target])
+    return;
+  s->Reported[target] = sequence;
+  if (sequence <= s->Complete)
+    return;
+  s->Complete = sequence;
+  s->Completions++;
+  s->Waiting = s->Newest > sequence ? K.Clock : 0;
+  for (ULONG b = 0; b < BUFFERS; b++)
+    if (s->Buffer[b].Sequence != 0 && s->Buffer[b].Sequence < sequence)
+      s->Buffer[b].Sequence = 0;
+  CheckReads();
+}
+static VOID APIENTRY WNotify(IN_CONST_HANDLE Device,
+                             IN_CONST_PDXGKARGCB_NOTIFY_INTERRUPT_DATA Data) {
+  ULONG target;
+  SOURCE *s;
+
+  CHECK(Device == DEVICE && K.Irql == DEVICE_LEVEL && K.Spins == 0);
+  if (Data->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC) {
+    const ULONGLONG address = (ULONGLONG)Data->CrtcVsync.PhysicalAddress.QuadPart;
+    ULONGLONG newest = 0;
+
+    target = Data->CrtcVsync.VidPnTargetId;
+    CHECK(target < TARGETS);
+    if (Shows[target] == DEX_NO_SOURCE)
+      return;
+    s = &Source[Shows[target]];
+    s->Syncs[target]++;
+    for (ULONG i = 0; i < 64; i++)
+      if (s->Flip[i].Sequence != 0 && !s->Flip[i].HasId &&
+          s->Flip[i].Address == address && s->Flip[i].Sequence > newest)
+        newest = s->Flip[i].Sequence;
+    if (newest != 0)
+      Completed(target, newest);
+    return;
+  }
+  CHECK(Data->InterruptType ==
+        DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2);
+  target = Data->CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId;
+  CHECK(target < TARGETS && Data->CrtcVsyncWithMultiPlaneOverlay2
+                                    .MultiPlaneOverlayVsyncInfoCount == 1);
+  if (Shows[target] == DEX_NO_SOURCE)
+    return;
+  s = &Source[Shows[target]];
+  s->Syncs[target]++;
+  for (ULONG i = 0; i < 64; i++)
+    if (s->Flip[i].Sequence != 0 && s->Flip[i].HasId &&
+        s->Flip[i].Id == Data->CrtcVsyncWithMultiPlaneOverlay2
+                             .pMultiPlaneOverlayVsyncInfo->PresentId)
+      Completed(target, s->Flip[i].Sequence);
+}
+
+/* ---- Windows flips ------------------------------------------------------------------------------------------------- */
+
+static VOID MakeBuffers(ULONG n, ULONG width, ULONG height, D3DDDIFORMAT format) {
+  SOURCE *s = &Source[n];
+
+  if (s->Ready && s->Width == width && s->Height == height &&
+      s->Format == (ULONG)format)
+    return;
+  /* New allocations; the old ones are freed when no screen reads them, which
+   * the check of the reads proves when their place is taken again. */
+  s->Ready = TRUE;
+  s->Width = width;
+  s->Height = height;
+  s->Format = (ULONG)format;
+  for (ULONG b = 0; b < BUFFERS; b++) {
+    BUFFER *p = &s->Buffer[b];
+
+    RtlZeroMemory(p, sizeof(*p));
+    p->Handle.Object.Magic = ADMISSION_ALLOCATION_OBJECT_MAGIC;
+    p->Handle.ScanoutCapable = 1;
+    CHECK(AdmissionAllocationDescribe(width, height, 4,
+                                      ADMISSION_ALLOCATION_TYPE_GDI_TEXTURE,
+                                      (UINT)format, 0,
+                                      &p->Handle.Object.Description));
+    p->Address = SEGMENT_BASE + (n * BUFFERS + b) * 0x2000000ull;
+    CHECK(p->Handle.Object.Description.Size <= 0x2000000);
+  }
+}
+
+static NTSTATUS Flip(ULONG n) {
+  SOURCE *s = &Source[n];
+  const ULONGLONG id = ++PresentIds;
+  ULONG b = Random(BUFFERS), slot;
+  const KIRQL old = K.Irql;
+  NTSTATUS status;
+
+  for (ULONG i = 0; s->Buffer[b].Sequence != 0; i++, b = (b + 1) % BUFFERS)
+    if (i == BUFFERS)
+      return STATUS_DEVICE_BUSY;
+  s->Buffer[b].Sequence = ++Sequence;
+  if (s->Newest == s->Complete)
+    s->Waiting = K.Clock;
+  slot = (ULONG)(Sequence % 64);
+  s->Flip[slot].Sequence = Sequence;
+  s->Flip[slot].Id = id;
+  s->Flip[slot].HasId = !Legacy;
+  s->Flip[slot].Address = s->Buffer[b].Address;
+  s->Newest = Sequence;
+  if (Random(3) == 0)
+    K.Irql = DEVICE_LEVEL;
+  if (Legacy) {
+    DXGKARG_SETVIDPNSOURCEADDRESS a;
+
+    RtlZeroMemory(&a, sizeof(a));
+    a.VidPnSourceId = n;
+    a.PrimarySegment = 2;
+    a.PrimaryAddress.QuadPart = (LONGLONG)s->Buffer[b].Address;
+    a.hAllocation = &s->Buffer[b].Handle;
+    a.Flags.FlipOnNextVSync = 1;
+    status = Ddi.DxgkDdiSetVidPnSourceAddress(Panel, &a);
+    CHECK(a.VidPnSourceId == n);
+  } else {
+    DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 a;
+    DXGK_MULTIPLANE_OVERLAY_PLANE3 plane, *planes[1] = {&plane};
+    DXGK_PRIMARYCONTEXTDATA primary, *primaries[1] = {&primary};
+
+    RtlZeroMemory(&a, sizeof(a));
+    RtlZeroMemory(&plane, sizeof(plane));
+    RtlZeroMemory(&primary, sizeof(primary));
+    a.VidPnSourceId = n;
+    a.PlaneCount = 1;
+    a.ppPlanes = planes;
+    a.OutputFlags.Value = 0xff;
+    plane.PresentId = id;
+    plane.InputFlags.Enabled = 1;
+    plane.InputFlags.FlipOnNextVSync = 1;
+    plane.ContextCount = 1;
+    plane.ppContextData = primaries;
+    primary.hAllocation = &s->Buffer[b].Handle;
+    primary.SegmentId = 2;
+    primary.SegmentAddress.QuadPart = (LONGLONG)s->Buffer[b].Address;
+    status = Ddi.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3(Panel, &a);
+    CHECK(a.VidPnSourceId == n);
+    if (NT_SUCCESS(status))
+      CHECK(a.OutputFlags.Value == 0);
+  }
+  K.Irql = old;
+  if (!NT_SUCCESS(status)) {
+    /* It never went to a screen. */
+    CHECK(s->Flip[slot].Sequence > s->Complete);
+    s->Flip[slot].Sequence = 0;
+    s->Buffer[b].Sequence = 0;
+    s->Newest = s->Complete;
+    for (ULONG i = 0; i < BUFFERS; i++)
+      if (s->Buffer[i].Sequence > s->Newest)
+        s->Newest = s->Buffer[i].Sequence;
+    if (s->Newest == s->Complete)
+      s->Waiting = 0;
+  }
+  CheckReads();
+  return status;
+}
+
+static ULONG Screens(ULONG source) {
+  ULONG n = 0;
+
+  for (ULONG t = 0; t < TARGETS; t++)
+    n += Shows[t] == source;
+  return n;
+}
+
+static VOID WindowsStep(VOID) {
+  CheckReads();
+  if (K.Clock >= S.Due)
+    PanelSync();
+  for (ULONG n = 0; n < TARGETS; n++) {
+    SOURCE *s = &Source[n];
+    ULONG waiting = 0;
+
+    if (s->Waiting != 0 && K.Clock - s->Waiting > s->MaxGap)
+      s->MaxGap = K.Clock - s->Waiting;
+    if (!Flipping || Panel == NULL || Screens(n) == 0 || !s->Ready || !s->Visible)
+      continue;
+    for (ULONG b = 0; b < BUFFERS; b++)
+      waiting += s->Buffer[b].Sequence > s->Complete;
+    if (waiting < 2 && !(waiting == 1 && S.HasNext))
+      (void)Flip(n);
+  }
+}
+static ULONGLONG WindowsNext(VOID) { return S.Due; }
+
+/* ---- the machine goes on ------------------------------------------------------------------------------------------------ */
+
+static BOOLEAN DevicesStep(VOID) {
+  BOOLEAN busy = FALSE;
+
+  Attach();
+  for (ULONG p = 0; p < PIPES; p++)
+    busy = Machine[p]->Step() || busy;
+  CheckReads();
+  return busy;
+}
+static BOOLEAN Interrupts; /* the adapter's interrupt is connected */
+static BOOLEAN DevicesInterrupt(VOID) {
+  static ULONGLONG at;
+  static ULONG count;
+  const KIRQL old = K.Irql;
+
+  if (!Interrupts || !(Machine[0]->Line() || Machine[1]->Line()))
+    return FALSE;
+  if (at != K.Clock) {
+    at = K.Clock;
+    count = 0;
+  }
+  CHECK(++count < 5000 && "the line stays up");
+  K.Irql = DEVICE_LEVEL;
+  (void)Ddi.DxgkDdiInterruptRoutine(Panel, Random(5));
+  CHECK(K.Irql == DEVICE_LEVEL && K.Spins == 0);
+  K.Irql = old;
+  return TRUE;
+}
+static ULONGLONG DevicesNext(VOID) {
+  const ULONGLONG a = Machine[0]->Next(), b = Machine[1]->Next();
+
+  return a == 0 || (b != 0 && b < a) ? b : a;
+}
+static VOID DevicesClock(ULONGLONG now) {
+  for (ULONG p = 0; p < PIPES; p++)
+    Machine[p]->SetClock(now);
+}
+
+/* ---- begin and end ------------------------------------------------------------------------------------------------------------ */
+
+static union {
+  CM_RESOURCE_LIST L;
+  UCHAR Bytes[4096];
+} Rows;
+static VOID Row(UCHAR type, USHORT flags, ULONGLONG start, ULONG length) {
+  CM_PARTIAL_RESOURCE_LIST *p = &Rows.L.List[0].PartialResourceList;
+  CM_PARTIAL_RESOURCE_DESCRIPTOR *d = &p->PartialDescriptors[p->Count++];
+
+  RtlZeroMemory(d, sizeof(*d));
+  d->Type = type;
+  d->Flags = flags;
+  if (type == CmResourceTypeInterrupt) {
+    d->u.Interrupt.Vector = (ULONG)start;
+  } else {
+    d->u.Memory.Start.QuadPart = (LONGLONG)start;
+    d->u.Memory.Length = length;
+  }
+}
+static ULONG RowsOfPipes = PIPES, SwitchTo = 1;
+static BOOLEAN OnlyPanel; /* one source, one target, as without monitors */
+static NTSTATUS APIENTRY WInformation(HANDLE Device, PDXGK_DEVICE_INFO I) {
+  RtlZeroMemory(I, sizeof(*I));
+  I->TranslatedResourceList = &Rows.L;
+  return STATUS_SUCCESS;
+}
+
+static ULONG Sources, Children;
+static NTSTATUS StartAdapter(VOID) {
+  static DXGK_START_INFO info;
+  DXGKRNL_INTERFACE w;
+  NTSTATUS status;
+
+  RtlZeroMemory(&w, sizeof(w));
+  w.Size = sizeof(w);
+  w.DeviceHandle = DEVICE;
+  w.DxgkCbGetDeviceInformation = WInformation;
+  w.DxgkCbEvalAcpiMethod = WAcpi;
+  w.DxgkCbIndicateChildStatus = WIndicate;
+  w.DxgkCbQueueDpc = WQueueDpc;
+  w.DxgkCbSynchronizeExecution = WSynchronize;
+  w.DxgkCbNotifyInterrupt = (PVOID)WNotify;
+  w.DxgkCbQueryVidPnInterface = WindowsVidPnInterface;
+  RtlZeroMemory(&Child, sizeof(Child));
+  RtlZeroMemory(&S, sizeof(S));
+  S.Due = K.Clock + PANEL_PERIOD;
+  Interrupts = TRUE; /* Windows connects it before StartDevice */
+  Sources = Children = 9;
+  status = Ddi.DxgkDdiStartDevice(Panel, &info, &w, &Sources, &Children);
+  return status;
+}
+
+/* What Windows asks after a start. */
+static VOID AskChildren(VOID) {
+  DXGK_CHILD_DESCRIPTOR list[TARGETS + 1];
+
+  CHECK(Ddi.DxgkDdiQueryChildRelations(Panel, list,
+                                       (Children + 1) * sizeof(list[0])) ==
+        STATUS_SUCCESS);
+  CHECK(Children == 1 ||
+        Ddi.DxgkDdiQueryChildRelations(Panel, list,
+                                       Children * sizeof(list[0])) ==
+            STATUS_BUFFER_TOO_SMALL);
+  for (ULONG i = 0; i < Children; i++) {
+    DXGK_CHILD_STATUS status;
+
+    CHECK(list[i].ChildUid == i && list[i].ChildDeviceType == TypeVideoOutput);
+    CHECK(list[i].ChildCapabilities.Type.VideoOutput.InterfaceTechnology ==
+          (i == 0 ? D3DKMDT_VOT_INTERNAL : D3DKMDT_VOT_DISPLAYPORT_EXTERNAL));
+    Child.Known[i] = TRUE;
+    RtlZeroMemory(&status, sizeof(status));
+    status.Type = StatusConnection;
+    status.ChildUid = i;
+    CHECK(Ddi.DxgkDdiQueryChildStatus(Panel, &status, FALSE) == STATUS_SUCCESS);
+    if (!Child.Changed)
+      Child.Connected[i] = status.HotPlug.Connected != 0;
+  }
+  CHECK(list[Children].ChildDeviceType == TypeUninitialized);
+  CHECK(Child.Connected[0]);
+}
+
+static VOID Vsync(BOOLEAN on) {
+  CHECK(Ddi.DxgkDdiControlInterrupt(Panel, DXGK_INTERRUPT_CRTC_VSYNC, on) ==
+        STATUS_SUCCESS);
+}
+
+static WCHAR ServicePath[] = L"\\Registry\\Machine\\Service";
+static VOID NewWorld(ULONG seed, ULONG chance) {
+  UNICODE_STRING path = {sizeof(ServicePath) - 2, sizeof(ServicePath), ServicePath};
+
+  CHECK(K.Pool == 0 && Contiguous == 0 && Mappings == 0 && Self == 0);
+  K.Random = seed * 2654435761u + 1;
+  K.Chance = chance;
+  K.Allocations = K.FailAt = Calls = FailCall = 0;
+  RtlZeroMemory(Port, sizeof(Port));
+  RtlZeroMemory(Source, sizeof(Source));
+  RtlZeroMemory(Receipts, sizeof(Receipts));
+  RtlZeroMemory(&PanelTrace, sizeof(PanelTrace));
+  RtlZeroMemory(&Rows, sizeof(Rows));
+  Port[0].Exists = Port[1].Exists = TRUE;
+  Port[0].Epoch = Port[1].Epoch = 0;
+  NextHigh = NextLow = 0;
+  Flipping = Legacy = Expired = FALSE;
+  Sequence = PresentIds = 0;
+  ViewPhysical = SEGMENT_PHYSICAL;
+  for (ULONG t = 0; t < TARGETS; t++)
+    Shows[t] = DEX_NO_SOURCE;
+  for (ULONG p = 0; p < PIPES; p++)
+    Machine[p]->Boot();
+  MakeTable();
+  SetClock(K.Clock + 1);
+  Rows.L.Count = 1;
+  Rows.L.List[0].PartialResourceList.Version = 1;
+  Row(CmResourceTypeInterrupt, 0, 101, 0);
+  for (ULONG n = 0; n < RowsOfPipes; n++) {
+    const DCP_TABLE_PIPE *p = &T.P[n];
+
+    Row(CmResourceTypeMemory, 0, p->Block[DcpBlockFirmwareDart].Base, 0x4000);
+    Row(CmResourceTypeMemory, 0, p->Block[DcpBlockDisplayDart].Base, 0x4000);
+    Row(CmResourceTypeMemory, 0, p->Block[DcpBlockCpu].Base, 0x10000);
+    Row(CmResourceTypeInterrupt, 0, 200 + 2 * n, 0);
+    Row(CmResourceTypeInterrupt, 0, 201 + 2 * n, 0);
+  }
+  Switch = SwitchTo;
+  CHECK(DriverEntry((PDRIVER_OBJECT)0x1234, &path) == STATUS_SUCCESS);
+  Panel = calloc(1, sizeof(*Panel));
+}
+static VOID Begin(ULONG seed, ULONG chance) {
+  NewWorld(seed, chance);
+  CHECK(StartAdapter() == STATUS_SUCCESS);
+  CHECK(Sources == TARGETS && Children == TARGETS);
+  CHECK(Receipt(L"Wom1DisplayExtStart") == 0 &&
+        Receipt(L"Wom1DisplayExtPipes") == PIPES);
+  AskChildren();
+  Vsync(TRUE);
+}
+
+static VOID StopAdapter(VOID) {
+  Flipping = FALSE;
+  CHECK(Ddi.DxgkDdiStopDevice(Panel) == STATUS_SUCCESS);
+  for (ULONG t = 0; t < TARGETS; t++)
+    Shows[t] = DEX_NO_SOURCE;
+  CHECK(K.Threads == 0 && Arrivals.Routine == NULL && K.Files == 0);
+  for (ULONG i = 0; i < 2; i++)
+    CHECK(Port[i].References == 0 && Port[i].Callback == NULL &&
+          Port[i].Held == 0 && Port[i].Torn == 0);
+  Interrupts = FALSE;
+}
+static VOID Remove(VOID) {
+  CHECK(Ddi.DxgkDdiRemoveDevice(Panel) == STATUS_SUCCESS);
+  Panel = NULL;
+  for (ULONG p = 0; p < PIPES; p++)
+    CHECK(Attached[p] == NULL);
+  for (ULONG i = 0; i < 32; i++)
+    CHECK(Dpcs[i] == NULL);
+  for (ULONG i = 0; i < 16; i++)
+    CHECK(KTimers[i].Timer == NULL);
+  CHECK(K.Timers == 0 && K.Threads == 0 && Mappings == 0 && Objects == 0);
+}
+static VOID End(VOID) {
+  StopAdapter();
+  Remove();
+  CHECK(K.Pool == 0 && Contiguous == 0);
+}
+
+/* ---- Windows changes the display ------------------------------------------------------------------------------------------------- */
+
+static BOOLEAN Supported(VIDPN *v) {
+  DXGKARG_ISSUPPORTEDVIDPN a;
+  NTSTATUS status;
+
+  a.hDesiredVidPn = (D3DKMDT_HVIDPN)v;
+  a.IsVidPnSupported = 2;
+  status = Ddi.DxgkDdiIsSupportedVidPn(Panel, &a);
+  CHECK(Objects == 0 && K.Irql == 0);
+  if (FailCall != 0 && !NT_SUCCESS(status))
+    return FALSE;
+  CHECK(status == STATUS_SUCCESS && a.IsVidPnSupported != 2);
+  return a.IsVidPnSupported;
+}
+static NTSTATUS Enumerate(VIDPN *v, D3DKMDT_ENUMCOFUNCMODALITY_PIVOT_TYPE pivot,
+                          ULONG source, ULONG target) {
+  DXGKARG_ENUMVIDPNCOFUNCMODALITY a;
+  NTSTATUS status;
+
+  RtlZeroMemory(&a, sizeof(a));
+  a.hConstrainingVidPn = (D3DKMDT_HVIDPN)v;
+  a.EnumPivotType = pivot;
+  a.EnumPivot.VidPnSourceId = source;
+  a.EnumPivot.VidPnTargetId = target;
+  status = Ddi.DxgkDdiEnumVidPnCofuncModality(Panel, &a);
+  CHECK(Objects == 0 && K.Irql == 0 && Thread[0].Critical == 0);
+  return status;
+}
+
+/* Every set that is not pinned has modes, every free path its bits. */
+static VOID Offered(VIDPN *v) {
+  for (ULONG i = 0; i < v->Paths; i++) {
+    const D3DKMDT_VIDPN_PRESENT_PATH *p = &v->Path[i];
+    const D3DKMDT_VIDPN_PRESENT_PATH_SCALING_SUPPORT *s =
+        &p->ContentTransformation.ScalingSupport;
+
+    CHECK(v->Source[p->VidPnSourceId]->Count != 0);
+    CHECK(v->Target[p->VidPnTargetId]->Count != 0);
+    if (p->ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED)
+      CHECK(s->Identity || s->Centered || s->Stretched || s->AspectRatioCenteredMax);
+    if (p->ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED)
+      CHECK(p->ContentTransformation.RotationSupport.Identity);
+  }
+}
+
+static VOID Print(const VIDPN *v) {
+  for (ULONG i = 0; i < v->Paths; i++) {
+    const D3DKMDT_VIDPN_PRESENT_PATH *p = &v->Path[i];
+    const SOURCE_SET *s = v->Source[p->VidPnSourceId];
+    const TARGET_SET *t = v->Target[p->VidPnTargetId];
+
+    printf("  %u -> %u scaling %d rotation %d", p->VidPnSourceId,
+           p->VidPnTargetId, p->ContentTransformation.Scaling,
+           p->ContentTransformation.Rotation);
+    if (s->Pinned != 0) {
+      const D3DKMDT_GRAPHICS_RENDERING_FORMAT *g =
+          &s->Mode[s->Pinned - 1].Format.Graphics;
+
+      printf(" source %ux%u format %d", g->PrimSurfSize.cx, g->PrimSurfSize.cy,
+             g->PixelFormat);
+    }
+    if (t->Pinned != 0) {
+      const D3DKMDT_VIDEO_SIGNAL_INFO *g =
+          &t->Mode[t->Pinned - 1].VideoSignalInfo;
+
+      printf(" target %ux%u rate %u/%u", g->ActiveSize.cx, g->ActiveSize.cy,
+             g->VSyncFreq.Numerator, g->VSyncFreq.Denominator);
+    }
+    printf("\n");
+  }
+}
+/* What was offered must be good. */
+static VOID MustSupport(VIDPN *v, int line) {
+  if (Supported(v))
+    return;
+  printf("line %d\n", line);
+  Print(v);
+  CHECK(FALSE && "offered, but not supported");
+}
+
+/* Pins everything, as Windows does, by what was offered.  pick: 0 = the
+ * largest size, else random. */
+static VOID PinAll(VIDPN *v, BOOLEAN random) {
+  MustSupport(v, __LINE__);
+  CHECK(Enumerate(v, D3DKMDT_EPT_NOPIVOT, 0, 0) == STATUS_SUCCESS);
+  Offered(v);
+  for (ULONG i = 0; i < v->Paths; i++) {
+    D3DKMDT_VIDPN_PRESENT_PATH *p = &v->Path[i];
+    SOURCE_SET *s = v->Source[p->VidPnSourceId];
+    TARGET_SET *t = v->Target[p->VidPnTargetId];
+    ULONG best = 0;
+
+    if (s->Pinned == 0) {
+      for (ULONG m = 1; m < s->Count; m++)
+        if (s->Mode[m].Format.Graphics.PrimSurfSize.cx *
+                s->Mode[m].Format.Graphics.PrimSurfSize.cy >
+            s->Mode[best].Format.Graphics.PrimSurfSize.cx *
+                s->Mode[best].Format.Graphics.PrimSurfSize.cy)
+          best = m;
+      s->Pinned = 1 + (random ? Random(s->Count) : best);
+      MustSupport(v, __LINE__);
+      CHECK(Enumerate(v, D3DKMDT_EPT_VIDPNSOURCE, p->VidPnSourceId,
+                      p->VidPnTargetId) == STATUS_SUCCESS);
+      Offered(v);
+      t = v->Target[p->VidPnTargetId];
+    }
+    if (t->Pinned == 0) {
+      best = 0;
+      for (ULONG m = 0; m < t->Count; m++)
+        if (PREFERENCE(&t->Mode[m]) == D3DKMDT_MP_PREFERRED)
+          best = m;
+      t->Pinned = 1 + (random ? Random(t->Count) : best);
+      /* The panel's code offers all its sizes also beside a pinned source, and
+       * refuses the wrong ones here; so it does without monitors too. */
+      if (p->VidPnTargetId == 0 && !Supported(v))
+        t->Pinned = 1 + best;
+      MustSupport(v, __LINE__);
+      CHECK(Enumerate(v, D3DKMDT_EPT_VIDPNTARGET, p->VidPnSourceId,
+                      p->VidPnTargetId) == STATUS_SUCCESS);
+      Offered(v);
+    }
+    /* The panel's code leaves its pivot out of account, so once without. */
+    CHECK(Enumerate(v, D3DKMDT_EPT_NOPIVOT, 0, 0) == STATUS_SUCCESS);
+    {
+      const D3DKMDT_VIDPN_PRESENT_PATH_SCALING_SUPPORT b =
+          p->ContentTransformation.ScalingSupport;
+      D3DKMDT_VIDPN_PRESENT_PATH_SCALING list[4];
+      ULONG n = 0;
+
+      if (b.Identity)
+        list[n++] = D3DKMDT_VPPS_IDENTITY;
+      if (b.AspectRatioCenteredMax)
+        list[n++] = D3DKMDT_VPPS_ASPECTRATIOCENTEREDMAX;
+      if (b.Centered)
+        list[n++] = D3DKMDT_VPPS_CENTERED;
+      if (b.Stretched)
+        list[n++] = D3DKMDT_VPPS_STRETCHED;
+      CHECK(n != 0);
+      p->ContentTransformation.Scaling = list[random ? Random(n) : 0];
+      p->ContentTransformation.Rotation = D3DKMDT_VPPR_IDENTITY;
+      MustSupport(v, __LINE__);
+      CHECK(Enumerate(v, D3DKMDT_EPT_SCALING, p->VidPnSourceId,
+                      p->VidPnTargetId) == STATUS_SUCCESS);
+    }
+  }
+}
+
+/* The route of Windows' own books after a commit. */
+static VOID NewRoute(const VIDPN *v, ULONG affected) {
+  ULONG before[TARGETS];
+
+  for (ULONG t = 0; t < TARGETS; t++)
+    before[t] = Shows[t];
+  for (ULONG t = 0; t < TARGETS; t++)
+    if (affected == D3DDDI_ID_ALL || Shows[t] == affected)
+      Shows[t] = DEX_NO_SOURCE;
+  for (ULONG i = 0; i < v->Paths; i++)
+    if (affected == D3DDDI_ID_ALL || v->Path[i].VidPnSourceId == affected)
+      Shows[v->Path[i].VidPnTargetId] = v->Path[i].VidPnSourceId;
+  for (ULONG t = 0; t < TARGETS; t++)
+    if (Shows[t] != before[t] && Shows[t] != DEX_NO_SOURCE)
+      Source[Shows[t]].Reported[t] = 0;
+  for (ULONG n = 0; n < TARGETS; n++) {
+    SOURCE *s = &Source[n];
+
+    s->Waiting = s->Newest > s->Complete ? K.Clock : 0;
+    s->MaxGap = 0;
+  }
+}
+static NTSTATUS CommitOne(VIDPN *v, ULONG affected, BOOLEAN off) {
+  const ULONGLONG begin = K.Clock;
+  DXGKARG_COMMITVIDPN a;
+  NTSTATUS status;
+
+  RtlZeroMemory(&a, sizeof(a));
+  a.hFunctionalVidPn = (D3DKMDT_HVIDPN)v;
+  a.AffectedVidPnSourceId = affected;
+  a.MonitorConnectivityChecks = D3DKMDT_MCC_IGNORE;
+  a.Flags.PathPoweredOff = off;
+  Flipping = FALSE; /* Windows holds the flips of a source meanwhile */
+  status = Ddi.DxgkDdiCommitVidPn(Panel, &a);
+  CHECK(Objects == 0 && K.Irql == 0 && Thread[0].Critical == 0);
+  CHECK(K.Clock - begin <= 2100 * MS);
+  if (NT_SUCCESS(status))
+    NewRoute(v, affected);
+  Flipping = TRUE;
+  CheckReads();
+  return status;
+}
+static VOID Visibility(ULONG n, BOOLEAN on) {
+  DXGKARG_SETVIDPNSOURCEVISIBILITY a = {n, on};
+
+  CHECK(Ddi.DxgkDdiSetVidPnSourceVisibility(Panel, &a) == STATUS_SUCCESS);
+  for (ULONG i = 0; i < TARGETS; i++)
+    if (n == D3DDDI_ID_ALL || n == i)
+      Source[i].Visible = on;
+}
+
+static BOOLEAN SameBuffers(const VIDPN *v, const ULONG *shows) {
+  for (ULONG t = 0; t < TARGETS; t++) {
+    const SOURCE *s;
+    const SOURCE_SET *set;
+    const D3DKMDT_GRAPHICS_RENDERING_FORMAT *g;
+
+    if (shows[t] == DEX_NO_SOURCE)
+      continue;
+    s = &Source[shows[t]];
+    set = v->Source[shows[t]];
+    g = &set->Mode[set->Pinned - 1].Format.Graphics;
+    if (!s->Ready || s->Width != g->PrimSurfSize.cx ||
+        s->Height != g->PrimSurfSize.cy || s->Format != (ULONG)g->PixelFormat)
+      return FALSE;
+  }
+  return TRUE;
+}
+
+/* A complete change of the display.  The pictures of a source with another
+ * size are new allocations. */
+static NTSTATUS Show(const ULONG *shows, BOOLEAN random) {
+  VIDPN *v = NewVidPn(shows);
+  const BOOLEAN all = Random(2) != 0;
+  NTSTATUS status = STATUS_SUCCESS;
+  BOOLEAN hide;
+
+  PinAll(v, random);
+  /* Before a commit Windows switches the sources that change off.  No page
+   * promises that, so sometimes it does not, when all buffers stay. */
+  hide = Random(2) != 0 || !SameBuffers(v, shows);
+  for (ULONG n = 0; hide && n < TARGETS; n++)
+    if (Source[n].Visible)
+      Visibility(n, FALSE);
+  if (OnlyPanel) {
+    status = CommitOne(v, 0, FALSE);
+  } else if (all) {
+    status = CommitOne(v, D3DDDI_ID_ALL, FALSE);
+  } else {
+    for (ULONG n = 0; n < TARGETS && NT_SUCCESS(status); n++)
+      status = CommitOne(v, n, FALSE);
+  }
+  if (NT_SUCCESS(status)) {
+    for (ULONG n = 0; n < TARGETS; n++) {
+      const SOURCE_SET *s = v->Source[n];
+      BOOLEAN used = FALSE;
+
+      for (ULONG t = 0; t < TARGETS; t++)
+        used = used || shows[t] == n;
+      if (!used)
+        continue;
+      {
+        const D3DKMDT_GRAPHICS_RENDERING_FORMAT *g =
+            &s->Mode[s->Pinned - 1].Format.Graphics;
+
+        MakeBuffers(n, g->PrimSurfSize.cx, g->PrimSurfSize.cy, g->PixelFormat);
+      }
+      /* The first picture comes while the source is hidden. */
+      {
+        const NTSTATUS first = Flip(n);
+
+        CHECK(NT_SUCCESS(first) || (!hide && first == STATUS_DEVICE_BUSY));
+      }
+      Visibility(n, TRUE);
+    }
+    for (ULONG t = 0; t < TARGETS; t++)
+      CHECK(Shows[t] == shows[t]);
+  }
+  if (TheVidPn != NULL)
+    FreeVidPn(TheVidPn);
+  TheVidPn = v;
+  return status;
+}
+
+/* ---- stories ---------------------------------------------------------------------------------------------------------------------------- */
+
+static VOID MonitorsIn(ULONG ports) {
+  for (ULONG i = 0; i < 2; i++)
+    if ((ports >> i & 1) != 0) {
+      Cable(i, TRUE);
+      Play(50 * MS);
+      Plug(i, TRUE);
+    }
+  Play(5000 * MS);
+}
+static ULONG ConnectedTargets(VOID) {
+  ULONG bits = 0;
+
+  for (ULONG t = 0; t < TARGETS; t++)
+    bits |= (ULONG)Child.Connected[t] << t;
+  return bits;
+}
+
+/* All sources that have a screen get their pictures through. */
+static VOID Alive(ULONGLONG ms, ULONG perSecond) {
+  ULONG before[TARGETS];
+
+  for (ULONG n = 0; n < TARGETS; n++)
+    before[n] = Source[n].Completions;
+  Play(ms * MS);
+  for (ULONG n = 0; n < TARGETS; n++)
+    if (Screens(n) != 0 && Source[n].Visible) {
+      const ULONG got = Source[n].Completions - before[n];
+
+      if (got * 1000 < perSecond * ms)
+        printf("source %u: %u pictures in %llu ms\n", n, got, ms);
+      CHECK(got * 1000 >= perSecond * ms);
+    }
+  /* And the monitors show them. */
+  for (ULONG t = 1; t < TARGETS; t++)
+    if (Shows[t] != DEX_NO_SOURCE && Child.Connected[t] && Source[Shows[t]].Visible)
+      CHECK(Machine[t - 1]->Showing());
+}
+
+static VOID AskMonitor(ULONG t) {
+  UCHAR edid[256];
+  DXGK_DEVICE_DESCRIPTOR d;
+  ULONG sum = 0;
+
+  RtlZeroMemory(&d, sizeof(d));
+  d.DescriptorLength = 128;
+  d.DescriptorBuffer = edid;
+  if (!Child.Connected[t]) {
+    CHECK(Ddi.DxgkDdiQueryDeviceDescriptor(Panel, t, &d) ==
+          STATUS_MONITOR_NO_DESCRIPTOR);
+    return;
+  }
+  CHECK(Ddi.DxgkDdiQueryDeviceDescriptor(Panel, t, &d) == STATUS_SUCCESS);
+  for (ULONG i = 0; i < 128; i++)
+    sum += edid[i];
+  CHECK(edid[0] == 0 && edid[1] == 0xff && edid[7] == 0 && (sum & 255) == 0);
+  d.DescriptorOffset = 128u * (1u + edid[126]);
+  CHECK(Ddi.DxgkDdiQueryDeviceDescriptor(Panel, t, &d) ==
+        STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA);
+}
+
+/* The questions of Windows for every possible topology. */
+static VOID Topologies(VOID) {
+  ULONG shows[TARGETS], done = 0;
+
+  Begin(1, 0);
+  MonitorsIn(3);
+  CHECK(ConnectedTargets() == 7);
+  AskMonitor(1);
+  AskMonitor(2);
+  for (ULONG code = 0; code < 4 * 4 * 4; code++) {
+    for (ULONG t = 0; t < TARGETS; t++) {
+      const ULONG s = code >> 2 * t & 3;
+
+      shows[t] = s == 3 ? DEX_NO_SOURCE : s;
+    }
+    for (ULONG round = 0; round < 12; round++) {
+      VIDPN *v = NewVidPn(shows);
+
+      Describe("topology %u round %u", code, round);
+      PinAll(v, round != 0);
+      done++;
+      /* What was never offered is refused. */
+      for (ULONG i = 0; i < v->Paths; i++) {
+        D3DKMDT_VIDPN_PRESENT_PATH *p = &v->Path[i];
+        const D3DKMDT_VIDPN_PRESENT_PATH path = *p;
+        SOURCE_SET *s = v->Source[p->VidPnSourceId];
+        D3DKMDT_VIDPN_SOURCE_MODE *m = &s->Mode[s->Pinned - 1];
+        const D3DKMDT_VIDPN_SOURCE_MODE mode = *m;
+        TARGET_SET *t = v->Target[p->VidPnTargetId];
+        D3DKMDT_VIDPN_TARGET_MODE *g = &t->Mode[t->Pinned - 1];
+        const D3DKMDT_VIDPN_TARGET_MODE signal = *g;
+
+        if (p->VidPnTargetId != 0) {
+          p->ContentTransformation.Rotation = D3DKMDT_VPPR_ROTATE90;
+          CHECK(!Supported(v));
+          *p = path;
+          p->ContentTransformation.Scaling = D3DKMDT_VPPS_CUSTOM;
+          CHECK(!Supported(v));
+          *p = path;
+          g->VideoSignalInfo.VSyncFreq.Numerator =
+              g->VideoSignalInfo.VSyncFreq.Denominator * 47;
+          CHECK(!Supported(v));
+          *g = signal;
+          /* More than the scaler can make smaller. */
+          m->Format.Graphics.PrimSurfSize.cx =
+              signal.VideoSignalInfo.ActiveSize.cx * 2 + 2;
+          m->Format.Graphics.VisibleRegionSize = m->Format.Graphics.PrimSurfSize;
+          CHECK(!Supported(v));
+          *m = mode;
+        }
+        m->Format.Graphics.PixelFormat = D3DDDIFMT_R5G6B5;
+        CHECK(!Supported(v));
+        *m = mode;
+        m->Type = D3DKMDT_RMT_TEXT;
+        CHECK(!Supported(v));
+        *m = mode;
+        m->Format.Graphics.VisibleRegionSize.cx -= 8;
+        CHECK(!Supported(v));
+        *m = mode;
+        CHECK(Supported(v));
+      }
+      FreeVidPn(v);
+    }
+  }
+  /* A source or target that does not exist, and a target with two paths. */
+  for (ULONG i = 0; i < 3; i++) {
+    VIDPN *v;
+
+    shows[0] = 0;
+    shows[1] = 1;
+    shows[2] = DEX_NO_SOURCE;
+    v = NewVidPn(shows);
+    if (i == 2) {
+      v->Path[v->Paths] = *PathTo(v, 1);
+      v->Path[v->Paths++].VidPnSourceId = 2;
+    } else if (i == 1) {
+      PathTo(v, 1)->VidPnTargetId = 7;
+    }
+    Describe("impossible topology %u", i);
+    CHECK(Supported(v) == (i == 0));
+    if (i != 0)
+      CHECK(!NT_SUCCESS(Enumerate(v, D3DKMDT_EPT_NOPIVOT, 0, 0)));
+    PathTo(v, 0)->VidPnTargetId = 0;
+    FreeVidPn(v);
+  }
+  printf("%u ways to pin\n", done);
+  End();
+}
+
+/* Any call into Windows may fail: nothing stays open, nothing is half done. */
+static VOID FailedCalls(VOID) {
+  static const ULONG shows[3][TARGETS] = {{0, 1, 2}, {1, 1, 0}, {0, 0, 0}};
+  ULONG total = 0;
+
+  Begin(2, 0);
+  MonitorsIn(3);
+  for (ULONG k = 0; k < 3; k++)
+    for (ULONG kind = 0; kind < 3; kind++)
+      for (ULONG n = 1;; n++) {
+        VIDPN *v = NewVidPn(shows[k]);
+        NTSTATUS status = STATUS_SUCCESS;
+
+        Describe("call %u of question %u, topology %u, fails", n, kind, k);
+        if (kind == 2) {
+          PinAll(v, FALSE);
+          CHECK(NT_SUCCESS(CommitOne(v, D3DDDI_ID_ALL, FALSE)));
+        }
+        Calls = 0;
+        FailCall = n;
+        if (kind == 0)
+          (void)Supported(v);
+        else if (kind == 1)
+          status = Enumerate(v, D3DKMDT_EPT_NOPIVOT, 0, 0);
+        else
+          status = CommitOne(v, D3DDDI_ID_ALL, FALSE);
+        CHECK(Calls < n || kind == 0 || !NT_SUCCESS(status));
+        FailCall = 0;
+        FreeVidPn(v);
+        total++;
+        if (Calls < n)
+          break;
+      }
+  printf("%u failed calls\n", total);
+  End();
+}
+
+/* Real pictures through every kind of route, and between any two of them. */
+static VOID Routes(ULONG seed, ULONG chance, ULONG changes) {
+  ULONG shows[TARGETS];
+
+  Describe("routes, seed %u", seed);
+  Begin(seed, chance);
+  Legacy = seed % 3 == 0;
+  shows[0] = 0;
+  shows[1] = shows[2] = DEX_NO_SOURCE;
+  CHECK(NT_SUCCESS(Show(shows, FALSE)));
+  Alive(200, 50);
+  MonitorsIn(3);
+  CHECK(ConnectedTargets() == 7);
+  for (ULONG i = 0; i < changes; i++) {
+    const ULONG code = Random(64);
+
+    for (ULONG t = 0; t < TARGETS; t++) {
+      const ULONG s = code >> 2 * t & 3;
+
+      shows[t] = s == 3 ? DEX_NO_SOURCE : s;
+    }
+    Describe("routes, seed %u, change %u: %x %x %x", seed, i, shows[0], shows[1],
+             shows[2]);
+    CHECK(Show(shows, Random(2) != 0) == STATUS_SUCCESS);
+    Play(1500 * MS);
+    Alive(300, 20);
+  }
+  End();
+}
+
+/* ---- without a monitor -------------------------------------------------------------------------------------------------------------- */
+
+static ULONGLONG PanelLife(BOOLEAN on, ULONG *count) {
+  static const ULONG shows[TARGETS] = {0, DEX_NO_SOURCE, DEX_NO_SOURCE};
+  ULONGLONG hash;
+
+  Describe("panel alone, switch %u", on);
+  SwitchTo = on;
+  NewWorld(3, 0);
+  SwitchTo = 1;
+  CHECK(StartAdapter() == STATUS_SUCCESS);
+  CHECK(Sources == (on ? TARGETS : 1) && Children == Sources);
+  AskChildren();
+  Vsync(TRUE);
+  Play(100 * MS);
+  /* From here on both see the same. */
+  K.Random = 4711;
+  S.Due = K.Clock + PANEL_PERIOD;
+  RtlZeroMemory(&PanelTrace, sizeof(PanelTrace));
+  OnlyPanel = TRUE;
+  for (ULONG i = 0; i < 12; i++) {
+    CHECK(Show(shows, i != 0) == STATUS_SUCCESS);
+    Play(120 * MS);
+    Alive(100, 50);
+    if (i % 3 == 1) { /* the screen goes dark and comes back */
+      Visibility(0, FALSE);
+      Play(50 * MS);
+      CHECK(CommitOne(TheVidPn, 0, TRUE) == STATUS_SUCCESS);
+      CHECK(Ddi.DxgkDdiSetPowerState(Panel, 0, PowerDeviceD3,
+                                     PowerActionNone) == STATUS_SUCCESS);
+      Play(50 * MS);
+      CHECK(Ddi.DxgkDdiSetPowerState(Panel, 0, PowerDeviceD0,
+                                     PowerActionNone) == STATUS_SUCCESS);
+      CHECK(CommitOne(TheVidPn, 0, FALSE) == STATUS_SUCCESS);
+      Visibility(0, TRUE);
+      Play(100 * MS);
+    }
+    Legacy = !Legacy;
+  }
+  OnlyPanel = FALSE;
+  hash = PanelTrace.Hash;
+  *count = PanelTrace.Count;
+  End();
+  return hash;
+}
+/* The panel's code gets the very same calls with the switch on. */
+static VOID PanelAlone(VOID) {
+  ULONG a, b;
+  const ULONGLONG off = PanelLife(FALSE, &a), on = PanelLife(TRUE, &b);
+
+  printf("panel alone: %u calls\n", a);
+  CHECK(a == b && off == on && a > 100);
+}
+
+/* ---- cables and devices ---------------------------------------------------------------------------------------------------------------- */
+
+/* All is well again: new cables, every screen has its own picture. */
+static VOID Settle(VOID) {
+  static const ULONG all[TARGETS] = {0, 1, 2};
+
+  for (ULONG i = 0; i < 2; i++) {
+    Cable(i, FALSE);
+    if (!Port[i].Exists)
+      Arrive(&Port[i]);
+  }
+  Play(1500 * MS);
+  MonitorsIn(3);
+  CHECK(ConnectedTargets() == 7);
+  CHECK(Show(all, FALSE) == STATUS_SUCCESS);
+  Play(1500 * MS);
+  Alive(300, 40);
+}
+
+static VOID Pulled(VOID) {
+  static const ULONG shows[TARGETS] = {0, 0, DEX_NO_SOURCE};
+
+  Begin(5, 60);
+  for (ULONG ms = 0; ms < 6000; ms += 90) {
+    Describe("pulled after %u ms", ms);
+    Cable(0, TRUE);
+    Play(Random(60) * MS);
+    Plug(0, TRUE);
+    Play(ms * MS);
+    if (Child.Connected[1]) {
+      CHECK(Show(shows, TRUE) == STATUS_SUCCESS);
+      Play(Random(300) * MS);
+    }
+    if (Random(2) != 0) {
+      Plug(0, FALSE);
+      Play(Random(100) * MS);
+    }
+    Cable(0, FALSE);
+    Play(250 * MS);
+    CHECK(Port[0].Held == 0); /* in time */
+    Play(1200 * MS);
+    CHECK(!Child.Connected[1]);
+    if (TheVidPn != NULL)
+      Alive(200, 40); /* the panel does not wait for anybody */
+  }
+  Settle();
+  End();
+}
+
+/* The port's driver is removed and comes back. */
+static VOID PortLeaves(VOID) {
+  Begin(6, 60);
+  for (ULONG i = 0; i < 24; i++) {
+    PORT *p = &Port[i & 1];
+
+    Describe("port leaves, round %u", i);
+    Settle();
+    Leave(p, (i & 2) != 0);
+    Play((i & 4) != 0 ? 10 * MS : 2000 * MS);
+    CHECK((i & 4) != 0 || Child.Connected[1 + (i & 1)] == FALSE ||
+          Port[1 - (i & 1)].Held != 0);
+    CHECK(Child.Connected[0]);
+    Arrive(p);
+  }
+  End();
+}
+
+/* Everything at any time. */
+static VOID Storm(ULONG seed, ULONG chance) {
+  Describe("storm, seed %u", seed);
+  Begin(seed, chance);
+  Legacy = seed % 3 == 0;
+  Settle();
+  for (ULONG i = 0; i < 40; i++) {
+    const ULONG n = Random(2), what = Random(11);
+    PORT *p = &Port[n];
+
+    Describe("storm, seed %u, event %u: %u on %u", seed, i, what, n);
+    switch (what) {
+    case 0:
+      if (p->Exists)
+        Cable(n, !p->Cable);
+      break;
+    case 1:
+      if (p->Cable)
+        Plug(n, !p->Plugged);
+      break;
+    case 2:
+      if (p->Cable && p->Plugged)
+        Pulse(n);
+      break;
+    case 3:
+      if (p->Exists)
+        Leave(p, Random(2) != 0);
+      else
+        Arrive(p);
+      break;
+    case 4:
+    case 5: {
+      ULONG shows[TARGETS];
+
+      for (ULONG t = 0; t < TARGETS; t++) {
+        const ULONG s = Random(4);
+
+        shows[t] = s == 3 || !Child.Connected[t] ? DEX_NO_SOURCE : s;
+      }
+      if (!NT_SUCCESS(Show(shows, Random(2) != 0)))
+        for (ULONG s = 0; s < TARGETS; s++)
+          if (Source[s].Ready)
+            Visibility(s, TRUE);
+      break;
+    }
+    case 6: {
+      const ULONG s = Random(TARGETS);
+
+      if (Source[s].Ready)
+        Visibility(s, !Source[s].Visible);
+      break;
+    }
+    case 7:
+      (void)Ddi.DxgkDdiSetPowerState(Panel, Random(TARGETS), PowerDeviceD0,
+                                     PowerActionNone);
+      break;
+    case 8: {
+      static const uint32_t kinds[] = {MachineDrop, MachineCrash, MachineLink,
+                                       MachineUnplug, MachineRefuseSubmit,
+                                       MachineAbort};
+
+      Machine[n]->Fault(kinds[Random(6)], 1 + Random(20));
+      break;
+    }
+    case 9:
+      Machine[n]->Silent(Random(3) == 0);
+      break;
+    case 10:
+      if (Random(4) != 0)
+        break;
+      StopAdapter();
+      for (ULONG s = 0; s < TARGETS; s++)
+        Source[s].Ready = Source[s].Visible = FALSE;
+      RtlZeroMemory(Source, sizeof(Source));
+      CHECK(StartAdapter() == STATUS_SUCCESS);
+      AskChildren();
+      Vsync(TRUE);
+      break;
+    }
+    Play(Random(3) == 0 ? Random(3000) * MS : Random(200) * MS);
+    CHECK(Child.Connected[0]);
+  }
+  for (ULONG n = 0; n < 2; n++) {
+    Machine[n]->Fault(0, 0);
+    Machine[n]->Silent(0);
+  }
+  Describe("storm, seed %u, is over", seed);
+  Settle();
+  End();
+}
+
+/* ---- a pipe that does not follow -------------------------------------------------------------------------------------------------------------- */
+
+static VOID Silence(VOID) {
+  static const ULONG both[TARGETS] = {0, 0, 0}, two[TARGETS] = {0, 1, 1},
+                     none[TARGETS] = {0, 1, DEX_NO_SOURCE};
+
+  Begin(8, 0);
+  Settle();
+  Describe("one of three is silent");
+  CHECK(Show(both, FALSE) == STATUS_SUCCESS);
+  Play(1500 * MS);
+  Alive(300, 20);
+  Source[0].MaxGap = 0;
+  Machine[0]->Silent(1);
+  Play(4000 * MS);
+  printf("longest wait for a picture: %llu us\n", Source[0].MaxGap);
+  CHECK(Source[0].MaxGap < 400 * MS);
+  Alive(300, 20);
+  Machine[0]->Silent(0);
+  Settle();
+
+  Describe("a commit to a silent pipe");
+  Machine[1]->Silent(1);
+  {
+    const ULONGLONG begin = K.Clock;
+
+    CHECK(!NT_SUCCESS(Show(two, TRUE))); /* another mode */
+    printf("commit gave up after %llu ms\n", (K.Clock - begin) / MS);
+  }
+  CHECK(Receipt(L"Wom1DisplayExtCommitMs") <= 2100 &&
+        Receipt(L"Wom1DisplayExtCommitStatus") ==
+            (ULONG)STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED);
+  CHECK(Shows[0] == 0 && Shows[1] == 1 && Shows[2] == 2); /* as before */
+  for (ULONG n = 0; n < TARGETS; n++)
+    Visibility(n, TRUE);
+  Play(500 * MS);
+  Source[0].MaxGap = 0;
+  Play(500 * MS);
+  CHECK(Source[0].MaxGap < 100 * MS); /* the panel and the other one go on */
+  Play(4000 * MS);
+  CHECK(Machine[0]->Showing());
+  CHECK(Show(none, FALSE) == STATUS_SUCCESS); /* without the silent one */
+  Play(1000 * MS);
+  Alive(300, 20);
+  Machine[1]->Silent(0);
+  Settle();
+  End();
+}
+
+/* The panel's own part of a commit or of a flip fails. */
+static VOID PanelRefuses(VOID) {
+  static const ULONG all[TARGETS] = {0, 1, 2}, one[TARGETS] = {1, 1, 1};
+
+  Begin(9, 60);
+  Settle();
+  for (ULONG i = 0; i < 6; i++) {
+    Describe("the panel refuses a commit, %u", i);
+    S.FailCommit = 1;
+    CHECK(!NT_SUCCESS(Show(i % 2 == 0 ? one : all, FALSE)));
+    S.FailCommit = 0;
+    for (ULONG n = 0; n < TARGETS; n++)
+      if (Source[n].Ready)
+        Visibility(n, TRUE);
+    Play(1500 * MS);
+    if (i % 2 == 0) {
+      CHECK(Shows[1] == 1 && Shows[2] == 2);
+      Alive(300, 20); /* the old picture is back everywhere */
+    }
+    CHECK(NT_SUCCESS(Show(i % 2 == 0 ? one : all, FALSE)));
+    Play(1500 * MS);
+    Alive(300, 20);
+    if (i % 2 == 0) {
+      S.Refuse = 7;
+      Play(100 * MS);
+      Alive(300, 20);
+      CHECK(S.Refuse == 0);
+    }
+  }
+  End();
+}
+
+/* Not confirmed that it has stopped: off for good, the panel goes on. */
+static VOID Dead(VOID) {
+  static const ULONG both[TARGETS] = {0, 0, DEX_NO_SOURCE},
+                     alone[TARGETS] = {0, DEX_NO_SOURCE, DEX_NO_SOURCE};
+  ULONG resets;
+
+  Begin(10, 0);
+  Settle();
+  Describe("nothing is confirmed any more");
+  CHECK(Show(both, FALSE) == STATUS_SUCCESS);
+  Play(1500 * MS);
+  Alive(300, 20);
+  Expired = TRUE; /* from now on it may read what is free */
+  Machine[0]->Broken(1000, 1000000);
+  Machine[0]->Silent(1);
+  Source[0].MaxGap = 0;
+  Play(5000 * MS);
+  printf("pipe given up, longest wait: %llu us\n", Source[0].MaxGap);
+  CHECK(Source[0].MaxGap < 1000 * MS);
+  CHECK(Receipt(L"Wom1DisplayExtExpired") == 1);
+  CHECK(!Child.Connected[1] && Child.Connected[0]);
+  CHECK(Show(alone, FALSE) == STATUS_SUCCESS);
+  Play(200 * MS);
+  Alive(300, 40);
+  /* No second try, also with a new cable. */
+  Machine[0]->Broken(0, 0);
+  Machine[0]->Silent(0);
+  resets = Machine[0]->Resets();
+  Cable(0, FALSE);
+  CHECK(Port[0].Held == 0);
+  Play(1500 * MS);
+  MonitorsIn(1);
+  CHECK(!Child.Connected[1] && Machine[0]->Resets() == resets);
+  /* Nor after a restart of the adapter; the other pipe works. */
+  StopAdapter();
+  CHECK(Receipt(L"Wom1DisplayExtDead") == 1);
+  RtlZeroMemory(Source, sizeof(Source));
+  CHECK(StartAdapter() == STATUS_SUCCESS);
+  CHECK(Receipt(L"Wom1DisplayExtPipes") == 1 && Sources == 2);
+  AskChildren();
+  Vsync(TRUE);
+  Play(5000 * MS);
+  CHECK(Child.Connected[1] && Machine[0]->Resets() == resets);
+  StopAdapter();
+  Remove();
+  CHECK(Contiguous != 0); /* what it may still read is kept */
+}
+
+/* ---- begin and end ------------------------------------------------------------------------------------------------------------------------------------ */
+
+static VOID Restarts(VOID) {
+  Begin(11, 60);
+  for (ULONG i = 0; i < 6; i++) {
+    Describe("restart %u", i);
+    Settle();
+    Play(Random(500) * MS);
+    StopAdapter();
+    RtlZeroMemory(Source, sizeof(Source));
+    if (i % 2 != 0)
+      for (ULONG n = 0; n < 2; n++)
+        Cable(n, FALSE);
+    CHECK(StartAdapter() == STATUS_SUCCESS);
+    CHECK(Sources == TARGETS);
+    AskChildren();
+    Vsync(TRUE);
+    Play(Random(3) * 1000 * MS);
+  }
+  Settle();
+  End();
+}
+
+/* Every single request for memory, a view, a thread, a device may fail. */
+static VOID Failures(VOID) {
+  static const ULONG alone[TARGETS] = {0, DEX_NO_SOURCE, DEX_NO_SOURCE};
+  ULONG n, failed = 0;
+
+  for (n = 1;; n++) {
+    ULONG shows[TARGETS];
+
+    Describe("allocation %u fails", n);
+    NewWorld(12, 0);
+    K.FailAt = n;
+    CHECK(StartAdapter() == STATUS_SUCCESS);
+    CHECK(Sources == Children && Sources >= 1);
+    failed += Sources != TARGETS || Receipt(L"Wom1DisplayExtStart") != 0;
+    AskChildren();
+    Vsync(TRUE);
+    MonitorsIn(3);
+    CHECK(Child.Connected[0]);
+    for (ULONG t = 0; t < TARGETS; t++)
+      shows[t] = t < Sources && Child.Connected[t] ? t : DEX_NO_SOURCE;
+    if (Sources == TARGETS) {
+      CHECK(Show(shows, FALSE) == STATUS_SUCCESS);
+    } else {
+      OnlyPanel = TRUE;
+      CHECK(Show(alone, FALSE) == STATUS_SUCCESS);
+      OnlyPanel = FALSE;
+    }
+    Play(1500 * MS);
+    Alive(300, 20);
+    End();
+    if (K.Allocations < n)
+      break;
+  }
+  printf("%u requests, %u kept something from starting\n", n - 1, failed);
+  CHECK(failed > 10);
+}
+
+/* The rows that Windows hands over are not what the table says. */
+static VOID WrongRows(VOID) {
+  static const ULONG alone[TARGETS] = {0, DEX_NO_SOURCE, DEX_NO_SOURCE};
+
+  for (ULONG i = 0; i < 13; i++) {
+    ULONG pipes = 1; /* one is damaged, the other one works */
+
+    Describe("wrong rows %u", i);
+    RowsOfPipes = i == 0 ? 0 : i == 1 ? 1 : PIPES;
+    NewWorld(13, 0);
+    RowsOfPipes = PIPES;
+    {
+      CM_PARTIAL_RESOURCE_LIST *l = &Rows.L.List[0].PartialResourceList;
+      CM_PARTIAL_RESOURCE_DESCRIPTOR *d = l->PartialDescriptors;
+
+      if (i >= 2 && i < 7) { /* one row is missing */
+        for (ULONG k = i - 1; k + 1 < l->Count; k++)
+          d[k] = d[k + 1];
+        l->Count--;
+      } else if (i == 7) {
+        d[2].u.Memory.Length = 0x8000;
+      } else if (i == 8) {
+        d[2].u.Memory.Start.QuadPart += 0x1000;
+        d[2].u.Memory.Length = 0x1000;
+      } else if (i == 9) {
+        d[4].Flags = CM_RESOURCE_INTERRUPT_LATCHED;
+      } else if (i == 10) {
+        d[2] = d[1]; /* twice */
+      } else if (i == 11) {
+        ViewPhysical += 0x4000;
+      } else if (i == 12) {
+        T.H.Checksum++; /* only read at DriverEntry: no change */
+      }
+    }
+    if (i == 0 || i == 11)
+      pipes = 0;
+    else if (i == 12)
+      pipes = 2;
+    CHECK(StartAdapter() == STATUS_SUCCESS);
+    CHECK(Sources == 1 + pipes && Children == 1 + pipes);
+    CHECK(Receipt(L"Wom1DisplayExtHidden") != 0xffffffffu);
+    AskChildren();
+    Vsync(TRUE);
+    OnlyPanel = TRUE;
+    CHECK(Show(alone, FALSE) == STATUS_SUCCESS);
+    OnlyPanel = FALSE;
+    Play(200 * MS);
+    Alive(200, 50);
+    End();
+  }
+}
+
+/* ---- single questions -------------------------------------------------------------------------------------------------------------------------------- */
+
+static struct {
+  D3DKMDT_MONITOR_SOURCE_MODE Mode;
+  ULONG Made, Added, Released, Preferred, Fail, Calls;
+} MonitorSet;
+static NTSTATUS APIENTRY WNewMonitorMode(CONST D3DKMDT_HMONITORSOURCEMODESET Set,
+                                         D3DKMDT_MONITOR_SOURCE_MODE **Mode) {
+  if (++MonitorSet.Calls == MonitorSet.Fail)
+    return STATUS_NO_MEMORY;
+  MonitorSet.Made++;
+  RtlZeroMemory(&MonitorSet.Mode, sizeof(MonitorSet.Mode));
+  *Mode = &MonitorSet.Mode;
+  return STATUS_SUCCESS;
+}
+static NTSTATUS APIENTRY WAddMonitorMode(CONST D3DKMDT_HMONITORSOURCEMODESET Set,
+                                         D3DKMDT_MONITOR_SOURCE_MODE *Mode) {
+  if (++MonitorSet.Calls == MonitorSet.Fail)
+    return MonitorSet.Fail % 4 == 0 ? STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET
+                                    : STATUS_NO_MEMORY;
+  CHECK(Mode->VideoSignalInfo.ActiveSize.cx != 0 &&
+        Mode->VideoSignalInfo.TotalSize.cx > Mode->VideoSignalInfo.ActiveSize.cx &&
+        Mode->VideoSignalInfo.PixelRate != 0 && Mode->Origin == D3DKMDT_MCO_DRIVER);
+  MonitorSet.Preferred += Mode->Preference == D3DKMDT_MP_PREFERRED;
+  MonitorSet.Added++;
+  return STATUS_SUCCESS;
+}
+static NTSTATUS APIENTRY WReleaseMonitorMode(
+    CONST D3DKMDT_HMONITORSOURCEMODESET Set,
+    CONST D3DKMDT_MONITOR_SOURCE_MODE *Mode) {
+  MonitorSet.Released++;
+  return STATUS_SUCCESS;
+}
+static VOID MonitorModes(ULONG t) {
+  DXGK_MONITORSOURCEMODESET_INTERFACE set;
+  DXGKARG_RECOMMENDMONITORMODES a;
+  ULONG calls;
+
+  RtlZeroMemory(&set, sizeof(set));
+  set.pfnCreateNewModeInfo = WNewMonitorMode;
+  set.pfnAddMode = WAddMonitorMode;
+  set.pfnReleaseModeInfo = WReleaseMonitorMode;
+  a.VideoPresentTargetId = t;
+  a.hMonitorSourceModeSet = (D3DKMDT_HMONITORSOURCEMODESET)5;
+  a.pMonitorSourceModeSetInterface = &set;
+  RtlZeroMemory(&MonitorSet, sizeof(MonitorSet));
+  CHECK(Ddi.DxgkDdiRecommendMonitorModes(Panel, &a) == STATUS_SUCCESS);
+  CHECK(MonitorSet.Added == MonitorSet.Made && MonitorSet.Made > 3 &&
+        MonitorSet.Preferred == 1);
+  calls = MonitorSet.Calls;
+  for (ULONG n = 1; n <= calls; n++) {
+    NTSTATUS status;
+
+    RtlZeroMemory(&MonitorSet, sizeof(MonitorSet));
+    MonitorSet.Fail = n;
+    status = Ddi.DxgkDdiRecommendMonitorModes(Panel, &a);
+    CHECK(MonitorSet.Made == MonitorSet.Added + MonitorSet.Released);
+    CHECK(NT_SUCCESS(status) == (n % 4 == 0));
+  }
+}
+
+static NTSTATUS TryFlip(ULONG n, ULONG wrong) {
+  static BUFFER b;
+  DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 a;
+  DXGK_MULTIPLANE_OVERLAY_PLANE3 plane, *planes[2] = {&plane, &plane};
+  DXGK_PRIMARYCONTEXTDATA primary, *primaries[1] = {&primary};
+
+  b = Source[n].Buffer[0];
+  RtlZeroMemory(&a, sizeof(a));
+  RtlZeroMemory(&plane, sizeof(plane));
+  RtlZeroMemory(&primary, sizeof(primary));
+  a.VidPnSourceId = n;
+  a.PlaneCount = 1;
+  a.ppPlanes = planes;
+  plane.PresentId = ++PresentIds;
+  plane.InputFlags.Enabled = 1;
+  plane.InputFlags.FlipOnNextVSync = 1;
+  plane.ContextCount = 1;
+  plane.ppContextData = primaries;
+  primary.hAllocation = &b.Handle;
+  primary.SegmentId = 2;
+  primary.SegmentAddress.QuadPart = (LONGLONG)b.Address;
+  switch (wrong) {
+  case 1:
+    primary.SegmentAddress.QuadPart = (LONGLONG)(SEGMENT_BASE - 0x10000);
+    break;
+  case 2: /* its end lies outside */
+    primary.SegmentAddress.QuadPart = (LONGLONG)(SEGMENT_BASE + SEGMENT_SIZE - 0x10000);
+    break;
+  case 3:
+    primary.SegmentAddress.QuadPart += 4;
+    break;
+  case 4:
+    primary.SegmentId = 1;
+    break;
+  case 5:
+    b.Handle.Object.Magic++;
+    break;
+  case 6:
+    b.Handle.Object.Description.Height--;
+    break;
+  case 7:
+    b.Handle.Object.Description.Pitch = b.Handle.Object.Description.Width * 4 - 64;
+    break;
+  case 8:
+    b.Handle.Object.Description.Format = D3DDDIFMT_R5G6B5;
+    break;
+  case 9:
+    primary.hAllocation = NULL;
+    break;
+  case 10:
+    a.PlaneCount = 2;
+    break;
+  case 11:
+    plane.LayerIndex = 1;
+    break;
+  case 12:
+    plane.ContextCount = 0;
+    break;
+  case 13:
+    a.VidPnSourceId = TARGETS;
+    break;
+  case 14:
+    primary.SegmentAddress.QuadPart = 0;
+    break;
+  case 15:
+    b.Handle.Object.Description.BytesPerPixel = 8;
+    break;
+  case 16:
+    a.ppPlanes = NULL;
+    break;
+  }
+  return Ddi.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3(Panel, &a);
+}
+
+typedef struct CHECK3 {
+  DXGK_MULTIPLANE_OVERLAY_PLANE_WITH_SOURCE2 Plane[4], *List[4];
+  DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT3 A;
+} CHECK3;
+static VOID Planes(CHECK3 *c, ULONG count, const ULONG *sources) {
+  RtlZeroMemory(c, sizeof(*c));
+  c->A.PlaneCount = count;
+  c->A.ppPlanes = c->List;
+  for (ULONG i = 0; i < count; i++) {
+    DXGK_MULTIPLANE_OVERLAY_PLANE_WITH_SOURCE2 *p = &c->Plane[i];
+    const SOURCE *s = &Source[sources[i]];
+
+    c->List[i] = p;
+    p->hAllocation = (HANDLE)&s->Buffer[0].Handle;
+    p->VidPnSourceId = sources[i];
+    p->PlaneAttributes.SrcRect.right = s->Width;
+    p->PlaneAttributes.SrcRect.bottom = s->Height;
+    p->PlaneAttributes.DstRect = p->PlaneAttributes.ClipRect =
+        p->PlaneAttributes.SrcRect;
+    p->PlaneAttributes.Rotation = D3DDDI_ROTATION_IDENTITY;
+    p->PlaneAttributes.ColorSpaceType = D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+  }
+}
+static BOOLEAN PlanesOk(CHECK3 *c) {
+  ULONG sources[4];
+
+  for (ULONG i = 0; i < c->A.PlaneCount; i++)
+    sources[i] = c->Plane[i].VidPnSourceId;
+  c->A.Supported = 7;
+  CHECK(Ddi.DxgkDdiCheckMultiPlaneOverlaySupport3(Panel, &c->A) == STATUS_SUCCESS);
+  CHECK(c->A.Supported != 7);
+  for (ULONG i = 0; i < c->A.PlaneCount; i++)
+    CHECK(c->Plane[i].VidPnSourceId == sources[i]); /* given back unchanged */
+  return c->A.Supported != 0;
+}
+
+static VOID Questions(VOID) {
+  static const ULONG routes[][TARGETS] = {
+      {0, 1, 2}, {1, 0, 0}, {0, 0, 1}, {DEX_NO_SOURCE, 0, 1}, {2, 2, 0}};
+  static const ULONG both[2] = {0, 1};
+
+  Begin(14, 0);
+  Settle();
+  for (ULONG r = 0; r < RTL_NUMBER_OF(routes); r++) {
+    CHECK(Show(routes[r], FALSE) == STATUS_SUCCESS);
+    Play(1500 * MS);
+    for (ULONG n = 0; n < TARGETS; n++) {
+      DXGKARG_GETMULTIPLANEOVERLAYCAPS caps;
+      const BOOLEAN monitor = Shows[1] == n || Shows[2] == n;
+      ULONG two[2] = {n, n};
+      CHECK3 c;
+
+      Describe("questions, route %u, source %u", r, n);
+      RtlZeroMemory(&caps, sizeof(caps));
+      caps.VidPnSourceId = n;
+      CHECK(Ddi.DxgkDdiGetMultiPlaneOverlayCaps(Panel, &caps) == STATUS_SUCCESS);
+      CHECK(caps.VidPnSourceId == n && caps.MaxPlanes == 1 &&
+            caps.MaxYUVPlanes == 0 && caps.MaxStretchFactor == 1.0f &&
+            caps.MaxShrinkFactor == 1.0f);
+      if (Screens(n) == 0)
+        continue;
+      Planes(&c, 1, two);
+      CHECK(PlanesOk(&c));
+      Planes(&c, 2, two);
+      CHECK(!PlanesOk(&c));
+      for (ULONG k = 0; monitor && k < 9; k++) {
+        ADMISSION_ALLOCATION_HANDLE h;
+        DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES3 *p = &c.Plane[0].PlaneAttributes;
+
+        Planes(&c, 1, two);
+        h = Source[n].Buffer[0].Handle;
+        c.Plane[0].hAllocation = &h;
+        CHECK(PlanesOk(&c));
+        if (k == 0)
+          p->SrcRect.right--;
+        else if (k == 1)
+          p->DstRect.top++;
+        else if (k == 2)
+          p->ClipRect.bottom--;
+        else if (k == 3)
+          p->Rotation = D3DDDI_ROTATION_90;
+        else if (k == 4)
+          p->Blend.AlphaBlend = 1;
+        else if (k == 5)
+          p->ColorSpaceType = D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        else if (k == 6)
+          h.ScanoutCapable = 0;
+        else if (k == 7)
+          h.Object.Description.Width--;
+        else
+          c.Plane[0].LayerIndex = 1;
+        CHECK(!PlanesOk(&c) && c.A.ReturnInfo.FailingPlane == 0);
+      }
+      for (ULONG k = 1; monitor && k <= 16; k++)
+        CHECK(TryFlip(n, k) == STATUS_INVALID_PARAMETER);
+      /* A small full-screen program and a pointer. */
+      {
+        DXGKARG_SETPOINTERPOSITION position;
+        DXGKARG_SETPOINTERSHAPE shape;
+
+        RtlZeroMemory(&position, sizeof(position));
+        RtlZeroMemory(&shape, sizeof(shape));
+        position.VidPnSourceId = shape.VidPnSourceId = n;
+        CHECK(Ddi.DxgkDdiSetPointerPosition(Panel, &position) == STATUS_SUCCESS);
+        CHECK(Ddi.DxgkDdiSetPointerShape(Panel, &shape) == STATUS_NOT_SUPPORTED);
+        position.VidPnSourceId = shape.VidPnSourceId = TARGETS;
+        CHECK(Ddi.DxgkDdiSetPointerPosition(Panel, &position) ==
+              STATUS_INVALID_PARAMETER);
+        CHECK(Ddi.DxgkDdiSetPointerShape(Panel, &shape) ==
+              STATUS_INVALID_PARAMETER);
+      }
+      /* The surface that Windows itself shows. */
+      for (ULONG k = 0; k < 4; k++) {
+        D3DKMDT_SHAREDPRIMARYSURFACEDATA primary;
+        DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA a;
+        ADMISSION_ALLOCATION_DESCRIPTION is;
+        NTSTATUS status;
+
+        RtlZeroMemory(&primary, sizeof(primary));
+        RtlZeroMemory(&a, sizeof(a));
+        primary.Width = k == 1 ? 40000 : Source[n].Width;
+        primary.Height = Source[n].Height;
+        primary.Format = k == 2 ? D3DDDIFMT_R5G6B5 : Source[n].Format;
+        primary.VidPnSourceId = k == 3 ? TARGETS : n;
+        a.StandardAllocationType = D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE;
+        a.pCreateSharedPrimarySurfaceData = &primary;
+        a.pAllocationPrivateDriverData = &is;
+        a.AllocationPrivateDriverDataSize = sizeof(is);
+        status = Ddi.DxgkDdiGetStandardAllocationDriverData(Panel, &a);
+        CHECK(primary.VidPnSourceId == (k == 3 ? TARGETS : n));
+        CHECK(k == 2 || NT_SUCCESS(status) == (k == 0));
+        if (k == 0)
+          CHECK(a.AllocationPrivateDriverDataSize == sizeof(is));
+      }
+    }
+    /* Two screens with their own pictures, asked at once. */
+    if (Screens(0) != 0 && Screens(1) != 0) {
+      CHECK3 c;
+
+      Planes(&c, 2, both);
+      CHECK(PlanesOk(&c));
+      c.Plane[Shows[1] == 1 || Shows[2] == 1].PlaneAttributes.DstRect.right++;
+      CHECK(!PlanesOk(&c));
+      CHECK(c.A.ReturnInfo.FailingPlane == (Shows[1] == 1 || Shows[2] == 1));
+    }
+    for (ULONG t = 1; t < TARGETS; t++) {
+      DXGKARG_GETSCANLINE line;
+      ULONG blank = 0, highest = 0;
+      const ULONG lines = PathTo(TheVidPn, t) == NULL ? 0 :
+          TheVidPn->Target[t]->Mode[TheVidPn->Target[t]->Pinned - 1]
+              .VideoSignalInfo.ActiveSize.cy;
+
+      if (Shows[t] == DEX_NO_SOURCE)
+        continue;
+      Flipping = FALSE; /* a still picture; the model shows new ones early */
+      Play(100 * MS);
+      for (ULONG i = 0; i < 400; i++) {
+        RtlZeroMemory(&line, sizeof(line));
+        line.VidPnTargetId = t;
+        CHECK(Ddi.DxgkDdiGetScanLine(Panel, &line) == STATUS_SUCCESS);
+        CHECK(line.ScanLine < lines);
+        blank += line.InVerticalBlank;
+        if (line.ScanLine > highest)
+          highest = line.ScanLine;
+        Play(131);
+      }
+      CHECK(blank != 0 && blank < 60 && highest > lines * 9 / 10);
+      Flipping = TRUE;
+      {
+        DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH a;
+        D3DKMDT_VIDPN_PRESENT_PATH *p = &a.VidPnPresentPathInfo;
+
+        for (ULONG k = 0; k < 6; k++) {
+          *p = *PathTo(TheVidPn, t);
+          p->GammaRamp.Type = D3DDDI_GAMMARAMP_DEFAULT;
+          if (k == 1)
+            p->ContentTransformation.Rotation = D3DKMDT_VPPR_ROTATE180;
+          else if (k == 2)
+            p->ContentTransformation.Scaling = D3DKMDT_VPPS_CUSTOM;
+          else if (k == 3)
+            p->GammaRamp.Type = D3DDDI_GAMMARAMP_RGB256x3x16;
+          else if (k == 4)
+            p->VidPnSourceId = (p->VidPnSourceId + 1) % TARGETS;
+          else if (k == 5)
+            p->VidPnTargetId = TARGETS;
+          CHECK(NT_SUCCESS(Ddi.DxgkDdiUpdateActiveVidPnPresentPath(Panel, &a)) ==
+                (k == 0));
+        }
+      }
+    }
+    Play(300 * MS);
+    Alive(300, 20); /* nothing of all that has disturbed a picture */
+  }
+  MonitorModes(1);
+  MonitorModes(2);
+  for (ULONG t = 1; t <= TARGETS; t++) {
+    DXGKARG_UPDATEMONITORLINKINFO link;
+
+    RtlFillMemory(&link, sizeof(link), 0xff);
+    link.VideoPresentTargetId = t;
+    CHECK(NT_SUCCESS(Ddi.DxgkDdiUpdateMonitorLinkInfo(Panel, &link)) ==
+          (t < TARGETS));
+    CHECK(t == TARGETS || (link.MonitorLinkInfo.Capabilities.Value == 0 &&
+                           link.MonitorLinkInfo.DitheringSupport.Value == 0));
+  }
+  {
+    DXGKARG_SETVIDPNSOURCEVISIBILITY a = {TARGETS, TRUE};
+
+    CHECK(Ddi.DxgkDdiSetVidPnSourceVisibility(Panel, &a) ==
+          STATUS_INVALID_PARAMETER);
+  }
+  /* A hidden source is black on its monitor, and comes back. */
+  Describe("a monitor goes dark");
+  Settle();
+  Visibility(1, FALSE);
+  Play(100 * MS);
+  CHECK(!Machine[0]->Showing() && Machine[1]->Showing());
+  Visibility(1, TRUE);
+  Play(100 * MS);
+  CHECK(Machine[0]->Showing());
+  CHECK(CommitOne(TheVidPn, 1, TRUE) == STATUS_SUCCESS); /* its power off */
+  Play(200 * MS);
+  CHECK(!Machine[0]->Showing() && Machine[1]->Showing());
+  CHECK(CommitOne(TheVidPn, 1, FALSE) == STATUS_SUCCESS);
+  Play(1500 * MS);
+  Alive(300, 20);
+  /* The boot display goes to somebody else. */
+  {
+    DXGK_DISPLAY_INFORMATION info;
+
+    Flipping = FALSE;
+    (void)Ddi.DxgkDdiStopDeviceAndReleasePostDisplayOwnership(Panel, 0, &info);
+    for (ULONG p = 0; p < PIPES; p++) {
+      ULONGLONG found[MACHINE_READS];
+
+      CHECK(Machine[p]->Reads(found) == 0);
+    }
+  }
+  End();
+}
+
+/* A story that leaves memory behind or a pipe off gets a process of its own. */
+int fork(void);
+int waitpid(int Process, int *Status, int Options);
+static VOID Apart(VOID (*story)(VOID)) {
+  int status = 0;
+  int process;
+
+  fflush(NULL);
+  process = fork();
+  CHECK(process >= 0);
+  if (process == 0) {
+    story();
+    fflush(NULL);
+    exit(0);
+  }
+  CHECK(waitpid(process, &status, 0) == process);
+  CHECK(status == 0);
+}
+
+#define SEEDS (getenv("DEX_SEEDS") != NULL ? (ULONG)atoi(getenv("DEX_SEEDS")) : 6u)
+
+int main(int argc, char **argv) {
+  pthread_mutex_init(&Baton, NULL);
+  pthread_cond_init(&TurnChanged, NULL);
+  Thread[0].Used = Thread[0].Turn = TRUE;
+  if (argc != 6)
+    return 2;
+  for (ULONG p = 0; p < PIPES; p++)
+    Machine[p]->Load(argv + 1);
+  PanelAlone();
+  Apart(Dead);
+  Questions();
+  WrongRows();
+  Failures();
+  Restarts();
+  Silence();
+  PanelRefuses();
+  Pulled();
+  PortLeaves();
+  Topologies();
+  FailedCalls();
+  for (ULONG seed = 1; seed <= SEEDS; seed++)
+    Routes(seed, seed % 2 == 0 ? 0 : 40, 8);
+  for (ULONG seed = 1; seed <= SEEDS; seed++)
+    Storm(seed, seed % 2 == 0 ? 0 : 40);
+  printf("OK\n");
+  return 0;
+}

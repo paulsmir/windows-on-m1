@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Registration, and what stands between Windows and the panel's code.
+ * Registration, begin and end, interrupts.
  *
  * Without a table of display pipes in the firmware nothing here is ever called
  * again after DriverEntry.  With a table and the switch off only StartDevice is
@@ -13,8 +13,11 @@
 #define DEX_MAX_STARTS 4u /* more adapters than one never start at a time */
 
 static struct {
-  BOOLEAN On;
   DCP_TABLE Table;
+  PDRIVER_OBJECT Driver;
+  DEX_ADAPTER *volatile Adapter[DEX_MAX_STARTS];
+  volatile LONG Dead; /* one bit per pipe: off until the next boot */
+  DXGKCB_NOTIFY_INTERRUPT NotifyInterrupt;
   UNICODE_STRING Service;
   WCHAR ServiceBuffer[256];
   DRIVER_INITIALIZATION_DATA Panel; /* the callbacks that were taken */
@@ -36,6 +39,29 @@ static struct {
                 DCP_TABLE_MAX_RANGES * sizeof(DCP_TABLE_RANGE)];
   } TableData;
 } G;
+
+const DCP_TABLE *const DexTable = &G.Table;
+const DRIVER_INITIALIZATION_DATA *const DexPanel = &G.Panel;
+
+PDRIVER_OBJECT DexDriverObject(VOID) {
+  return G.Driver;
+}
+
+VOID DexRecord(PCWSTR Name, ULONG Value) {
+  AdmissionRecordService(&G.Service, Name, Value);
+}
+
+DEX_ADAPTER *DexFind(const VOID *MiniportDeviceContext) {
+  ULONG i;
+
+  for (i = 0u; i < DEX_MAX_STARTS; ++i) {
+    DEX_ADAPTER *a = ReadPointerAcquire((PVOID volatile *)&G.Adapter[i]);
+
+    if (a != NULL && a->Panel == MiniportDeviceContext)
+      return a->Units != 0u ? a : NULL;
+  }
+  return NULL;
+}
 
 /* ---- resources ------------------------------------------------------------- */
 
@@ -182,8 +208,223 @@ static NTSTATUS APIENTRY DexStartDeviceHidden(PVOID MiniportDeviceContext,
                                   StartInfo, Interface, Sources, Children,
                                   &found);
 
-  AdmissionRecordService(&G.Service, L"Wom1DisplayExtHidden", found.Hidden);
+  DexRecord(L"Wom1DisplayExtHidden", found.Hidden);
   return status;
+}
+
+/* ---- the pipes of an adapter ----------------------------------------------- */
+
+static VOID APIENTRY DexNotifyInterrupt(
+    IN_CONST_HANDLE Device, IN_CONST_PDXGKARGCB_NOTIFY_INTERRUPT_DATA Data) {
+  ULONG i;
+
+  for (i = 0u; i < DEX_MAX_STARTS; ++i) {
+    DEX_ADAPTER *a = ReadPointerAcquire((PVOID volatile *)&G.Adapter[i]);
+
+    if (a != NULL && a->Device == Device && a->Units != 0u) {
+      DexPanelNotify(a, Data);
+      return;
+    }
+  }
+  G.NotifyInterrupt(Device, Data);
+}
+
+/* The panel's code has stopped using the pipes: no callback is running. */
+static VOID EndPipes(DEX_ADAPTER *a) {
+  const ULONG units = a->Units;
+  ULONG i;
+
+  if (units == 0u)
+    return;
+  DexFlipsVsync(a, FALSE);
+  /* The pipes first: they give their ports back when nothing is sent. */
+  for (i = 0u; i < units; ++i)
+    if (!DexUnitStop(a->Unit[i])) {
+      const ULONG pipe = (ULONG)(a->Unit[i]->Row - G.Table.Pipes);
+
+      InterlockedOr(&G.Dead, 1L << pipe);
+      DexRecord(L"Wom1DisplayExtDead", (ULONG)G.Dead);
+    }
+  DexPortsStop(a);
+}
+
+/* The interrupt is gone too. */
+static VOID FreePipes(DEX_ADAPTER *a) {
+  const ULONG units = a->Units;
+  ULONG i;
+
+  a->Units = 0u;
+  for (i = 0u; i < units; ++i)
+    DexUnitFree(a->Unit[i]);
+}
+
+static DEX_ADAPTER *AdapterFor(ADMISSION_CONTEXT *panel) {
+  DEX_ADAPTER *a;
+  ULONG i;
+
+  for (i = 0u; i < DEX_MAX_STARTS; ++i)
+    if (G.Adapter[i] != NULL && G.Adapter[i]->Panel == panel)
+      return G.Adapter[i];
+  a = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*a), DEX_TAG);
+  if (a == NULL)
+    return NULL;
+  a->Panel = panel;
+  KeInitializeSpinLock(&a->PortLock);
+  InitializeListHead(&a->Ports);
+  ExInitializeFastMutex(&a->PortMutex);
+  ExInitializeRundownProtection(&a->PortCallbacks);
+  ExRundownCompleted(&a->PortCallbacks); /* DexPortsStart opens it */
+  for (i = 0u; i < DEX_MAX_STARTS; ++i)
+    if (InterlockedCompareExchangePointer((PVOID volatile *)&G.Adapter[i], a,
+                                          NULL) == NULL)
+      return a;
+  ExFreePoolWithTag(a, DEX_TAG);
+  return NULL;
+}
+
+/* The memory that pictures lie in, for the CPU, for Windows and for a device. */
+static NTSTATUS FindSegment(DEX_ADAPTER *a) {
+  ADMISSION_SCANOUT_MEMORY_VIEW view;
+  uint64_t physical;
+  NTSTATUS status = AdmissionMemoryRuntimeScanoutView(a->Panel, &view);
+
+  if (!NT_SUCCESS(status))
+    return status;
+  /* Two sources must agree before a device may read there. */
+  if (DcpTableTranslate(&G.Table, view.GuestIpaAddress, view.Bytes,
+                        &physical) != view.Bytes ||
+      physical != view.HostPhysicalAddress)
+    return STATUS_DEVICE_CONFIGURATION_ERROR;
+  a->SegmentBase = a->Panel->Memory.Topology.Local.Base;
+  a->SegmentPhysical = physical;
+  a->SegmentBytes = view.Bytes;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS BeginPipes(ADMISSION_CONTEXT *panel,
+                           const DXGKRNL_INTERFACE *windows,
+                           const DEX_RESOURCES *found, ULONG *units) {
+  DEX_ADAPTER *a = AdapterFor(panel);
+  NTSTATUS status;
+  ULONG i, count = 0u;
+
+  *units = 0u;
+  if (a == NULL)
+    return STATUS_INSUFFICIENT_RESOURCES;
+  FreePipes(a); /* of an earlier start */
+  a->Device = windows->DeviceHandle;
+  a->Windows = *windows;
+  status = FindSegment(a);
+  if (!NT_SUCCESS(status))
+    return status;
+  DexVidPnStart(a);
+  for (i = 0u; i < G.Table.Header->PipeCount; ++i) {
+    if (!DexPipeComplete(&G.Table, found, i) || (G.Dead >> i & 1) != 0)
+      continue;
+    a->Unit[count] = DexUnitCreate(a, &G.Table.Pipes[i], count + 1u);
+    if (a->Unit[count] != NULL)
+      ++count;
+    else
+      status = STATUS_INSUFFICIENT_RESOURCES;
+  }
+  if (count == 0u)
+    return NT_SUCCESS(status) ? STATUS_DEVICE_CONFIGURATION_ERROR : status;
+  G.NotifyInterrupt = windows->DxgkCbNotifyInterrupt;
+  DexVidPnInterface(windows->DxgkCbQueryVidPnInterface);
+  WriteULongRelease(&a->Units, count);
+  panel->Interface.DxgkCbNotifyInterrupt = DexNotifyInterrupt;
+  panel->Interface.DxgkCbQueryVidPnInterface = DexQueryVidPnInterface;
+  for (i = 0u; i < count; ++i)
+    if (!NT_SUCCESS(DexUnitStart(a->Unit[i])))
+      status = STATUS_INSUFFICIENT_RESOURCES; /* it stays without a monitor */
+  if (NT_SUCCESS(status))
+    status = DexPortsStart(a);
+  *units = count;
+  return status;
+}
+
+/* The panel must start, whatever becomes of the pipes. */
+static NTSTATUS APIENTRY DexStartDevice(PVOID MiniportDeviceContext,
+                                        PDXGK_START_INFO StartInfo,
+                                        PDXGKRNL_INTERFACE Interface,
+                                        PULONG Sources, PULONG Children) {
+  ADMISSION_CONTEXT *panel = MiniportDeviceContext;
+  DEX_RESOURCES found;
+  NTSTATUS status, pipes;
+  ULONG units;
+
+  status = DexStartPanel(panel, StartInfo, Interface, Sources, Children, &found);
+  DexRecord(L"Wom1DisplayExtHidden", found.Hidden);
+  if (!NT_SUCCESS(status) || found.Hidden == 0u)
+    return status;
+  pipes = BeginPipes(panel, Interface, &found, &units);
+  DexRecord(L"Wom1DisplayExtStart", (ULONG)pipes);
+  DexRecord(L"Wom1DisplayExtPipes", units);
+  *Sources += units;
+  *Children += units;
+  return status;
+}
+
+static NTSTATUS APIENTRY DexStopDevice(PVOID Context) {
+  DEX_ADAPTER *a = DexFind(Context);
+
+  if (a != NULL)
+    EndPipes(a); /* the pictures lie in memory that the panel's code ends */
+  return DexPanel->DxgkDdiStopDevice(Context);
+}
+
+static NTSTATUS APIENTRY DexStopDeviceAndReleasePostDisplayOwnership(
+    PVOID Context, D3DDDI_VIDEO_PRESENT_TARGET_ID Target,
+    PDXGK_DISPLAY_INFORMATION Information) {
+  DEX_ADAPTER *a = DexFind(Context);
+
+  if (a != NULL)
+    EndPipes(a);
+  return DexPanel->DxgkDdiStopDeviceAndReleasePostDisplayOwnership(
+      Context, Target, Information);
+}
+
+static NTSTATUS APIENTRY DexRemoveDevice(PVOID Context) {
+  NTSTATUS status;
+  ULONG i;
+
+  for (i = 0u; i < DEX_MAX_STARTS; ++i) {
+    DEX_ADAPTER *a = G.Adapter[i];
+
+    if (a == NULL || a->Panel != Context)
+      continue;
+    EndPipes(a);
+    FreePipes(a);
+    InterlockedExchangePointer((PVOID volatile *)&G.Adapter[i], NULL);
+    ExFreePoolWithTag(a, DEX_TAG);
+  }
+  status = DexPanel->DxgkDdiRemoveDevice(Context);
+  return status;
+}
+
+/* The monitors have no power states of their own here. */
+static NTSTATUS APIENTRY DexSetPowerState(PVOID Context, ULONG DeviceUid,
+                                          DEVICE_POWER_STATE State,
+                                          POWER_ACTION Action) {
+  const DEX_ADAPTER *a = DexFind(Context);
+
+  if (a != NULL && DeviceUid != 0u && DexUnitOf(a, DeviceUid) != NULL)
+    return STATUS_SUCCESS;
+  return DexPanel->DxgkDdiSetPowerState(Context, DeviceUid, State, Action);
+}
+
+static BOOLEAN APIENTRY DexInterruptRoutine(PVOID Context, ULONG Message) {
+  const DEX_ADAPTER *a = DexFind(Context);
+  BOOLEAN handled = FALSE;
+  ULONG i;
+
+  /* Which line it is Windows does not say, so all are asked. */
+  for (i = 0u; a != NULL && i < a->Units; ++i)
+    handled = DexUnitInterrupt(a->Unit[i]) || handled;
+  /* The panel's code knows two messages and treats them alike. */
+  if (a != NULL && Message > 1u)
+    Message = 0u;
+  return DexPanel->DxgkDdiInterruptRoutine(Context, Message) || handled;
 }
 
 /* ---- registration ---------------------------------------------------------- */
@@ -241,7 +482,8 @@ static DCP_TABLE_STATUS DexReadTable(VOID) {
 }
 
 _Use_decl_annotations_ VOID AdmissionDisplayExtRegister(
-    PUNICODE_STRING RegistryPath, DRIVER_INITIALIZATION_DATA *Initialization) {
+    PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath,
+    DRIVER_INITIALIZATION_DATA *Initialization) {
   DCP_TABLE_STATUS status = DexReadTable();
 
   if (status == DcpTableOk && G.Table.Header == NULL)
@@ -257,7 +499,18 @@ _Use_decl_annotations_ VOID AdmissionDisplayExtRegister(
   G.Service.Buffer = G.ServiceBuffer;
   G.Service.Length = RegistryPath->Length;
   G.Service.MaximumLength = (USHORT)sizeof(G.ServiceBuffer);
-  G.On = DexSwitch(RegistryPath);
   G.Panel = *Initialization;
-  Initialization->DxgkDdiStartDevice = DexStartDeviceHidden;
+  if (!DexSwitch(RegistryPath)) {
+    Initialization->DxgkDdiStartDevice = DexStartDeviceHidden;
+    return;
+  }
+  G.Driver = DriverObject;
+  Initialization->DxgkDdiStartDevice = DexStartDevice;
+  Initialization->DxgkDdiStopDevice = DexStopDevice;
+  Initialization->DxgkDdiStopDeviceAndReleasePostDisplayOwnership =
+      DexStopDeviceAndReleasePostDisplayOwnership;
+  Initialization->DxgkDdiRemoveDevice = DexRemoveDevice;
+  Initialization->DxgkDdiSetPowerState = DexSetPowerState;
+  Initialization->DxgkDdiInterruptRoutine = DexInterruptRoutine;
+  DexVidPnRegister(Initialization);
 }

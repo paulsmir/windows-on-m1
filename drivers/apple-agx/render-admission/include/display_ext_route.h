@@ -118,6 +118,7 @@ void DexGroupCancel(DEX_GROUP *group, uint64_t sequence);
 /* The newest flip with this identifier; 0 = it is older than the group. */
 uint64_t DexGroupFindId(const DEX_GROUP *group, uint32_t layer,
                         uint64_t presentId);
+/* Only flips without an identifier: addresses come back while others wait. */
 uint64_t DexGroupFindAddress(const DEX_GROUP *group, uint64_t address);
 /* A member shows this flip now.  True: more is done than before. */
 bool DexGroupShown(DEX_GROUP *group, uint32_t target, uint64_t sequence,
@@ -143,6 +144,9 @@ bool DexGroupRelease(DEX_GROUP *group, uint32_t target, DEX_RELEASE reason,
 void DexGroupIdle(DEX_GROUP *group);
 /* What to tell Windows for this target, NULL = nothing new. */
 const DEX_FLIP *DexGroupReport(DEX_GROUP *group, uint32_t target);
+/* This address, told again, would be taken for a picture that is not shown
+ * everywhere yet: Windows has flipped to it once more. */
+bool DexGroupReused(const DEX_GROUP *group, uint64_t address);
 
 /* ---- vertical sync between pictures ---------------------------------------- */
 

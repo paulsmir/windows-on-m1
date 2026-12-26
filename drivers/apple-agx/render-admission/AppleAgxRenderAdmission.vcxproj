@@ -28,7 +28,7 @@
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
-      <AdditionalIncludeDirectories>include;..\shared\include;..\..\apple-dcp\core\include;..\..\apple-dcp\hw;..\..\apple-extdisplay\common\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>include;..\shared\include;..\..\apple-dcp\core\include;..\..\apple-dcp\hw;..\..\apple-extdisplay\common\include;..\..\apple-typec\shared\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>DXGKDDI_INTERFACE_VERSION=$(AppleAgxWddmInterface);ADMISSION_GPUVA_G1B_PAGE_PROFILE=$(AppleAgxGpuvaG1bPageProfile);ADMISSION_GPUVA_G1B_ALLOCATION_HINT=$(AppleAgxGpuvaG1bAllocationHint);APPLE_AGX_PLATFORM_EXTERNAL_RENDER_ONLY=1;APPLE_AGX_FULL_CONTEXT0_BROKER=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <DisableSpecificWarnings>4127;%(DisableSpecificWarnings)</DisableSpecificWarnings>
       <TreatWarningAsError>true</TreatWarningAsError>
@@ -178,6 +178,10 @@
     <ClCompile Include="src\post_display_windows.c" />
     <ClCompile Include="src\bugcheck_display_windows.c" />
     <ClCompile Include="src\display_ext_windows.c" />
+    <ClCompile Include="src\display_ext_vidpn_windows.c" />
+    <ClCompile Include="src\display_ext_flip_windows.c" />
+    <ClCompile Include="src\display_ext_pipe_windows.c" />
+    <ClCompile Include="src\display_ext_port_windows.c" />
     <ClCompile Include="src\display_ext_route.c" />
     <ClCompile Include="src\display_ext_pipe.c" />
     <ClCompile Include="..\..\apple-dcp\core\src\dcp_abi_v13_5.c" />

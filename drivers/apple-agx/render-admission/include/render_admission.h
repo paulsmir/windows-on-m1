@@ -2281,7 +2281,8 @@ VOID AdmissionBugcheckDisplayRegister(_In_ PUNICODE_STRING RegistryPath,
                                       _Inout_ DRIVER_INITIALIZATION_DATA *Initialization);
 /* Must be the last one that changes the table before DxgkInitialize. */
 _IRQL_requires_(PASSIVE_LEVEL)
-VOID AdmissionDisplayExtRegister(_In_ PUNICODE_STRING RegistryPath,
+VOID AdmissionDisplayExtRegister(_In_ PDRIVER_OBJECT DriverObject,
+                                 _In_ PUNICODE_STRING RegistryPath,
                                  _Inout_ DRIVER_INITIALIZATION_DATA *Initialization);
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionBugcheckDisplayMap(_Inout_ ADMISSION_CONTEXT *Context);

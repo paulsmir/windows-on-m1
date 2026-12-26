@@ -412,6 +412,7 @@ static VOID Listener(PVOID context, const APPLE_PORT_EVENT *e) {
   static const char *const text[] = {"", "L%u ", "H%u ", "P%u ", "G%u "};
 
   CHECK(context == &T && Nt.Irql == 0);
+  CHECK(e->Port == ROW.Port);
   Say(text[e->Kind], e->Value);
   T.Epoch = e->Epoch;
   if (e->Kind == ApplePortEventGoing) {

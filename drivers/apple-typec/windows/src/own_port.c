@@ -537,6 +537,7 @@ static void OpEvent(void *context, const ATC_EVENT *event)
     }
     out.Epoch = event->Epoch;
     out.Value = event->Value;
+    out.Port = own->Row->Port;
     out.Deadline = event->Deadline;
     own->Callback(own->ListenerContext, &out);
 }

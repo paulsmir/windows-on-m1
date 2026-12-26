@@ -87,8 +87,11 @@ static bool Damaged(void) {
 /* ---- memory and mappings ------------------------------------------------- */
 
 static uint64_t Clock;
+static uint32_t CablePort = 1; /* the PHY that the monitor is on */
 static bool Running; /* the coprocessor's CPU */
+#ifndef REG_BASE
 #define REG_BASE 0x270000000ull
+#endif
 
 #ifdef ON_REGISTERS
 
@@ -827,7 +830,7 @@ static void ServiceCall(uint8_t number, uint32_t channel, uint16_t tag,
     DcpPut64(reply + 64 + 32, EdidSize + 8);
     memcpy(reply + 64 + 48 + 8, EdidData, EdidSize);
   } else if (group == 0 && call == 11) {
-    EXPECT(DcpGet32(request + 68) == (0x8000 | 1u << 4));
+    EXPECT(DcpGet32(request + 68) == (0x8000 | CablePort << 4));
   } else if (group == 0 && call == 6) {
     M.Training = true;
     M.TrainStep = 0;

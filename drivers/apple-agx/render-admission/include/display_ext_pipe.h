@@ -109,7 +109,6 @@ typedef struct DEX_PIPE {
   bool CommitPending;
   uint32_t CommitId;
   DEX_MODE Commit;
-  DEX_MODE Before; /* Want before it */
 
   bool Visible;
   bool Hidden;     /* confirmed */
@@ -147,11 +146,10 @@ void DexPipeGoing(DEX_PIPE *pipe, uint32_t epoch, uint64_t deadline);
 
 /*
  * Ends with Ops->Committed(id).  Off, or a mode without a monitor: at once.
- * Only one at a time; a new one replaces the old one, which then fails.
+ * Only one at a time; a new one replaces the old one, which then fails.  A
+ * caller that does not wait any longer commits the mode from before again.
  */
 void DexPipeCommit(DEX_PIPE *pipe, uint32_t id, const DEX_MODE *mode);
-/* The caller does not wait any longer: the mode before it comes back. */
-void DexPipeAbort(DEX_PIPE *pipe, uint32_t id);
 void DexPipeVisible(DEX_PIPE *pipe, bool visible);
 /* It does not follow the other target of its source: end it. */
 void DexPipeLate(DEX_PIPE *pipe);

@@ -1,5 +1,6 @@
 """Host tests of the external display in the GPU driver (E4)."""
 
+import re
 import shutil
 import subprocess
 import sys
@@ -51,6 +52,19 @@ class DisplayExtTests(unittest.TestCase):
             *sorted(HW.glob("*.c")), DPTX / "src/axd_dptx.c", args=model_inputs(self.dir))
         sys.stderr.write("\n" + out)
 
+    def test_the_panel_uses_only_what_its_view_has(self):
+        # The other functions of the view's topology are NULL.
+        ours = (KMD / "src/display_ext_vidpn_windows.c").read_text()
+        there = set(re.findall(r"v->Paths\.(pfn\w+) = ", ours))
+        users = [p for p in (KMD / "src").glob("*.c") if not p.name.startswith("display_ext")
+                 and "DXGK_VIDPNTOPOLOGY_INTERFACE" in p.read_text(errors="replace")]
+        self.assertEqual([p.name for p in users], ["display.c"])
+        text = users[0].read_text()
+        used = set(re.findall(r"\bpfn\w*Path\w*", text))
+        self.assertTrue(used)
+        self.assertLessEqual(used, there)
+        self.assertNotIn("pfnAssignMultisamplingMethodSet", text)
+
     @unittest.skipUnless(wdk_host.AVAILABLE, "the Windows headers are not on this machine")
     def test_off_is_the_same(self):
         # Real DriverEntry, registration and panel parser; Windows is a model.
@@ -67,6 +81,34 @@ class DisplayExtTests(unittest.TestCase):
         run = subprocess.run([str(wdk_host.link(objects, d / "off"))], capture_output=True,
                              text=True)
         self.assertEqual((run.returncode, run.stdout), (0, "OK\n"), run.stderr[-3000:])
+
+    @unittest.skipUnless(wdk_host.AVAILABLE, "the Windows headers are not on this machine")
+    def test_on(self):
+        # All of the driver's display code, Windows and two monitors as models.
+        d = self.dir
+        names = ["driver", "display", "mpo_windows", "display_ext_windows",
+                 "display_ext_vidpn_windows", "display_ext_flip_windows",
+                 "display_ext_pipe_windows", "display_ext_port_windows"]
+        portable = [KMD / "src/display_ext_route.c", KMD / "src/display_ext_pipe.c",
+                    KMD / "src/mpo_contract.c", KMD / "src/render_allocation.c",
+                    *(CORE / "src").glob("*.c"), *HW.glob("*.c"), DPTX / "src/axd_dptx.c"]
+        objects = [
+            *(wdk_host.windows_object(KMD / "src" / (n + ".c"), d / (n + "_on.o"))
+              for n in names),
+            wdk_host.windows_object(ROOT / "tests/display_ext_on_test.c", d / "on_test.o",
+                                    includes=[ROOT / "tests"]),
+            *(wdk_host.plain_object(c, d / (c.stem + "_on.o")) for c in portable),
+            *(wdk_host.plain_object(ROOT / "tests/display_ext_machine.c", d / ("machine%u.o" % n),
+                                    "-DTHIS_MACHINE=Machine%u" % n,
+                                    "-DBOOT_BASE=0x9%x0000000ull" % (14 + n),
+                                    "-DREG_BASE=0x%x70000000ull" % (2 + n))
+              for n in (0, 1)),
+        ]
+        run = subprocess.run([str(wdk_host.link(objects, d / "on")), *map(str, model_inputs(d))],
+                             capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, (run.stdout + run.stderr)[-3000:])
+        self.assertTrue(run.stdout.endswith("OK\n"), run.stdout)
+        sys.stderr.write("\n" + run.stdout)
 
 
 if __name__ == "__main__":

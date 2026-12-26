@@ -22,7 +22,7 @@ void *calloc(size_t count, size_t size);
   } while (0)
 
 DRIVER_INITIALIZE DriverEntry;
-VOID DexRegisterReal(PUNICODE_STRING RegistryPath,
+VOID DexRegisterReal(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath,
                      DRIVER_INITIALIZATION_DATA *Initialization);
 
 /* ---- Windows --------------------------------------------------------------- */
@@ -49,10 +49,11 @@ static void Log(const char *what) {
   W.Log[W.LogSize++] = '\n';
 }
 
-VOID AdmissionDisplayExtRegister(PUNICODE_STRING RegistryPath,
+VOID AdmissionDisplayExtRegister(PDRIVER_OBJECT DriverObject,
+                                 PUNICODE_STRING RegistryPath,
                                  DRIVER_INITIALIZATION_DATA *Initialization) {
   if (!W.Base)
-    DexRegisterReal(RegistryPath, Initialization);
+    DexRegisterReal(DriverObject, RegistryPath, Initialization);
 }
 VOID AdmissionBugcheckDisplayRegister(PUNICODE_STRING RegistryPath,
                                       DRIVER_INITIALIZATION_DATA *Data) {

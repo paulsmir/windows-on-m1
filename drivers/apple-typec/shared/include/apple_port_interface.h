@@ -37,7 +37,7 @@ typedef struct _APPLE_PORT_EVENT {
     APPLE_PORT_EVENT_KIND Kind;
     ULONG Epoch;
     ULONG Value;
-    ULONG Reserved;
+    ULONG Port;  /* number of the port and of its PHY, as the firmware counts */
     ULONG64 Deadline;
 } APPLE_PORT_EVENT;
 
@@ -47,7 +47,7 @@ typedef VOID (*APPLE_PORT_CALLBACK)(_In_ PVOID ListenerContext,
 typedef struct _APPLE_PORT_INTERFACE {
     INTERFACE Header; /* Context: first argument of every function */
 
-    /* NULL ends it.  One listener; a new one is told the present state.
+    /* NULL ends it, and the port takes back what was acquired.  One listener; a new one is told the present state.
      * STATUS_NOT_SUPPORTED: Windows does not own this port. */
     NTSTATUS (*Listen)(_In_ PVOID Context, _In_opt_ APPLE_PORT_CALLBACK Callback,
                        _In_opt_ PVOID ListenerContext);

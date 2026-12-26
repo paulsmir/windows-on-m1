@@ -129,7 +129,7 @@ _Use_decl_annotations_ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
   (void)AdmissionNativeStagingInitialize();
 #endif
   AdmissionBugcheckDisplayRegister(RegistryPath, &initialization);
-  AdmissionDisplayExtRegister(RegistryPath, &initialization);
+  AdmissionDisplayExtRegister(DriverObject, RegistryPath, &initialization);
   AdmissionRememberDriverObject(DriverObject);
   AdmissionRememberServicePath(RegistryPath);
   status = DxgkInitialize(DriverObject, RegistryPath, &initialization);

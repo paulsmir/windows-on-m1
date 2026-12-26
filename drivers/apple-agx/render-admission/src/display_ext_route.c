@@ -209,7 +209,7 @@ uint64_t DexGroupFindAddress(const DEX_GROUP *group, uint64_t address) {
   for (i = 0; i < DEX_FLIPS; i++) {
     const DEX_FLIP *f = &group->Flips[i];
 
-    if (f->Sequence > best && f->Address == address)
+    if (f->Sequence > best && !f->HasId && f->Address == address)
       best = f->Sequence;
   }
   return best;
@@ -301,19 +301,26 @@ void DexGroupIdle(DEX_GROUP *group) {
     group->Done = *newest;
 }
 
+bool DexGroupReused(const DEX_GROUP *group, uint64_t address) {
+  uint32_t i;
+
+  for (i = 0; i < DEX_FLIPS; i++)
+    if (group->Flips[i].Sequence > group->Done.Sequence &&
+        !group->Flips[i].HasId && group->Flips[i].Address == address)
+      return true;
+  return false;
+}
+
 const DEX_FLIP *DexGroupReport(DEX_GROUP *group, uint32_t target) {
   const DEX_FLIP *done = &group->Done;
-  uint32_t i;
 
   if (target >= DEX_MAX_TARGETS || group->Reported[target] >= done->Sequence)
     return NULL;
   /* Without an identifier Windows knows a picture by its address only.  If the
    * same address was flipped to again, it would take this for the later one
    * and write to a picture between them that is still on a screen. */
-  for (i = 0; !done->HasId && i < DEX_FLIPS; i++)
-    if (group->Flips[i].Sequence > done->Sequence &&
-        group->Flips[i].Address == done->Address)
-      return NULL;
+  if (!done->HasId && DexGroupReused(group, done->Address))
+    return NULL;
   group->Reported[target] = done->Sequence;
   return done;
 }

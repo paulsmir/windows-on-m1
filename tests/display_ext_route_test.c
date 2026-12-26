@@ -235,9 +235,15 @@ static void Groups(void) {
   (void)DexGroupShown(&g, 0, 3, 1);
   CHECK(DexGroupShown(&g, 1, 1, 1));
   CHECK(DexGroupReport(&g, 0) == NULL && DexGroupReport(&g, 1) == NULL);
+  CHECK(DexGroupReused(&g, 0xa000) && DexGroupReused(&g, 0xb000));
   CHECK(DexGroupShown(&g, 1, 2, 1)); /* B: Windows writes to A at most */
   CHECK(DexGroupReport(&g, 1)->Address == 0xb000);
+  /* Told at every sync: B may be named again, an old A may not. */
+  CHECK(DexGroupReused(&g, 0xa000) && !DexGroupReused(&g, 0xb000));
   CHECK(DexGroupShown(&g, 1, 3, 1) && DexGroupReport(&g, 0) != NULL);
+  CHECK(!DexGroupReused(&g, 0xa000));
+  (void)Flip(&g, 0xc000, 0, true, 7); /* known by its number */
+  CHECK(!DexGroupReused(&g, 0xc000));
 }
 
 /*
