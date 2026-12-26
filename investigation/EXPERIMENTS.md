@@ -114368,3 +114368,11 @@ Verdict: the correction of EXP3386 is supported (start with a longest run of 60,
 
 EXP3391 CORRECTION OF THE RULE, by the architect, made after the run (2026-12-26): the pass rule of step 2 was too wide. It was meant for decision 1, a refusal although units are free. Decision 3 (process limit, own 246 of 246), answered by a scene-wait of the same thread, is normal waiting of a game with many scenes and existed before 3136; it is counted and reported, no stop.
 Verdict of step 2 under the corrected rule: PASS for a game that starts and plays with the pool in pieces (283 free, longest run 60, heap of 64 wanted). The split itself stays likely, for process 472, not proven. For the rest of this boot refusals are taken from the driver log: a reject-private-escape with a scene-wait right after it is waiting, without one it is a stop.
+
+EXP3391 NOTE 2026-12-26 (steps 3, 4 and 5 of the sheet for 30.0.3136.0, same boot, dwm 1312, end 23:04:42Z)
+- Three windows opened by the bench for step 2 (an empty Edge page, Settings, the Windows folder) were closed first, Edge and Settings by force, because a normal close was refused.
+- Step 3, one short GravityMark after a settle of 384 s: 62.835 fps. 3135 had 62.836. No refusal, no private refusal, health OK. PASS.
+- Step 4, D3D12 suites once each: x86 126 of 126, x64 126 of 126, 0 failed. No memory refusal, no reject-lock2. The 306 owner-state refusals per run are the same number as in the earlier suite runs. PASS.
+- Step 5, switches: none set, Wom1GdiAccel absent, Wom1GdiSurface word 1 is 0, Wom1GdiJobs and Wom1GdiBounce absent, no refusal since the start of the boot. PASS.
+- 0 resets, 0 bugchecks. Steps 1 to 5 are clean. NEXT: step 6 in a boot of its own (EXP3392).
+- Evidence: .local/experiments/EXP3391-vis/evidence/gm, suites, after.
