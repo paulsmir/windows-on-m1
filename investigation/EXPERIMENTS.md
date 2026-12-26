@@ -114412,3 +114412,11 @@ EXP3393 ACTUAL 2026-12-27 (30.0.3136.0, Wom1GdiAccel removed again, restart, the
 - Refusals NONE, no private refusal, 0 resets, 0 bugchecks.
 Verdict: the way back from the switch works. The FULL value is judged only against the control on 30.0.3133.0 the same evening (EXP3394).
 - Evidence: .local/experiments/EXP3393-vis/evidence/full.
+
+EXP3394 HARDWARE BEFORE 2026-12-26T23:39:51Z:
+Same-evening control for 3136: the STANDING package 30.0.3133.0 (3c80239f3) is staged again in the running guest (30.0.3136.0 is removed) and boots on the same pair, m1n1 750619fa + Mu MUWLANMAC01 d911b738, over Wi-Fi alone. Order of the architect 2026-12-26.
+SINGLE VARIABLE against EXP3393: the GPU package. Wom1GdiAccel is absent in both.
+HYPOTHESIS: the FULL GravityMark of 3136 (EXP3393) is at least this control minus 0.2 percent. WHY THIS HYPOTHESIS: the short run of 3136 is judged first, and with the switch absent only the building of private heaps differs in the kernel.
+WINDOWS CONTRACT / AGX CONTRACT / TRANSLATION: as in EXP3364, no change. WHAT IS STILL UNKNOWN: the difference between the two packages in one evening.
+STOP: hang, bugcheck, SError, GPU reset, installed files not those of 3133. Not reachable over Wi-Fi 15 minutes after the launch: leave the machine as it is.
+- Launcher launch-kbd3394.sh sha256 e2aaf11d3da20005 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 143f7789f.
