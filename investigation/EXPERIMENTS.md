@@ -113639,3 +113639,15 @@ EXP3350 HARDWARE BEFORE 2026-12-26T08:52:48Z: rehearsal of the stall watcher for
 - FAIL: replay more than 3 percent below EXP3349 with no other reason, stall not seen, a file missing. STOP: poison, batch refusal, reset, bugcheck, dwm restarted. A limit refusal with its scene-wait line is counted only. RECOVERY: 3132.
 
 EXP3350 NOTE 2026-12-26: first start 08:53:03Z ended without the game. The waiting window of my own dry test still held the output file, so the start file did not run; nothing was measured, Steam and the game were not started. The Mac script now checks after 12 s that the game script has begun. Everything else as in the BEFORE.
+
+EXP3350 HARDWARE ACTUAL 2026-12-26 (rehearsal of the stall watcher, 30.0.3133.0, boot EXP3346-vis, second start 09:00:49Z to 09:08:08Z)
+- Replay 46.2 fps, first 60 s 38.3, rest 50.5, p99 55.5 ms (EXP3349: 46.5, 38.8, 50.7, 53.3). dwm 1384, 0 resets, 0 bugchecks, saves unchanged, no new or changed refusal, 0 reject-private-escape.
+- The standstill of 25.5 s was seen at 10 s. Saved: kernel stacks of 27 of 27 threads in 39 ms, dump of the game, driver receipts, trace before the stall (167 MB, last 40 s of context switches with stacks) and trace of its end (31 MB). The start file needed no administrator question.
+- Read back on the builder: the kernel stack of each checked thread and the stacks of the game are readable. Names of ntoskrnl functions are only the nearest exported ones, the matching symbol file is not there.
+- DEFECT OF THE TOOL: both traces hold no event of DxgKrnl. A kernel provider needs non-paged buffers and the profile did not ask for them. The profile of EXP3332 and EXP3333 was the same, so their trace had no DxgKrnl events either. Corrected: non-paged, level 4, the groups base, memory, memory worker, adapter lock and present; a test of 8 s on the idle desktop then showed DxgKrnl events.
+- The second set of stacks was not taken, the standstill ended before it was due.
+Verdict: detector and files work, the trace profile had to be corrected. The slowdown must be measured again with the corrected profile.
+
+EXP3351 HARDWARE BEFORE 2026-12-26T09:12:25Z: the rehearsal of EXP3350 with the corrected trace profile, 30.0.3133.0, boot EXP3346-vis, no install.
+- SINGLE VARIABLE for the replay: the trace profile, now with DxgKrnl events. The pause in the menu is 40 s instead of 25 s, after the measured part.
+- EXPECTED: replay within 3 percent of EXP3349 (46.5 fps); queue packet and DMA packet events in both traces; a second set of stacks. FAIL, STOP and RECOVERY as EXP3350.
