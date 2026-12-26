@@ -114067,3 +114067,7 @@ WHAT IS STILL UNKNOWN: whether the light of the panel follows the level. The own
 EXPECTED: Wom1BrightnessReceipt [24]=1, [3]=1, [8]=4000, [9]=420000, [20]=0, [27]=0; Wom1GdiSurface word 1 = 0.
 STOP: panel or scan-out fault, DCP crash line, bugcheck, reset, any failed submission or swap. RECOVERY: delete the value, ordered end and start on the standing pair.
 - Launcher launch-kbd3376.sh sha256 bbaa49dc1521769d (launch-kbd.sh 7a1e552094f7eb2c); m1n1 76557cf142bc0fbf1e06833cb381e3fd0ef3b33c46526423517352fef68e5d1c; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 9d954e838.
+
+EXP3376 HARDWARE ACTUAL 2026-12-26 (way back from GDI acceleration, brightness on as in EXP3372, 30.0.3134.0)
+- Boot PASS, rc=0. Brightness bound again: BindsV2 1, range 4000 to 420000, level 75, Failed 0, SwapFailures 0. Wom1GdiAccel absent and Wom1GdiSurface word 1 = 0: the switch is really off. dwm alive, 0 resets, 0 bugchecks.
+Verdict: confirmed, both as the way back and as the boot for the owner. The Wi-Fi boot EXP3377 comes in between; this configuration is started again before 20:00.
