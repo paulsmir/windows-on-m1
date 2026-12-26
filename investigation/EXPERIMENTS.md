@@ -114001,3 +114001,7 @@ EXP3375 HARDWARE BEFORE 2026-12-26T15:21:49Z: two suites at once, 30.0.3134.0, s
 - WHY THIS HYPOTHESIS: 1. the stacks of EXP3374; 2. each wait ends with a disk completion, which an ordinary cached write does not need.
 - EXPECTED: both suites end in about 15 to 40 s. REJECTED if they need more than 120 s. STOP: refusal, reset, bugcheck. RECOVERY: end the test programs; 3133.
 - Tool .local/experiments/KIT-DISKC/pr.ps1 sha256 592759a67a5bf80c1344110ea4b14d72491f6f23aa70806e408f0334dff61ceb. Evidence .local/experiments/EXP3375-twocmd/.
+
+EXP3375 HARDWARE ACTUAL 2026-12-26 (two suites at once, output through cmd.exe redirection, 30.0.3134.0, boot EXP3365-vis)
+- Both suites ended after 6.2 and 6.3 s, 126 PASS and 0 FAIL each. The same pair needed 260.7 to 311.9 s with the redirection of Start-Process (EXP3369, EXP3374). Refusals NONE, dwm 1316, 0 resets, 0 bugchecks.
+Verdict: confirmed. The slowness came from the test harness, not from the driver, the disk cache or LOCK2. It also explains the 130 to 178 s of EXP3363 and leaves nothing open between 3133 and 3134 there. One suite alone took 15.3 s with the old redirection (EXP3369), so older suite times include it.
