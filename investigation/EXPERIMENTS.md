@@ -114087,3 +114087,12 @@ EXP3377 HARDWARE ACTUAL 2026-12-26 (Wi-Fi boot B: Mu MUWLANMAC01 d911b738, cable
 - Fault count of the running m1n1 log by the corrected rule (SError, bugcheck, reset): 0. The first script had a wrong pattern for this count; it was corrected by the Wi-Fi line and the step was read again with it.
 - GPU driver code 0, dwm 1384.
 Verdict: confirmed. The staging over the cable is no longer needed. Not tested here: a start without the wired link (boot C) and the automatic connection.
+
+EXP3379 HARDWARE BEFORE 2026-12-26T17:56:39Z:
+Brightness boot for the owner at 20:00, after the Wi-Fi boots, back on the standing Mu 170a91b4 with staging: the brightness image pair of EXP3372, Wom1Brightness=1, Wom1GdiAccel absent. GPU package 30.0.3134.0 (69024fdb0) stays bound as the working package; the STANDING package is 3133, way back 3133, then 3132, then 3119. Started from the Mac only, nothing is written to the boot partition.
+SINGLE VARIABLE against EXP3372: none, it is the same configuration again. Against the Wi-Fi boot before it: m1n1 image, Mu image and Wom1Brightness.
+HYPOTHESIS: brightness binds as in EXP3372. WHY THIS HYPOTHESIS: 1. EXP3372 passed with the same files; 2. the GDI switch is read only at the start of the device (EXP3344).
+WHAT IS STILL UNKNOWN: whether the light of the panel follows the level. The owner looks at it: lowest levels, quick drag, brightness keys.
+EXPECTED: Wom1BrightnessReceipt [24]=1, [3]=1, [8]=4000, [9]=420000, [20]=0, [27]=0; Wom1GdiSurface word 1 = 0.
+STOP: panel or scan-out fault, DCP crash line, bugcheck, reset, any failed submission or swap. RECOVERY: delete the value, ordered end and start on the standing pair.
+- Launcher launch-kbd3379.sh sha256 e7220658de045e4e (launch-kbd.sh 7a1e552094f7eb2c); m1n1 76557cf142bc0fbf1e06833cb381e3fd0ef3b33c46526423517352fef68e5d1c; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD ee8e13654.
