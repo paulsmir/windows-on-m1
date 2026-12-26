@@ -85,8 +85,8 @@ _Use_decl_annotations_ BOOLEAN DexFilterResources(
 
   RtlZeroMemory(Found, sizeof(*Found));
   if (List == NULL || List->Count != 1u ||
-      Bytes < FIELD_OFFSET(CM_RESOURCE_LIST, List[0].PartialResourceList
-                                                 .PartialDescriptors))
+      Bytes < (ULONG)FIELD_OFFSET(CM_RESOURCE_LIST, List[0].PartialResourceList
+                                                        .PartialDescriptors))
     return FALSE;
   in = &List->List[0].PartialResourceList;
   out = &Copy->List[0].PartialResourceList;

@@ -161,7 +161,7 @@ static DEX_FLIP *Slot(DEX_GROUP *group, uint64_t sequence) {
 }
 
 void DexGroupInit(DEX_GROUP *group, uint32_t members, uint64_t address) {
-  static const DEX_GROUP empty;
+  static const DEX_GROUP empty = {0};
 
   *group = empty;
   group->Members = members;

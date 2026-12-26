@@ -769,7 +769,7 @@ static ULONG ScalingBits(const DEX_ADAPTER *a, const NEEDS *needs, ULONG t) {
   const DEX_UNIT *unit = a->Unit[t - 1u];
   const NEED *need = &needs->Path[t];
   ULONG i, j, bits = 0u;
-  DEX_SIZE size;
+  DEX_SIZE size = {0};
 
   for (i = 0u; need->HasSource ? i == 0u
                                : SizeAt(a, needs, need->Source, i, &size);
@@ -794,7 +794,7 @@ static NTSTATUS OfferTransforms(const DEX_ADAPTER *a, const NEEDS *needs,
                                 D3DKMDT_HVIDPN vidPn, ULONG t,
                                 BOOLEAN scaling, BOOLEAN rotation) {
   const DXGK_VIDPNTOPOLOGY_INTERFACE *paths;
-  const D3DKMDT_VIDPN_PRESENT_PATH *path;
+  const D3DKMDT_VIDPN_PRESENT_PATH *path = NULL;
   D3DKMDT_VIDPN_PRESENT_PATH_TRANSFORMATION *transform;
   D3DKMDT_VIDPN_PRESENT_PATH updated;
   D3DKMDT_HVIDPNTOPOLOGY topology;

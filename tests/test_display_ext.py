@@ -38,6 +38,21 @@ class DisplayExtTests(unittest.TestCase):
         self.assertTrue(run.stdout.endswith("OK\n"), run.stdout)
         return run.stdout
 
+    def test_project_builds_the_display_files_as_c11(self):
+        """MSVC needs C11 and the kernel's stdint.h for these files, and only for these."""
+        lines = re.findall(r'<ClCompile Include="([^"]+)"(.*)', (
+            KMD / "AppleAgxRenderAdmission.vcxproj").read_text())
+        listed = set()
+        for name, rest in lines:
+            ours = re.match(r"src\\display_ext_|\.\.\\\.\.\\apple-(dcp|extdisplay)\\", name)
+            self.assertEqual(bool(ours), "$(DisplayExtOptions)" in rest, name)
+            self.assertEqual(bool(ours), "$(DisplayExtInclude)" in rest, name)
+            if ours:
+                listed.add(name.rsplit("\\", 1)[1])
+        there = [*(KMD / "src").glob("display_ext_*.c"), *(CORE / "src").glob("*.c"),
+                 *HW.glob("*.c"), DPTX / "src/axd_dptx.c"]
+        self.assertEqual(listed, {path.name for path in there})
+
     def test_route_rules(self):
         # Paths, sizes, completion of a duplicated picture, the sync clock.
         self.build_and_run("route", ROOT / "tests/display_ext_route_test.c",
