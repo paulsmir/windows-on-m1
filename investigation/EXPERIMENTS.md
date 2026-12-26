@@ -113561,3 +113561,8 @@ EXP3344 HARDWARE ACTUAL 2026-12-26 (way back from GDI arm 1, value Wom1GdiAccel 
 - Wom1GdiSurface word 1 = 0. Wom1GdiJobs still shows the last values of EXP3342: a registry value stays when nothing renews it, so in a boot without the switch only a growing receipt would be a leak.
 - Window speed: blt 2560x1600 14.37, 14.39, 14.34, blt 1280x720 61.53, flip 60.90 frames per second. Repaints 2184 ms, scroll 442 ms, 448 resizes in 10 s. Five scene captures equal to EXP3341, 0 differing pixels. dxv smoke 15 PASS as in the control.
 Verdict: confirmed, back on the working profile; the control repeats.
+
+EXP3345 HARDWARE BEFORE 2026-12-26T07:01:53Z: five GravityMark runs (three short, two FULL) of 30.0.3132.0 (fc5a6a0bf50017d8525fea5df79bfad79e5d0fd3) as the same-evening control for package 3133 (3c80239f31793fcacd0440405cd095c7be295c67), order of the architect 2026-12-26. Boot EXP3344-vis, standing pair 750619fa + 170a91b4, no install, Wom1GdiAccel absent. Base of the driver line is STANDING 30.0.3119.0.
+- SINGLE VARIABLE for the comparison: the package. Same script for both sides: PAIR3133/pair.sh and keep.sh (SHA256SUMS sha256 1a8682855366dfc5caf953cf983b568825728623f53f5ca22018e7abf4159580). CPU time per process and the power source are read right before and after every run.
+- LIMITS, set before any 3133 number: FULL mean of 3133 at least this mean minus 0.2 percent, worst short run at least the worst here minus 0.3 percent, all runs on mains.
+- EXPECTED: FULL 10084 to 10170, short 62.4 to 63.0. STOP: reset, bugcheck, dwm restarted, a program opened by the owner. After it the 3133 boot follows. RECOVERY: standing pair, 3132.
