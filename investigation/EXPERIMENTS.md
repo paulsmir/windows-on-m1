@@ -113232,3 +113232,16 @@ EXP3326 HARDWARE ACTUAL 2026-12-26 (FULL control of 30.0.3131.0 = a2b540d0d5047f
 - The host Mac did not calm down within 20 minutes (load 23), so the pair went on as ordered. 1-minute load, mean and highest: first run 9.2 and 21.2, second 11.8 and 18.8.
 - FULL limit for 3132 fixed from this pair before any 3132 number: mean at least 10093.8.
 Verdict: valid control for EXP3327 under this load. Next: EXP3327.
+
+EXP3327 HARDWARE BEFORE 2026-12-26T00:28:49Z:
+First run of 30.0.3132.0 (AGX-S132-fc5a6a0bf-signed, source fc5a6a0bf50017d8525fea5df79bfad79e5d0fd3, SHA256SUMS sha256 7896d1936561eda72c07c87d339b6adb7e0a6bb8a09acd0895f8f4c90b2cbf5a), order of the architect 2026-12-25. Pair: m1n1 750619fa + Mu 170a91b4, the standing pair. Installed by KIT-VIS3132-fc5a6a0bf; the package bound before is 30.0.3131.0 (EXP3323). Base of the driver line is STANDING 30.0.3119.0. Recovery: 3131 with all 8 files and a restart (samebuild.py stop both ways), then 3130; emergency only 3113.
+PACKAGE AGAINST 3131: KMD AND all UMDs change together: pool demand handling under memory pressure (receipt v17), pass cache on by default, sample positions, bindless parts behind switches, Portal stutter part 3. The memory part is an intermediate step, not the full memory solution.
+ATOMIC CONTRACT: KMD and UMDs are one unit of one build; a mixed pair is invalid.
+HYPOTHESIS: 3132 waits one step under memory pressure instead of failing a creation at once, and is not slower than 3131.
+WHY THIS HYPOTHESIS: 1. Portal 2 ended on 3130 when the pool refused a creation while Windows signalled low memory; 2. the receipt of that run shows refusals inside the fast-fail window; 3. the pass cache removes work from start stalls, it does not add work to a running frame.
+WINDOWS CONTRACT: a resource creation may take longer under pressure, it may not fail while memory can be freed. AGX/ASAHI CONTRACT: GPU memory stays mapped while the firmware can read it. TRANSLATION: bounded wait in the KMD pool, then the old refusal. WHAT IS STILL UNKNOWN: whether one step of waiting is enough in a real game.
+STEPS: health; smoke set against 3130; one read of a real v17 pool receipt; KEEP (settle, three short, two FULL). Limits set before any 3132 number: worst short >= 62.448, FULL mean >= mean of EXP3326 minus 0.2 percent; a clear difference in the load of the host Mac between the two pairs means undecided. Then the function probes, desktop, D3D11 and 32-bit OpenGL program, ASYNC_PSO, each with its own BEFORE. Portal 2 only with the owner's word. No Vulkan.
+RESET RECEIPT: the one of the EXP3322 crash is still in the registry; the kit counts it as 0 only while it is byte for byte the saved one (ref/gpureset-exp3322.txt).
+STOP: a bugcheck, a GPU reset or timeout, a GPU fault, dwm restarted, wrong pictures: receipts, no repeat. No GPU reset is provoked, the display stays on.
+Launch: CAND_DIR=AGX-S132-fc5a6a0bf-signed/package promo-boot.sh 3327 3323 EXP3323-std bef3327body.txt, started by chain3327.sh.
+- Launcher launch-kbd3327.sh sha256 5e1cbb44f459c97d (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 2d33ab24a.
