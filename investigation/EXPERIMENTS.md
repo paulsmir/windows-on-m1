@@ -113731,3 +113731,12 @@ EXP3353 HARDWARE BEFORE 2026-12-26T10:59:51Z: Vulkan step 4c, first draws on 313
 - STOP at the first anomaly: a changed receipt, an unchecked job, a wrong pixel, an error, a timeout, dwm restarted. No second try.
 - A hang is expected to end in bugcheck 0x116 and a power cycle by hand, because the KMD cannot end such a job. RECOVERY: recover.sh, evidence first (dump, Wom1GpuHangStreamData, fault receipt), then chain with the switches off, back on 3133.
 - Run: experiments/KIT-VK5-3133/series.sh. Evidence experiments/EXP3353-vk5/.
+
+EXP3352 HARDWARE ACTUAL 2026-12-26 (hang receipts on, restart on the standing pair, 30.0.3133.0 bound): chain end 10:59:32Z rc 0, BOOT PASS, contract the same, hypervisor counts 0, both switches read back as 1, net and Wi-Fi up, dwm 1400.
+
+EXP3353 HARDWARE ACTUAL 2026-12-26 (Vulkan step 4c, first draws on 30.0.3133.0, boot EXP3352-vis, 11:00:04Z to 11:17:01Z, owner at the machine)
+- SERIES_PASS, nine commands, each once, no second try: order check of 14, 15, 1 without sending; then on the GPU 14 (copy alone), 15 (one target, one command buffer), 1 (one target), 6 (no target), 5 (depth only), 2 (depth and stencil), 3 (four targets), 4 (four samples and a resolve). Every one ended with every pixel right and STEP4 PASS, all inspected jobs checked completely.
+- Health after every command: 0 resets, 0 timeouts, 0 bugchecks, dwm 1400 the same, GPU fault count 0 before and after, refusal receipts absent before and after.
+- Verdict: the hypothesis is confirmed in its practical part. The copy that hung in EXP3322 finishes and is right with the library built from c1bde4d03. Two things differ from EXP3322 besides the library, the package 3133 and the receipt switches, so the flag of the texture descriptor is the most likely cause and not proven alone.
+- LIMITS: every draw ran one time in one small test program. Draws 7 to 13, repeats, a window with a swap chain and real Vulkan programs were not run.
+- Tool note: the line NEW of state.ps1 does not filter by the event number and lists old events. The verdict does not use it.
