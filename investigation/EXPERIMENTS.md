@@ -113779,3 +113779,9 @@ EXP3358 HARDWARE BEFORE 2026-12-26T11:45:34Z: does the wrong frame of EXP3357 C 
 - LIMITS: the Mac runs a test suite and the captures cost time, so frame rates are information only. A fault of single frames can fall between two captures.
 - STOP: reset, bugcheck, dwm restarted, saves changed, refusal receipt changed. RECOVERY: end the game, the switch ends with it; 3132, then 3119.
 - Tool .local/bench-tools/p2cache, SHA256SUMS sha256 67a34f16d414230df3a80060d95d9f96ec651beea8bff0e0e3f528ee233f94f1. Evidence .local/experiments/EXP3358-p2pics/ (pictures local only).
+
+EXP3357 CORRECTION 2026-12-26T11:47:25Z: the compile lines are mostly waiting for the GPU, not compile work (found by the architect's source worker, checked in the same logs with lock.py).
+- In C the interval between vertex and pixel program is 9.9 s in the 520 long cases, and 8.9 s of it are measure-slow-buffer-wait rows of kind 1 (pfnLockCb). A2 8.7 of 11.1 s, D 8.4 of 11.4 s, E 8.9 of 11.4 s.
+- On the presenting thread the compile lines hold 6.4 to 6.7 s of such waits in A2, C and E, almost all later than 5 s after the start of the recording. So the statement that the vertex program is processed again about 8 times is withdrawn.
+- In the first 5 s it is different: in E 827 ms of compile lines hold 53 ms of lock waits. There it is real compile work, and with the filled cache it was 323 ms, 106 ms of them lock waits.
+- EXP3356 stands: its 792 ms gap is in this first part, and in its 305 ms gap the thread ran 247 ms.
