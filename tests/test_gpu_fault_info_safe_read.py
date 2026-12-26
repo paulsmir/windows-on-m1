@@ -320,9 +320,17 @@ class SafeFaultInfoRead(unittest.TestCase):
         reset = body(BACKEND, 'AdmissionFwRestartResetKmdState')
         self.assertIn('runtime->HaltResumed = FALSE;', reset)
         self.assertIn('runtime->HaltEventTakenAsOld = FALSE;', reset)
-        poll = BACKEND[BACKEND.index('AdmissionTdrDrillTake(adapter, &description)'):]
-        self.assertLess(poll.index('AdmissionLateHaltPoll(runtime);'),
-                        poll.index('AppleAgxPlatformProviderPoll('))
+        # Each job starts its own 100 ms, and an event still in the ring is
+        # handled before the late look (else its FAULT_INFO read is lost).
+        self.assertEqual(BACKEND.count('AdmissionLateHaltPoll(runtime);'), 1)
+        job = BACKEND[BACKEND.index('AdmissionTdrDrillTake(adapter, &description)'):]
+        order = [job.index(text) for text in (
+            'runtime->LateHaltSinceMs = 0ULL;',
+            'while (runtime->Backend.Phase == AppleAgxBackendRuntimeSubmitted',
+            'AppleAgxPlatformProviderPoll(', 'AdmissionLateHaltPoll(runtime);')]
+        self.assertEqual(order, sorted(order))
+        between = job[order[2]:order[3]]
+        self.assertRegex(between, r'break;\s*\}\s*/\*[^/]*\*/\s*$')
 
 
 if __name__ == '__main__':

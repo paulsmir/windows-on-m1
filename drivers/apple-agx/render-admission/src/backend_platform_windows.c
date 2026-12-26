@@ -8574,6 +8574,9 @@ AdoptedKicked:
     InterlockedCompareExchange(&adapter->SchedulerFaulted, 0x40000L | __LINE__, 0);
   }
 #endif
+  /* The 100 ms of a late halt are counted within one job: a time left by an
+   * earlier job would resume at the first poll. */
+  runtime->LateHaltSinceMs = 0ULL;
   /* rc102: the job ends when the backend no longer holds it as its pending
    * job (at depth 2 its successor may be pending right after). */
   while (runtime->Backend.Phase == AppleAgxBackendRuntimeSubmitted &&
@@ -8598,7 +8601,6 @@ AdoptedKicked:
       APPLE_AGX_G13_QUEUE_RUNTIME_RESULT queued;
       (void)AdmissionTdrHaltPendingResolve(runtime, &queued);
     }
-    AdmissionLateHaltPoll(runtime);
 #if ADMISSION_JOB_AHEAD_BUILD
     /* rc90 step 2: bind the successor while this job runs; a refusal is
      * retried at the next poll until it binds, fails or is dropped. */
@@ -8730,6 +8732,9 @@ AdoptedKicked:
       InterlockedCompareExchange(&adapter->SchedulerFaulted, 0x40000L | __LINE__, 0);
       break;
     }
+    /* After the events of this poll: a halt whose event was still in the ring
+     * is resumed by it, with its FAULT_INFO read. */
+    AdmissionLateHaltPoll(runtime);
     UNREFERENCED_PARAMETER(drained);
     UNREFERENCED_PARAMETER(completed);
 #if defined(APPLE_AGX_SUBMIT_QUALIFICATION)
