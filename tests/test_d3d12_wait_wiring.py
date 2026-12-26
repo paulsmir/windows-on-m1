@@ -36,8 +36,9 @@ struct Lock {void *pData;struct {unsigned Value;} Flags;};
 static int cb(void *,Lock *p){assert(standing);++calls;p->pData=(void *)22;return 7;}
 struct Callbacks {int (*pfnLockCb)(void *,Lock *);};
 struct Device {Callbacks *KernelCallbacks;struct {void *handle;}RuntimeDevice;};
+static bool AdmissionUmdScreenLock2(Device *,unsigned *,Lock *){assert(!"the switch is off");return false;}
 static void test(void *privateStaging){
- Lock lock={};lock.Flags.Value=16;int result=-1;Callbacks callbacks{cb};Device d{&callbacks,{}};Device *device=&d;unsigned *buffer=&::buffer;
+ bool lock2=false;Lock lock={};lock.Flags.Value=16;int result=-1;Callbacks callbacks{cb};Device d{&callbacks,{}};Device *device=&d;unsigned *buffer=&::buffer;
 '''+s[start:end]+'''
  if(privateStaging){assert(result==0 && lock.pData==privateStaging);}
  else{assert(result==7 && lock.pData==(void*)22);}

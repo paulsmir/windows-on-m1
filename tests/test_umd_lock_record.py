@@ -7,7 +7,7 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 - a thread that holds something in the kernel missing from the record, one that
   ended or returned still named, or a nested site that frees the outer one;
 - a line for a short call, or a long one without its line;
-- a new pfnLockCb of the screen or staging path without a record.
+- a new pfnLockCb or pfnLock2Cb without a record.
 The driver's own functions run, with real threads.
 """
 import re
@@ -40,8 +40,9 @@ typedef unsigned long long ULONGLONG; typedef union { LONGLONG QuadPart; } LARGE
 #define ARRAYSIZE(a) (sizeof(a) / sizeof((a)[0]))
 struct ADMISSION_UMD_SCREEN_BUFFER { BOOL Resident, Mapped, SystemDirect, Direct, GpuWritten, Borrowed; UINT SubmissionHolds, ClassId;
   uint64_t Token, Bytes, LastUseFence; const void *NativeBo; };
+typedef uintptr_t ULONG_PTR; struct CRITICAL_SECTION { void *OwningThread; };
 struct ADMISSION_UMD_DEVICE { uint64_t NextRenderFence; volatile uint64_t *RenderFenceAddress; volatile LONG64 RenderCompletedFence,
-  PagingDeferPending, PagingDeferDone; };
+  PagingDeferPending, PagingDeferDone; const CRITICAL_SECTION *OwnerLock; };
 static std::atomic<LONGLONG> now{24}; static std::atomic<ULONGLONG> tick{0xfffffff0ull}; /* the low 32 bits wrap in this test */
 static bool measure; static unsigned clocks;
 static BOOL AdmissionUmdMeasureEnabled() { return measure; }
@@ -68,7 +69,7 @@ struct Stand { /* a thread that stands at its sites until the end */
 };
 static unsigned used() { unsigned n = 0; for (auto &e : AgxUmdKernelThreads.Entry) n += e.Thread != 0; return n; }
 int main() {
-  volatile uint64_t gpu = 39; ADMISSION_UMD_DEVICE d = {41, &gpu, 7, 12, 11}; int bo;
+  volatile uint64_t gpu = 39; CRITICAL_SECTION owner = {(void *)(uintptr_t)4242}; ADMISSION_UMD_DEVICE d = {41, &gpu, 7, 12, 11, &owner}; int bo;
   ADMISSION_UMD_SCREEN_BUFFER s = {1, 0, 1, 0, 0, 0, 1, 3, 0x1234, 65536, 40, &bo};
   static_assert(sizeof(AgxUmdKernelThread) == (sizeof(long) == 4 ? 64 : 72), "one line in Windows");
   {
@@ -82,7 +83,7 @@ int main() {
       assert(!memcmp(&c->Magic, "AGXLOCK1", 8) && c->State == AgxUmdLockInKernel && c->Thread == GetCurrentThreadId() && c->Site == AgxWaitLock);
       assert(c->Allocation == 0x4000abc0 && c->LockFlags == 16 && c->Token == 0x1234 && c->Bytes == 65536 && c->ClassId == 3);
       assert(c->Buffer == (AgxUmdLockResident | AgxUmdLockSystemDirect | AgxUmdLockSubmitted | AgxUmdLockComplete));
-      assert(c->LastUse == 40 && c->Submitted == 41 && c->Completed == 39 && c->PagingPending == 12 && c->PagingDone == 11 && c->Start == now);
+      assert(c->LastUse == 40 && c->Submitted == 41 && c->Completed == 39 && c->PagingPending == 12 && c->PagingDone == 11 && c->Start == now && c->Holder == 4242);
       assert(c->OtherCount == 2 && c->Others[0].Thread == held.id && c->Others[0].Ms == 520 && c->Others[1].Thread == young.id && c->Others[1].Ms == 20);
       assert(c->Others[0].Site == (AgxUmdKernelDeallocate | AgxWaitOwnerLock << 16) && c->Others[1].Site == (AgxWaitSubmit | AgxWaitSubmit << 16));
     }
@@ -94,7 +95,7 @@ int main() {
     assert(rows.size() == 2 && rows[0].stage == "measure-lock-stall-wait" && rows[1].stage == "measure-lock-stall-end-wait");
     const auto &v = rows[0].v, &e = rows[1].v;
     assert(rows[0].hr == -5 && v[0] == AgxWaitLock && v[1] == 76000000 && v[2] == r.Sequence && v[3] == 5 && v[7] == 0x1234 && v[8] == 64 &&
-           v[9] == 40 && v[10] == 41 && v[11] == 41 && v[15] == 2 && v[16] == held.id && v[18] == 520);
+           v[9] == 40 && v[10] == 41 && v[11] == 41 && v[15] == 2 && v[16] == held.id && v[18] == 520 && v.size() == 32 && v[31] == 4242);
     assert(e[0] == r.Sequence && e[1] == 43 && e[2] == 42 && e[5] == 2 && e[6] == held.id && e[8] == 76520);
     assert(used() == 2); /* this thread is out again */
   }
@@ -116,7 +117,12 @@ int main() {
   AdmissionUmdLockEnd(&late, &d, 0); AdmissionUmdLockEnd(&stuck, &d, 0); assert(kept.State == AgxUmdLockReturned);
   s.NativeBo = nullptr; d.RenderFenceAddress = nullptr; AdmissionUmdLockBegin(&again, &d, &s, AgxWaitLock, 1, 16); /* in its creation: class and size tell */
   assert(!(again.Buffer & AgxUmdLockComplete) && again.ClassId == 3 && again.Bytes == 65536 && again.Completed == 7);
-  assert(rows.size() == 2); return 0; }
+  assert(rows.size() == 2);
+  /* a heap outside our buffers: no device, no slot, nothing left of an earlier record */
+  AdmissionUmdLockBegin(&again, nullptr, nullptr, AgxUmdKernelHeapLock, 9, 16);
+  assert(again.Allocation == 9 && again.Site == AgxUmdKernelHeapLock && !again.Token && !again.Bytes && !again.Buffer && !again.Holder && !again.Submitted && !again.Completed);
+  now += 24000000ll * 2; AdmissionUmdLockEnd(&again, nullptr, 0); assert(rows.size() == 4 && rows[2].v[3] == 9 && rows[3].v[1] == 0);
+  return 0; }
 '''
 
 
@@ -140,13 +146,13 @@ class LockRecord(unittest.TestCase):
 
     def test_every_buffer_lock_has_a_record(self):
         calls = 0
-        for text in (GPUVA, SCREEN):
-            for call in re.finditer(r'->pfnLockCb\(', text):
+        for text in (GPUVA, SCREEN, (ROOT / 'drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp').read_text()):
+            for call in re.finditer(r'->pfnLock2?Cb\(', text):
                 calls += 1
                 before, after = text[max(0, call.start() - 500):call.start()], text[call.end():call.end() + 250]
                 self.assertIn('AdmissionUmdLockBegin(&record', before)
                 self.assertIn('AdmissionUmdLockEnd(&record', after)
-        self.assertEqual(calls, 3)
+        self.assertEqual(calls, 5)
 
 
 if __name__ == '__main__':

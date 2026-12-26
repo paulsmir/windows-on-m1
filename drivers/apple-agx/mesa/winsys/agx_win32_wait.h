@@ -50,10 +50,13 @@ void AdmissionUmdSlowWaitEnd(void *device, unsigned kind, unsigned site,
 int AdmissionUmdWaitOutside(void *device, int leave);
 /* What each thread of the process is doing in our kernel calls and waits,
  * always on: a thread that stands is not alone, and the one that holds what it
- * waits for is named here. An entry belongs to a thread only between its
- * outermost Enter and Leave, so a thread that ends leaves none. Sites are
- * AgxWaitSite, or AgxUmdKernelSite for calls without a wait site. Calls the
- * runtime makes itself are not here. Read without a lock: a snapshot. */
+ * waits for is here if it stands at one of our sites. It is NOT here if it
+ * computes, or is in a kernel call without a site (some unlocks and
+ * deallocations): the lock record's Holder names the thread that has the
+ * owner's lock. An entry belongs to a thread only between its outermost Enter
+ * and Leave, so a thread that ends leaves none. Sites are AgxWaitSite, or
+ * AgxUmdKernelSite for calls without a wait site. Calls the runtime makes
+ * itself are not here. Read without a lock: a snapshot. */
 enum AgxUmdKernelSite {
   AgxUmdKernelDeallocate = 64, AgxUmdKernelUnlock, AgxUmdKernelSignal,
   AgxUmdKernelQueueWait, AgxUmdKernelQueueSignal, AgxUmdKernelHeapLock
@@ -79,8 +82,8 @@ struct AgxUmdKernelOther { unsigned Thread, Site, Ms; };
 /* The other threads, the longest standing first; returns how many there are. */
 unsigned AdmissionUmdKernelOthers(struct AgxUmdKernelOther *out, unsigned limit);
 
-/* A pfnLockCb, written BEFORE the call enters the kernel, always on (EXP3331:
- * one stood 76.5 s and nothing told for what). One copy is on the caller's
+/* A pfnLockCb or pfnLock2Cb, written BEFORE the call enters the kernel, always
+ * on (EXP3331: one stood 76.5 s and nothing told for what). One copy is on the caller's
  * stack, so a dump of the stacks alone holds it. The other is in
  * AgxUmdLockRecords, where a call that has not returned is never overwritten.
  * Search a dump for "AGXLOCK1". A call of more than 1 s also writes
@@ -94,10 +97,11 @@ enum AgxUmdLockBuffer { /* Buffer */
   AgxUmdLockDirect = 8, AgxUmdLockGpuWritten = 16, AgxUmdLockSubmitted = 32,
   AgxUmdLockBorrowed = 64, AgxUmdLockComplete = 128 /* its creation is finished */
 };
+#define AGX_UMD_LOCK_WAY2 0x80000000u /* in LockFlags: pfnLock2Cb, which has no flags */
 struct AgxUmdLockRecord {
   unsigned long long Magic;
   volatile long State; /* AgxUmdLockState */
-  unsigned Sequence, Thread, Site; /* AgxWaitLock, -Hash or -Transfer */
+  unsigned Sequence, Thread, Site; /* AgxWaitLock, -Hash, -Transfer or AgxUmdKernelHeapLock */
   unsigned Allocation, LockFlags, ClassId, Buffer;
   unsigned long long Token, Bytes;
   unsigned long long LastUse; /* render fence of the buffer's last submission, 0: none */
@@ -107,6 +111,7 @@ struct AgxUmdLockRecord {
   int Result, Entry;
   unsigned OtherCount;
   struct AgxUmdKernelOther Others[AGX_UMD_LOCK_OTHERS];
+  unsigned Holder; /* thread that has the owner's lock, 0: none or unknown */
 };
 extern struct AgxUmdLockRecord AgxUmdLockRecords[AGX_UMD_LOCK_RECORDS];
 void AdmissionUmdLockBegin(struct AgxUmdLockRecord *record, const void *device,

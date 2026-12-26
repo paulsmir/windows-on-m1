@@ -361,7 +361,7 @@ using D3DKMT_HANDLE=unsigned;
 #define ADMISSION_UMD_ADAPTER_MAGIC 123u
 #define AppleAgxWin32BufferGpuWrite 8u
 struct ADMISSION_UMD_SCREEN_BUFFER {bool Active,Transition,CopyHeld,Direct,WrittenPrimary;
- uint64_t Token,CanonicalGpuVa,Bytes,LastUseFence,NativeReadyToken;UINT KernelAllocation,Flags,SubmissionHolds;};
+ uint64_t Token,CanonicalGpuVa,Bytes,LastUseFence,NativeReadyToken;int ProofDeferred;UINT KernelAllocation,Flags,SubmissionHolds;};
 struct D3DDDICB_SUBMITCOMMAND {UINT NumPrimaries,WrittenPrimaries[16];uint64_t Commands;
  UINT CommandLength,BroadcastContextCount,BroadcastContext[1],PrivateDriverDataSize,RenderCBSequence;void *pPrivateDriverData;};
 struct D3DDDICB_ESCAPE {UINT hDevice,hContext;struct {UINT Value;} Flags;void *pPrivateDriverData;UINT PrivateDriverDataSize;};

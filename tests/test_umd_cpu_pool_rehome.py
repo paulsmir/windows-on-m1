@@ -246,7 +246,7 @@ struct ADMISSION_UMD_SCREEN_BUFFER {
  uint64_t Token; BOOL Active,Transition,CopyHeld,Direct,Mapped,Resident,Borrowed,
  KmtResidencyHeld,HeapStaging,SystemDirect,WrittenPrimary; UINT SourceHolds,SubmissionHolds,Flags,ClassId;
  D3DKMT_HANDLE KernelAllocation,StagingAllocation; BYTE *PrivateStaging,*NativeStagingAddress;
- uint64_t CanonicalGpuVa,Bytes,LastUseFence,TrimRecency,NativeReadyToken; void *LockedBase;
+ uint64_t CanonicalGpuVa,Bytes,LastUseFence,TrimRecency,NativeReadyToken;BOOL ProofDeferred; void *LockedBase;
 };
 struct D3DDDI_MAKERESIDENT { struct { UINT CantTrimFurther, MustSucceed; } Flags; HANDLE hPagingQueue;
  UINT NumAllocations; const D3DKMT_HANDLE *AllocationList; const UINT *PriorityList;
@@ -311,6 +311,7 @@ static unsigned where[3], refcount[3], pending_evict[3];
 static uint64_t pool_free;           /* free bytes in segment 3 */
 static bool stuck_eviction;          /* VidMm never processes an eviction */
 static bool keep_demoting;           /* someone else refills the pool */
+static unsigned demote_next;         /* so many page-ins still land outside */
 static bool leaves_withheld;         /* pool PTEs whose native leaves never publish */
 static unsigned makes, eager_evicts, lazy_evicts, touches, jobs;
 static unsigned index_of(D3DKMT_HANDLE h) {for(unsigned i=0;i<3;++i) if(handle_of[i]==h) return i; assert(!"handle");return 0;}
@@ -325,7 +326,7 @@ static HRESULT make_cb(HANDLE,D3DDDI_MAKERESIDENT *r) {
  for(UINT k=0;k<r->NumAllocations;++k) {
   unsigned i=index_of(r->AllocationList[k]);++makes;++refcount[i];
   pending_evict[i]=0;                       /* a queued eviction is cancelled */
-  if(where[i]==PLACE_NONE) place(i,pool_free>=65536 && !keep_demoting ? PLACE_POOL : PLACE_SYSTEM);
+  if(where[i]==PLACE_NONE) place(i,pool_free>=65536 && !keep_demoting && !(demote_next && demote_next--) ? PLACE_POOL : PLACE_SYSTEM);
  }
  r->PagingFenceValue=77;return E_PENDING;
 }
@@ -377,7 +378,7 @@ static void init(ADMISSION_UMD_DEVICE &d) {
  d.DirectCpuPool=TRUE;
  kmd_init();
  for(unsigned i=0;i<3;++i) {where[i]=PLACE_POOL;refcount[i]=1;pending_evict[i]=0;}
- pool_free=0;stuck_eviction=keep_demoting=leaves_withheld=false;
+ demote_next=0;pool_free=0;stuck_eviction=keep_demoting=leaves_withheld=false;
  makes=evicts=eager_evicts=lazy_evicts=touches=jobs=sleeps=rehome_receipts=0;
  render_waited=0;evicts_before_wait=~0u;
  auto &cmd=d.ScreenBuffers[0];cmd.Active=TRUE;cmd.Token=100;cmd.CanonicalGpuVa=0x10000;
@@ -595,6 +596,28 @@ class CpuPoolRehome(unittest.TestCase):
  d.ScreenBuffers[2].Active=d.ScreenBuffers[3].Active=FALSE;
  assert(!AdmissionUmdGpuvaValidateCpuPoolMap(&d,101) && d.GpuvaFailure==E_OUTOFMEMORY);
  assert(makes==ADMISSION_UMD_REHOME_ROUNDS && !d.DrawTerminal && heap.Resident);
+''')
+
+    def test_a_proof_left_to_the_submission_brings_its_repairs(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? APPLE_AGX_D3D12_LOCK2=2
+        leaves the pool proof of a map to the first submission. At the map each
+        buffer had its own repair rounds; if several such buffers of one
+        submission shared the two rounds of an ordinary one, a buffer that lands
+        outside the pool would cost the device. Without a deferred proof nothing
+        changes, and the repairs stay bounded."""
+        self.build(r'''
+ for(unsigned deferred=0;deferred<2;++deferred) {
+  init(d);place(0,PLACE_SYSTEM);demote_next=3;hold(d);d.ScreenBuffers[1].ProofDeferred=deferred;
+  assert(submit(&d,nullptr,0,0x10000,256,&private_data,4,&fence)==(int)deferred && jobs==deferred && !d.DrawTerminal);
+  assert(makes==(deferred ? 4u : 2u) && d.ScreenBuffers[1].ProofDeferred==FALSE);
+  if(!deferred) continue;
+  assert(where[0]==PLACE_POOL);
+  /* proved once, it is an ordinary buffer again */
+  release(d);place(0,PLACE_SYSTEM);demote_next=3;hold(d);
+  assert(!submit(&d,nullptr,0,0x10000,256,&private_data,4,&fence) && makes==6 && d.GpuvaFailure==E_OUTOFMEMORY);
+ }
+ init(d);place(0,PLACE_SYSTEM);keep_demoting=true;hold(d);d.ScreenBuffers[1].ProofDeferred=TRUE;
+ assert(!submit(&d,nullptr,0,0x10000,256,&private_data,4,&fence) && !jobs && makes==4 && !d.DrawTerminal && d.GpuvaFailure==E_OUTOFMEMORY);
 ''')
 
     def test_placement_census_is_not_a_readiness_proof(self):

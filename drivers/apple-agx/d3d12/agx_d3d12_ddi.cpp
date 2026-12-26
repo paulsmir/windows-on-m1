@@ -3195,7 +3195,14 @@ static HRESULT APIENTRY MapHeap(D3D12DDI_HDEVICE handle, D3D12DDI_HHEAP heap_han
         HRESULT hr;
         {
             AgxUmdKernelScope scope(AgxUmdKernelHeapLock);
+#ifdef APPLE_AGX_GPUVA_WINSYS
+            AgxUmdLockRecord record;
+            AdmissionUmdLockBegin(&record, nullptr, nullptr, AgxUmdKernelHeapLock, lock.hAllocation, lock.Flags.Value);
+#endif
             hr = device->kernel->pfnLockCb(device->runtime.handle, &lock);
+#ifdef APPLE_AGX_GPUVA_WINSYS
+            AdmissionUmdLockEnd(&record, nullptr, hr);
+#endif
         }
         if (FAILED(hr) || !lock.pData) return FAILED(hr) ? hr : E_FAIL;
         heap->cpu = lock.pData;

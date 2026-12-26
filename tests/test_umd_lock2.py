@@ -1,0 +1,115 @@
+"""APPLE_AGX_D3D12_LOCK2: pfnLock2Cb for buffers that are proven idle.
+
+WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+- pfnLock2Cb on a buffer the GPU may still use: that call does not wait, so the
+  CPU would write into running work;
+- a removed device (its fence reads all ones) taken as a proof that it is idle;
+- a buffer unlocked with the call of the other way, or locked both ways: the
+  kernel refuses the one, and the other leaves the address locked for ever;
+- a refused pfnLock2Cb that loses the map instead of falling back;
+- the map-time proof left out for a buffer that is known to be outside the pool,
+  or without the submission being told to bring the repairs for it;
+- any change at all while the switch is 0.
+The production map, unmap, lock, unlock and proof bodies run against a kernel
+that keeps the lock kind of the allocation and knows what the GPU still uses.
+"""
+import re
+import unittest
+
+import test_umd_direct_map_residency as residency
+from test_umd_cpu_pool_rehome import UMD as GPUVA
+from test_umd_deallocated_slot_no_evict import function
+
+SCREEN = (GPUVA.parent / 'umd_win32_screen.c').read_text()
+
+BODY = '#define _WIN64 1\n' + residency.EXTRA[:residency.EXTRA.index('int main() {')] + r'''
+static int kind; /* what the kernel holds: 0 none, 1 Lock, 2 Lock2 */
+static unsigned one, two, un1, un2, refuse2, null2, placed_out, unpublished;
+static unsigned long long gpu, busy_until; /* the work that uses the buffer */
+static HRESULT k_lock(HANDLE, D3DDDICB_LOCK *r) {
+ assert(!kind && lock_outside); ++one; ++locks; gpu = gpu < busy_until ? busy_until : gpu; /* it waits */
+ kind = 1; r->pData = data; return S_OK; }
+static HRESULT k_unlock(HANDLE, D3DDDICB_UNLOCK *r) {
+ assert(kind == 1 && r->NumAllocations == 1 && *r->phAllocations == 0x100); ++un1; if (fail_unlock) return E_FAIL; kind = 0; return S_OK; }
+static HRESULT k_lock2(HANDLE, D3DDDICB_LOCK2 *r) {
+ assert(!kind && lock_outside && r->hAllocation == 0x100 && !r->Flags.Value); ++two; locks += !refuse2 && !null2;
+ assert(gpu != ~0ull && gpu >= busy_until && "Lock2 on a buffer the GPU still uses");
+ if (refuse2) return E_FAIL; kind = 2; r->pData = null2 ? NULL : data; return S_OK; }
+static HRESULT k_unlock2(HANDLE, D3DDDICB_UNLOCK2 *r) {
+ assert(kind == 2 && r->hAllocation == 0x100); ++un2; if (fail_unlock) return E_FAIL; kind = 0; return S_OK; }
+static HRESULT k_query(HANDLE, D3DDDICB_ESCAPE *e) {
+ ++queries; auto *q = (APPLE_AGX_G3_NATIVE_QUERY *)e->pPrivateDriverData; assert(kind);
+ if (escape_fail) return E_FAIL;
+ if (q->Version == APPLE_AGX_G3_NATIVE_QUERY_PLACEMENT_VERSION) {
+  q->Reserved2 = placed_out ? 3ull << 32 | 5 : unpublished ? 0 : 8;
+  q->Ready = !placed_out && !unpublished;
+  q->Reason = placed_out ? APPLE_AGX_G3_NATIVE_QUERY_NOT_POOL : unpublished ? APPLE_AGX_G3_NATIVE_QUERY_NOT_RESIDENT : 0;
+  return S_OK; }
+ q->Ready = !reject_pool; q->Reason = reject_pool ? 0x102u : 0u; return S_OK; }
+struct Bench {
+ CB cb = {}; ADAPTER a = {ADMISSION_UMD_ADAPTER_MAGIC, {(HANDLE)1}}; ADMISSION_UMD_DEVICE d = {}; SLOT &s; void *address = NULL;
+ explicit Bench(UINT mode) : s(d.ScreenBuffers[0]) {
+  cb.pfnMakeResidentCb = mk; cb.pfnEvictCb = ev; cb.pfnLockCb = k_lock; cb.pfnUnlockCb = k_unlock; cb.pfnEscapeCb = k_query;
+  cb.pfnLock2Cb = k_lock2; cb.pfnUnlock2Cb = k_unlock2;
+  d.Magic = ADMISSION_UMD_DEVICE_MAGIC; d.PagingQueue = (HANDLE)1; d.KernelCallbacks = &cb; d.DirectCpuPool = TRUE; d.Adapter = &a;
+  d.KernelContext = (HANDLE)2; d.RuntimeDevice.handle = (HANDLE)3; d.RenderFenceAddress = &gpu; d.Lock2Mode = mode; current = &d;
+  s.Active = TRUE; s.Token = 10; s.KernelAllocation = 0x100; s.SystemDirect = TRUE; s.Bytes = 65536; s.Flags = 3; s.CanonicalGpuVa = 0x10000; s.Resident = TRUE;
+  kind = 0; one = two = un1 = un2 = refuse2 = null2 = placed_out = unpublished = locks = lock_receipts = queries = touches = 0; gpu = 100; busy_until = 0;
+  reject_pool = escape_fail = fail_unlock = deferred = touch_fail = touch_refuse = false; }
+ int map() { return AdmissionUmdScreenMapBuffer(&d, 10, 0, 4, 3, &address); }
+ int unmap() { return AdmissionUmdScreenUnmapBuffer(&d, 10); }
+ void way(unsigned l, unsigned l2) { /* one whole map and unmap */
+  one = two = un1 = un2 = 0; assert(map() && address == data && s.Mapped && !s.Transition && s.Lock2Held == (l2 != 0 && !l));
+  assert(unmap() && !s.Mapped && !s.Lock2Held && !kind && one == l && two == l2 && un1 == l && un2 == (l ? 0 : l2)); }
+};
+int main() {
+ { Bench b(0); b.way(1, 0); assert(touches == 1 && queries == 1 && !b.s.ProofDeferred); }          /* the switch off: as before */
+ { Bench b(1); b.way(0, 1); assert(touches == 1 && queries == 1 && !b.s.ProofDeferred); }          /* never used; proof kept */
+ { Bench b(1); b.s.LastUseFence = busy_until = 100; b.way(0, 1); }                                  /* its last work just ended */
+ { Bench b(1); b.s.LastUseFence = busy_until = 101; b.way(1, 0); }                                  /* still running */
+ { Bench b(1); b.s.LastUseFence = busy_until = 90; gpu = ~0ull; b.way(1, 0); }                      /* removed: proves nothing */
+ { Bench b(1); b.d.RenderFenceAddress = NULL; b.s.LastUseFence = busy_until = 90; b.d.RenderCompletedFence = 89; b.way(1, 0);
+   b.d.RenderCompletedFence = 90; b.way(0, 1); }
+ { Bench b(1); b.s.Flags |= AppleAgxWin32BufferShareable; b.way(1, 0); }
+ { Bench b(1); b.s.Borrowed = TRUE; b.way(1, 0); }
+ { Bench b(1); b.cb.pfnLock2Cb = NULL; b.way(1, 0); }
+ { Bench b(1); b.cb.pfnUnlock2Cb = NULL; b.way(1, 0); }
+ /* refused: the old call maps it; four in a row and the device stops asking */
+ { Bench b(1); refuse2 = 1; for (int i = 0; i < 3; ++i) b.way(1, 1); refuse2 = 0; b.way(0, 1); refuse2 = 1;
+   for (int i = 0; i < 4; ++i) b.way(1, 1); refuse2 = 0; b.way(1, 0); }
+ { Bench b(1); null2 = 1; assert(b.map() && b.address == data && kind == 1 && un2 == 1 && !b.s.Lock2Held && b.unmap() && un1 == 1); }
+ /* the map is refused after the lock: the matching unlock, also when it fails first */
+ { Bench b(1); reject_pool = true; assert(!b.map() && !kind && un2 == 1 && !un1 && !b.s.Lock2Held && !b.d.DrawTerminal); }
+ { Bench b(1); reject_pool = fail_unlock = true; assert(!b.map() && b.d.DrawTerminal && b.s.Lock2Held && kind == 2); fail_unlock = false; assert(b.unmap() && !kind && un2 == 2 && !un1); }
+ { Bench b(1); assert(b.map()); fail_unlock = true; assert(!b.unmap() && b.s.Mapped && b.s.Lock2Held); fail_unlock = false; assert(b.unmap() && !kind && !un1); }
+ /* 2: no touch and no proof here, and the submission is told */
+ for (unsigned u = 0; u < 2; ++u) { Bench b(2); unpublished = u; b.way(0, 1); assert(!touches && queries == 1 && b.s.ProofDeferred); }
+ { Bench b(2); placed_out = 1; b.way(0, 1); assert(touches == 1 && queries == 2 && !b.s.ProofDeferred); } /* known to be outside: now */
+ { Bench b(2); placed_out = 1; reject_pool = true; assert(!b.map() && b.d.LastScreenError == E_OUTOFMEMORY && !kind); }
+ { Bench b(2); escape_fail = true; assert(!b.map() && !b.s.ProofDeferred && !kind); }
+ { Bench b(2); b.s.LastUseFence = busy_until = 101; b.way(1, 0); assert(touches == 1 && !b.s.ProofDeferred); } /* the old lock keeps the old proof */
+ puts("lock2: PASS");
+}
+'''
+
+
+class Lock2(unittest.TestCase):
+    def test_only_idle_buffers_and_always_the_matching_unlock(self):
+        residency.DirectMapResidency.run_replay(self, BODY)
+
+    def test_the_submission_brings_two_repairs_for_each_deferred_proof(self):
+        ready = function(GPUVA.read_text(), 'native_held_ready')
+        self.assertRegex(ready, r'!counted && slot->ProofDeferred\) rounds \+= ADMISSION_UMD_REHOME_ROUNDS')
+        self.assertIn('attempt < 2u + rounds', ready)
+        self.assertIn('rehomes < rounds', ready)
+        self.assertRegex(ready, r'NativeReadyToken = q->Reserved2;\s*slot->ProofDeferred = FALSE;')
+
+    def test_no_unlock_of_a_mapped_buffer_past_the_matching_helper(self):
+        calls = re.findall(r'->pfnUnlock(2?)Cb\(', SCREEN)
+        batch = function(SCREEN, 'AdmissionUmdScreenPrepareSubmissionMaps')
+        self.assertEqual(sorted(calls), ['', '', '2'])  # the helper's two and the batch
+        self.assertIn('if (!buffers[index]->Lock2Held) locked[legacy++]', batch)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -2332,6 +2332,14 @@ extern "C" HRESULT AgxD3d12OwnerCreate(const AGX_D3D12_OWNER_ARGS *args, AGX_D3D
 #endif
     owner->Runtime.CreateOutside = owner_create_outside;
     owner->Runtime.WaitOutside = owner_wait_outside;
+    owner->Runtime.OwnerLock = &owner->Lock;
+#ifdef APPLE_AGX_GPUVA_WINSYS
+    char lock2[2] = {};
+    /* umd_lock2.h: exact 1 or 2; anything else is 0 */
+    owner->Runtime.Lock2Mode =
+        GetEnvironmentVariableA("APPLE_AGX_D3D12_LOCK2", lock2, sizeof(lock2)) == 1 &&
+                (lock2[0] == '1' || lock2[0] == '2') ? static_cast<UINT>(lock2[0] - '0') : ADMISSION_UMD_LOCK2_OFF;
+#endif
     owner->Runtime.NativeBoLabel = AgxWin32AsahiBoLabel;
     owner->Owner.Device = &owner->Runtime;
     owner->Owner.Backend = &owner->Backend;

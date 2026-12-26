@@ -964,8 +964,9 @@ void AdmissionUmdSlowWaitEnd(void *opaque, unsigned kind, unsigned site,
   AdmissionUmdDiagnostic("measure-slow-buffer-wait", S_OK, values, ARRAYSIZE(values));
 }
 
-/* The record of a pfnLockCb (agx_win32_wait.h). The slot stays the caller's: its
- * Transition is set, or it is in the submission being built. */
+/* The record of a pfnLockCb or pfnLock2Cb (agx_win32_wait.h). The slot stays the
+ * caller's: its Transition is set, or it is in the submission being built. A heap
+ * outside our buffers has neither a device nor a slot here: NULL. */
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -993,18 +994,26 @@ void AdmissionUmdLockBegin(struct AgxUmdLockRecord *record, const void *opaque,
   record->Site = site;
   record->Allocation = allocation;
   record->LockFlags = flags;
-  record->ClassId = (unsigned)slot->ClassId;
-  record->Buffer = (slot->Resident ? AgxUmdLockResident : 0u) | (slot->Mapped ? AgxUmdLockMapped : 0u) |
-      (slot->SystemDirect ? AgxUmdLockSystemDirect : 0u) | (slot->Direct ? AgxUmdLockDirect : 0u) |
-      (slot->GpuWritten ? AgxUmdLockGpuWritten : 0u) | (slot->SubmissionHolds ? AgxUmdLockSubmitted : 0u) |
-      (slot->Borrowed ? AgxUmdLockBorrowed : 0u) | (slot->NativeBo ? AgxUmdLockComplete : 0u);
-  record->Token = slot->Token;
-  record->Bytes = slot->Bytes;
-  record->LastUse = slot->LastUseFence;
-  record->Submitted = device->NextRenderFence;
-  record->Completed = lock_completed(device);
-  record->PagingPending = (unsigned long long)device->PagingDeferPending;
-  record->PagingDone = (unsigned long long)device->PagingDeferDone;
+  record->ClassId = record->Buffer = record->Holder = 0u;
+  record->Token = record->Bytes = record->LastUse = 0u;
+  record->Submitted = record->Completed = record->PagingPending = record->PagingDone = 0u;
+  if (slot) {
+    record->ClassId = (unsigned)slot->ClassId;
+    record->Buffer = (slot->Resident ? AgxUmdLockResident : 0u) | (slot->Mapped ? AgxUmdLockMapped : 0u) |
+        (slot->SystemDirect ? AgxUmdLockSystemDirect : 0u) | (slot->Direct ? AgxUmdLockDirect : 0u) |
+        (slot->GpuWritten ? AgxUmdLockGpuWritten : 0u) | (slot->SubmissionHolds ? AgxUmdLockSubmitted : 0u) |
+        (slot->Borrowed ? AgxUmdLockBorrowed : 0u) | (slot->NativeBo ? AgxUmdLockComplete : 0u);
+    record->Token = slot->Token;
+    record->Bytes = slot->Bytes;
+    record->LastUse = slot->LastUseFence;
+  }
+  if (device) {
+    record->Submitted = device->NextRenderFence;
+    record->Completed = lock_completed(device);
+    record->PagingPending = (unsigned long long)device->PagingDeferPending;
+    record->PagingDone = (unsigned long long)device->PagingDeferDone;
+    if (device->OwnerLock) record->Holder = (UINT)(ULONG_PTR)device->OwnerLock->OwningThread;
+  }
   record->Ticks = 0;
   record->Result = 0;
   record->Entry = -1;
@@ -1039,7 +1048,7 @@ void AdmissionUmdLockEnd(struct AgxUmdLockRecord *record, const void *opaque, lo
   const UINT us = qpc_us(record->Ticks);
   if (us <= 1000000u) return;
   /* what stood at the start: the five longest of the other threads */
-  UINT values[16u + 5u * 3u] = {record->Site, us, record->Sequence, record->Allocation, record->LockFlags,
+  UINT values[17u + 5u * 3u] = {record->Site, us, record->Sequence, record->Allocation, record->LockFlags,
       record->ClassId, record->Buffer, (UINT)record->Token, (UINT)(record->Bytes >> 10),
       (UINT)record->LastUse, (UINT)record->Submitted, (UINT)record->Completed,
       (UINT)record->PagingPending, (UINT)record->PagingDone, (UINT)result, record->OtherCount};
@@ -1048,13 +1057,19 @@ void AdmissionUmdLockEnd(struct AgxUmdLockRecord *record, const void *opaque, lo
     values[17u + 3u * i] = record->Others[i].Site;
     values[18u + 3u * i] = record->Others[i].Ms;
   }
+  values[31] = record->Holder;
   AdmissionUmdDiagnostic("measure-lock-stall-wait", (HRESULT)result, values, ARRAYSIZE(values));
   /* and at the end: {sequence, render fences submitted, completed, paging
    * fences pending, done, count, then thread, site, ms of each} */
   struct AgxUmdKernelOther others[AGX_UMD_LOCK_OTHERS];
   const unsigned count = AdmissionUmdKernelOthers(others, AGX_UMD_LOCK_OTHERS);
-  UINT end[6u + AGX_UMD_LOCK_OTHERS * 3u] = {record->Sequence, (UINT)device->NextRenderFence,
-      (UINT)lock_completed(device), (UINT)device->PagingDeferPending, (UINT)device->PagingDeferDone, count};
+  UINT end[6u + AGX_UMD_LOCK_OTHERS * 3u] = {record->Sequence, 0u, 0u, 0u, 0u, count};
+  if (device) {
+    end[1] = (UINT)device->NextRenderFence;
+    end[2] = (UINT)lock_completed(device);
+    end[3] = (UINT)device->PagingDeferPending;
+    end[4] = (UINT)device->PagingDeferDone;
+  }
   for (UINT i = 0u; i < AGX_UMD_LOCK_OTHERS && i < count; ++i) {
     end[6u + 3u * i] = others[i].Thread;
     end[7u + 3u * i] = others[i].Site;
@@ -2796,6 +2811,37 @@ int AdmissionUmdGpuvaRestoreCpuMapResidency(ADMISSION_UMD_DEVICE *device,
   return restore_residency(device,token);
 }
 
+/* APPLE_AGX_D3D12_LOCK2=2: 1 when the pool proof of this map may wait for the
+ * first submission. The CPU pointer is good without it: VidMm maps the CPU view
+ * wherever the pages are. native_held_ready proves every buffer of a submission
+ * again, with one touch for all that are not published yet. What the map-time
+ * proof adds is a clean refusal, so a buffer that already lies outside the pool,
+ * or that cannot be asked about, takes the old way. No wait here. */
+int AdmissionUmdGpuvaDeferCpuPoolMap(ADMISSION_UMD_DEVICE *device,
+                                     uint64_t token) {
+  APPLE_AGX_G3_NATIVE_QUERY q = {};
+  D3DKMT_HANDLE allocation = 0;
+  uint64_t va = 0, bytes = 0;
+  AcquireSRWLockShared(&device->ScreenBufferLock);
+  const auto *slot = find_slot(device, token);
+  if (device->DirectCpuPool && !device->DrawTerminal && !device->ScreenClosing &&
+      slot && slot->Active && slot->SystemDirect && slot->Transition && slot->Resident) {
+    allocation = slot->KernelAllocation;
+    va = slot->CanonicalGpuVa;
+    bytes = slot->Bytes;
+  }
+  ReleaseSRWLockShared(&device->ScreenBufferLock);
+  if (!allocation || !placement_query(device, allocation, va, bytes, &q) ||
+      (q.Reserved2 >> 32) != 0u ||
+      !(q.Ready == 1u || q.Reason == APPLE_AGX_G3_NATIVE_QUERY_NOT_RESIDENT)) return 0;
+  AcquireSRWLockExclusive(&device->ScreenBufferLock);
+  auto *mapped = find_slot(device, token);
+  if (mapped) mapped->ProofDeferred = TRUE;
+  ReleaseSRWLockExclusive(&device->ScreenBufferLock);
+  device->GpuvaFailure = S_OK;
+  return mapped != NULL;
+}
+
 /* RC25: called with a successful canonical CPU lock, before publishing its
  * pointer. A residency reference alone does not establish native placement.
  * v2 proves every original/native page is in the pool; old KMDs refuse v2.
@@ -3037,7 +3083,10 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va) 
   auto *indices = (UINT *)(wire + bytes);
   int ready = 0;
   unsigned rehomes = 0u, read_only_marks = 0u;
-  for (unsigned attempt = 0u; attempt < 2u + ADMISSION_UMD_REHOME_ROUNDS; ++attempt) {
+  /* A map whose proof was left to this submission brings its own repairs. */
+  unsigned rounds = ADMISSION_UMD_REHOME_ROUNDS;
+  bool counted = false;
+  for (unsigned attempt = 0u; attempt < 2u + rounds; ++attempt) {
     UINT total = 0u;
     bool valid = true;
     AcquireSRWLockShared(&device->ScreenBufferLock);
@@ -3051,6 +3100,7 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va) 
         valid = false;
         break;
       }
+      if (!counted && slot->ProofDeferred) rounds += ADMISSION_UMD_REHOME_ROUNDS;
       indices[total] = device->ScreenBuffers.Held.Items[i];
       auto *q = entry(total++);
       *q = {};
@@ -3064,6 +3114,7 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va) 
       q->Reserved2 = slot->NativeReadyToken;
     }
     ReleaseSRWLockShared(&device->ScreenBufferLock);
+    counted = true;
     if (!valid) break;
     if (!total) { ready = 1; break; }
     HRESULT hr = S_OK;
@@ -3098,8 +3149,10 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va) 
         const auto *q = entry(i);
         if (slot->Active && !slot->Transition && slot->CopyHeld &&
             slot->SubmissionHolds && slot->KernelAllocation == q->Allocation &&
-            slot->CanonicalGpuVa == q->GpuVa)
+            slot->CanonicalGpuVa == q->GpuVa) {
           slot->NativeReadyToken = q->Reserved2;
+          slot->ProofDeferred = FALSE;
+        }
       }
       ReleaseSRWLockExclusive(&device->ScreenBufferLock);
       if (AdmissionUmdMeasureEnabled()) {
@@ -3149,7 +3202,7 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va) 
       continue;
     }
     if (SUCCEEDED(hr) && missing && attempt != 0u &&
-        rehomes < ADMISSION_UMD_REHOME_ROUNDS) {
+        rehomes < rounds) {
       /* rc107 (EXP1974): still missing after the scheduling touch. A held
        * CPU-visible pool allocation that VidMm republished outside the pool
        * is paged back in (bounded); then the whole set is proved again. */
@@ -3162,7 +3215,8 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va) 
       /* 1: back in the pool; 2: placed outside again, the next round
        * frees more idle residency. Either way prove everything again. */
       if (token && rehome_cpu_pool(device, token, command_va,
-                                   ADMISSION_UMD_REHOME_SUBMIT, rehomes++))
+                                   ADMISSION_UMD_REHOME_SUBMIT,
+                                   rehomes++ % ADMISSION_UMD_REHOME_ROUNDS))
         continue;
       if (device->DrawTerminal) break;
     }
