@@ -254,3 +254,41 @@ restart, and use it again. Then check that macOS still unlocks its volume.
 Asahi's 6.14 report says the SEP controls the microphone switch, and that this is why a contributor
 wrote the driver that starts sepOS [P]. If the built-in microphones stay silent in Windows, starting
 sepOS without serving xART may be needed. That belongs to the audio line; see the rule in section 5.
+
+## 10. Addendum, 2026-12-26: if macOS on this Mac may be lost
+
+Pavel said that the macOS on this J313 holds nothing he would miss, and asked for a more serious
+look. The verdicts above rest on the no-change limit, so this section looks at the case without it.
+It is analysis only. **The empty allow list in section 5 stays in force** until the architect and
+Pavel change it in words.
+
+**New evidence: one main record for the machine, separate lockers below it.** In all three 15.7.8
+runs every saved SEP xART record has type 2 and an all-zero UUID; the saved lockers have type 4 and
+their own UUIDs [H]. `gl_rec_write` (`0a04c498`) handles type 2 separately and tests for a zero
+UUID [B].
+
+Consequences:
+
+- Windows cannot have a fully separate store next to macOS: the main record is shared.
+- The choice missing from section 2.4 is the best one: **do what macOS does.** Serve the real
+  store and write every save back completely before answering "saved". Then sepOS and the file stay
+  in step, so macOS should survive as well [A]. An empty store is the worse option and would be
+  only a fallback after macOS is given up.
+- This needs a writer for one file inside an APFS volume, safe against power loss. That is the main
+  engineering risk.
+
+**Revised outlook, not a verdict:**
+
+| Goal | Outlook without the no-change limit |
+|---|---|
+| Key storage | Plausible. Decided by a test in which sks appears, a new P-256 key signs, survives a restart, and macOS still unlocks. |
+| Touch ID | Open, and much harder. It needs working key storage first, then a user identity with its own secret in the SEP, the sensor session, and enrolment. The existing pairing must be used as it is. Enhanced Sign-in Security stays out of reach. |
+
+**The possible loss is larger than macOS.** If the SEP state and the store no longer match, the
+repair may be a DFU restore from a second Mac. That erases the whole internal disk, **Windows and
+the m1n1 boot setup included** [P][A]. The sensor pairing is a separate case: a restore is not known
+to repair it, so provisioning and unprovisioning stay forbidden in every case.
+
+Needed before any hardware step: Pavel's yes to that worst case, a tested backup of Windows and the
+boot setup, a copy of the xART store, a second Mac ready for DFU with enough free space for the
+restore image, and the reviewed S2 design.
