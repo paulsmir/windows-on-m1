@@ -118,7 +118,9 @@ DCP_STATUS DcpDartFind(const DCP_DART *dart, uint64_t size, uint64_t alignment,
   need = size + DCP_DART_PAGE;
   start = (dart->First + alignment - 1u) & ~(alignment - 1u);
   while (start < dart->End && need <= dart->End - start) {
-    for (at = start; at < start + need;) {
+    /* The page before it must be free too: it guards the mapping there. */
+    for (at = start > dart->First ? start - DCP_DART_PAGE : start;
+         at < start + need;) {
       const uint64_t *entry = RootEntry(dart, at);
       const uint64_t *leaf;
 
@@ -137,7 +139,6 @@ DCP_STATUS DcpDartFind(const DCP_DART *dart, uint64_t size, uint64_t alignment,
       *address = start;
       return DcpOk;
     }
-    /* The page behind a mapping stays free: an overrun must fault. */
     start = (at + 2u * DCP_DART_PAGE + alignment - 1u) & ~(alignment - 1u);
   }
   return DcpFull;

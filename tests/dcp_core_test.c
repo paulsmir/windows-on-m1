@@ -374,21 +374,38 @@ static void TestIomfb(void) {
   CHECK(DcpIomfbCall(&iomfb, false, 410, &in, 4, 4, &message) == DcpOk);
   CHECK(message == (2 | 0x40u << 16 | 20ull << 32)); /* callback context */
   CHECK(DcpIomfbCall(&iomfb, false, 410, &in, 4, 4, &message) == DcpBusy);
-  /* The outer call cannot finish before the nested one. */
-  CHECK(DcpIomfbMessage(&iomfb, 2 | 2u << 8 | 1u << 6, &inner) == DcpInvalid);
   DcpPut32(shared + 0x40 + 16, 77);
   CHECK(DcpIomfbMessage(&iomfb, 2 | 1u << 6, &inner) == DcpOk);
   CHECK(inner.Kind == DcpIomfbCallDone && !inner.OutOfBand);
-  CHECK(DcpIomfbFinish(&iomfb, false, &out, 8) == DcpTooSmall);
-  CHECK(DcpIomfbFinish(&iomfb, false, &out, 4) == DcpOk && out == 77);
+  CHECK(DcpIomfbFinish(&iomfb, &inner, &out, 8) == DcpTooSmall);
+  CHECK(DcpIomfbFinish(&iomfb, &inner, &out, 4) == DcpOk && out == 77);
+  CHECK(DcpIomfbMessage(&iomfb, 2 | 1u << 6, &inner) == DcpInvalid);
   CHECK(DcpIomfbAnswer(&iomfb, &event) == (2 | 1u << 6));
   CHECK(DcpIomfbAnswer(&iomfb, &event) == 0);
   DcpPut32(shared + 16, 78);
   CHECK(DcpIomfbMessage(&iomfb, 2 | 2u << 8 | 1u << 6, &event) == DcpOk);
-  CHECK(DcpIomfbFinish(&iomfb, false, &out, 4) == DcpOk && out == 78);
+  CHECK(DcpIomfbFinish(&iomfb, &event, &out, 4) == DcpOk && out == 78);
+  CHECK(DcpIomfbFinish(&iomfb, &event, &out, 4) == DcpInvalid);
   CHECK(DcpIomfbMessage(&iomfb, 2 | 6u << 8 | 1u << 6, &event) == DcpOk);
   CHECK(event.OutOfBand);
-  CHECK(DcpIomfbFinish(&iomfb, true, &out, 4) == DcpOk);
+  CHECK(DcpIomfbFinish(&iomfb, &event, &out, 4) == DcpOk);
+
+  /* A command and a callback cross on the way: the command may end while the
+   * call from the callback is still open. */
+  CHECK(DcpIomfbCall(&iomfb, false, 410, &in, 4, 4, &message) == DcpOk);
+  message = PutCallback(shared, 0x40000, 3, 0, "D206", 0, 4);
+  CHECK(DcpIomfbMessage(&iomfb, message, &event) == DcpOk);
+  CHECK(DcpIomfbCall(&iomfb, false, 410, &in, 4, 4, &message) == DcpOk);
+  CHECK(message == (2 | 0x40u << 16 | 20ull << 32));
+  DcpPut32(shared + 16, 81);
+  DcpPut32(shared + 0x40 + 16, 82);
+  CHECK(DcpIomfbMessage(&iomfb, 2 | 2u << 8 | 1u << 6, &inner) == DcpOk);
+  CHECK(!inner.Nested);
+  CHECK(DcpIomfbFinish(&iomfb, &inner, &out, 4) == DcpOk && out == 81);
+  CHECK(DcpIomfbCall(&iomfb, false, 410, &in, 4, 4, &message) == DcpBusy);
+  CHECK(DcpIomfbMessage(&iomfb, 2 | 1u << 6, &inner) == DcpOk && inner.Nested);
+  CHECK(DcpIomfbFinish(&iomfb, &inner, &out, 4) == DcpOk && out == 82);
+  CHECK(DcpIomfbAnswer(&iomfb, &event) == (2 | 3u << 8 | 1u << 6));
 
   /* A callback that comes by itself: a call from inside it is a command, but
    * still belongs to the callback. */
@@ -399,7 +416,7 @@ static void TestIomfb(void) {
   CHECK(DcpIomfbMessage(&iomfb, 2 | 1u << 6, &inner) == DcpInvalid);
   CHECK(DcpIomfbMessage(&iomfb, 2 | 2u << 8 | 1u << 6, &inner) == DcpOk);
   CHECK(inner.Nested);
-  CHECK(DcpIomfbFinish(&iomfb, false, &out, 4) == DcpOk);
+  CHECK(DcpIomfbFinish(&iomfb, &inner, &out, 4) == DcpOk);
   CHECK(DcpIomfbAnswer(&iomfb, &event) == (2 | 7u << 8 | 1u << 6));
 
   /* Unknown number and wrong size: delivered, but marked. */

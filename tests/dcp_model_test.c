@@ -399,7 +399,7 @@ static CALLBACK *Queue(uint16_t id, uint8_t context, uint32_t in, uint32_t out) 
   return c;
 }
 
-static void QueueProperty(const char *key, const uint8_t *data, size_t size) {
+static void QueueProperty(const char *key, size_t size) {
   CALLBACK *c = Queue(126, 0, 4, 4);
 
   DcpPut32(c->In, (uint32_t)size);
@@ -478,6 +478,11 @@ static void NextCallback(void) {
                 (uint64_t)(12 + c->InSize + c->OutSize) << 32);
 }
 
+/* On registers an invalidation that never ends also fails a mapping. */
+static bool MayRefuse(void) {
+  return F.Hit && (F.Kind == FaultMap || F.Kind == FaultUnmap);
+}
+
 static void CallbackAnswered(void) {
   CALLBACK *c = &M.Queue[M.QueueTail % MAX_CALLBACKS];
   const uint8_t *out = M.Shared + Base(c->Context) + 12 + c->InSize;
@@ -502,7 +507,7 @@ static void CallbackAnswered(void) {
       EXPECT(IsMapped(DcpSpaceFirmware, DcpGet64(out), 0x4000));
       EXPECT(DcpGet64(out + 8) == REG_BASE + DcpGet32(c->In + 4) * 0x1000000ull);
     } else {
-      EXPECT(DcpGet32(c->In + 4) >= 7 || F.Kind == FaultMap);
+      EXPECT(DcpGet32(c->In + 4) >= 7 || MayRefuse());
     }
     break;
   case 451:
@@ -518,7 +523,7 @@ static void CallbackAnswered(void) {
     break;
   case 452:
     if (DcpGet64(c->In) == REG_BASE)
-      EXPECT(DcpGet64(out) != 0 || F.Kind == FaultMap);
+      EXPECT(DcpGet64(out) != 0 || MayRefuse());
     else
       EXPECT(DcpGet64(out) == 0); /* outside of the display registers */
     break;
@@ -534,6 +539,7 @@ static void CallbackAnswered(void) {
   case 456:
     EXPECT(DcpGet32(out) == 1);
     EXPECT(!IsMapped(DcpSpaceFirmware, M.BufferAddress, 1));
+    M.BufferId = 0;
     break;
   case 209:
     EXPECT(DcpGet64(out) == 1700000000000ull);
@@ -557,6 +563,10 @@ static void CallbackAnswered(void) {
 
 /* ---- model: calls of the host ---------------------------------------------- */
 
+static void QueueBuffer(void) {
+  DcpPut64(Queue(451, 0, 0x14, 0x1c)->In + 4, 0x4ff0);
+}
+
 static void QueueResources(void) {
   CALLBACK *c;
 
@@ -573,8 +583,7 @@ static void QueueResources(void) {
     memcpy(c->In, "PROV", 4);
     DcpPut32(c->In + 4, i % 8);
   }
-  c = Queue(451, 0, 0x14, 0x1c);
-  DcpPut64(c->In + 4, 0x4ff0);
+  QueueBuffer();
   c = Queue(452, 0, 0x18, 0x14);
   DcpPut64(c->In, REG_BASE);
   DcpPut64(c->In + 8, 0x4000);
@@ -597,13 +606,14 @@ static void HostCall(uint64_t message) {
   uint8_t *input = p + 12, *out = p + 12 + in;
   static const uint16_t boot[] = {373, 445, 29, 466, 0, 463};
   static const uint16_t start[] = {401, 426, 449, 456, 411};
+  uint32_t queued = M.QueueHead;
 
   EXPECT(p[3] == 'A' && length == 12 + in + size);
   EXPECT(id != 132); /* there is no backlight on this pipe */
-  if (M.CallbackOpen) { /* made inside a callback */
-    /* The open call of the host decides which context is right. */
-    EXPECT(context == (M.CallOpen ? 0u : 2u));
-    EXPECT(offset == (M.CallOpen ? M.CallOffset : 0u));
+  if (context == 0) {
+    /* Part of a callback.  The command below it may just have ended: then the
+     * two crossed on the way. */
+    EXPECT(M.CallbackOpen && offset == M.CallOffset);
     for (uint32_t i = 0; i < 6; i++)
       if (boot[i] == id) {
         EXPECT(M.NestedSeen == (1u << i) - 1);
@@ -640,6 +650,8 @@ static void HostCall(uint64_t message) {
   case 472:
     M.Powered = DcpGet64(input) == 1;
     if (M.Powered) {
+      if (M.BufferId == 0)
+        QueueBuffer();
       Queue(454, 0, 8, 4);
       Queue(201, 0, 0xc, 0x14);
     } else {
@@ -647,9 +659,11 @@ static void HostCall(uint64_t message) {
       M.Scanout = 0;
       EXPECT(M.SwapCount == 0 || F.Kind != FaultNone);
       M.SwapCount = 0;
-      Queue(202, 0, 0x1c, 0);
-      Queue(455, 0, 8, 4);
-      Queue(456, 0, 4, 4);
+      if (M.BufferId != 0) {
+        Queue(202, 0, 0x1c, 0);
+        Queue(455, 0, 8, 4);
+        Queue(456, 0, 4, 4);
+      }
     }
     break;
   case 412:
@@ -705,6 +719,11 @@ static void HostCall(uint64_t message) {
   default:
     break;
   }
+  /* Commands do not wait for a callback that is not theirs. */
+  if (M.CallbackOpen && M.QueueHead == queued) {
+    M.CallOpen = false;
+    Say(0x37, 2 | 2ull << 8 | 1u << 6);
+  }
 }
 
 static void Iomfb(uint64_t message) {
@@ -723,7 +742,7 @@ static void Iomfb(uint64_t message) {
     NextCallback();
     break;
   default:
-    EXPECT(!"unknown message");
+    EXPECT(false && "unknown message");
   }
 }
 
@@ -757,8 +776,8 @@ static void ServiceCall(uint8_t number, uint32_t channel, uint16_t tag,
 
     DcpPut32(reply + 64 + 16, 1);
     if (level && !M.Hpd) {
-      QueueProperty("DisplayAttributes", Attributes, AttributesSize);
-      QueueProperty("TimingElements", Timings, TimingsSize);
+      QueueProperty("DisplayAttributes", AttributesSize);
+      QueueProperty("TimingElements", TimingsSize);
       QueueHotplug(1);
     } else if (!level && M.Hpd) {
       QueueHotplug(0);
@@ -851,7 +870,7 @@ static void Afk(uint8_t number, uint64_t message) {
     HostRing(number);
     break;
   default:
-    EXPECT(!"unknown AFK message");
+    EXPECT(false && "unknown AFK message");
   }
 }
 
@@ -894,7 +913,7 @@ static void Management(uint64_t message) {
     Say(0, 0xbull << 52 | M.ApPower);
     break;
   default:
-    EXPECT(!"unknown management message");
+    EXPECT(false && "unknown management message");
   }
 }
 
@@ -1149,7 +1168,7 @@ static DCP_STATUS HwMap(void *context, DCP_SPACE space, uint64_t physical,
       Map[i] = (MAPPING){true, space, *address, physical, size};
       return DcpOk;
     }
-  CHECK(!"too many mappings");
+  CHECK(false && "too many mappings");
   return DcpInvalid;
 }
 static DCP_STATUS HwUnmap(void *context, DCP_SPACE space, uint64_t address,

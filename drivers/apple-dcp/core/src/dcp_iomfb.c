@@ -81,9 +81,9 @@ DCP_STATUS DcpIomfbCall(DCP_IOMFB *iomfb, bool outOfBand, uint16_t method,
   DCP_IOMFB_FRAME *frame;
   uint32_t offset, total;
   uint8_t *packet;
-  uint32_t level =
-      iomfb->Channel[0].CallbackDepth + iomfb->Channel[1].CallbackDepth;
-  unsigned context;
+  uint32_t i, level = iomfb->Channel[0].CallbackDepth +
+                      iomfb->Channel[1].CallbackDepth;
+  unsigned context = outOfBand ? CTX_OOB_COMMAND : CTX_COMMAND;
 
   *message = 0;
   if (!iomfb->Ready)
@@ -118,18 +118,20 @@ DCP_STATUS DcpIomfbCall(DCP_IOMFB *iomfb, bool outOfBand, uint16_t method,
     memcpy(packet + HEADER, input, inputSize);
   DCP_BARRIER();
 
+  /* An open command of ours decides, not the callback: a call from a callback
+   * that arrived by itself is a plain command (Asahi dcp_call_context). */
+  for (i = 0; i < channel->CallDepth; i++)
+    if (channel->Calls[i].Context == context)
+      break;
+  if (i < channel->CallDepth)
+    context = outOfBand ? CTX_OOB_CALLBACK : CTX_CALLBACK;
+
   frame = &channel->Calls[channel->CallDepth++];
   frame->Offset = offset;
   frame->End = (offset + total + ALIGNMENT - 1u) & ~(ALIGNMENT - 1u);
   frame->InputSize = inputSize;
   frame->OutputSize = outputSize;
   frame->Level = level;
-  /* An open call of ours decides, not the callback: a call from a callback
-   * that arrived by itself is a plain command (Asahi dcp_call_context). */
-  if (channel->CallDepth > 1)
-    context = outOfBand ? CTX_OOB_CALLBACK : CTX_CALLBACK;
-  else
-    context = outOfBand ? CTX_OOB_COMMAND : CTX_COMMAND;
   frame->Context = (uint8_t)context;
   *message = Message(context, offset, total);
   return DcpOk;
@@ -177,16 +179,18 @@ DCP_STATUS DcpIomfbMessage(DCP_IOMFB *iomfb, uint64_t message,
   channel = &iomfb->Channel[event->OutOfBand ? 1 : 0];
 
   if (message & FLAG_ACK) {
-    const DCP_IOMFB_FRAME *top;
+    uint32_t i = channel->CallDepth;
 
-    if (channel->CallDepth == 0)
-      return DcpInvalid;
-    top = &channel->Calls[channel->CallDepth - 1];
-    if (top->Context != context)
+    /* The newest call of this context.  A command may end while a call inside
+     * a callback is open, if that callback had crossed it on the way. */
+    while (i > 0 && channel->Calls[i - 1].Context != context)
+      i--;
+    if (i == 0)
       return DcpInvalid;
     event->Kind = DcpIomfbCallDone;
-    event->Nested = top->Level > 0;
-    event->OutputSize = top->OutputSize;
+    event->Frame = (uint8_t)(i - 1);
+    event->Nested = channel->Calls[i - 1].Level > 0;
+    event->OutputSize = channel->Calls[i - 1].OutputSize;
     return DcpOk;
   }
 
@@ -218,23 +222,26 @@ DCP_STATUS DcpIomfbMessage(DCP_IOMFB *iomfb, uint64_t message,
   return DcpOk;
 }
 
-DCP_STATUS DcpIomfbFinish(DCP_IOMFB *iomfb, bool outOfBand, void *output,
-                          uint32_t outputSize) {
-  DCP_IOMFB_CHANNEL *channel = &iomfb->Channel[outOfBand ? 1 : 0];
-  const DCP_IOMFB_FRAME *top;
+DCP_STATUS DcpIomfbFinish(DCP_IOMFB *iomfb, const DCP_IOMFB_EVENT *event,
+                          void *output, uint32_t outputSize) {
+  DCP_IOMFB_CHANNEL *channel = &iomfb->Channel[event->OutOfBand ? 1 : 0];
+  DCP_IOMFB_FRAME *call;
+  uint32_t i;
 
-  if (channel->CallDepth == 0)
+  if (event->Kind != DcpIomfbCallDone || event->Frame >= channel->CallDepth)
     return DcpInvalid;
-  top = &channel->Calls[channel->CallDepth - 1];
-  if (top->OutputSize != outputSize || (outputSize && output == NULL))
+  call = &channel->Calls[event->Frame];
+  if (call->OutputSize != outputSize || (outputSize && output == NULL))
     return DcpTooSmall;
   DCP_BARRIER();
   if (outputSize)
     memcpy(output,
-           iomfb->Shared + (outOfBand ? 0x8000u : 0u) + top->Offset + HEADER +
-               top->InputSize,
+           iomfb->Shared + (event->OutOfBand ? 0x8000u : 0u) + call->Offset +
+               HEADER + call->InputSize,
            outputSize);
   channel->CallDepth--;
+  for (i = event->Frame; i < channel->CallDepth; i++)
+    channel->Calls[i] = channel->Calls[i + 1];
   return DcpOk;
 }
 

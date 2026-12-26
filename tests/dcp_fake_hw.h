@@ -55,7 +55,7 @@ static MEM *AddMemory(uint64_t physical, size_t size, bool fixed) {
       Mem[i].Fixed = fixed;
       return &Mem[i];
     }
-  CHECK(!"too many buffers");
+  CHECK(false && "too many buffers");
   return NULL;
 }
 
@@ -80,6 +80,7 @@ static struct {
   uint32_t Resets, Delays;
   FAKE_DART Dart[2]; /* coprocessor, display */
   uint64_t Mail;
+  bool Room;
   /* Faults. */
   bool ResetIgnored, CpuKeepsRunning;
   uint32_t StuckAfter; /* the n-th invalidation from now never ends */
@@ -111,11 +112,12 @@ static uint32_t FakeRead32(void *context, DCP_BLOCK_KIND block, uint32_t at) {
     case 0x44:
       return Hw.CpuControl;
     case 0x8110:
-      return FakeFull && FakeFull() ? 1u << 16 : 0;
+      Hw.Room = !(FakeFull && FakeFull());
+      return Hw.Room ? 0 : 1u << 16;
     case 0x8114:
       return FakePeek && FakePeek(&endpoint, &message, false) ? 0 : 1u << 17;
     default:
-      CHECK(!"unknown register");
+      CHECK(false && "unknown register");
     }
   }
   if (at == 0xfc)
@@ -144,6 +146,8 @@ static void FakeWrite32(void *context, DCP_BLOCK_KIND block, uint32_t at,
     return;
   }
   dart = DartOf(block);
+  /* Set-up only with a stopped coprocessor.  Invalidation is allowed always. */
+  CHECK(at == 0x34 || at == 0x20 || !(Hw.CpuControl & 0x10));
   if (at == 0xfc) {
     dart->Enabled = value;
   } else if (at == 0x34) {
@@ -195,7 +199,8 @@ static void FakeWrite64(void *context, DCP_BLOCK_KIND block, uint32_t at,
   if (at == 0x8800) {
     Hw.Mail = value;
   } else {
-    CHECK(!FakeFull());
+    CHECK(Hw.Room); /* asked before each message */
+    Hw.Room = false;
     FakePut((uint8_t)value, Hw.Mail);
   }
 }
@@ -217,7 +222,8 @@ static bool Walk(uint32_t which, uint32_t stream, uint64_t address,
   uint64_t entry;
   const MEM *table;
 
-  if (address >> 38 || !(dart->Enabled >> stream & 1) || dart->Tcr[stream] != 0x80 || !(root >> 31))
+  if (address >> 38 || !(dart->Enabled >> stream & 1) ||
+      dart->Tcr[stream] != 0x80 || !(root >> 31))
     return false;
   table = FindMemory((uint64_t)(root & 0x7fffffff) << 12, 0x4000);
   CHECK(table != NULL); /* tables must be memory that exists */

@@ -130,6 +130,7 @@ typedef struct DCP_IOMFB_EVENT {
   DCP_IOMFB_EVENT_KIND Kind;
   bool OutOfBand;
   bool Nested; /* CallDone: the call was made inside a callback */
+  uint8_t Frame; /* CallDone: which call */
   uint8_t Context;
   uint16_t Id;
   bool Known; /* Id and sizes match the ABI table */
@@ -151,9 +152,10 @@ DCP_STATUS DcpIomfbCall(DCP_IOMFB *iomfb, bool outOfBand, uint16_t method,
                         uint32_t outputSize, uint64_t *message);
 DCP_STATUS DcpIomfbMessage(DCP_IOMFB *iomfb, uint64_t message,
                            DCP_IOMFB_EVENT *event);
-/* Copies the output of the finished call and releases its space. */
-DCP_STATUS DcpIomfbFinish(DCP_IOMFB *iomfb, bool outOfBand, void *output,
-                          uint32_t outputSize);
+/* Copies the output of the finished call and releases its space.  Directly
+ * after the CallDone event, before the next message. */
+DCP_STATUS DcpIomfbFinish(DCP_IOMFB *iomfb, const DCP_IOMFB_EVENT *event,
+                          void *output, uint32_t outputSize);
 /* Returns the acknowledge message for a callback event. */
 uint64_t DcpIomfbAnswer(DCP_IOMFB *iomfb, const DCP_IOMFB_EVENT *event);
 

@@ -434,7 +434,7 @@ static void CallDone(DCP_CORE *core, const DCP_IOMFB_EVENT *event) {
 
   memset(output, 0, DCP_CALL_OUTPUT);
   if (event->OutputSize > DCP_CALL_OUTPUT ||
-      DcpIomfbFinish(&core->Iomfb, event->OutOfBand, output,
+      DcpIomfbFinish(&core->Iomfb, event, output,
                      event->OutputSize) != DcpOk) {
     DcpiFail(core, DcpFailIomfb);
     return;

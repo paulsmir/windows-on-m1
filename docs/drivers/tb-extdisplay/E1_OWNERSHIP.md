@@ -178,11 +178,25 @@ coprocessor. The drivers contain no PMGR layout. The KMD calls methods
 through `DxgkCbEvalAcpiMethod`, so display power follows the monitor and not
 the adapter's D-state.
 
-The reset method, as m1n1 and Linux do it on the word of `DISPEXT_CPU0`: refuse
-if the actual power state (bits 7:4) is not 0xf; set DEV_DISABLE (bit 10); set
-RESET (bit 31) and read it back; wait 10 us; clear RESET; clear DEV_DISABLE;
-write the history bits 9:8 as 0 each time. It returns success only if RESET
-was seen set and then clear. The driver checks the CPU itself afterwards.
+**The reset method, for Mu in E7.** One 32-bit word, `DISPEXT_CPU0`. On T8103 it
+is at 0x23B700378: ADT `/arm-io/pmgr`, `ps-regs` entry 5 plus `addr_offset` 15
+times 8 [SRC, live ADT]; Linux has the same offset (`power-controller@378`,
+`t8103-pmgr.dtsi`). Mu takes the address from the ADT, not from this text.
+Sequence of m1n1 `pmgr_reset_device`, plus the read-backs:
+
+1. Read. If bits 7:4 (actual state) are not 0xF, return failure, write nothing.
+2. Read, set bit 10 (DEV_DISABLE), write.
+3. Read, set bit 31 (RESET), write. Read back: bit 31 must be 1, else go on
+   with 5 and 6 and return failure.
+4. Wait at least 10 us (`Stall`).
+5. Read, clear bit 31, write.
+6. Read, clear bit 10, write. Read back: bits 31 and 10 must be 0 and bits 7:4
+   must be 0xF, else return failure.
+
+Every write has bits 9:8 (history) as 0, as in Linux `pmgr-pwrstate.c`. No other
+bit changes. The method is serialized with the power methods of the same word.
+After it the driver itself reads the CPU control register. That the read-back in
+step 3 shows the bit on this machine is not measured yet [HYP].
 
 **`RMX` is never switched off.** It is the parent of both `DISP0_FE` (the
 internal panel) and `DISPEXT_FE` [SRC, live ADT]. ACPI's reference count does
@@ -262,7 +276,7 @@ Losing some megabytes is better than a device that writes into reused memory.
 | Event | Who removes the entries |
 |---|---|
 | Driver stop, driver update, disable | KMD, steps 1 to 5 |
-| Next start, whatever happened before | KMD: a reset pulse, then proof that the coprocessor's CPU does not run. While it is stopped, every entry of `dart-dcpext` outside the ADT's `segment-ranges` is cleared and the TLB invalidated, and `dart-dispext0` gets new tables. Only then the CPU starts. (Corrected in E2: the DART registers are in the domain under reset, and access to them during the reset is not proven. m1n1 uses the same order.) |
+| Next start, whatever happened before | KMD: a reset pulse, then proof that the coprocessor's CPU does not run. While it is stopped, every entry of `dart-dcpext` outside the ADT's `segment-ranges` is cleared and the TLB invalidated, and `dart-dispext0` gets new tables. Only then the CPU starts. (Corrected in E2: the DART registers are in the domain under reset, and access to them during the reset is unproven. m1n1 uses the same order; accepted by the architect. The backend checks that the CPU is stopped before its first DART write; if the check fails it writes nothing and does not start.) |
 | Bugcheck, restart, power loss | the chip reset stops the pipe; iBoot writes its tables again; then the row above |
 
 **b. GPIO.** The port driver writes only the registers of pin 106 and clears

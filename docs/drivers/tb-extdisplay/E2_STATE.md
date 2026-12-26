@@ -6,6 +6,12 @@ been compiled as a whole. Before that, 15 of 16 tests of the older parts
 (formats, modes, EDID) passed; the failing one, portability, was answered by
 moving the chip row to `hw/` and was not run again.
 
+**No recording of IOMFB on `dcpext` exists.** The ledger has no run of
+the external coprocessor's display service on this machine either. The tests use a model
+written from Asahi and m1n1 sources, and reference bytes made by m1n1's code.
+They show that the core follows those sources and survives faults. They do not
+show that the real firmware accepts what it sends; only E7 on hardware can.
+
 An independent review read the code. Its critical and important findings are
 fixed in the source, also not compiled. Left as they are, on purpose:
 
