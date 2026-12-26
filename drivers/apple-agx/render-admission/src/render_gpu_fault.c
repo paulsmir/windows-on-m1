@@ -70,7 +70,8 @@ unsigned int AdmissionGpuHaltAlreadyResumed(const ADMISSION_GPU_HALT_STATE *Stat
 }
 
 unsigned int AdmissionGpuFaultInfoSkip(const ADMISSION_GPU_HALT_STATE *State,
-    unsigned int HostHalt, unsigned int SwitchOn, unsigned int SgxMapped) {
+    unsigned int HostHalt, unsigned int Resetting, unsigned int SwitchOn,
+    unsigned int SgxMapped) {
   if (HostHalt != 0u)
     return ADMISSION_GPU_FAULT_SKIP_HOST_HALT;
   if (AdmissionGpuHaltAlreadyResumed(State) != 0u)
@@ -80,6 +81,8 @@ unsigned int AdmissionGpuFaultInfoSkip(const ADMISSION_GPU_HALT_STATE *State,
   if (State->Resume != 0u ||
       (State->Resumed != 0u && State->HaltCount == State->ResumedHaltCount))
     return ADMISSION_GPU_FAULT_SKIP_RESUME_GIVEN;
+  if (Resetting != 0u)
+    return ADMISSION_GPU_FAULT_SKIP_RESETTING;
   if (SwitchOn == 0u)
     return ADMISSION_GPU_FAULT_SKIP_SWITCH_OFF;
   return SgxMapped == 0u ? ADMISSION_GPU_FAULT_SKIP_NO_SGX

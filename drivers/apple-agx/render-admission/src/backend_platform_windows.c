@@ -4320,9 +4320,11 @@ static VOID AdmissionGpuFaultCapture(ADMISSION_PLATFORM_RUNTIME *Runtime,
 #endif
   /* A host halt has no firmware event behind it: the job may have been
    * resumed long ago and the GPU be power-gated, where this load wedged the
-   * guest (rc92, EXP2027). Only the firmware's own Timeout/Fault is read. */
+   * guest (rc92, EXP2027). Only the firmware's own Timeout/Fault is read, and
+   * not while a reset is under way: the event may then be long past. */
   Event->InfoSkip = AdmissionGpuFaultInfoSkip(&halt,
       EventKind == ADMISSION_TDR_HOST_HALT_EVENT_KIND ? 1u : 0u,
+      InterlockedCompareExchange(&Runtime->Resetting, 0, 0) != 0 ? 1u : 0u,
       Runtime->ReadFaultInfo ? 1u : 0u, Runtime->SgxBase != NULL ? 1u : 0u);
   if (Event->InfoSkip == ADMISSION_GPU_FAULT_SKIP_NONE) {
     Event->FaultInfo = READ_REGISTER_ULONG64((volatile ULONG64 *)(

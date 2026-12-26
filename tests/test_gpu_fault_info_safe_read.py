@@ -54,7 +54,7 @@ typedef struct {
   BOOLEAN GpuFaultUnpublished, FirmwareRecoveryUnpublished, ReadFaultInfo, HaltResumed;
   ULONG ResumedHaltCount;
   UCHAR *SgxBase;
-  volatile LONG FirmwareRecoveries;
+  volatile LONG FirmwareRecoveries, Resetting;
   ULONG LastFirmwareRecoveryKind, LastFirmwareRecoveryFence;
   ULONG LastFirmwareRecoveryMs, MaxFirmwareRecoveryMs;
   ULONGLONG JobSubmitMs;
@@ -82,6 +82,9 @@ static ULONGLONG AdmissionPlatformNowMs(void) { return clock_us / 1000u; }
 static void KeAcquireSpinLock(int *l, KIRQL *o) { assert(!*l); *l = 1; *o = 0; }
 static void KeReleaseSpinLock(int *l, KIRQL o) { (void)o; assert(*l); *l = 0; }
 static LONG InterlockedIncrement(volatile LONG *p) { return ++*p; }
+static LONG InterlockedCompareExchange(volatile LONG *p, LONG v, LONG cmp) {
+  LONG old = *p; if (old == cmp) *p = v; return old;
+}
 static ULONG AdmissionRenderPacketState(const PACKET *p) { return p->State; }
 static ULONG64 READ_REGISTER_ULONG64(volatile ULONG64 *a) {
   assert((UCHAR *)a == sgx + ADMISSION_PLATFORM_SGX_FAULT_INFO_OFFSET);
@@ -217,6 +220,14 @@ int main(void) {
          LAST.FaultInfo == ADMISSION_GPU_FAULT_INFO_NOT_READ);
   setup(1); rt.SgxBase = NULL; halt_now(); assert(send(FAULT, 0u) == OK && reads == 0);
   assert(LAST.InfoSkip == ADMISSION_GPU_FAULT_SKIP_NO_SGX);
+  /* A reset under way: resumed as before, never read; also named with the
+   * switch off. */
+  for (kind = 0u; kind < 2u; ++kind) {
+    setup((int)kind); rt.Resetting = 1; halt_now();
+    assert(send(TIMEOUT, 1u) == OK && reads == 0 && fw[12] == 1u && rt.Resetting == 1);
+    assert(LAST.InfoSkip == ADMISSION_GPU_FAULT_SKIP_RESETTING &&
+           LAST.FaultInfo == ADMISSION_GPU_FAULT_INFO_NOT_READ);
+  }
   /* A platform without the comparison keeps the old verdict. */
   setup(1); halt_now(); assert(send(FAULT, 0u) == OK); consume_resume(); job(0x52u);
   q.Io.HaltResumed = NULL;
