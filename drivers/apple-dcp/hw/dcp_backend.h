@@ -68,15 +68,26 @@ typedef struct DCP_BACKEND {
   struct {
     uint64_t Address, Physical, Size; /* Size 0: no range */
     DCP_MEMORY Black;
+    bool Ready; /* completely made; else DcpBackendMapRange makes it again */
+    bool ReadOnly;
     bool Shown; /* or not proved to be hidden */
   } Range;
   bool Confirmed; /* the last reset was confirmed and all DARTs are clean */
   bool Touched;   /* a DART was written since Init */
+  bool Powered;   /* a reset pulse worked: its registers can be used */
   uint32_t Removed; /* left-over entries found at the last reset */
   uint32_t Added;   /* segments that were not mapped */
 } DCP_BACKEND;
 
 extern const DCP_HW_OPS DcpBackendOps; /* context: DCP_BACKEND */
+
+/*
+ * Halts the CPU and empties its mailbox, so that its interrupt line, which is
+ * level-triggered, goes down.  For an interrupt that nobody can answer: the
+ * core's inbox is full, or a reset failed.  Any IRQL.  It proves nothing about
+ * memory.
+ */
+void DcpBackendSilence(DCP_BACKEND *backend);
 
 /* Checks the configuration and allocates the roots.  No register access. */
 DCP_STATUS DcpBackendInit(DCP_BACKEND *backend,
@@ -89,12 +100,14 @@ DCP_STATUS DcpBackendFree(DCP_BACKEND *backend);
 DCP_STATUS DcpBackendMapFrame(DCP_BACKEND *backend, const uint64_t *pages,
                               uint32_t count, uint64_t *address);
 /*
- * One contiguous range that all pictures lie in, read-only for the display.
+ * One contiguous range that all pictures lie in, read-only for the display if
+ * the DART can do that.
  * It is always mapped; hidden, every address of it shows one black page.  So
  * nothing faults, and hiding it is the proof that no picture is read any more.
  */
-/* Hidden at first.  DcpUnsupported: this DART cannot forbid writing, nothing
- * was mapped.  DcpBusy: before the first reset. */
+/* Hidden at first.  Range.ReadOnly says whether this DART can forbid writing.
+ * DcpBusy: before the first reset, or it is there already.  After any other
+ * failure it can be tried again, best after a reset. */
 DCP_STATUS DcpBackendMapRange(DCP_BACKEND *backend, uint64_t physical,
                               uint64_t size);
 /* DcpOk: confirmed.  Anything else: call it again, or reset first. */

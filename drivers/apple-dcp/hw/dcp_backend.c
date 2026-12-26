@@ -216,8 +216,10 @@ static DCP_STATUS ReadRoots(DCP_BACKEND *b) {
 
 /* Without power the pulse is refused, and the register is not read. */
 static bool StopCpu(DCP_BACKEND *b) {
-  return b->Config.Os->PulseReset(b->Config.OsContext) &&
-         !DcpHwCpuRuns(b->Config.Io);
+  if (!b->Config.Os->PulseReset(b->Config.OsContext))
+    return false;
+  b->Powered = true;
+  return !DcpHwCpuRuns(b->Config.Io);
 }
 
 /* Whether the reset empties the mailbox is not known.  An old message would be
@@ -233,12 +235,20 @@ static bool Drain(const DCP_IO *io) {
   return false;
 }
 
-static DCP_STATUS Reset(void *context) {
-  DCP_BACKEND *b = context;
+void DcpBackendSilence(DCP_BACKEND *b) {
+  if (!b->Powered)
+    return;
+  DcpHwHaltCpu(b->Config.Io);
+  (void)Drain(b->Config.Io);
+}
+
+static DCP_STATUS DoReset(DCP_BACKEND *b) {
   const DCP_BACKEND_CONFIG *c = &b->Config;
 
   b->Confirmed = false;
   c->Os->WaitInterrupt(c->OsContext);
+  /* Nobody answers its interrupts from here on. */
+  DcpBackendSilence(b);
   if (!StopCpu(b))
     return DcpInvalid;
   b->Touched = true;
@@ -255,6 +265,16 @@ static DCP_STATUS Reset(void *context) {
     return DcpInvalid;
   b->Confirmed = true;
   return DcpOk;
+}
+
+static DCP_STATUS Reset(void *context) {
+  DCP_BACKEND *b = context;
+  DCP_STATUS status = DoReset(b);
+
+  /* The pulse may leave messages, and nobody would come to read them. */
+  if (status != DcpOk)
+    DcpBackendSilence(b);
+  return status;
 }
 
 /* ---- the other operations ------------------------------------------------ */
@@ -413,13 +433,24 @@ static void FreeBlack(DCP_BACKEND *b) {
   memset(&b->Range, 0, sizeof(b->Range));
 }
 
+/* Not confirmed: the black page stays with the tables. */
+static DCP_STATUS DropRange(DCP_BACKEND *b) {
+  if (b->Frames.Stale ||
+      DcpDartUnmap(&b->Frames, b->Range.Address, b->Range.Size) != DcpOk)
+    return DcpInvalid;
+  FreeBlack(b);
+  return DcpOk;
+}
+
 DCP_STATUS DcpBackendMapRange(DCP_BACKEND *b, uint64_t physical,
                               uint64_t size) {
   uint64_t address = 0;
   DCP_STATUS status;
 
-  if (!b->Touched || b->Range.Size != 0)
+  if (!b->Touched || b->Range.Ready)
     return DcpBusy;
+  if (b->Range.Size != 0 && DropRange(b) != DcpOk)
+    return DcpInvalid;
   status = DcpDartFind(&b->Frames, size, DCP_DART_PAGE, &address);
   if (status != DcpOk)
     return status;
@@ -431,18 +462,22 @@ DCP_STATUS DcpBackendMapRange(DCP_BACKEND *b, uint64_t physical,
   b->Range.Address = address;
   b->Range.Physical = physical;
   b->Range.Size = size;
+  b->Range.Shown = true;
   /* Checks the place and builds the tables.  No picture can be read yet. */
   status = DcpDartMapReadOnly(&b->Frames, address, physical, size);
   if (status == DcpOk)
     status = DcpBackendHideRange(b);
   /* What the tables say, not what was asked for. */
-  if (status == DcpOk && !DcpDartIsReadOnly(&b->Frames, address, size))
+  b->Range.ReadOnly =
+      status == DcpOk && DcpDartIsReadOnly(&b->Frames, address, size);
+  if (status == DcpOk && !b->Range.ReadOnly &&
+      b->Frames.Format->NoWriteBits != 0)
     status = DcpInvalid;
   if (status == DcpOk)
-    return DcpOk;
-  if (!b->Frames.Stale && DcpDartUnmap(&b->Frames, address, size) == DcpOk)
-    FreeBlack(b);
-  return status; /* not confirmed: the black page stays with the tables */
+    b->Range.Ready = true;
+  else
+    (void)DropRange(b);
+  return status;
 }
 
 DCP_STATUS DcpBackendHideRange(DCP_BACKEND *b) {
@@ -458,7 +493,7 @@ DCP_STATUS DcpBackendHideRange(DCP_BACKEND *b) {
 }
 
 DCP_STATUS DcpBackendShowRange(DCP_BACKEND *b) {
-  if (b->Range.Size == 0)
+  if (!b->Range.Ready)
     return DcpEmpty;
   b->Range.Shown = true;
   return DcpDartPoint(&b->Frames, b->Range.Address, b->Range.Physical,

@@ -232,8 +232,6 @@ DCP_STATUS DcpDartMapPages(DCP_DART *dart, uint64_t address,
 
 DCP_STATUS DcpDartMapReadOnly(DCP_DART *dart, uint64_t address,
                               uint64_t physical, uint64_t size) {
-  if (dart->Format->NoWriteBits == 0)
-    return DcpUnsupported;
   if (!RangeOk(dart, address, size) || physical > ~(uint64_t)0 - size)
     return DcpInvalid;
   return MapAll(dart, address, NULL, physical, size, dart->Format->NoWriteBits);
@@ -245,7 +243,7 @@ DCP_STATUS DcpDartPoint(DCP_DART *dart, uint64_t address, uint64_t physical,
   uint64_t *leaf = NULL;
   uint64_t at;
 
-  if (dart->Format->NoWriteBits == 0 || !RangeOk(dart, address, size) ||
+  if (!RangeOk(dart, address, size) ||
       physical > ~(uint64_t)0 - size || !PhysicalOk(dart, physical) ||
       !PhysicalOk(dart, repeat ? physical : physical + size - DCP_DART_PAGE))
     return DcpInvalid;

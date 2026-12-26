@@ -29,6 +29,27 @@ SWAPS = ROOT / "tests/fixtures/tb-extdisplay/swap-13_5.json"
 NO_LIMIT = (16384, 16384, 1 << 62, 0)
 
 
+def model_inputs(directory):
+    """Files with what the coprocessor model says about itself and its monitor."""
+    data = json.loads(FIXTURE.read_text())
+    monitor = next(d for d in data["displays"] if d["External"])
+
+    def service(name, provider, unit):
+        return encode({"EPICName": name, "EPICProviderClass": provider, "EPICUnit": unit})
+    inputs = {
+        "timings": encode(expand(monitor)),
+        "attributes": encode(restore(monitor["DisplayAttributes"])),
+        "edid": bytes.fromhex(data["edid"]),
+        "link": service("dcpdptx-port-epic", "AppleDCPDPTXRemotePort", 0),
+        "av": service("dcpav-service-epic", "DCPAVServiceProxy", 0),
+    }
+    paths = []
+    for name, blob in inputs.items():
+        paths.append(directory / name)
+        paths[-1].write_bytes(blob)
+    return paths
+
+
 class DcpCoreTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -284,19 +305,7 @@ class DcpCoreTests(unittest.TestCase):
     def test_against_the_coprocessor_model(self):
         # Whole life of a display, then the same with every fault at every
         # place.  See tests/dcp_model_test.c for what this proves.
-        def service(name, provider, unit):
-            return encode({"EPICName": name, "EPICProviderClass": provider, "EPICUnit": unit})
-        inputs = {
-            "timings": encode(expand(self.monitor)),
-            "attributes": encode(restore(self.monitor["DisplayAttributes"])),
-            "edid": self.edid_raw,
-            "link": service("dcpdptx-port-epic", "AppleDCPDPTXRemotePort", 0),
-            "av": service("dcpav-service-epic", "DCPAVServiceProxy", 0),
-        }
-        paths = []
-        for name, data in inputs.items():
-            paths.append(self.dir / name)
-            paths[-1].write_bytes(data)
+        paths = model_inputs(self.dir)
         for name, flags in (("simple", ()), ("registers", ("-DON_REGISTERS",))):
             with self.subTest(name):
                 binary = self.dir / f"model-{name}"

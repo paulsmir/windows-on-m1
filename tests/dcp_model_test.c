@@ -1173,7 +1173,8 @@ static void ModelPut(uint8_t endpoint, uint64_t message) {
 /* The reset left these behind; they mean nothing any more. */
 static uint32_t OldMail;
 static bool ModelPeek(uint8_t *endpoint, uint64_t *message, bool take) {
-  if (!Running) {
+  /* Halted without a reset, the mailbox keeps what is in it. */
+  if (!Running && HostHead == HostTail) {
     CHECK(Level == 0);
     *endpoint = 0x37;
     *message = 2 | 2u << 8 | 1u << 6;

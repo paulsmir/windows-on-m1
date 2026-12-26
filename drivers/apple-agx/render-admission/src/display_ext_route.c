@@ -168,16 +168,16 @@ void DexGroupInit(DEX_GROUP *group, uint32_t members, uint64_t address) {
   group->Done.Address = address;
 }
 
-uint64_t DexGroupFlip(DEX_GROUP *group, uint64_t address, uint32_t layer,
-                      bool hasId, uint64_t presentId) {
-  DEX_FLIP *flip = Slot(group, ++group->Next);
+void DexGroupFlip(DEX_GROUP *group, uint64_t sequence, uint64_t address,
+                  uint32_t layer, bool hasId, uint64_t presentId) {
+  DEX_FLIP *flip = Slot(group, sequence);
 
-  flip->Sequence = group->Next;
+  group->Newest = sequence;
+  flip->Sequence = sequence;
   flip->Address = address;
   flip->PresentId = presentId;
   flip->Layer = layer;
   flip->HasId = hasId;
-  return group->Next;
 }
 
 void DexGroupCancel(DEX_GROUP *group, uint64_t sequence) {
@@ -265,6 +265,15 @@ uint32_t DexGroupLate(const DEX_GROUP *group, uint32_t candidates, uint64_t now,
   return late;
 }
 
+void DexGroupJoin(DEX_GROUP *group, uint32_t target) {
+  if (target >= DEX_MAX_TARGETS || (group->Members >> target & 1u))
+    return;
+  group->Members |= 1u << target;
+  group->Lost &= ~(1u << target);
+  group->Shown[target] = group->Done;
+  group->Since[target] = 0;
+}
+
 void DexGroupLeave(DEX_GROUP *group, uint32_t target) {
   if (target < DEX_MAX_TARGETS && (group->Members >> target & 1u)) {
     group->Members &= ~(1u << target);
@@ -282,6 +291,14 @@ bool DexGroupRelease(DEX_GROUP *group, uint32_t target, DEX_RELEASE reason,
   group->Lost &= ~(1u << target);
   (void)Advance(group);
   return true;
+}
+
+void DexGroupIdle(DEX_GROUP *group) {
+  const DEX_FLIP *newest = Slot(group, group->Newest);
+
+  if ((group->Members | group->Lost) == 0 && group->Newest != 0 &&
+      newest->Sequence == group->Newest)
+    group->Done = *newest;
 }
 
 const DEX_FLIP *DexGroupReport(DEX_GROUP *group, uint32_t target) {

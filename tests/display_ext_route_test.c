@@ -148,6 +148,13 @@ static void Lists(void) {
   CHECK(DexFindTiming(t, index, &list, screen, UINT64_MAX, 1) == NULL);
 }
 
+static uint64_t Counter;
+static uint64_t Flip(DEX_GROUP *g, uint64_t address, uint32_t layer, bool hasId,
+                     uint64_t id) {
+  DexGroupFlip(g, ++Counter, address, layer, hasId, id);
+  return Counter;
+}
+
 static void Groups(void) {
   DEX_GROUP g;
   const DEX_FLIP *f;
@@ -155,7 +162,7 @@ static void Groups(void) {
   /* Two targets: the slower one decides, both are told the same. */
   DexGroupInit(&g, 3, 0x111);
   CHECK(g.Done.Address == 0x111 && DexGroupReport(&g, 0) == NULL);
-  CHECK(DexGroupFlip(&g, 0xa000, 0, true, 7) == 1);
+  CHECK(Flip(&g, 0xa000, 0, true, 7) == 1);
   CHECK(DexGroupFindId(&g, 0, 7) == 1 && DexGroupFindId(&g, 1, 7) == 0);
   CHECK(DexGroupFindId(&g, 0, 8) == 0);
   CHECK(!DexGroupShown(&g, 0, 1, 100));
@@ -172,7 +179,7 @@ static void Groups(void) {
 
   /* One that is slower but moves is not late. */
   for (uint64_t n = 2; n < 40; n++) {
-    CHECK(DexGroupFlip(&g, n << 12, 0, true, n + 100) == n);
+    CHECK(Flip(&g, n << 12, 0, true, n + 100) == n);
     (void)DexGroupShown(&g, 0, n, n * 100);
     CHECK(DexGroupLate(&g, 2, n * 100 + 50, 160) == 0);
     if (n > 2)
@@ -189,31 +196,41 @@ static void Groups(void) {
   CHECK(DexGroupReport(&g, 0) == NULL);
   CHECK(DexGroupShown(&g, 1, 39, 5000)); /* it was only slow */
   CHECK(DexGroupReport(&g, 0)->Sequence == 39);
-  (void)DexGroupFlip(&g, 0x5000, 0, true, 500);
+  (void)Flip(&g, 0x5000, 0, true, 500);
   (void)DexGroupShown(&g, 0, 40, 5100);
   CHECK(DexGroupReport(&g, 0) == NULL); /* still held: it is lost */
-  CHECK(DexGroupRelease(&g, 1, DexReleaseStopped, false));
+  CHECK(DexGroupRelease(&g, 1, DexReleaseHidden, false));
   CHECK(DexGroupReport(&g, 0)->Sequence == 40);
   CHECK(DexGroupRelease(&g, 1, DexReleaseNone, false)); /* holds nothing */
-  (void)DexGroupFlip(&g, 0x6000, 0, true, 501);
+  (void)Flip(&g, 0x6000, 0, true, 501);
   CHECK(DexGroupShown(&g, 0, 41, 5200)); /* alone now */
   DexGroupLeave(&g, 0);
+  DexGroupIdle(&g); /* not while somebody may read */
+  CHECK(DexGroupReport(&g, 0)->Sequence == 41);
   CHECK(DexGroupRelease(&g, 0, DexReleaseExpired, true));
 
+  /* Nobody left: flips are done as they come. */
+  (void)Flip(&g, 0x7000, 0, true, 502);
+  CHECK(DexGroupReport(&g, 0) == NULL);
+  DexGroupIdle(&g);
+  CHECK(DexGroupReport(&g, 0)->PresentId == 502);
+
   /* The panel refused a flip: nobody shows it, the next one counts. */
+  Counter = 0;
   DexGroupInit(&g, 3, 0);
-  DexGroupCancel(&g, DexGroupFlip(&g, 0x1000, 0, true, 1));
+  DexGroupCancel(&g, Flip(&g, 0x1000, 0, true, 1));
   CHECK(DexGroupFindId(&g, 0, 1) == 0 && DexGroupFindAddress(&g, 0x1000) == 0);
   CHECK(!DexGroupShown(&g, 0, 1, 1));
-  CHECK(DexGroupFlip(&g, 0x1000, 0, true, 1) == 2);
+  CHECK(Flip(&g, 0x1000, 0, true, 1) == 2);
   CHECK(!DexGroupShown(&g, 0, 2, 1) && DexGroupShown(&g, 1, 2, 1));
   CHECK(DexGroupReport(&g, 1)->PresentId == 1);
 
   /* Only addresses: A, B, A.  A is not reported while B may be read. */
+  Counter = 0;
   DexGroupInit(&g, 3, 0);
-  (void)DexGroupFlip(&g, 0xa000, 0, false, 0);
-  (void)DexGroupFlip(&g, 0xb000, 0, false, 0);
-  (void)DexGroupFlip(&g, 0xa000, 0, false, 0);
+  (void)Flip(&g, 0xa000, 0, false, 0);
+  (void)Flip(&g, 0xb000, 0, false, 0);
+  (void)Flip(&g, 0xa000, 0, false, 0);
   CHECK(DexGroupFindAddress(&g, 0xa000) == 3);
   (void)DexGroupShown(&g, 0, 3, 1);
   CHECK(DexGroupShown(&g, 1, 1, 1));
@@ -236,6 +253,7 @@ static void GroupsRandomly(void) {
     DEX_GROUP g;
     uint64_t next = 0;
 
+    Counter = 0;
     memset(member, 1, sizeof(member));
     DexGroupInit(&g, (1u << targets) - 1u, 0);
     for (uint32_t step = 0; step < 400; step++) {
@@ -251,7 +269,7 @@ static void GroupsRandomly(void) {
           if (!gone[i] && reads[i] < oldest)
             oldest = reads[i];
         if (next - oldest < 6) /* Windows waits for the reports */
-          next = DexGroupFlip(&g, next << 14 | 1u << 30, 0, true, next + 1);
+          next = Flip(&g, next << 14 | 1u << 30, 0, true, next + 1);
         break;
       }
       case 6:
@@ -262,7 +280,7 @@ static void GroupsRandomly(void) {
         break;
       case 7:
         if (!member[t] && rand() % 10 == 0 &&
-            DexGroupRelease(&g, t, DexReleaseStopped, false))
+            DexGroupRelease(&g, t, DexReleaseHidden, false))
           gone[t] = true;
         break;
       default:
@@ -286,7 +304,7 @@ static void GroupsRandomly(void) {
     /* And nothing is kept back for ever. */
     for (uint32_t i = 0; i < targets; i++) {
       if (!member[i])
-        CHECK(DexGroupRelease(&g, i, DexReleaseBlocked, false));
+        CHECK(DexGroupRelease(&g, i, DexReleaseHidden, false));
       else if (reads[i] < next)
         (void)DexGroupShown(&g, i, next, 1000);
     }

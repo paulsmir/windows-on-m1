@@ -83,12 +83,12 @@ DCP_STATUS DcpDartMap(DCP_DART *dart, uint64_t address, uint64_t physical,
 DCP_STATUS DcpDartMapPages(DCP_DART *dart, uint64_t address,
                            const uint64_t *pages, uint32_t count,
                            bool text);
-/* The device can read this range but not write it.  DcpUnsupported if this
- * kind of DART has no such bit. */
+/* The device can read this range but not write it, if this kind of DART has a
+ * bit for that: ask DcpDartIsReadOnly. */
 DCP_STATUS DcpDartMapReadOnly(DCP_DART *dart, uint64_t address,
                               uint64_t physical, uint64_t size);
 /*
- * Points a read-only range somewhere else while the device may be reading it.
+ * Points such a range somewhere else while the device may be reading it.
  * repeat: every page of the range becomes the one page at physical.  DcpOk: the
  * device cannot reach the old place any more.  DcpInvalid: not confirmed; the
  * entries are written, so calling it again only repeats the invalidation.

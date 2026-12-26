@@ -2,9 +2,12 @@
 
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+from tests.test_dcp_core import model_inputs
 
 ROOT = Path(__file__).resolve().parents[1]
 KMD = ROOT / "drivers/apple-agx/render-admission"
@@ -23,18 +26,29 @@ class DisplayExtTests(unittest.TestCase):
         cls.addClassCleanup(cls.temp.cleanup)
         cls.dir = Path(cls.temp.name)
 
-    def build_and_run(self, name, *sources):
+    def build_and_run(self, name, *sources, args=()):
         binary = self.dir / name
         subprocess.run([shutil.which("clang") or "cc", *STRICT, "-I", str(KMD / "include"),
                         "-I", str(CORE / "include"), "-I", str(HW), "-I", str(DPTX / "include"),
                         *map(str, sources), "-o", str(binary)], check=True)
-        run = subprocess.run([str(binary)], capture_output=True, text=True)
-        self.assertEqual((run.returncode, run.stdout), (0, "OK\n"), run.stderr[-3000:])
+        run = subprocess.run([str(binary), *map(str, args)], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr[-3000:])
+        self.assertTrue(run.stdout.endswith("OK\n"), run.stdout)
+        return run.stdout
 
     def test_route_rules(self):
         # Paths, sizes, completion of a duplicated picture, the sync clock.
         self.build_and_run("route", ROOT / "tests/display_ext_route_test.c",
                            KMD / "src/display_ext_route.c", CORE / "src/dcp_frame.c")
+
+    def test_life_of_a_pipe(self):
+        # The coprocessor model of E2 behind page tables, a panel, and a
+        # Windows that writes to a picture as soon as it may.
+        out = self.build_and_run(
+            "pipe", ROOT / "tests/display_ext_pipe_test.c", KMD / "src/display_ext_pipe.c",
+            KMD / "src/display_ext_route.c", *sorted((CORE / "src").glob("*.c")),
+            *sorted(HW.glob("*.c")), DPTX / "src/axd_dptx.c", args=model_inputs(self.dir))
+        sys.stderr.write("\n" + out)
 
 
 if __name__ == "__main__":

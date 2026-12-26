@@ -84,7 +84,7 @@ const DCP_TIMING *DexFindTiming(const DCP_TIMING *timings,
 #define DEX_FLIPS 16u /* power of two */
 
 typedef struct DEX_FLIP {
-  uint64_t Sequence; /* 1, 2, 3 ...; 0 = none */
+  uint64_t Sequence; /* grows over all sources and routes; 0 = none */
   uint64_t Address;  /* as Windows knows it, 0 = black */
   uint64_t PresentId;
   uint32_t Layer;
@@ -93,9 +93,8 @@ typedef struct DEX_FLIP {
 
 typedef enum DEX_RELEASE {
   DexReleaseNone = 0,
-  DexReleaseStopped, /* its coprocessor is stopped */
-  DexReleaseBlocked, /* its page tables are empty */
-  DexReleaseExpired, /* none of these, but it can only read */
+  DexReleaseHidden,  /* its page tables lead to a black page only */
+  DexReleaseExpired, /* not confirmed, but it can only read */
 } DEX_RELEASE;
 
 typedef struct DEX_GROUP {
@@ -103,7 +102,7 @@ typedef struct DEX_GROUP {
   uint32_t Lost;                    /* left, but may still read */
   DEX_FLIP Shown[DEX_MAX_TARGETS];  /* on the screen */
   uint64_t Since[DEX_MAX_TARGETS];  /* the member is behind since then, or 0 */
-  uint64_t Next;                    /* sequence of the last flip */
+  uint64_t Newest;                  /* sequence of the last flip */
   uint64_t Reported[DEX_MAX_TARGETS]; /* per target */
   DEX_FLIP Flips[DEX_FLIPS];
   DEX_FLIP Done; /* the newest one that all show */
@@ -111,9 +110,9 @@ typedef struct DEX_GROUP {
 
 /* address: what Windows was told last about this source, 0 = nothing. */
 void DexGroupInit(DEX_GROUP *group, uint32_t members, uint64_t address);
-/* Records a flip and returns its sequence. */
-uint64_t DexGroupFlip(DEX_GROUP *group, uint64_t address, uint32_t layer,
-                      bool hasId, uint64_t presentId);
+/* sequence: higher than any before, also of other groups. */
+void DexGroupFlip(DEX_GROUP *group, uint64_t sequence, uint64_t address,
+                  uint32_t layer, bool hasId, uint64_t presentId);
 /* The panel refused it, so no member gets it. */
 void DexGroupCancel(DEX_GROUP *group, uint64_t sequence);
 /* The newest flip with this identifier; 0 = it is older than the group. */
@@ -129,6 +128,8 @@ bool DexGroupShown(DEX_GROUP *group, uint32_t target, uint64_t sequence,
  */
 uint32_t DexGroupLate(const DEX_GROUP *group, uint32_t candidates, uint64_t now,
                       uint64_t limit);
+/* It shows pictures (again).  It never reads one older than the last done. */
+void DexGroupJoin(DEX_GROUP *group, uint32_t target);
 /* No more flips go to this target.  What it shows stays held until a newer
  * one appears there or DexGroupRelease says why it cannot be read. */
 void DexGroupLeave(DEX_GROUP *group, uint32_t target);
@@ -138,6 +139,8 @@ void DexGroupLeave(DEX_GROUP *group, uint32_t target);
  */
 bool DexGroupRelease(DEX_GROUP *group, uint32_t target, DEX_RELEASE reason,
                      bool readOnly);
+/* Without members (the monitor is gone) every flip is done at once. */
+void DexGroupIdle(DEX_GROUP *group);
 /* What to tell Windows for this target, NULL = nothing new. */
 const DEX_FLIP *DexGroupReport(DEX_GROUP *group, uint32_t target);
 

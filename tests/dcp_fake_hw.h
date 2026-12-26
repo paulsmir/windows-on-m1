@@ -102,6 +102,7 @@ static void (*FakePut)(uint8_t endpoint, uint64_t message);
 static bool (*FakePeek)(uint8_t *endpoint, uint64_t *message, bool take);
 static void (*FakeReset)(void);
 static void (*FakeRun)(void);
+static void (*FakeHalt)(void);
 /* Faults by count, for the sweeps. */
 static bool (*FakeStuck)(void);
 static bool (*FakeIgnoreReset)(void);
@@ -208,6 +209,8 @@ static void FakeWrite32(void *context, DCP_BLOCK_KIND block, uint32_t at,
     CHECK(at == 0x44);
     if (value & 0x10 && !(Hw.CpuControl & 0x10) && FakeRun)
       FakeRun();
+    if (!(value & 0x10) && (Hw.CpuControl & 0x10) && FakeHalt)
+      FakeHalt();
     Hw.CpuControl = value;
     return;
   }

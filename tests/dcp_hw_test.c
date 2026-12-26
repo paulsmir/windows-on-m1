@@ -225,6 +225,8 @@ static void CheckRange(uint64_t physical, bool black) {
   CHECK(Empty(1, 0, B.Range.Address + B.Range.Size));
 }
 
+static bool AlwaysStuck(void) { return true; }
+
 static void TestReadOnlyRange(void) {
   const uint64_t base = 0x840000000ull, size = 0x18000000ull; /* 384 MiB */
   DCP_DART_FORMAT old = DcpDartT8020;
@@ -243,12 +245,6 @@ static void TestReadOnlyRange(void) {
   CHECK(DcpBackendMapRange(&B, 0xffffffff0000ull, 0x4000) == DcpInvalid);
   CHECK(B.Range.Size == 0 && Empty(1, 0, 0x4000));
 
-  /* A type without the bit says so and maps nothing. */
-  old.NoWriteBits = 0;
-  B.Frames.Format = &old;
-  CHECK(DcpBackendMapRange(&B, base, 0x8000) == DcpUnsupported);
-  CHECK(B.Range.Size == 0 && Empty(1, 0, 0x4000));
-  B.Frames.Format = &DcpDartT8020;
   AllocationsLeft = 0;
   CHECK(DcpBackendMapRange(&B, base, size) == DcpFull && B.Range.Size == 0);
   AllocationsLeft = 5; /* some of the tables only */
@@ -257,6 +253,7 @@ static void TestReadOnlyRange(void) {
   CHECK(Allocated() >= before);
 
   CHECK(DcpBackendMapRange(&B, base, size) == DcpOk && !B.Range.Shown);
+  CHECK(B.Range.ReadOnly);
   CHECK(DcpBackendMapRange(&B, base, size) == DcpBusy);
   a = B.Range.Address;
   black = B.Range.Black.Physical;
@@ -298,6 +295,38 @@ static void TestReadOnlyRange(void) {
   CHECK(DcpBackendOps.Reset(&B) == DcpOk);
   CHECK(DcpBackendHideRange(&B) == DcpOk && !B.Range.Shown);
   CHECK(DcpBackendFree(&B) == DcpOk && Allocated() == 0);
+
+  /* A type without the bit works too, and says so. */
+  old.NoWriteBits = 0;
+  Start();
+  CHECK(DcpBackendOps.Reset(&B) == DcpOk);
+  B.Frames.Format = &old;
+  CHECK(DcpBackendMapRange(&B, base, 0x8000) == DcpOk && !B.Range.ReadOnly);
+  CHECK(DcpBackendShowRange(&B) == DcpOk);
+  CHECK(Walk(1, 0, B.Range.Address, &p, &text) && p == base && !WalkNoWrite);
+  CHECK(DcpBackendHideRange(&B) == DcpOk);
+  CheckForgotten(base, 0x8000);
+  CHECK(DcpBackendFree(&B) == DcpOk && Allocated() == 0);
+
+  /* A confirmation of the first attempt may be missing: until it works it does
+   * not count as hidden, and after a reset it can be made again. */
+  for (uint32_t at = 1; at <= 3; at++) {
+    Start();
+    CHECK(DcpBackendOps.Reset(&B) == DcpOk);
+    Hw.StuckAfter = at == 3 ? 0 : at;
+    FakeStuck = at == 3 ? AlwaysStuck : NULL;
+    CHECK(DcpBackendMapRange(&B, base, 0x8000) != DcpOk);
+    CHECK(B.Range.Size != 0 && !B.Range.Ready && (B.Range.Shown || at == 1));
+    CHECK(DcpBackendShowRange(&B) != DcpOk);
+    if (at == 3)
+      CHECK(DcpBackendMapRange(&B, base, 0x8000) != DcpOk && B.Range.Shown);
+    FakeStuck = NULL;
+    CHECK(DcpBackendOps.Reset(&B) == DcpOk);
+    CHECK(DcpBackendMapRange(&B, base, 0x8000) == DcpOk && !B.Range.Shown);
+    CHECK(DcpBackendMapRange(&B, base, 0x8000) == DcpBusy);
+    CheckForgotten(base, 0x8000);
+    CHECK(DcpBackendFree(&B) == DcpOk && Allocated() == 0);
+  }
 
   /* Not even at the end: tables and black page stay. */
   Start();
