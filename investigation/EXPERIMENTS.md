@@ -114220,3 +114220,10 @@ STEPS, by the kit sheet of build-inputs-3135: smoke set, one short GravityMark, 
 STOP: a new refusal, reject-lock2, a lost device, a bugcheck, a GPU reset or timeout, a GPU fault, dwm restarted, wrong pictures: receipts, no repeat. No GPU reset is provoked, the display stays on.
 Launch: CAND_DIR=AGX-S135-1da348c40-signed/package promo-boot.sh 3386 3385 EXP3385-vis bef3386body.txt, started by chain3386.sh. Recovery: 3134 through RESTAGE=1 promo-boot.sh, then 3133, then 3132, then 3119.
 - Launcher launch-kbd3386.sh sha256 d10f381211b0e228 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 2622e97c0.
+
+EXP3385 NOTE 2026-12-26: the task WiredBack ran 12 minutes after the start (log present) and did not bring the wired card back, 8153 still absent. As expected from the finding above. The owner replugs the adapter later and wants the work to go on over Wi-Fi.
+
+EXP3386 HARDWARE ACTUAL 2026-12-26 (first run of 30.0.3135.0, on Wi-Fi alone, Mu MUWLANMAC01 d911b738)
+- 3134 removed and 3135 staged over Wi-Fi; launcher READY; SSH over Wi-Fi 28 s after the launch, WIFIFREE_END step=cold verdict=PASS, wire=silent wifi=ok. Installed files equal the sheet, guard ACCEPT, first-run steps done, steps_rc=0, chain rc=0 at 20:09:57Z. 3135 stays bound as the package under test.
+- Picture cases, short GravityMark and suites follow in this boot and are written separately.
+Verdict: the package installs, starts and runs its first steps. No statement yet about pictures and speed.
