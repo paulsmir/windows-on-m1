@@ -113862,3 +113862,15 @@ EXP3363 HARDWARE BEFORE 2026-12-26T12:20:33Z: checks of the shader cache on disk
 - Portal's and other programs' cache files are not touched: hashes of all files are read before and after each step. The test program's own file is copied first and put back at the end.
 - STOP: reset, bugcheck, dwm restarted, wrong picture, crash, or the package 3134 arrives. RECOVERY: put the copy back; 3132, then 3119.
 - Tool .local/experiments/KIT-DISKC. Evidence .local/experiments/EXP3363-diskc/.
+
+EXP3363 HARDWARE ACTUAL 2026-12-26 (guest checks of the D3D12 shader disk cache on 30.0.3133.0, boot EXP3359-vis, 12:19Z to 12:41Z; only our own test programs)
+- 1 RIGHTS: the cache root and our folder give SYSTEM, Administrators and the user full control, inherited; no integrity label is set, so they count as medium. A low-integrity copy of cmd could list the folder and could not write into the root, into a program folder or make a folder (rc 1 three times); in its own low folder it could write. A low-integrity copy of the D3D12 suite: feature lines say enabled, 305 gets, 0 hits, 170 stores without an error, 125 cases PASS, C76A FAIL (its child process ended with 1); no new cache file was found under Local, LocalLow or its own folder. Where these entries went is not known.
+- 2 ELEVATED start: feature 5, 2 on all 101 device loads, no gets, no stores, no driver file, 126 PASS.
+- 3 DAMAGE (x64 render-d3d12): cut in half and filled with garbage both give a normal start, the right picture, get error 8876086a and no crash. The file was NOT replaced, also not on a second start: that program has no cache until the file is removed. After removal the file is made anew and the next start hits.
+- 4 TWO PROCESSES, one empty cache: 0 bad in every run. One of two ended hard: the other passed 126, the next start had 192 hits. Ended hard at 3, 5 and 7 s alone (at 3 s while storing): the next start passed 126 with 175 hits and 3 stores. Two stores at the same key gave error 887a0036 once, without effect.
+- 4b SLOW, not a hang and not the cache: two suites at the same time need 130 to 178 s instead of 14 s. With the cache on one was ended by the script at 120 s after 50 cases; with the cache OFF one was ended at 170 s after 70 cases and the other needed 177.6 s. Both logs run on to the end. No case failed.
+- 5 x64 with a filled cache: 126 PASS, 192 hits, 0 bad, 0 stores, compile time 528 ms instead of 980 ms.
+- The first start of the low-integrity script stood still at its first command and was ended by its process number; the first control run without the cache did not start for that reason and was repeated.
+- The kept copy of the test program's cache file is back. 0 resets, 0 bugchecks, dwm the same process 1364.
+- After it, same boot: dry run of the shared texture steps for 3134 with its probe on 3133: C76A and QWAITX PASS, no lock2 lines, as expected on 3133.
+Verdict: confirmed for 2, 4 and 5; 3 without a crash but a damaged file is never repaired; the low-integrity place of the entries is open. Next: the control runs for 3134.
