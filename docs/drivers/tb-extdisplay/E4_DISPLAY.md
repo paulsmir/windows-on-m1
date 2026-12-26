@@ -119,8 +119,14 @@ source 0 to target 1.
   Until then the picture is held. The worker starts the pipe reset at once and
   reports the monitor as gone.
   If none can be confirmed (three independent failures), the panel goes on after
-  the reset deadline and the receipt says so. The pipe can only read, so the
-  damage is a wrong picture on the lost monitor, not wrong memory.
+  the reset deadline and the receipt says so. Rules for this case:
+  * Only with a mapping that carries the no-write bit. On a type without the bit
+    duplicate is not offered.
+  * The pipe stays off for the rest of the boot unless a later stop is confirmed.
+    No silent retry. Its translation tables are never freed or reused.
+  * **Accepted limit:** the pipe can only read, so memory stays intact, but the
+    stale picture on the lost monitor may show memory that Windows has since given
+    to another program.
 * Monitor gone while flips run: each is completed by the timer until Windows takes the
   path away. A flip never waits for a cable.
 
@@ -189,6 +195,7 @@ touched.
 | D2 | Is 2 s in `CommitVidPn` enough, and does the panel's desktop stand still meanwhile? | the time in the receipt |
 | D3 | Room for primaries: 3440x1440 needs 19 MiB each, segment 2 has 384 MiB, peak seen 248 (EXP3267) | receipt; if refused, a smaller mode, never a crash |
 | D4 | Does a second source change the panel's speed? | GravityMark with the switch on, no monitor, against a control of the same evening; keep rule: not below control minus 0.2 % |
+| D6 | Is the no-write bit accepted by this DART? | E7: read the entries back and check the bit. A refused write is provoked only if a way without a hang is known |
 | D5 | Order of commit, visible and first flip on a new path: not in the pages read | every order in the model; hold the last picture or black |
 
 ## PORTABILITY
