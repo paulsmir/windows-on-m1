@@ -964,6 +964,105 @@ void AdmissionUmdSlowWaitEnd(void *opaque, unsigned kind, unsigned site,
   AdmissionUmdDiagnostic("measure-slow-buffer-wait", S_OK, values, ARRAYSIZE(values));
 }
 
+/* The record of a pfnLockCb (agx_win32_wait.h). The slot stays the caller's: its
+ * Transition is set, or it is in the submission being built. */
+#ifdef __cplusplus
+extern "C" {
+#endif
+struct AgxUmdLockRecord AgxUmdLockRecords[AGX_UMD_LOCK_RECORDS];
+#ifdef __cplusplus
+}
+#endif
+static unsigned long long lock_completed(const ADMISSION_UMD_DEVICE *device) {
+  return device->RenderFenceAddress ? *device->RenderFenceAddress
+                                    : (unsigned long long)device->RenderCompletedFence;
+}
+#ifdef __cplusplus
+extern "C"
+#endif
+void AdmissionUmdLockBegin(struct AgxUmdLockRecord *record, const void *opaque,
+                           const void *buffer, unsigned site, unsigned allocation, unsigned flags) {
+  static volatile LONG sequence;
+  auto *device = static_cast<const ADMISSION_UMD_DEVICE *>(opaque);
+  auto *slot = static_cast<const ADMISSION_UMD_SCREEN_BUFFER *>(buffer);
+  LARGE_INTEGER now = {};
+  record->Magic = AGX_UMD_LOCK_MAGIC;
+  record->State = AgxUmdLockInKernel;
+  record->Sequence = (unsigned)InterlockedIncrement(&sequence);
+  record->Thread = GetCurrentThreadId();
+  record->Site = site;
+  record->Allocation = allocation;
+  record->LockFlags = flags;
+  record->ClassId = (unsigned)slot->ClassId;
+  record->Buffer = (slot->Resident ? AgxUmdLockResident : 0u) | (slot->Mapped ? AgxUmdLockMapped : 0u) |
+      (slot->SystemDirect ? AgxUmdLockSystemDirect : 0u) | (slot->Direct ? AgxUmdLockDirect : 0u) |
+      (slot->GpuWritten ? AgxUmdLockGpuWritten : 0u) | (slot->SubmissionHolds ? AgxUmdLockSubmitted : 0u) |
+      (slot->Borrowed ? AgxUmdLockBorrowed : 0u) | (slot->NativeBo ? AgxUmdLockComplete : 0u);
+  record->Token = slot->Token;
+  record->Bytes = slot->Bytes;
+  record->LastUse = slot->LastUseFence;
+  record->Submitted = device->NextRenderFence;
+  record->Completed = lock_completed(device);
+  record->PagingPending = (unsigned long long)device->PagingDeferPending;
+  record->PagingDone = (unsigned long long)device->PagingDeferDone;
+  record->Ticks = 0;
+  record->Result = 0;
+  record->Entry = -1;
+  record->OtherCount = AdmissionUmdKernelOthers(record->Others, AGX_UMD_LOCK_OTHERS);
+  (void)QueryPerformanceCounter(&now);
+  record->Start = now.QuadPart;
+  for (unsigned i = 0u; i < AGX_UMD_LOCK_RECORDS && record->Entry < 0; ++i) {
+    const unsigned at = (record->Sequence + i) % AGX_UMD_LOCK_RECORDS;
+    volatile LONG *state = &AgxUmdLockRecords[at].State;
+    const LONG was = *state;
+    if (was != AgxUmdLockInKernel &&
+        InterlockedCompareExchange(state, AgxUmdLockInKernel, was) == was) record->Entry = (int)at;
+  }
+  if (record->Entry >= 0) AgxUmdLockRecords[record->Entry] = *record;
+}
+#ifdef __cplusplus
+extern "C"
+#endif
+void AdmissionUmdLockEnd(struct AgxUmdLockRecord *record, const void *opaque, long result) {
+  auto *device = static_cast<const ADMISSION_UMD_DEVICE *>(opaque);
+  LARGE_INTEGER now = {};
+  (void)QueryPerformanceCounter(&now);
+  record->Ticks = now.QuadPart - record->Start;
+  record->Result = (int)result;
+  record->State = AgxUmdLockReturned;
+  if (record->Entry >= 0) {
+    struct AgxUmdLockRecord *entry = &AgxUmdLockRecords[record->Entry];
+    entry->Ticks = record->Ticks;
+    entry->Result = record->Result;
+    (void)InterlockedExchange(&entry->State, AgxUmdLockReturned);
+  }
+  const UINT us = qpc_us(record->Ticks);
+  if (us <= 1000000u) return;
+  /* what stood at the start: the five longest of the other threads */
+  UINT values[16u + 5u * 3u] = {record->Site, us, record->Sequence, record->Allocation, record->LockFlags,
+      record->ClassId, record->Buffer, (UINT)record->Token, (UINT)(record->Bytes >> 10),
+      (UINT)record->LastUse, (UINT)record->Submitted, (UINT)record->Completed,
+      (UINT)record->PagingPending, (UINT)record->PagingDone, (UINT)result, record->OtherCount};
+  for (UINT i = 0u; i < 5u && i < record->OtherCount; ++i) {
+    values[16u + 3u * i] = record->Others[i].Thread;
+    values[17u + 3u * i] = record->Others[i].Site;
+    values[18u + 3u * i] = record->Others[i].Ms;
+  }
+  AdmissionUmdDiagnostic("measure-lock-stall-wait", (HRESULT)result, values, ARRAYSIZE(values));
+  /* and at the end: {sequence, render fences submitted, completed, paging
+   * fences pending, done, count, then thread, site, ms of each} */
+  struct AgxUmdKernelOther others[AGX_UMD_LOCK_OTHERS];
+  const unsigned count = AdmissionUmdKernelOthers(others, AGX_UMD_LOCK_OTHERS);
+  UINT end[6u + AGX_UMD_LOCK_OTHERS * 3u] = {record->Sequence, (UINT)device->NextRenderFence,
+      (UINT)lock_completed(device), (UINT)device->PagingDeferPending, (UINT)device->PagingDeferDone, count};
+  for (UINT i = 0u; i < AGX_UMD_LOCK_OTHERS && i < count; ++i) {
+    end[6u + 3u * i] = others[i].Thread;
+    end[7u + 3u * i] = others[i].Site;
+    end[8u + 3u * i] = others[i].Ms;
+  }
+  AdmissionUmdDiagnostic("measure-lock-stall-end-wait", (HRESULT)result, end, ARRAYSIZE(end));
+}
+
 #ifdef __cplusplus
 extern "C"
 #endif
@@ -1395,7 +1494,10 @@ static int staging_unchanged(ADMISSION_UMD_DEVICE *device,
     D3DDDICB_LOCK lock={};lock.hAllocation=slot->StagingAllocation;
     lock.Flags.LockEntire=1;lock.Flags.ReadOnly=1;
     unsigned wait_pfnLockCb_1=AdmissionUmdWaitBegin(AgxWaitLockHash);
+    struct AgxUmdLockRecord record;
+    AdmissionUmdLockBegin(&record,device,slot,AgxWaitLockHash,lock.hAllocation,lock.Flags.Value);
     HRESULT hr=device->KernelCallbacks->pfnLockCb(device->RuntimeDevice.handle,&lock);
+    AdmissionUmdLockEnd(&record,device,hr);
     AdmissionUmdWaitEnd(wait_pfnLockCb_1);
     locked=SUCCEEDED(hr);
     if (locked) AdmissionUmdScreenCpuAccessEvent(device, slot->Token, AdmissionCpuLock);
@@ -2039,8 +2141,11 @@ static int transfer_slot(ADMISSION_UMD_DEVICE *device,
     D3DDDICB_LOCK lock={};lock.hAllocation=slot->StagingAllocation;
     lock.Flags.LockEntire=1;
     unsigned wait_pfnLockCb_2=AdmissionUmdWaitBegin(AgxWaitLockTransfer);
+    struct AgxUmdLockRecord record;
+    AdmissionUmdLockBegin(&record,device,slot,AgxWaitLockTransfer,lock.hAllocation,lock.Flags.Value);
     lock_hr=device->KernelCallbacks->pfnLockCb(
         device->RuntimeDevice.handle,&lock);
+    AdmissionUmdLockEnd(&record,device,lock_hr);
     AdmissionUmdWaitEnd(wait_pfnLockCb_2);
     locked=SUCCEEDED(lock_hr);
     if (locked) AdmissionUmdScreenCpuAccessEvent(device, slot->Token, AdmissionCpuLock);
@@ -2790,8 +2895,10 @@ static int signal_render(ADMISSION_UMD_DEVICE *device,uint64_t next) {
   signal.ObjectCount=1;signal.ObjectHandleArray=&object;
   signal.BroadcastContextCount=1;signal.BroadcastContextArray=&context_handle;
   signal.MonitoredFenceValueArray=&next;
+  AdmissionUmdKernelEnter(AgxUmdKernelSignal);
   HRESULT result=device->KernelCallbacks->pfnSignalSynchronizationObjectFromGpu2Cb(
       device->RuntimeDevice.handle,&signal);
+  AdmissionUmdKernelLeave();
   AdmissionUmdDiagnostic("g4-signal-render-fence",result,NULL,0u);
   return SUCCEEDED(result);
 }

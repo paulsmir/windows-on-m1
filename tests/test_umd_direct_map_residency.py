@@ -272,7 +272,7 @@ int main() {
         prefix = prefix.replace('r->PagingFenceValue=7;return E_PENDING;', 'r->NumAllocations=accepted_count;r->PagingFenceValue=returned_fence;return residency_status;')
         prefix = prefix.replace('uint64_t CanonicalGpuVa,Bytes,LastUseFence;',
                                 'uint64_t CanonicalGpuVa,Bytes,LastUseFence; void *LockedBase; UINT LockedAccess,MapEpoch,Flags,FailedCpuLock; int Sync;')
-        prefix = prefix.replace('struct CB {', '''struct D3DDDICB_LOCK { D3DKMT_HANDLE hAllocation; struct { UINT LockEntire,ReadOnly,WriteOnly; } Flags; void *pData; };
+        prefix = prefix.replace('struct CB {', '''struct D3DDDICB_LOCK { D3DKMT_HANDLE hAllocation; struct { UINT LockEntire,ReadOnly,WriteOnly,Value; } Flags; void *pData; };
 struct D3DDDICB_UNLOCK { UINT NumAllocations; D3DKMT_HANDLE *phAllocations; };
 struct CB {''')
         prefix = prefix.replace('HRESULT(*pfnEvictCb)(HANDLE,const D3DDDICB_EVICT*);',

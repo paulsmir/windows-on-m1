@@ -69,11 +69,12 @@ class WaitRuntime(unittest.TestCase):
     def test_execute_threads_gate_linkage_failure_and_nested_paths(self):
         """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
         Actual UMD glue must isolate concurrent Executes, preserve failed status,
-        read no clock when disabled, and receive C-native calls in a C++ build.
+        read no performance counter when disabled, leave no site standing in the
+        table of kernel calls, and receive C-native calls in a C++ build.
         Inclusive caller paths must still explain nested exclusive fence cost.
         """
         runtime=(ROOT/'drivers/apple-agx/render-admission/umd/src/umd_runtime_device.c').read_text()
-        runtime=runtime[runtime.index('static __declspec(thread) AgxWaitProfile'):runtime.index('/* End RC42 wait collector. */')]
+        runtime='extern "C" {\n'+runtime[runtime.index('struct AgxUmdKernelThreads AgxUmdKernelThreads'):runtime.index('/* End RC42 wait collector. */')]
         code=r'''
 #include "umd_wait_profile.h"
 #include <cassert>
@@ -92,6 +93,11 @@ static bool AdmissionUmdMeasureEnabled(){return enabled;}
 static void QueryPerformanceCounter(LARGE_INTEGER *p){++clocks;p->QuadPart=now;}
 static void QueryPerformanceFrequency(LARGE_INTEGER *p){++clocks;p->QuadPart=1000000;}
 static LONG InterlockedIncrement(volatile LONG *p){return __sync_add_and_fetch(p,1);}
+static LONG InterlockedExchange(volatile LONG *p,LONG n){return __atomic_exchange_n(p,n,__ATOMIC_SEQ_CST);}
+static LONG InterlockedCompareExchange(volatile LONG *p,LONG n,LONG c){return __sync_val_compare_and_swap(p,c,n);}
+static unsigned long long GetTickCount64(){return 1;}
+static std::atomic<unsigned> ids{4};static thread_local unsigned id;
+static unsigned GetCurrentThreadId(){if(!id)id=ids+=4;return id;}
 struct Row{std::string tag;long status;std::vector<unsigned>w;};
 static std::vector<Row>rows;static std::mutex mutex;
 static void AdmissionUmdDiagnostic(const char *tag,long status,const unsigned *w,unsigned n){
@@ -101,8 +107,9 @@ extern "C" void advance(unsigned n){now+=n;}
 extern "C" void native_wait(void);
 '''+runtime+r'''
 int main(){
- assert(!AdmissionUmdWaitExecuteBegin());assert(!AdmissionUmdWaitBegin(AgxWaitCpuFence));
- AdmissionUmdWaitEnd(0);assert(!clocks && rows.empty());
+ assert(!AdmissionUmdWaitExecuteBegin());assert(!AgxWin32WaitBegin(AgxWaitCpuFence));AgxWin32WaitEnd(0);
+ const unsigned off=AdmissionUmdWaitBegin(AgxWaitCpuFence);assert(off && AdmissionKernelDepth==1);
+ AdmissionUmdWaitEnd(off);assert(!AdmissionKernelDepth);AdmissionUmdWaitEnd(0);assert(!clocks && rows.empty());
  enabled=true;AgxWin32WaitBeginHook=AdmissionUmdWaitBegin;AgxWin32WaitEndHook=AdmissionUmdWaitEnd;
  auto work=[](){
   assert(AdmissionUmdWaitExecuteBegin());assert(!AdmissionUmdWaitExecuteBegin());
@@ -124,6 +131,7 @@ int main(){
    ++paths;assert(r.w[4]==3*256+AgxWaitInflightSlot && r.w[6]==80);
   }else assert(false);
  }
+ for(const auto &e:AgxUmdKernelThreads.Entry)assert(!e.Thread && !e.Depth);
  assert(exclusive==2 && queries==2 && paths==2 && serial[0]!=serial[1]);
 }
 '''

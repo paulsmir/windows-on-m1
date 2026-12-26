@@ -48,7 +48,7 @@ typedef void VOID; typedef void *PVOID;
 #define APPLE_AGX_D3D12_NATIVE_OWNER 1
 #define ARRAYSIZE(a) (sizeof(a)/sizeof(a[0]))
 #define ADMISSION_UMD_SCREEN_BUFFER_SCAN(d) 80u
-struct D3DDDICB_LOCK { UINT hAllocation; struct { UINT LockEntire; } Flags; void *pData; };
+struct D3DDDICB_LOCK { UINT hAllocation; struct { UINT LockEntire, Value; } Flags; void *pData; };
 struct D3DDDICB_UNLOCK { UINT NumAllocations; UINT *phAllocations; };
 struct CB { HRESULT (*pfnLockCb)(void *,D3DDDICB_LOCK *); HRESULT (*pfnUnlockCb)(void *,D3DDDICB_UNLOCK *); };
 struct AGX_WIN32_RELOC_ALLOCATION { uint64_t Token,Serial,Bytes; };
@@ -65,6 +65,7 @@ struct ADMISSION_UMD_SCREEN_BUFFER {
   D3DKMT_HANDLE KernelAllocation;
   ADMISSION_UMD_CPU_ACCESS CpuAccess;
 };
+enum { AgxUmdKernelHeapLock }; struct AgxUmdKernelScope { explicit AgxUmdKernelScope(int) {} };
 #include "umd_slot_array.h"
 struct ADMISSION_UMD_DEVICE {
   UINT Magic; CB *KernelCallbacks; struct {void *handle;} RuntimeDevice;

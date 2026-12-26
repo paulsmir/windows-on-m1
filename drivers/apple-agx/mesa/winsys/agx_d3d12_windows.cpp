@@ -7759,9 +7759,11 @@ static HRESULT submit_owner(AGX_D3D12_OWNER *owner, HANDLE context) {
       ? static_cast<unsigned long long>(InterlockedCompareExchange64(
             &owner->Runtime.RenderCompletedFence, 0, 0)) : 0ull;
   const bool already_complete = AgxD3d12OwnerFenceComplete(completed, fence);
+  AdmissionUmdKernelEnter(AgxUmdKernelQueueWait);
   const HRESULT wait = already_complete ? S_OK : !faulted && context
       ? AgxD3d12QueueWaitForOwner(owner->Kernel, owner->RuntimeDevice, context, owner->Runtime.RenderSyncObject, fence)
       : S_FALSE;
+  AdmissionUmdKernelLeave();
   if (context && owner->QueueWaitCompleted) {
     const UINT values[] = {already_complete ? 1u : 0u,
         static_cast<UINT>(fence), static_cast<UINT>(fence >> 32),

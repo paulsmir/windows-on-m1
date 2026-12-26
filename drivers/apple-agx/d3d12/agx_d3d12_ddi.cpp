@@ -3192,7 +3192,11 @@ static HRESULT APIENTRY MapHeap(D3D12DDI_HDEVICE handle, D3D12DDI_HHEAP heap_han
         D3DDDICB_LOCK lock = {};
         lock.hAllocation = heap->allocation;
         lock.Flags.LockEntire = 1;
-        HRESULT hr = device->kernel->pfnLockCb(device->runtime.handle, &lock);
+        HRESULT hr;
+        {
+            AgxUmdKernelScope scope(AgxUmdKernelHeapLock);
+            hr = device->kernel->pfnLockCb(device->runtime.handle, &lock);
+        }
         if (FAILED(hr) || !lock.pData) return FAILED(hr) ? hr : E_FAIL;
         heap->cpu = lock.pData;
     }
@@ -9413,6 +9417,7 @@ static HRESULT IngressSignalGpu(AgxD3d12Device *device, HANDLE context, D3DKMT_H
     signal.ObjectCount = 1;
     signal.ObjectHandleArray = &fence;
     signal.MonitoredFenceValueArray = &value;
+    AgxUmdKernelScope scope(AgxUmdKernelQueueSignal);
     return device->kernel->pfnSignalSynchronizationObjectFromGpuCb(device->runtime.handle, &signal);
 }
 /* for work that will not run: the queue context never stays blocked on it */

@@ -165,7 +165,7 @@ struct AgxD3d12CommandList{UINT commands;AgxD3d12Command*command;UINT capacity;A
  AgxD3d12IndirectState*indirect_states;UINT indirect_state_count,indirect_state_capacity,replay;AgxD3d12JobBarrierRecord*job_barriers;UINT job_barrier_count,job_barrier_capacity;};
 struct AgxD3d12IndirectState{AgxD3d12CommandList list;};
 static volatile LONG g_foreign_textures;
-enum{AgxWaitOwnerLock}; struct AgxUmdWaitScope{AgxUmdWaitScope(int){}};
+enum{AgxWaitOwnerLock,AgxUmdKernelQueueSignal}; struct AgxUmdWaitScope{AgxUmdWaitScope(int){}}; using AgxUmdKernelScope=AgxUmdWaitScope;
 static int AdmissionUmdWaitExecuteBegin(){return 0;} static void AdmissionUmdWaitExecuteEnd(HRESULT){}
 static void AgxD3d12OwnerLock(AGX_D3D12_OWNER*o){o->lock.lock();} static void AgxD3d12OwnerUnlock(AGX_D3D12_OWNER*o){o->lock.unlock();}
 static void AgxD3d12OwnerMeasureHeapStaging(AGX_D3D12_OWNER*,BOOL){} static void AgxD3d12OwnerStageUploads(AGX_D3D12_OWNER*){}
