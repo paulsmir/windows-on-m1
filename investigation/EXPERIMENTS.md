@@ -113470,3 +113470,17 @@ HYPOTHESIS: the machine comes back as it was in EXP3327. WHY THIS HYPOTHESIS: 1.
 EXPECTED: package bound, launch contract equal to the reference, no audio package, desktop and network up.
 STOP: a bugcheck, a GPU reset, no network. RECOVERY: 3131 with all 8 files and a restart, then 3123; emergency only 3113.
 - Launcher launch-kbd3338.sh sha256 64398d48aaf5b007 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 067ad81d1.
+
+EXP3340 HARDWARE ACTUAL 2026-12-26 (read-only dump of the loaded GPU firmware at the resident proxy, 05:37:06Z, 9.1 s, exit 0, no STOP)
+- Moment as planned: after the ordered end of EXP3337, before any chainload. role=GFX, firmware-name=GFX, pre-loaded=1, the ADT gives no uuid.
+- __TEXT 0x800ac0000 + 0x4c000: sha256 bc0c05af81a0459208a5524db3dedc86bf50ef384099f7295530af137e8f11f8, not zero.
+- __DATA 0x801ad8000 + 0x78000: sha256 12540e206c188eaa7c68abd65b4a36566758b6d8206465707d7da3455cfd011f, not zero.
+- No Mach-O header with a uuid at the start of __TEXT, so the check against the ADT was not possible (uuid=None on both sides). The version string in it is RTKit-2062.141.1.release.
+- The proxy went on working, the launch of EXP3338 followed in the same start. Files only local in EXP3340-gfxfwdump.
+Verdict: both segments read completely. That they are the GPU firmware is likely from the ADT and the version string, but not proven by a uuid.
+
+EXP3338 HARDWARE ACTUAL 2026-12-26 (way back to the standing pair 750619fa + 170a91b4 with 30.0.3132.0, launch 05:37:29Z, ready 05:38:11Z)
+- Audio package removed before the restart, 0 audio packages after the boot, the audio device absent before the boot.
+- GPU package 30.0.3132.0 bound, no problem code; launch contract equal to the reference; cable and Wi-Fi up; dwm 1408.
+- 0 bugchecks, 0 PACED, 0 STORM, 0 DART faults.
+Verdict: confirmed, the machine is back on the working profile. No speed was measured in this boot.
