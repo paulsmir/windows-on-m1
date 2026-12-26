@@ -964,7 +964,7 @@ static NTSTATUS AdmissionG3UpdateLeaf(
   APPLE_AGX_GPUVA_G3_NATIVE_LEAF *before = NULL;
   ADMISSION_G3_TABLE_SHADOW *shadow;
   UINT i, j, first, count, first_group, groups, acquired = 0u, published = 0u;
-  UINT valid = 0u;
+  UINT valid_ptes = 0u;
   UINT run_end = 0u; /* groups below it are mapped or were offered to a run */
   BOOLEAN referenced = FALSE; /* candidate counts in the eviction tracking */
   APPLE_AGX_GPUVA_G3_LEAF_WORK *work = &process->State->LeafWork;
@@ -1066,7 +1066,7 @@ static NTSTATUS AdmissionG3UpdateLeaf(
         AppleAgxGpuvaG3PteInputIndex(i, update->Flags.Repeat)];
     ULONGLONG ipa, offset, allocation_offset;
     if (!pte->Valid) continue;
-    ++valid;
+    ++valid_ptes;
     if (pte->Zero || pte->CacheCoherent || pte->NoExecute || pte->LargePage ||
         pte->PhysicalAdapterIndex || pte->PageTablePageSize ||
         pte->SystemReserved0 || pte->Reserved ||
@@ -1101,8 +1101,8 @@ static NTSTATUS AdmissionG3UpdateLeaf(
       out->AllocationOffset = allocation_offset + (ULONGLONG)j * 0x1000ULL;
     }
   }
-  work->ValidPtes += valid;
-  work->InvalidPtes += update->NumPageTableEntries - valid;
+  work->ValidPtes += valid_ptes;
+  work->InvalidPtes += update->NumPageTableEntries - valid_ptes;
 #ifdef APPLE_AGX_NATIVE_STAGING
   if (native_binding) {
     /* A run does not know the per-group rule of AdmissionG3NativeStagingGroup. */
