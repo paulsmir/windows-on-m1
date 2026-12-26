@@ -27,7 +27,7 @@ static unsigned TypeOf(uint64_t message) {
 }
 
 void DcpRtkInit(DCP_RTK *rtk, uint16_t minVersion, uint16_t maxVersion) {
-  static const DCP_RTK zero;
+  static const DCP_RTK zero = {0};
 
   *rtk = zero;
   rtk->HostMinVersion = minVersion;
