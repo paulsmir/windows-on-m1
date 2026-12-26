@@ -9682,6 +9682,7 @@ static HRESULT IngressAdmit(AgxD3d12CommandQueue *queue, UINT kind, UINT count, 
                             void *payload) {
     AgxD3d12Device *device = queue->device;
     AgxD3d12Ingress *in = queue->ingress;
+    AgxD3d12OwnerDeferredWork(static_cast<AGX_D3D12_OWNER *>(device->owner));
     LARGE_INTEGER now = {};
     QueryPerformanceCounter(&now);
     AgxC2Entry e = {};

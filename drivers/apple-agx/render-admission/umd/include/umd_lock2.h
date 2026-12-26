@@ -44,4 +44,29 @@ static inline int AdmissionUmdLock2Allowed(const ADMISSION_UMD_LOCK2_BUFFER *b) 
   return !b->LastUse || (b->Completed != ~0ull && b->Completed >= b->LastUse);
 }
 
+/* Which way, 2 with a wait for the fence of LastUse first.
+ *
+ * Ingress: a D3D12 queue of this device holds work behind a wait, and a Present
+ * of the runtime stands behind a fence that only our worker signals. pfnLockCb
+ * waits for that Present too, and the worker needs the owner's lock, which the
+ * thread in pfnLockCb has, or is that thread itself: neither ever ends. So
+ * every buffer is locked with pfnLock2Cb there. What it must wait for is its
+ * own fence, on our own context, which no wait of the runtime can hold.
+ * Private memory is never locked; a lost device and a lock that could not be
+ * undone keep the old way. So does a buffer whose pfnLock2Cb Windows refuses:
+ * another device may hold it the old way (receipt reject-lock2). */
+#define ADMISSION_UMD_LOCK2_WAY_OLD 0
+#define ADMISSION_UMD_LOCK2_WAY_NOW 1
+#define ADMISSION_UMD_LOCK2_WAY_WAIT 2
+static inline int AdmissionUmdLock2Way(const ADMISSION_UMD_LOCK2_BUFFER *b,
+                                       int Enabled, int Ingress) {
+  if (!Ingress)
+    return Enabled && AdmissionUmdLock2Allowed(b) ? ADMISSION_UMD_LOCK2_WAY_NOW
+                                                 : ADMISSION_UMD_LOCK2_WAY_OLD;
+  if (b->PrivateStaging || b->NativeStaging || b->FailedCpuLock || b->Terminal)
+    return ADMISSION_UMD_LOCK2_WAY_OLD;
+  return !b->LastUse || (b->Completed != ~0ull && b->Completed >= b->LastUse)
+             ? ADMISSION_UMD_LOCK2_WAY_NOW : ADMISSION_UMD_LOCK2_WAY_WAIT;
+}
+
 #endif

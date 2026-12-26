@@ -19,8 +19,8 @@ extern "C" {
 static DECLSPEC_ALIGN(8) volatile LONG64 NextOwnerCookie;
 
 /* The unlock that matches the lock (umd_lock2.h). */
-static HRESULT AdmissionUmdScreenUnlock(ADMISSION_UMD_DEVICE *Device,
-                                        D3DKMT_HANDLE Allocation, BOOL Lock2) {
+HRESULT AdmissionUmdScreenUnlock(ADMISSION_UMD_DEVICE *Device,
+                                 D3DKMT_HANDLE Allocation, BOOL Lock2) {
   HRESULT result;
   AdmissionUmdKernelEnter(AgxUmdKernelUnlock);
 #ifdef APPLE_AGX_GPUVA_WINSYS
@@ -56,16 +56,17 @@ static D3DKMT_HANDLE AdmissionUmdScreenCpuAllocation(
 }
 
 #ifdef APPLE_AGX_GPUVA_WINSYS
-/* Whether this map may use pfnLock2Cb. Under ScreenBufferLock, with the
- * buffer's Transition set: no submission can take the buffer after this. */
-static BOOL AdmissionUmdScreenLock2Allowed(const ADMISSION_UMD_DEVICE *Device,
-                                           const ADMISSION_UMD_SCREEN_BUFFER *Buffer) {
+/* How to lock this buffer now. Its Transition is set, or it is in the submission
+ * being built: no other submission can take it after this. */
+int AdmissionUmdScreenLock2Way(const ADMISSION_UMD_DEVICE *Device,
+                               const ADMISSION_UMD_SCREEN_BUFFER *Buffer) {
+  const int ingress = Device->Lock2Ingress != 0;
+  const int enabled = Device->Lock2Mode != ADMISSION_UMD_LOCK2_OFF &&
+      Device->Lock2Refused < ADMISSION_UMD_LOCK2_REFUSALS;
   ADMISSION_UMD_LOCK2_BUFFER b;
-  if (Device->Lock2Mode == ADMISSION_UMD_LOCK2_OFF ||
-      Device->Lock2Refused >= ADMISSION_UMD_LOCK2_REFUSALS ||
-      Device->KernelCallbacks->pfnLock2Cb == NULL ||
+  if ((!enabled && !ingress) || Device->KernelCallbacks->pfnLock2Cb == NULL ||
       Device->KernelCallbacks->pfnUnlock2Cb == NULL)
-    return FALSE;
+    return ADMISSION_UMD_LOCK2_WAY_OLD;
   b.SystemDirect = Buffer->SystemDirect;
   b.Borrowed = Buffer->Borrowed;
   b.Shareable = (Buffer->Flags & AppleAgxWin32BufferShareable) != 0u;
@@ -85,20 +86,21 @@ static BOOL AdmissionUmdScreenLock2Allowed(const ADMISSION_UMD_DEVICE *Device,
   else
 #endif
     b.Completed = (unsigned long long)Device->RenderCompletedFence; /* never ahead */
-  return AdmissionUmdLock2Allowed(&b) != 0;
+  return AdmissionUmdLock2Way(&b, enabled, ingress);
 }
 
 /* pfnLock2Cb with its record. TRUE: Lock->pData is the CPU address and the
  * buffer is unlocked with pfnUnlock2Cb. FALSE: nothing is locked. */
-static BOOL AdmissionUmdScreenLock2(ADMISSION_UMD_DEVICE *Device,
-                                    const ADMISSION_UMD_SCREEN_BUFFER *Buffer,
-                                    D3DDDICB_LOCK *Lock) {
+BOOL AdmissionUmdScreenLock2(ADMISSION_UMD_DEVICE *Device,
+                             const ADMISSION_UMD_SCREEN_BUFFER *Buffer,
+                             UINT Site, D3DDDICB_LOCK *Lock) {
   D3DDDICB_LOCK2 lock2;
   struct AgxUmdLockRecord record;
   HRESULT result;
   ZeroMemory(&lock2, sizeof(lock2));
   lock2.hAllocation = Lock->hAllocation;
-  AdmissionUmdLockBegin(&record, Device, Buffer, AgxWaitLock, Lock->hAllocation, AGX_UMD_LOCK_WAY2);
+  AdmissionUmdLockBegin(&record, Device, Buffer, Site, Lock->hAllocation,
+                        AGX_UMD_LOCK_WAY2 | (Device->Lock2Ingress ? AGX_UMD_LOCK_INGRESS : 0u));
   result = Device->KernelCallbacks->pfnLock2Cb(Device->RuntimeDevice.handle, &lock2);
   AdmissionUmdLockEnd(&record, Device, result);
   if (SUCCEEDED(result) && lock2.pData != NULL) {
@@ -1558,6 +1560,7 @@ static int AdmissionUmdScreenMapBuffer(void *Context, APPLE_AGX_U64 Token,
   HRESULT result;
 #ifdef APPLE_AGX_GPUVA_WINSYS
   BOOL lock2 = FALSE;
+  int lockWay = ADMISSION_UMD_LOCK2_WAY_OLD;
 #endif
   if (Address) *Address = NULL;
   if (device == NULL || Address == NULL ||
@@ -1610,7 +1613,8 @@ static int AdmissionUmdScreenMapBuffer(void *Context, APPLE_AGX_U64 Token,
   {
     D3DKMT_HANDLE allocation = AdmissionUmdScreenCpuAllocation(buffer);
 #ifdef APPLE_AGX_GPUVA_WINSYS
-    lock2 = AdmissionUmdScreenLock2Allowed(device, buffer);
+    ULONGLONG lastUse = buffer->LastUseFence;
+    lockWay = AdmissionUmdScreenLock2Way(device, buffer);
     BYTE *privateStaging = buffer->PrivateStaging;
     BOOL systemDirect = buffer->SystemDirect;
 #ifdef APPLE_AGX_NATIVE_STAGING
@@ -1658,16 +1662,21 @@ static int AdmissionUmdScreenMapBuffer(void *Context, APPLE_AGX_U64 Token,
       struct AgxUmdLockRecord record;
       (void)AdmissionUmdWaitOutside(device, 1);
       /* Transition keeps the slot; slots never move. */
-      if (lock2) lock2 = AdmissionUmdScreenLock2(device, buffer, &lock);
       result = S_OK;
-      if (!lock2)
+      if (lockWay == ADMISSION_UMD_LOCK2_WAY_WAIT &&
+          !AdmissionUmdGpuvaWaitLastUse(device, lastUse))
+        result = E_FAIL; /* the device is lost; the old lock would wait for more */
+      if (SUCCEEDED(result) && lockWay != ADMISSION_UMD_LOCK2_WAY_OLD)
+        lock2 = AdmissionUmdScreenLock2(device, buffer, AgxWaitLock, &lock);
+      const BOOL old = SUCCEEDED(result) && !lock2;
+      if (old)
         AdmissionUmdLockBegin(&record, device, buffer, AgxWaitLock, allocation, lock.Flags.Value);
-      if (!lock2)
+      if (old)
 #endif
       result = device->KernelCallbacks->pfnLockCb(
           device->RuntimeDevice.handle, &lock);
 #ifdef APPLE_AGX_GPUVA_WINSYS
-      if (!lock2) AdmissionUmdLockEnd(&record, device, result);
+      if (old) AdmissionUmdLockEnd(&record, device, result);
       AdmissionUmdSlowWaitEnd(device, AgxSlowWaitLock, 0u, Token, slow_start);
       (void)AdmissionUmdWaitOutside(device, 0);
 #endif
@@ -1758,16 +1767,19 @@ static int AdmissionUmdScreenMapBuffer(void *Context, APPLE_AGX_U64 Token,
   buffer->Transition = FALSE;
 #ifdef APPLE_AGX_GPUVA_WINSYS
   {
-    /* measure-map-lock2-wait, one per map while the switch is on: {locked with
-     * pfnLock2Cb, proof left to the submission, KiB, last use, token} */
+    /* measure-map-lock2-wait, one per map while the switch is on or a queue has
+     * deferred work: {1 locked with pfnLock2Cb, +2 deferred work, +4 waited for
+     * its last use, proof left to the submission, KiB, last use, token} */
     UINT way[5];
-    way[0] = lock2;
+    way[0] = (lock2 ? 1u : 0u) | (device->Lock2Ingress ? 2u : 0u) |
+        (lockWay == ADMISSION_UMD_LOCK2_WAY_WAIT ? 4u : 0u);
     way[1] = buffer->ProofDeferred;
     way[2] = (UINT)(buffer->Bytes >> 10);
     way[3] = (UINT)buffer->LastUseFence;
     way[4] = (UINT)Token;
     ReleaseSRWLockExclusive(&device->ScreenBufferLock);
-    if (device->Lock2Mode != ADMISSION_UMD_LOCK2_OFF && AdmissionUmdMeasureEnabled())
+    if ((device->Lock2Mode != ADMISSION_UMD_LOCK2_OFF || device->Lock2Ingress) &&
+        AdmissionUmdMeasureEnabled())
       AdmissionUmdDiagnostic("measure-map-lock2-wait", S_OK, way, ARRAYSIZE(way));
   }
 #else

@@ -7838,6 +7838,18 @@ extern "C" HRESULT AgxD3d12OwnerSubmitAndWait(AGX_D3D12_OWNER *owner) {
   OwnerLock lock(owner);
   return submit_owner(owner, NULL);
 }
+/* Before the first signal behind a queue's wait: from here on the buffers of
+ * this device are locked with pfnLock2Cb (umd_lock2.h). Under the owner's lock, so that
+ * no such call of a thread that has it is still in the kernel. */
+extern "C" void AgxD3d12OwnerDeferredWork(AGX_D3D12_OWNER *owner) {
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  if (!owner || owner->Runtime.Lock2Ingress) return;
+  OwnerLock lock(owner);
+  (void)InterlockedExchange(&owner->Runtime.Lock2Ingress, 1);
+#else
+  (void)owner;
+#endif
+}
 extern "C" HRESULT AgxD3d12OwnerSubmitForQueue(AGX_D3D12_OWNER *owner, HANDLE context) {
   OwnerLock lock(owner);
   return submit_owner(owner, context);

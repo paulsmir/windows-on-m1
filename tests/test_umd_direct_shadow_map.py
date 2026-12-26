@@ -156,7 +156,7 @@ class DirectShadowMap(unittest.TestCase):
 
     def test_shadow_uncache_skips_unlock(self):
         body = function(SRC.read_text(), 'transfer_slot')
-        unlock = body.index('pfnUnlockCb(device->RuntimeDevice.handle,&unlock)')
+        unlock = body.index('AdmissionUmdScreenUnlock(device,slot->StagingAllocation,two)')
         guard = body.rfind('address==slot->PrivateStaging', 0, unlock)
         self.assertGreater(guard, body.index('bool uncache='),
                            'a shadow map must not be unlocked through VidMm')

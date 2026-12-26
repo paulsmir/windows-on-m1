@@ -152,7 +152,7 @@ class LockRecord(unittest.TestCase):
                 before, after = text[max(0, call.start() - 500):call.start()], text[call.end():call.end() + 250]
                 self.assertIn('AdmissionUmdLockBegin(&record', before)
                 self.assertIn('AdmissionUmdLockEnd(&record', after)
-        self.assertEqual(calls, 5)
+        self.assertEqual(calls, 4)  # map, staging copy, heap; pfnLock2Cb has one place
 
 
 if __name__ == '__main__':

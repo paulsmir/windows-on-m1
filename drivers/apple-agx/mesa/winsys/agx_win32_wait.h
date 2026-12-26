@@ -98,6 +98,7 @@ enum AgxUmdLockBuffer { /* Buffer */
   AgxUmdLockBorrowed = 64, AgxUmdLockComplete = 128 /* its creation is finished */
 };
 #define AGX_UMD_LOCK_WAY2 0x80000000u /* in LockFlags: pfnLock2Cb, which has no flags */
+#define AGX_UMD_LOCK_INGRESS 0x40000000u /* with it: because a queue has deferred work */
 struct AgxUmdLockRecord {
   unsigned long long Magic;
   volatile long State; /* AgxUmdLockState */

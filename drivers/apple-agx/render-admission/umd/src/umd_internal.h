@@ -308,6 +308,7 @@ typedef struct _ADMISSION_UMD_DEVICE {
   BOOL HeapStaging;
   UINT Lock2Mode; /* ADMISSION_UMD_LOCK2_* (umd_lock2.h) */
   volatile LONG Lock2Refused; /* in a row */
+  volatile LONG Lock2Ingress; /* a queue has deferred work: pfnLock2Cb for all (umd_lock2.h) */
   BOOL DirectCpuPool; /* RC25: opt-in canonical WC maps with pool proof */
 #ifdef APPLE_AGX_NATIVE_STAGING
   BOOL NativeStagingDisabled;
@@ -465,6 +466,8 @@ extern "C" {
 void AdmissionUmdVaRecordDeallocate(const void *device, ULONGLONG token,
                                     D3DKMT_HANDLE allocation, ULONGLONG va,
                                     HRESULT hr);
+int AdmissionUmdGpuvaWaitLastUse(ADMISSION_UMD_DEVICE *device,
+                                 uint64_t fence);
 int AdmissionUmdGpuvaDeferCpuPoolMap(ADMISSION_UMD_DEVICE *device,
                                      uint64_t token);
 int AdmissionUmdGpuvaValidateCpuPoolMap(ADMISSION_UMD_DEVICE *device,
@@ -681,6 +684,16 @@ HRESULT AdmissionUmdScreenQueryNativeBo(
 HRESULT AdmissionUmdScreenDetachNativeBo(
     ADMISSION_UMD_DEVICE *Device, APPLE_AGX_U64 Token,
     const void *NativeBo, APPLE_AGX_U64 NativeBoSerial);
+#ifdef APPLE_AGX_GPUVA_WINSYS
+/* ADMISSION_UMD_LOCK2_WAY_* of this buffer now */
+int AdmissionUmdScreenLock2Way(const ADMISSION_UMD_DEVICE *Device,
+                               const ADMISSION_UMD_SCREEN_BUFFER *Buffer);
+BOOL AdmissionUmdScreenLock2(ADMISSION_UMD_DEVICE *Device,
+                             const ADMISSION_UMD_SCREEN_BUFFER *Buffer,
+                             UINT Site, D3DDDICB_LOCK *Lock);
+#endif
+HRESULT AdmissionUmdScreenUnlock(ADMISSION_UMD_DEVICE *Device,
+                                 D3DKMT_HANDLE Allocation, BOOL Lock2);
 HRESULT AdmissionUmdScreenPrepareSubmissionMaps(
     ADMISSION_UMD_DEVICE *Device,
     const ADMISSION_UMD_DRAW_SUBMISSION *Submission);

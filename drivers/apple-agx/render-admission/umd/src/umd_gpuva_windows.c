@@ -1495,6 +1495,38 @@ static void staging_clean(const ADMISSION_UMD_SCREEN_BUFFER *slot,BYTE *address)
     (void)ResetWriteWatch(address,(SIZE_T)slot->Bytes);
 }
 
+/* The GPU is done with the buffer whose last submission has this fence. Only the
+ * wait: a pending completion with its downloads stays where it was. */
+int AdmissionUmdGpuvaWaitLastUse(ADMISSION_UMD_DEVICE *device, uint64_t fence) {
+  return !fence || wait_object(device, device->RenderSyncObject, fence);
+}
+
+/* The temporary lock of a staging copy, *two: with pfnLock2Cb (umd_lock2.h).
+ * A borrowed copy has other devices. While one of them holds it the one way,
+ * Windows refuses the other: then the lock is tried that way. */
+static HRESULT staging_lock(ADMISSION_UMD_DEVICE *device,
+                            const ADMISSION_UMD_SCREEN_BUFFER *slot, UINT site,
+                            D3DDDICB_LOCK *lock, bool *two) {
+  const int way=AdmissionUmdScreenLock2Way(device,slot);
+  *two=false;
+  if(way==ADMISSION_UMD_LOCK2_WAY_WAIT &&
+     !AdmissionUmdGpuvaWaitLastUse(device,slot->LastUseFence)) return E_FAIL;
+  if(way!=ADMISSION_UMD_LOCK2_WAY_OLD && AdmissionUmdScreenLock2(device,slot,site,lock)) {
+    *two=true;return S_OK;
+  }
+  struct AgxUmdLockRecord record;
+  AdmissionUmdLockBegin(&record,device,slot,site,lock->hAllocation,lock->Flags.Value);
+  HRESULT hr=device->KernelCallbacks->pfnLockCb(device->RuntimeDevice.handle,lock);
+  AdmissionUmdLockEnd(&record,device,hr);
+  if(FAILED(hr) && way==ADMISSION_UMD_LOCK2_WAY_OLD && slot->Borrowed && !device->DrawTerminal &&
+     device->KernelCallbacks->pfnLock2Cb && device->KernelCallbacks->pfnUnlock2Cb &&
+     AdmissionUmdGpuvaWaitLastUse(device,slot->LastUseFence) &&
+     AdmissionUmdScreenLock2(device,slot,site,lock)) {
+    *two=true;return S_OK;
+  }
+  return hr;
+}
+
 /* Returns 1 when the staging copy still equals the canonical allocation
  * (unchanged since the last upload/download), 0 when an upload is needed,
  * and -1 when the staging copy could not be inspected safely. */
@@ -1504,15 +1536,12 @@ static int staging_unchanged(ADMISSION_UMD_DEVICE *device,
   BYTE *address=(BYTE *)slot->LockedBase;
   if(!slot->Mapped && slot->PrivateStaging) address=slot->PrivateStaging;
   if(!staging_written(slot,address)) return 1;
-  bool temporary=!slot->Mapped && !slot->PrivateStaging, locked=false;
+  bool temporary=!slot->Mapped && !slot->PrivateStaging, locked=false, two=false;
   if(temporary) {
     D3DDDICB_LOCK lock={};lock.hAllocation=slot->StagingAllocation;
     lock.Flags.LockEntire=1;lock.Flags.ReadOnly=1;
     unsigned wait_pfnLockCb_1=AdmissionUmdWaitBegin(AgxWaitLockHash);
-    struct AgxUmdLockRecord record;
-    AdmissionUmdLockBegin(&record,device,slot,AgxWaitLockHash,lock.hAllocation,lock.Flags.Value);
-    HRESULT hr=device->KernelCallbacks->pfnLockCb(device->RuntimeDevice.handle,&lock);
-    AdmissionUmdLockEnd(&record,device,hr);
+    HRESULT hr=staging_lock(device,slot,AgxWaitLockHash,&lock,&two);
     AdmissionUmdWaitEnd(wait_pfnLockCb_1);
     locked=SUCCEEDED(hr);
     if (locked) AdmissionUmdScreenCpuAccessEvent(device, slot->Token, AdmissionCpuLock);
@@ -1527,11 +1556,9 @@ static int staging_unchanged(ADMISSION_UMD_DEVICE *device,
   if(address) EXP1016_NOTE(0u,slot->Bytes,hash_start);
   if(unchanged) staging_clean(slot,address);
   if(locked) {
-    D3DDDICB_UNLOCK unlock={};unlock.NumAllocations=1;
-    unlock.phAllocations=&slot->StagingAllocation;
-    if(FAILED(device->KernelCallbacks->pfnUnlockCb(device->RuntimeDevice.handle,&unlock))) {
+    if(FAILED(AdmissionUmdScreenUnlock(device,slot->StagingAllocation,two))) {
       AcquireSRWLockExclusive(&device->ScreenBufferLock);
-      slot->LockedBase=address;slot->Mapped=TRUE;
+      slot->LockedBase=address;slot->Mapped=TRUE;slot->Lock2Held=two;
       ReleaseSRWLockExclusive(&device->ScreenBufferLock);
       device->DrawTerminal=TRUE;return -1;
     }
@@ -2152,15 +2179,12 @@ static int transfer_slot(ADMISSION_UMD_DEVICE *device,
   BYTE *address=(BYTE *)slot->LockedBase;
   if(!slot->Mapped && slot->PrivateStaging) address=slot->PrivateStaging;
   bool temporary=!slot->Mapped && !slot->PrivateStaging, locked=false;
+  bool two=slot->Mapped && slot->Lock2Held;
   if(success && temporary) {
     D3DDDICB_LOCK lock={};lock.hAllocation=slot->StagingAllocation;
     lock.Flags.LockEntire=1;
     unsigned wait_pfnLockCb_2=AdmissionUmdWaitBegin(AgxWaitLockTransfer);
-    struct AgxUmdLockRecord record;
-    AdmissionUmdLockBegin(&record,device,slot,AgxWaitLockTransfer,lock.hAllocation,lock.Flags.Value);
-    lock_hr=device->KernelCallbacks->pfnLockCb(
-        device->RuntimeDevice.handle,&lock);
-    AdmissionUmdLockEnd(&record,device,lock_hr);
+    lock_hr=staging_lock(device,slot,AgxWaitLockTransfer,&lock,&two);
     AdmissionUmdWaitEnd(wait_pfnLockCb_2);
     locked=SUCCEEDED(lock_hr);
     if (locked) AdmissionUmdScreenCpuAccessEvent(device, slot->Token, AdmissionCpuLock);
@@ -2234,16 +2258,14 @@ static int transfer_slot(ADMISSION_UMD_DEVICE *device,
     device->DrawTerminal=TRUE;success=0;uncache=false;
   }
   if(locked || (address && uncache)) {
-    D3DDDICB_UNLOCK unlock={};unlock.NumAllocations=1;
-    unlock.phAllocations=&slot->StagingAllocation;
     /* EXP1059: a Direct shadow map is ordinary memory, not a VidMm lock. */
     bool shadow=!locked && slot->PrivateStaging && address==slot->PrivateStaging;
     if(!shadow &&
-       FAILED(device->KernelCallbacks->pfnUnlockCb(device->RuntimeDevice.handle,&unlock))) {
+       FAILED(AdmissionUmdScreenUnlock(device,slot->StagingAllocation,two))) {
       /* Keep the lock and both allocation owners; teardown is uncertain. */
       if(temporary) {
         AcquireSRWLockExclusive(&device->ScreenBufferLock);
-        slot->LockedBase=address;slot->Mapped=TRUE;
+        slot->LockedBase=address;slot->Mapped=TRUE;slot->Lock2Held=two;
         ReleaseSRWLockExclusive(&device->ScreenBufferLock);
       }
       device->DrawTerminal=TRUE;success=0;
@@ -2254,7 +2276,7 @@ static int transfer_slot(ADMISSION_UMD_DEVICE *device,
           device->DrawTerminal=TRUE;success=0;
         }
         AcquireSRWLockExclusive(&device->ScreenBufferLock);
-        slot->LockedBase=NULL;slot->Mapped=FALSE;slot->LockedAccess=0;
+        slot->LockedBase=NULL;slot->Mapped=FALSE;slot->LockedAccess=0;slot->Lock2Held=FALSE;
         ReleaseSRWLockExclusive(&device->ScreenBufferLock);
       }
     }
