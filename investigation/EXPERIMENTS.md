@@ -114232,3 +114232,8 @@ EXP3386 NOTE 2026-12-26 (30.0.3135.0, steps 2 and 3 of the kit sheet, on Wi-Fi a
 - Smoke: 18 cases, the same result as 3134 in EXP3365 in every case (OLD 18 NEW 18 DIFFERENT 0), G4_REFUSAL NONE, health OK.
 - Short GravityMark: 62.836 fps_frames, 207 s, busy 113.0; 3134 had 62.842, 62.694 and 62.630 in EXP3365. G4_REFUSAL NONE, dwm unchanged, no reset. This run also differs in the Mu image (d911b738) and in the link (Wi-Fi only): no loss from the three together, below the limit of 1 percent for a FULL run.
 Verdict: steps 2 and 3 passed.
+
+EXP3386 NOTE 2026-12-26 (30.0.3135.0, steps 4 and 9 of the kit sheet)
+- D3D12 suites x86 and x64, twice each, one after the other, nothing set: rc=0, FAIL=0 in all four, x64 PASS=126 in both; the x86 count is the same in both runs. Arm64 C76A and QWAITX PASS, reject-lock2 absent. UMDLINES_OK in all four logs, no memory refusal, G4_REFUSAL NONE, health OK. SUITES_PASS 20:34Z.
+- Limit: the suites hardly use the shader disk cache (one read, no hit, nothing stored in each run), so the second runs say nothing about a warm cache.
+Verdict: steps 4 and 9 passed.
