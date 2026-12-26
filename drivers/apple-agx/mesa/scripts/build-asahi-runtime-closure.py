@@ -111,6 +111,9 @@ def compiler_flags(entry, architecture):
              if not a.startswith(('-I', '/I', '/Fo', '/Fd'))
              and a not in ('/c', '/showIncludes', '/Zi', entry['file'])]
     flags += ['/DHAVE_FUNC_ATTRIBUTE_PACKED=1', '/Gy']
+    # long and an enumerator have 32 bits here: stop where 1ul << 58 or an enumerator with bit 32 loses its value
+    flags += ['-Werror=shift-count-overflow', '-Werror=microsoft-enum-value',
+              '/clang:--warning-suppression-mappings=' + str(Path(__file__).with_name('enum-value-suppressions.txt'))]
     target = {'arm64': 'aarch64-pc-windows-msvc', 'x86': 'i686-pc-windows-msvc'}.get(architecture)
     if target and not any(a.startswith('--target=') for a in flags):
         flags.append('--target=' + target)
@@ -178,6 +181,9 @@ def prepare_opcode_flags_source(table, out):
                            newline + defines + text[match.end():]).encode())
     unit = destination / table.name
     shutil.copy2(table, unit)
+    # clang-cl looks for a quoted include in the directory of the includer first: agx_builder.h brought its own
+    # agx_opcodes.h, with the enum, into every unit that includes it
+    shutil.copy2(table.parent / 'agx_builder.h', destination)
     provenance = {'baseline_header': str(header), 'header_before_sha256': sha256(header),
                   'header_after_sha256': sha256(projected), 'table': str(table),
                   'table_sha256': sha256(unit), 'flags': len(flags)}

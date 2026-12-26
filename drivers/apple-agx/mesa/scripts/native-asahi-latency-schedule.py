@@ -7563,7 +7563,19 @@ LOCAL_INDEX = '''         (((uint64_t)(A >> 6)) << 58) | (((uint64_t)(R >> 6)) <
 '''
 
 
+# TEX-STATE-IMM: bit 58 of a preamble's texture or sampler state store says that the descriptor's offset is a
+# constant. long is 32 bits wide on Windows, so 1ul << 58 lost the bit and the GPU read the offset from a register
+# nothing had written: the preshader of the Vulkan copy (EXP3322), very likely also T5 (EXP2323). The pinned compiler
+# evidence was made from the windows-overlay copy before that was corrected; evidence made since needs no change.
+STATE_STORE_ANCHOR = '''         ((I->src[1].type == AGX_INDEX_IMMEDIATE) ? (1ul << 58) : 0) |
+'''
+STATE_STORE = '''         ((I->src[1].type == AGX_INDEX_IMMEDIATE) ? (1ull << 58) : 0) |
+'''
+
+
 def project_pack(text):
+    if STATE_STORE not in text:
+        text = once(text, STATE_STORE_ANCHOR, STATE_STORE)
     return once(text, LOCAL_INDEX_ANCHOR, LOCAL_INDEX)
 
 
