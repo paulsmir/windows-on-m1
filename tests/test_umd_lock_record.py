@@ -34,6 +34,7 @@ PROGRAM = r'''
 #include <vector>
 #include "umd_wait_profile.h"
 #define __declspec(x) thread_local
+#define DECLSPEC_ALIGN(n) __attribute__((aligned(n)))
 typedef long LONG, HRESULT; typedef long long LONGLONG, LONG64; typedef unsigned UINT; typedef int BOOL;
 typedef unsigned long long ULONGLONG; typedef union { LONGLONG QuadPart; } LARGE_INTEGER;
 #define S_OK 0
@@ -71,9 +72,10 @@ int main() {
   volatile uint64_t gpu = 39; ADMISSION_UMD_DEVICE d = {41, &gpu, 7, 12, 11}; int bo;
   ADMISSION_UMD_SCREEN_BUFFER s = {1, 0, 1, 0, 0, 0, 1, 3, 0x1234, 65536, 40, &bo};
   static_assert(sizeof(AgxUmdKernelThread) == (sizeof(long) == 4 ? 64 : 72), "one line in Windows");
+  static_assert(__alignof__(AgxUmdKernelThreads) == 64 && offsetof(struct AgxUmdKernelThreads, Entry) == 64, "each entry in its own line");
   {
     Stand held({AgxWaitOwnerLock, AgxUmdKernelDeallocate}); tick += 500; Stand young({AgxWaitSubmit}); tick += 20;
-    AgxUmdLockRecord r; const unsigned site = AdmissionUmdWaitBegin(AgxWaitLock), before = clocks;
+    AgxUmdLockRecord r; memset((void *)&r, 0xcc, sizeof(r)); const unsigned site = AdmissionUmdWaitBegin(AgxWaitLock), before = clocks;
     AdmissionUmdLockBegin(&r, &d, &s, AgxWaitLock, 0x4000abc0, 16);
     assert(clocks == before + 1);
     /* this is the moment a dump is taken: both copies are complete */
@@ -84,6 +86,7 @@ int main() {
       assert(c->Buffer == (AgxUmdLockResident | AgxUmdLockSystemDirect | AgxUmdLockSubmitted | AgxUmdLockComplete));
       assert(c->LastUse == 40 && c->Submitted == 41 && c->Completed == 39 && c->PagingPending == 12 && c->PagingDone == 11 && c->Start == now);
       assert(c->OtherCount == 2 && c->Others[0].Thread == held.id && c->Others[0].Ms == 520 && c->Others[1].Thread == young.id && c->Others[1].Ms == 20);
+      for (unsigned i = 2; i < AGX_UMD_LOCK_OTHERS; ++i) assert(!c->Others[i].Thread && !c->Others[i].Site && !c->Others[i].Ms); /* no old stack words */
       assert(c->Others[0].Site == (AgxUmdKernelDeallocate | AgxWaitOwnerLock << 16) && c->Others[1].Site == (AgxWaitSubmit | AgxWaitSubmit << 16));
     }
     assert(!memcmp(&AgxUmdKernelThreads.Magic, "AGXTHRD1", 8));
@@ -122,7 +125,7 @@ int main() {
 
 class LockRecord(unittest.TestCase):
     def test_a_standing_lock_names_its_buffer_and_the_other_threads(self):
-        start = RUNTIME.index('struct AgxUmdKernelThreads AgxUmdKernelThreads')
+        start = RUNTIME.index('DECLSPEC_ALIGN(64) struct AgxUmdKernelThreads AgxUmdKernelThreads')
         runtime = 'extern "C" {\n' + RUNTIME[start:RUNTIME.index('/* End RC42 wait collector. */')]
         first = GPUVA.index('struct AgxUmdLockRecord AgxUmdLockRecords[')
         funcs = 'struct AgxUmdLockRecord AgxUmdLockRecords[AGX_UMD_LOCK_RECORDS];\n' + '\n'.join(

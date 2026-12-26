@@ -1009,6 +1009,7 @@ void AdmissionUmdLockBegin(struct AgxUmdLockRecord *record, const void *opaque,
   record->Result = 0;
   record->Entry = -1;
   record->OtherCount = AdmissionUmdKernelOthers(record->Others, AGX_UMD_LOCK_OTHERS);
+  for (unsigned i = record->OtherCount; i < AGX_UMD_LOCK_OTHERS; ++i) record->Others[i] = {};
   (void)QueryPerformanceCounter(&now);
   record->Start = now.QuadPart;
   for (unsigned i = 0u; i < AGX_UMD_LOCK_RECORDS && record->Entry < 0; ++i) {

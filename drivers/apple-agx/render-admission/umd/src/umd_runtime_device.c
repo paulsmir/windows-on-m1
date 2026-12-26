@@ -937,7 +937,7 @@ HRESULT AdmissionUmdRuntimeDeviceFinalize(ADMISSION_UMD_DEVICE *device,
 #ifdef __cplusplus
 extern "C" {
 #endif
-struct AgxUmdKernelThreads AgxUmdKernelThreads = {AGX_UMD_KERNEL_MAGIC};
+DECLSPEC_ALIGN(64) struct AgxUmdKernelThreads AgxUmdKernelThreads = {AGX_UMD_KERNEL_MAGIC};
 #ifdef __cplusplus
 }
 #endif
