@@ -1,6 +1,7 @@
 # E3: the USB-C port driver owns its hardware
 
-Status: design, 2026-12-26. Offline only. Follows the accepted
+Status: built and tested offline, 2026-12-26 (section 8). Never installed, never run on
+the machine. Follows the accepted
 [E1_OWNERSHIP.md](E1_OWNERSHIP.md) (sections 1, 3, 5, 5b). Extends
 `AppleTypeCPort` from the USB line (`7b3fdc8e`), which today only follows a
 mailbox of m1n1. That mode stays in the driver as the way back.
@@ -17,6 +18,8 @@ Marks: **[HW]** measured, **[SRC]** source or ADT, **[DOC]** Microsoft,
 | I2C transfer, crossbar plan, DWC3 start | `drivers/apple-typec/hw` | our m1n1 modules (MIT) |
 | Port controller registers | `drivers/apple-extdisplay/common` `axd_hpm`, `AxdPinAssignment` | exists |
 | `dart-usb` tables | `drivers/apple-dcp/core` `dcp_dart` | exists (E2) |
+| Machine table `APPT` | `drivers/apple-typec/hw/atc_table` | new; the firmware builds it from the ADT in E7 |
+| PHY, USB controller, crossbar, DARTs, port controller of one port joined | `drivers/apple-typec/hw/atc_backend` | new |
 | Windows glue: URS, interrupt, worker, interface for the KMD | `drivers/apple-typec/windows` | extended |
 
 The PHY code uses GNU C (`void *` arithmetic, statement expressions), which the
@@ -58,7 +61,8 @@ Down, whenever the PHY mode or orientation must change, or the cable is gone:
 2. Crossbar off.
 3. USB in use: `Detach` to UrsCx; wait for role None.
 4. **Prove that xHCI has stopped**: `USBCMD.RS = 0` and `USBSTS.HCH = 1`.
-5. DWC3 clean-up, DWC3 into reset, PIPE to the dummy, USB 2 PHY off.
+5. DWC3 clean-up (`SUSPHY`), PIPE to the dummy and USB 3 PHY off while the core still
+   runs, then DWC3 into reset. The PIPE clock comes from the PHY, so the reset is last [SRC Asahi].
 6. DART: entries stay (they name fixed memory), nothing is freed.
 7. PHY off.
 
@@ -67,7 +71,7 @@ Up:
 1. Domain on (ACPI), PHY to the wanted mode.
 2. USB 2 PHY to host while DWC3 is in reset; release the reset; DWC3 core start
    as host; PIPE to USB 3 if the mode has it.
-3. DART: check or install the tables, invalidate, then only `PortTypeDfp` to UrsCx.
+3. DART: write our stream, close all others, then only `PortTypeDfp` to UrsCx.
 4. DP: `DpAvailable(epoch, lanes)`, then HPD changes. The KMD claims the port,
    which routes the crossbar.
 
@@ -79,7 +83,9 @@ HPD changes and link-rate changes touch neither USB nor the mode.
 |---|---|
 | KMD does not release | after 200 ms go on; its later calls carry an old epoch and are refused |
 | Windows does not finish the USB removal | **wait, without limit; the PHY stays as it is.** A program may hold a USB disk. Switching the PHY under a running xHCI can hang the machine [SRC Asahi]. DP is then not offered; the state is recorded |
-| xHCI not halted after role None | wait up to 1 s, then treat as above |
+| xHCI not halted after role None | after 1 s the driver stops it itself: nobody else owns it any more |
+| Windows never creates the USB host | after 5 s `Detach`, then 10 s in which a late host may still come |
+| A host appears after it was told to go | told to go again, once |
 | PHY step times out | port off, one retry; then the port rests until the next detach |
 | I2C fails | keep the last state, retry with 10, 100, 1000 ms; never "nothing attached" because of a failed read |
 
@@ -113,12 +119,14 @@ One field of the platform table names the owner of a port: `m1n1` or `Windows`.
 |---|---|
 | Windows, table complete | this design |
 | m1n1 | today's mailbox mode, no access to port registers |
-| missing, inconsistent, unknown version | does not start |
+| no table, or the port is not in it | mailbox mode too; it needs m1n1's mailbox with its magic number |
+| table inconsistent or of an unknown version | no port starts |
 
 m1n1 skips its set-up only when it reads the same field as `Windows`. Switches
 in the service's `Parameters`, default off: `PortOwner` (whole design),
-`UsbDartOwner`, `DpAltMode`. With `UsbDartOwner` off the driver refuses the
-`Windows` field, since nobody would own the DART.
+`UsbDartOwner`, `DpAltMode`. With `PortOwner` or `UsbDartOwner` off the driver refuses the
+`Windows` field, since nobody would own the hardware. The decision is one function,
+`atc_choose_mode`, tested for all combinations.
 
 ## 5. Interrupts and the shared bus
 
@@ -127,6 +135,9 @@ in the service's `Parameters`, default off: `PortOwner` (whole design),
   reading once per second; a port not marked as ours gets no bus access.
 * The interrupt handler only masks and wakes the worker. All I2C runs in the
   worker at PASSIVE.
+* The pin is open again only after every port on it has read its controller. If 8
+  rounds in a row find nothing, a controller that is not ours holds the pin: it stays masked and
+  the ports are read once per second. The same if another pin uses our interrupt group.
 * **Line 627 (I2C) is not needed.** A transfer is at most 64 bytes and is polled
   with a limit, as in m1n1. This drops one of the four m1n1 rows of E1 (M1).
 
@@ -138,13 +149,19 @@ physical address from the low window. Tables are built once and never change, so
 no unmapping is needed while Windows runs. A lost power domain needs only the
 registers again.
 
+Mu leaves every stream of these DARTs in bypass. The driver closes all streams except
+ours. Memory of Windows that the table does not list makes the start fail. If a DART does not
+confirm that it is closed, its tables are never freed.
+
 M5 stays in m1n1: it hides the 64-bit capability from the USB driver. Without it
 Windows would use memory above 4 GiB, which this DART cannot address.
 
 ## 7. Interface to the KMD
 
-As in E1 section 3, with two rules from E2: every request carries `epoch` and
-returns `Busy`, then one answer; the KMD runs its core after each answer. The PHY
+`drivers/apple-typec/shared/include/apple_port_interface.h`. As in E1 section 3, but simpler
+than planned: a request returns its answer directly. The answer is never late, so `Busy` is not
+needed; the glue of the KMD turns it into the answer its core expects. Every request carries
+`epoch`. A call from inside the callback is refused, not a deadlock. The PHY
 carries out link rate only. Lane count follows the mode, and the drive levels
 are answered but not programmed, as in Asahi [SRC].
 
@@ -159,18 +176,45 @@ are answered but not programmed, as in Asahi [SRC].
   failed PHY step, late or missing answers of UrsCx and KMD.
 * Mutation check as in E2: each safeguard removed once.
 
-These tests cannot show that the PHY trains a real link or that UrsCx behaves
+Done 2026-12-26 (`tests/test_apple_typec_port.py`, `tests/test_atcphy_port.py`,
+`tests/test_apple_typec.py`, `tests/test_usb_acpi.py`):
+
+| What | How |
+|---|---|
+| PHY | access lists equal to m1n1's for all mode pairs |
+| I2C, controller, crossbar, DWC3 | same writes as m1n1's modules on one register model |
+| Core | 20 kinds of fault at every step, and stories (held disk, late host, sleep, ...) |
+| Table, joined hardware part | each contradiction refused; whole life on a register model with rules |
+| Windows part (`own_port.c`) | the real file with a model of the kernel calls: lives, sleep with power loss, silent or foreign controller, 3000 random cable changes, each call that can fail |
+| Safeguards | 94 removed one at a time; those no test noticed are listed below |
+| Compiler | ARM64, `/W4 /WX` and the driver rules of `/analyze`: no warnings; Inf2Cat clean |
+
+Removed without a failing test, because nothing goes wrong at once: clearing the pin's
+latch before opening it (one more interrupt), `Running = FALSE` after a failed wake-up (the
+device is removed next).
+
+These are model tests, not recorded proof. They cannot show that the PHY trains a real link or that UrsCx behaves
 as assumed. That is E7.
 
 ## 9. Open
 
 | # | Question | Settled by |
 |---|---|---|
-| P1 | Order that switches the crossbar route off | Asahi's crossbar driver for facts; m1n1 has only the connect order |
 | P2 | Child access after halt (section 3) | hardware |
-| P3 | Does UrsCx keep the parent in D0 while the child exists | hardware; the driver holds a power reference meanwhile |
+| P3 | Does UrsCx keep the parent in D0 while the child exists | hardware; the driver has no idle power-down, so only the system sends it to sleep |
 | P4 | An address limit in ACPI that would make M5 unnecessary | documentation, then hardware |
+| P6 | Is `EvtUrsSetRole(None)` called for a host that Windows never created | hardware; the 10 s rule covers a no |
+| P7 | Does a device of UrsCx answer the KMD's interface query | hardware, before E4 uses it |
 | P5 | Two lanes or four after a wake of the monitor behind a hub | hardware |
+
+## 10. What E7 has to supply
+
+| Part | Contract |
+|---|---|
+| Mu: table `APPT` | `drivers/apple-typec/hw/atc_table.h`; from the ADT, with the tuning values and fuse trims m1n1 reads. Fuses only by 32-bit reads |
+| Mu: `_CRS` of the port | `tools/usb/gen_port_acpi.py`: xHCI window, xHCI interrupt, shared pin interrupt, then the port's pages. Bus and pins only in the table |
+| m1n1 | reads the owner field; with `Windows` it leaves port, PHY, `dart-usb` and pin 106 alone and lets the guest reach those pages; keeps M5 |
+| Interrupts | 857 (xHCI) and 190 (pin 106) checked in the exact images and entered in the registry; 627 not needed |
 
 ## PORTABILITY
 
