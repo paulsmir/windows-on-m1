@@ -114188,3 +114188,13 @@ EXP3384 HARDWARE ACTUAL 2026-12-26 (Wi-Fi without the cable, boot B again)
 - Launcher READY, guest boot 19:44:57Z. MacSource 1, MacAcpiResult 0, CalSource 1, CalLen 2112, nothing staged, device OK, Bluetooth OK, Wi-Fi Disconnected with the cable in (rule of Windows). HV_ERRORS 0, PACED=0 STORM=0 BUGCHECK=0 DART=0. WIFIFREE_END step=read verdict=PASS, chain rc=0, 19:46:50Z.
 - Timer proof NOT PASSED, a script error: wired.ps1 keep 12 answered REFUSED with an empty number of adapters. Measured on the guest: (A).Count is empty for one adapter, @(A).Count is 1 (PowerShell 5.1 unrolls the array). No task was made and the adapter stayed Up. The rehearsal was not started.
 Verdict: hypothesis for the boot confirmed again. Rehearsal and boot C wait for a corrected script.
+
+EXP3385 HARDWARE BEFORE 2026-12-26T19:52:37Z:
+Wi-Fi without the cable, boot C: start with the wired network adapter switched off in Windows, same images as EXP3384 (standing m1n1 750619fa, Mu MUWLANMAC01 d911b738). GPU package 30.0.3134.0 (69024fdb0) stays bound as the working package; the STANDING package is 3133, way back 3133, then 3132, then 3119. Started from the Mac only, nothing is written to the boot partition.
+SINGLE VARIABLE against EXP3384: the wired adapter is disabled in Windows. The owner said yes to this setting; a task of Windows switches the adapter on again 12 minutes after each start.
+HYPOTHESIS: Windows connects to Wi-Fi by itself and SSH over Wi-Fi answers within 180 s of the launch. WHY THIS HYPOTHESIS: 1. EXP3384 took address and calibration from ACPI without staging; 2. without a wired connection Windows connected by itself within 3 s (EXP2560, EXP2562); 3. the rehearsal in EXP3384 passed just before.
+WHAT IS STILL UNKNOWN: the automatic connection at the start of Windows with no wired interface; the ordered end and the launcher over Wi-Fi alone. The USB side is not covered, the adapter stays on the hub.
+EXPECTED: adapter Disabled, address from ACPI, Wi-Fi Up, SSH within 180 s.
+STOP: SError, bugcheck, reset; no SSH 15 minutes after the launch. RECOVERY: the adapter comes back at 12 minutes; then receipts over the cable, then the standing Mu 170a91b4 with staging.
+Sheet: .local/handoff/wifi-bt/WIFI-FREE-SHEET.md.
+- Launcher launch-kbd3385.sh sha256 99fbd1608d5f5937 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 631f94781.
