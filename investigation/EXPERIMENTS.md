@@ -113901,3 +113901,8 @@ STEPS, by pair.sh: health; refusal receipts before and after every run; smoke se
 STOP: a new refusal, a bugcheck, a GPU reset or timeout, a GPU fault, dwm restarted, wrong pictures: receipts, no repeat. No GPU reset is provoked, the display stays on.
 Launch: CAND_DIR=AGX-S134-69024fdb0-signed/package promo-boot.sh 3365 3359 EXP3359-vis bef3365body.txt, started by chain3365.sh. Recovery: 3133 through RESTAGE=1 promo-boot.sh, then 3132, then 3119.
 - Launcher launch-kbd3365.sh sha256 faa6dc7feeed5530 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 1b35c7eaf.
+
+EXP3364 NOTE 2026-12-26 (rule of the architect for the pair 3133 and 3134, written before any 3134 number was read): the control ran in a used boot, 3134 runs in a fresh one, and this can hide a loss.
+- PASS: FULL mean of 3134 at least 10114 (3133 on its first boot in EXP3346: 10134.5, minus 0.2 percent) and worst short run at least 62.661 (62.849 minus 0.3 percent).
+- FAIL: FULL mean below 10065.8 or worst short run below 62.133.
+- In between: no verdict; one more control of 3133 on a fresh boot with the same preparation decides. The line KEEP_VERDICT of verdict.py uses only the lower limits and is not the verdict of this pair.
