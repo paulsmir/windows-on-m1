@@ -161,6 +161,13 @@ static bool DisplayDown(ATC_PORT *port, uint64_t now) {
   return true;
 }
 
+static bool Dismiss(ATC_PORT *port) {
+  port->Reported = false;
+  port->Dismissed = port->HostRole;
+  port->Ops->Report(port->Context, false);
+  return true;
+}
+
 static bool UsbDown(ATC_PORT *port, uint64_t now) {
   bool host = port->HostRole;
 
@@ -169,10 +176,8 @@ static bool UsbDown(ATC_PORT *port, uint64_t now) {
       /* Two reports in a row are not documented: first the answer. */
       if (!host && now < port->ReportedAt + ROLE_LIMIT)
         return Wait(port, AtcWaitHost, port->ReportedAt + ROLE_LIMIT);
-      port->Reported = false;
       port->SettleUntil = host ? 0 : now + ROLE_SETTLE;
-      port->Ops->Report(port->Context, false);
-      return true;
+      return Dismiss(port);
     }
     /* A program may hold a USB disk.  Changing the PHY under a running
      * controller can hang the machine, so there is no time limit. */
@@ -282,9 +287,8 @@ static bool Announce(ATC_PORT *port, uint64_t now) {
     return true;
   }
   if (port->HpdPulse) {
-    port->HpdPulse = false;
-    if (port->Told && port->HpdTold)
-      Tell(port, AtcEventHpdPulse, 0);
+    port->HpdPulse = false; /* set only while the level is high */
+    Tell(port, AtcEventHpdPulse, 0);
     return true;
   }
   return false;
@@ -301,16 +305,13 @@ static bool Step(ATC_PORT *port) {
     Earlier(port, port->ReadAgain > now ? port->ReadAgain : now + 1u);
   wanted = Wanted(port, now);
 
-  /* A USB host without a working controller must go. */
+  /* A USB host must go if it has no controller, or if it appeared only after
+   * it was told to go. */
   if (!port->HostRole)
-    port->Stray = false;
-  if (!port->UsbUp && !port->Asleep && !port->Restore &&
-      (port->Reported || (port->HostRole && !port->Stray))) {
-    port->Reported = false;
-    port->Stray = true;
-    port->Ops->Report(port->Context, false);
-    return true;
-  }
+    port->Dismissed = false;
+  if (!port->Asleep && !port->Restore &&
+      (port->Reported ? !port->UsbUp : port->HostRole && !port->Dismissed))
+    return Dismiss(port);
 
   /* A display that is being taken away does not come back in this epoch, and a
    * sleep that ended half way leaves a PHY without its USB controller. */

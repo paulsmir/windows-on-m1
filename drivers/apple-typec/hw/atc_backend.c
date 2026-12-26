@@ -213,9 +213,7 @@ bool AtcBackendRoute(ATC_BACKEND *b, uint32_t pipe) {
 
   if (pipe >= ATC_TABLE_MAX_PIPES || b->Input != ATC_CROSSBAR_NONE)
     return false;
-  input = b->Config.Port->PipeInput[pipe];
-  if (input == ATC_TABLE_NO_INPUT)
-    return false;
+  input = b->Config.Port->PipeInput[pipe]; /* "none" is refused below */
   if (!AtcCrossbarConnect(&b->Config.Io, b->Rows.Crossbar, ATC_CROSSBAR_PHY,
                           input, ATC_CROSSBAR_NONE)) {
     (void)AtcCrossbarDisconnect(&b->Config.Io, b->Rows.Crossbar,

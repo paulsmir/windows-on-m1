@@ -74,13 +74,14 @@ static struct {
   /* Cable and controller. */
   uint32_t Status, Data;
   bool PlugEvent, DataEvent, Masked;
-  uint32_t ReadsToFail;
+  uint32_t ReadsToFail, Reads;
 
   /* Hardware. */
   bool Power;
   AXD_PHY_MODE Mode;
   bool Flipped;
   uint32_t PhyToFail;
+  uint64_t PhyFailedAt;
   bool Usb, Super, Dart; /* the USB controller is out of reset */
   bool Running;          /* xHCI runs */
   bool Stuck;            /* ... and does not halt by itself */
@@ -149,6 +150,7 @@ static uint64_t OpNow(void *c) {
 
 static bool OpRead(void *c, ATC_CONTROLLER *out) {
   (void)c;
+  W.Reads++;
   Act();
   if (Fires(FaultRead))
     W.ReadsToFail = 1;
@@ -184,6 +186,10 @@ static bool OpPhy(void *c, AXD_PHY_MODE mode, bool flipped) {
   }
   CHECK(W.Mode == AxdPhyOff);
   CHECK(!W.Claimed || !W.Available);
+  /* A host that is still there would see its controller change. */
+  CHECK(W.Host == HostNone || W.Host == HostComing ||
+        !AtcPortIsRestored(&Port));
+  CHECK(W.PhyFailedAt == 0 || Clock >= W.PhyFailedAt + 100 * MS);
   if (Fires(FaultPhy))
     W.PhyToFail = 1;
   if (Fires(FaultPhyTwice))
@@ -191,6 +197,7 @@ static bool OpPhy(void *c, AXD_PHY_MODE mode, bool flipped) {
   if (W.PhyToFail != 0) {
     W.PhyToFail--;
     W.Mode = mode; /* half way */
+    W.PhyFailedAt = Clock;
     return false;
   }
   W.Mode = mode;
@@ -264,6 +271,8 @@ static void OpReport(void *c, bool host) {
                         : Fires(FaultVeryLateHost) ? 40000 * MS
                                                    : 30 * MS);
   } else {
+    /* Before the answer to the last report only after a long wait. */
+    CHECK(W.Host != HostComing || Clock >= Port.ReportedAt + 5000 * MS);
     W.Want = false;
     if (W.Host == HostHere) {
       W.Host = HostLeaving;
@@ -372,11 +381,7 @@ static bool World(void) {
     } else {
       CHECK(F.Kind == FaultVeryLateHost && F.Hit);
     }
-    AtcPortRole(&Port, true);
-    if (!W.Want) {
-      W.Host = HostLeaving;
-      W.HostAt = Clock + 50 * MS;
-    }
+    AtcPortRole(&Port, true); /* stays until it is told to go again */
     return true;
   }
   if (W.Host == HostLeaving && Clock >= W.HostAt) {
@@ -490,7 +495,7 @@ static void Nap(void) {
   }
   /* The driver of a host that still exists goes on with its controller. */
   if (W.Host == HostHere || W.Host == HostLeaving) {
-    CHECK(W.Usb || !Port.Reported);
+    CHECK(W.Usb);
     W.Running = W.Usb;
     W.LastChildAccess = Clock;
   }
@@ -778,6 +783,7 @@ static void WrongRequests(void) {
   Pump(3000 * MS);
   CHECK(W.Available && !W.Claimed);
   epoch = W.Epoch;
+  CHECK(Ask(AtcRequestRelease, epoch, 0, 0)); /* nothing to release */
   CHECK(!Ask(AtcRequestLink, epoch, 5400, AxdPhyOpSetLinkRate));
   CHECK(Ask(AtcRequestAcquire, epoch, 0, 0) && W.Routed);
   CHECK(Ask(AtcRequestAcquire, epoch, 0, 0)); /* the same again */
@@ -816,6 +822,84 @@ static void ReplugHalfRead(void) {
   Replug(PLUG | HOSTROLE, USB3 | DP(PIN_D) | LEVEL);
   Settled();
   CHECK(F.Hit && W.Hosts == hosts + 1u && W.Offers == 2);
+  memset(&F, 0, sizeof(F));
+}
+
+/* The bus fails while everything runs: nothing changes, and interrupts do not
+ * make the retries faster. */
+static void BusFails(void) {
+  uint32_t reads;
+
+  Where = "bus fails";
+  Begin(0);
+  Listen(true);
+  Cable(PLUG | HOSTROLE, USB3 | DP(PIN_D) | LEVEL);
+  Pump(5000 * MS);
+  W.ReadsToFail = 100;
+  reads = W.Reads;
+  for (uint32_t i = 0; i < 1000; i++) {
+    AtcPortControllerEvent(&Port);
+    Pump(10 * MS);
+  }
+  CHECK(W.Reads - reads < 15);
+  CHECK(W.Hosts == 1 && W.Offers == 1 && W.Reports == 1 && W.Routed);
+  /* After a sleep the controller is asked at once. */
+  W.Running = false;
+  AtcPortSleep(&Port);
+  RunOnce();
+  Pump(1000 * MS);
+  AtcPortWake(&Port);
+  W.ReadsToFail = 0;
+  RunOnce();
+  CHECK(!Port.ReadFailed && W.Usb);
+  W.Running = true;
+  Settled();
+}
+
+/* Back to sleep before the port was restored: the host still needs it later. */
+static void SleepTwice(void) {
+  Where = "sleep twice";
+  Begin(0);
+  Cable(PLUG | HOSTROLE, USB3);
+  Pump(5000 * MS);
+  W.Running = false;
+  AtcPortSleep(&Port);
+  Pump(1000 * MS);
+  AtcPortWake(&Port);
+  W.PhyToFail = 1;
+  RunOnce();
+  CHECK(!AtcPortIsRestored(&Port) && !W.Usb);
+  AtcPortSleep(&Port);
+  Pump(1000 * MS);
+  CHECK(AtcPortIsOff(&Port));
+  AtcPortWake(&Port);
+  CHECK(!AtcPortIsRestored(&Port));
+  Pump(200 * MS);
+  CHECK(W.Usb && W.Super && W.Host == HostHere);
+  W.Running = true;
+  Settled();
+  CHECK(W.Hosts == 1);
+}
+
+/* A host appears long after its cable went, stays a while, and the next cable
+ * comes shortly before or after it. */
+static void StrayHost(void) {
+  for (uint64_t at = 38000; at < 42000; at += 50) {
+    Where = "stray host";
+    Steps = (uint32_t)at;
+    Begin(0);
+    memset(&F, 0, sizeof(F));
+    F.Kind = FaultVeryLateHost;
+    F.At = 1;
+    Cable(PLUG | HOSTROLE, USB3);
+    Pump(1000 * MS);
+    CHECK(F.Hit && W.Host == HostComing);
+    Cable(0, 0);
+    Pump((at - 1000) * MS);
+    Cable(PLUG | HOSTROLE, USB3);
+    Settled();
+    CHECK(W.Host == HostHere && W.Running);
+  }
   memset(&F, 0, sizeof(F));
 }
 
@@ -884,6 +968,9 @@ int main(void) {
   LateListener();
   WrongRequests();
   ReplugHalfRead();
+  BusFails();
+  SleepTwice();
+  StrayHost();
   Asleep();
   Sweep(FaultRead, "failed read");
   Sweep(FaultReadLong, "six failed reads");

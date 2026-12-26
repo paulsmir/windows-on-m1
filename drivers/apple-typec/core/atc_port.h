@@ -123,7 +123,7 @@ typedef struct ATC_PORT {
   uint64_t SettleUntil;
   uint64_t RunningSince; /* the USB controller should be halted, but is not */
   uint64_t HaltedSince;
-  bool Stray; /* a host appeared that nobody asked for */
+  bool Dismissed; /* the present host has been told to go */
 
   /* Set-up that failed. */
   uint32_t Failures;

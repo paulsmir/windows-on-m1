@@ -270,6 +270,9 @@ void atcphy_write32(volatile u8 *a, u32 v) {
     CHECK(!PipeOnUsb3());
     CHECK(M.Reg[M_USB][0xc2c0 / 4] & 1u << 17);
   }
+  /* Host or device: only while the controller is in reset. */
+  if (address == PHY(P_USB2) + 0x8 && ((*cell ^ v) & 7u << 12))
+    CHECK(!Released());
   if (address == PHY(P_CORE) + 0x20000 && (*cell & 2u) && !(v & 2u))
     CHECK(!PipeOnUsb3()); /* its clock comes from the PHY */
   *cell = v;
@@ -487,6 +490,31 @@ static void TakeOver(void) {
   CHECK(Released() && PipeOnUsb3() && PhyPowered());
   CHECK(AtcBackendFree(&B));
   CHECK(Pages == 0);
+}
+
+static void UpAndDown(void) {
+  Where = "up and down";
+  Begin();
+  CHECK(AtcBackendAddMemory(&B, 0, 0x4000) && AtcBackendTakeOver(&B));
+  CHECK(!AtcBackendXhciHalted(&B)); /* in reset: asks no register */
+  AtcBackendXhciStop(&B);
+  AtcBackendUsbDown(&B);
+  CHECK(AtcBackendPhySet(&B, AxdPhyUsb3, false) && AtcBackendDartReady(&B));
+  CHECK(AtcBackendUsbUp(&B, true));
+  CHECK((Phy[P_USB2][2] >> 12 & 7u) == 7u && PipeOnUsb3());
+  CHECK(!AtcBackendPhySet(&B, AxdPhyUsb2, false));
+  CHECK(!AtcBackendPhySet(&B, AxdPhyOff, false) && Released() && PhyPowered());
+  AtcBackendUsbDown(&B);
+  CHECK(!Released() && !PipeOnUsb3());
+  /* The core does not answer: down again without an access after the reset. */
+  M.Reg[M_USB][0xc120 / 4] = 0;
+  CHECK(AtcBackendPhySet(&B, AxdPhyOff, false));
+  CHECK(AtcBackendPhySet(&B, AxdPhyUsb3, false));
+  CHECK(!AtcBackendUsbUp(&B, true));
+  AtcBackendUsbDown(&B);
+  CHECK(!Released());
+  CHECK(AtcBackendPhySet(&B, AxdPhyOff, false));
+  End();
 }
 
 /* A PHY that fails half way really goes off again. */
@@ -739,6 +767,7 @@ int main(void) {
   Table();
   Memory();
   TakeOver();
+  UpAndDown();
   PhyFails();
   WholeLife();
   Pin();
