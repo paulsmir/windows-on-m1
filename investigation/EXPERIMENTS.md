@@ -113437,3 +113437,10 @@ EXP3339 NOTE 2026-12-26T05:27:25Z (S0 passed; second stop by the bench script, a
 - Judge started as on the page with the saved raw data: exit 0, RECORDING GOOD, SILENT RUN. 1 kHz peak LSB: left V 0.2148 I 0.1877, right V 0.2241 I 0.1267.
 - Decoder: the device had been restarted by the stop, so its receipts no longer counted as current. The saved raw values of S0 were given to the same decoder through its Key parameter in a private key, which was removed afterwards: S-DMA VERDICT ADDRESSES EQUAL, descriptor 0 at 0x00500000, S-SENSE 1s PASS (37 pass, 0 fail), S-DART NO FAULT, S-SHADOW PASS. S-RCPT is no gate, 131 pass and 10 fail as in EXP3318.
 - S0 is not repeated. The drills D1 to D4 go on from step 1 with the same player and driver; the script now takes S0 from its saved results. Kit SHA256SUMS 5796f5bddd3c0ac7.
+
+EXP3339 NOTE 2026-12-26T05:32:00Z (D1, hand mute, D2a, D2b passed; third stop by the bench script, before D3)
+- D1: STOP_ASKED, played_ms=20954, watch exit 1, MUTE CONFIRMED. The mute from the desktop session with ordinary rights right after it: confirmed=1 amps_down=1.
+- D2a: only the beat connection killed 20 s after the start: connection lost, run.log STOP_ASKED, played_ms=21155.
+- D2b: spk_watch.py killed with -9 at 20.0 s after the start: NO_BEAT, played_ms=29984, limit 31000. After each drill muted=1 confirmed=1 amps_down=1.
+- Before D3 the script stopped at 05:31:24Z: its small helper for the default output had the same file name as the task that calls it and was overwritten. D3 had not started. The stop ran as planned, guard violations=0 link_faults=0 expiries=0.
+- Changed: the task has another name. D3 and D4 go on from step 1. Kit SHA256SUMS dbd89fdc7acbab44.
