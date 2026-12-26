@@ -87,8 +87,9 @@ typedef enum _AGX_WIN32_BUFFER_FLAGS {
 #define AGX_WIN32_DEVICE_FEATURE_MPO_STRETCH 0x40u
 /* GDI-2: the KMD's Wom1GdiAccel is effective: windows have shared GDI
  * textures, a blt present names one as its destination and dxgkrnl copies
- * into it. Without the bit the UMDs present exactly as before the switch. */
-#define AGX_WIN32_DEVICE_FEATURE_GDI_ACCEL 0x80u
+ * into it. Without the bit the UMDs present exactly as before the switch.
+ * 0x80 is the free depth buffer of the Vulkan driver's branch. */
+#define AGX_WIN32_DEVICE_FEATURE_GDI_ACCEL 0x100u
 #define AGX_WIN32_DEVICE_FEATURES_KNOWN \
   (AGX_WIN32_DEVICE_FEATURE_SOFT_FAULTS | AGX_WIN32_DEVICE_FEATURE_INDEPENDENT_SUBQUEUE | \
    AGX_WIN32_DEVICE_FEATURE_RENDER_TA_INDEPENDENT | \
