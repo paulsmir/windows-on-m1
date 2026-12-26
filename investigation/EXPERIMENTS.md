@@ -113292,3 +113292,10 @@ EXP3330 HARDWARE BEFORE 2026-12-26T01:26:41Z: APPLE_AGX_D3D12_ASYNC_PSO=1 on 30.
 EXP3330 NOTE 2026-12-26T01:27:09Z: the BEFORE above and the EXP3329 ACTUAL were written to this file before the start, but their commit failed (shell error of mine) and was made up for seconds after the start, before the game process ran.
 
 EXP3330 CORRECTION 2026-12-26T01:27:24Z to the NOTE above: the game process of the short run started at 01:27:00Z, so the commit 13e40dd3e came up to 20 seconds AFTER it, not before. The text of the BEFORE was in the file before the start and was not changed.
+
+EXP3330 HARDWARE ACTUAL 2026-12-26 (APPLE_AGX_D3D12_ASYNC_PSO=1 on 30.0.3132.0 = fc5a6a0bf50017d8525fea5df79bfad79e5d0fd3, boot EXP3327-vis)
+- Short 01:27:00Z, valid. The switch worked: 78 measure-d3d12-pso-async lines, all hr 0, 77 compiled by a worker and 1 by the execution that needed it. One record waited 5.8 ms for its slot maps, two executions waited 2.4 and 1.5 ms. No reject-d3d12-pso-async.
+- Rejects the same kinds and numbers as in the normal short: 191 throw, 191 stack, 191 object, 16 owner-state.
+- FULL 01:30:37Z ran to its end. The run gate marks it INVALID (one TiWorker.exe at the end, Windows servicing), and my script stopped there as written. That gate is for timings. I fetched the end picture by hand after it: mean difference 2.1, 2.8, 3.4 and 6.2 to the four normal pictures, inside their own 1.3 to 8.2, and nothing wrong to the eye.
+- 0 resets, 0 bugchecks, dwm the same process. Pool counters 0. Numbers for the record only, no speed verdict: 62.664 fps, score 10119.
+Verdict: hypothesis confirmed for GravityMark: same picture at the end, no new error. This says nothing about stutter in a game that creates pipelines while it is played, for which the switch is meant.
