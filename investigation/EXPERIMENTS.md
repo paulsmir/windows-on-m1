@@ -114019,3 +114019,12 @@ EXP3371 HARDWARE ACTUAL 2026-12-26 (m1n1 49f13cc9 bright image, Mu 170a91b4, 30.
 - Smoke 18 of 18 equal to EXP3365, refusals NONE, dwm 1368 unchanged, 0 resets, 0 bugchecks.
 - GravityMark short: 62.803 fps (EXP3365: 62.842, 62.694, 62.630). Settle 889 s, wall 207 s. USB network, SSH and Wi-Fi alive.
 Verdict: confirmed. The image with the switches absent changes nothing that was measured. Not tested here: brightness itself (EXP3372).
+
+EXP3372 HARDWARE BEFORE 2026-12-26T15:50:19Z:
+Brightness block, boot 2 of 3: the same image pair, Wom1Brightness=1. GPU package 30.0.3134.0 (69024fdb0) stays bound as the working package; the STANDING package is 3133, way back 3133, then 3132, then 3119. Started from the Mac only, nothing is written to the boot partition.
+SINGLE VARIABLE against EXP3371: the device value Wom1Brightness=1. Wom1ColorTest stays absent, nobody looks at the panel.
+WINDOWS CONTRACT: DXGK_BRIGHTNESS_INTERFACE version 1 and 2, levels in percent. AGX/ASAHI CONTRACT: the panel takes millinits with a swap, range from the broker. TRANSLATION: percent to millinits by a fixed curve, lowest level at least 1/50 of the maximum, one request at a time. WHAT IS STILL UNKNOWN: whether the 13.5 display firmware follows the value of the swap; only an eye at the panel can see it.
+HYPOTHESIS: Windows binds the interface and every level change completes as one swap without a failure. WHY THIS HYPOTHESIS: 1. Windows asks for both interfaces at each start (EXP3365, entries 13 and 14); 2. the image advertises the capability (checked in EXP3371 before this boot).
+EXPECTED: Wom1BrightnessReceipt [24]=1, [2] or [3] at least 1, [8]=4000, [9]=420000; levels 50, 75, 100, 75, 50, then the starting level; [20]=0, [27]=0, latches equal to the pending swaps.
+STOP: panel or scan-out fault, DCP crash line, bugcheck, reset, any failed submission or swap. The lowest levels, the keys and the quick drag wait for the owner. RECOVERY: delete the value, ordered end and start on the standing pair.
+- Launcher launch-kbd3372.sh sha256 b8e7255507d39aa0 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 76557cf142bc0fbf1e06833cb381e3fd0ef3b33c46526423517352fef68e5d1c; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 25b1893d0.
