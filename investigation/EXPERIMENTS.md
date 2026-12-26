@@ -113658,3 +113658,11 @@ EXP3351 HARDWARE ACTUAL 2026-12-26 (rehearsal of the stall watcher with the corr
 - Read on the builder: the trace before the stall holds the last 41 s of context switches with stacks and DxgKrnl events from the start of the level on, among them queue packets, DMA packets, processor waits, adapter lock and paging worker. The second trace holds the end of the standstill.
 - dwm 1384, 0 resets, 0 bugchecks, saves unchanged, no new or changed refusal, 0 reject-private-escape.
 Verdict: PASS. The watcher is ready for the owner's own run with the exit through the game's menu. Page: .local/bench-tools/p2stall/PAVEL-PORTAL2.md. Start file on the guest's desktop: P2-watch.cmd.
+
+EXP3355 NOTE 2026-12-26: Portal 2 played by the owner on 30.0.3133.0 (3c80239f3), boot EXP3346-vis, standing pair 750619fa + 170a91b4, with the stall watcher of EXP3351. Written after the run, there is no BEFORE entry; the plan was the handed out page p2stall/PAVEL-PORTAL2.md. Base of the driver line is STANDING 30.0.3119.0.
+- Level from 10:28:10Z, recording 88.1 s, closed 10:29:44Z, the owner left the game by hand, the program ended 10:29:52Z.
+- 42.9 frames per second in the level: first 60 s 42.8, rest 43.0; median 18.5 ms, 95 percent 37.6 ms, 99 percent 66.9 ms, 90 frames over 50 ms, 17 over 100 ms, 2 over 500 ms. Longest three gaps 1590, 1441 and 1157 ms, all within 5 s of the level start. Another scene and live play, so not comparable with the replays of EXP3349 to EXP3351.
+- The long stall of EXP3331 (76.5 s) did not appear: STALLS 0. So its cause stays open, this run neither confirms nor excludes one.
+- 0 GPU resets, 0 bugchecks, dwm the same process 1384, no batch refusal, no handled quota refusal, Wom1G3PrivateAcquireFailure unchanged, word 14 of Wom1NativeReadyReceipt 0. 16 owner-state lines and 123 retried mappings as in EXP3347, EXP3349 and EXP3351.
+- New recording pavel2.dem, 1188182 bytes, sha256 57abf01081858fdd84a43db6a30cfc79f2b7bf0c7b01b0d37c635a5f9cd816b0, local only. No kernel trace was kept, the watcher keeps one only at a stall.
+- Evidence .local/experiments/EXP3355-p2owner/, copies equal to the guest by sha256. Steam closed in order afterwards.
