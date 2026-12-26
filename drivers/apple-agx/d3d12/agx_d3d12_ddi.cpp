@@ -2492,6 +2492,8 @@ static void ReleaseHeap(AgxD3d12Device *device, AgxD3d12Heap *heap) {
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
     HeapDies(device, heap);
     if (heap->native && heap->presentation) {
+        /* GDI-2: the kernel may still copy out of or into it for a blt present */
+        AgxD3d12OwnerPresentsEnd(static_cast<AGX_D3D12_OWNER *>(device->owner), heap->presentation, nullptr);
         AgxD3d12OwnerDestroyPresentationTexture(static_cast<AGX_D3D12_OWNER *>(device->owner), heap->presentation);
         memset(heap, 0, sizeof(*heap));
         return;
@@ -4549,6 +4551,8 @@ static VOID APIENTRY DestroyCommandQueue(D3D12DDI_HDEVICE handle, D3D12DDI_HCOMM
     auto *queue = static_cast<AgxD3d12CommandQueue *>(queue_handle.pDrvPrivate);
     if (!device || !queue || !queue->context || !device->callbacks || !device->callbacks->pfnDestroyContextCb) return;
 #if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS)
+    /* GDI-2: the kernel's copies of blt presents end with their queue; the bridge still lets it come to them */
+    if (device->owner) AgxD3d12OwnerPresentsEnd(static_cast<AGX_D3D12_OWNER *>(device->owner), nullptr, queue->context);
     IngressStop(queue); /* C84 */
 #endif
     D3DDDICB_DESTROYCONTEXT destroy = {};
@@ -5513,7 +5517,9 @@ static VOID APIENTRY Present(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMANDQUEU
             const auto *target = static_cast<const AgxD3d12Resource *>(arg->hDstResource.pDrvPrivate);
             const bool usable = target && target != source && target->heap && target->heap != source->heap &&
                                 target->heap->presentation && !arg->DstSubResourceIndex;
-            const HRESULT named = usable ? AgxD3d12OwnerPresentDestination(owner, target->heap->presentation, &destination) : S_FALSE;
+            const HRESULT named = usable ? AgxD3d12OwnerPresentDestination(owner, source->heap->presentation, target->heap->presentation,
+                                                                           queue->context, &destination)
+                                         : S_FALSE;
 #ifdef APPLE_AGX_GPUVA_WINSYS
             if (!destination && gate == S_OK) IngressDrained(queue);
 #endif

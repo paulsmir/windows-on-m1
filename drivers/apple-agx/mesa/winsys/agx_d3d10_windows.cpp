@@ -325,6 +325,7 @@ struct AGX_D3D10_WINDOWS_DEVICE {
   HRESULT CleanupStatus;
   BOOL KernelQuiesced;
   AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *PendingPresentations;
+  BOOL BltPresented; /* GDI-2: the kernel may still copy for a blt present */
 };
 struct AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE {
   AGX_D3D10_WINDOWS_DEVICE *Device;
@@ -1469,6 +1470,14 @@ HRESULT AgxD3d10WindowsPresentationDestroy(
      Device->Stage<AgxD3d10DeviceRuntimeReady ||
      Device->Stage>=AgxD3d10DeviceRuntimeReleased) return E_INVALIDARG;
   AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *record=*Resource;
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  /* GDI-2: any of them can be a side of a queued copy (their identities
+   * rotate); after the wait none is. */
+  if(Device->BltPresented) {
+    (void)AdmissionUmdPresentsEnd(&Device->Runtime,Device->Runtime.KernelContext);
+    Device->BltPresented=FALSE;
+  }
+#endif
   {
     /* EXP2360: the runtime's DestroyResource of a presentation resource
      * (the moment it is released, before the deferred native collection):
@@ -1610,9 +1619,11 @@ HRESULT AgxD3d10WindowsPresentationSubmitTo(
                                             Destination->RenderBuffer.Transport.Token))
       result=E_FAIL;
 #endif
-    if(SUCCEEDED(result))
+    if(SUCCEEDED(result)) {
+      Device->BltPresented=TRUE;
       result=AdmissionUmdSubmitPresent(&Device->Runtime,&Resource->Resource,
                                        &Destination->Resource,DxgiContext);
+    }
   }
   UINT values[2]={Resource?(UINT)Resource->Resource.KernelAllocation:0u,
       Destination?(UINT)Destination->Resource.KernelAllocation:0u};

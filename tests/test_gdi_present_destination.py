@@ -66,6 +66,15 @@ static HRESULT list_error; static void ListError(AgxD3d12CommandList*,HRESULT e)
 struct OwnerLock{AGX_D3D12_OWNER*o;OwnerLock(AGX_D3D12_OWNER*p):o(p){o->lock.lock();}~OwnerLock(){o->lock.unlock();}};
 static std::vector<uint64_t> settled; static int settle_answer=1;
 static int AdmissionUmdGpuvaPresentDestination(void*,uint64_t token){settled.push_back(token);return settle_answer;}
+#define APPLE_AGX_GPUVA_WINSYS 1
+enum{AgxUmdKernelSignal}; static void AdmissionUmdKernelEnter(int){} static void AdmissionUmdKernelLeave(){}
+#define ERROR_TIMEOUT 1460
+#define ARRAYSIZE(a) (sizeof(a)/sizeof((a)[0]))
+static void HeapFreeSpans(AgxD3d12Heap*){} static void HeapDies(AgxD3d12Device*,AgxD3d12Heap*){}
+/* the release of an allocation: no packet of the kernel (90 and up) that names it may still be queued */
+static std::vector<int> released; static bool may_be_queued;
+static void AgxD3d12OwnerDestroyPresentationTexture(AGX_D3D12_OWNER*,void*p){std::lock_guard<std::mutex> l(big);
+ if(!may_be_queued)for(auto&c:contexts)for(auto&k:c.second)assert(k.kind!=2||k.work<90);released.push_back(((AGX_D3D12_PRESENTATION*)p)->work);}
 '''
 
 D3D12_MAIN = r'''
@@ -79,6 +88,7 @@ static bool windows(const D3D12DDI_PRESENT_0003&o,int work){
 int main(int,char**argv){
  app=std::this_thread::get_id();const bool on=std::string(argv[1])=="on";
  AGX_D3D12_OWNER owner;owner.Runtime.Screen.Info.Features=on?AGX_WIN32_DEVICE_FEATURE_GDI_ACCEL:~AGX_WIN32_DEVICE_FEATURE_GDI_ACCEL;
+ owner.Runtime.KernelCallbacks=&kernel;owner.Runtime.RuntimeDevice.handle=RT;
  AgxD3d12Device d=device(&owner);AgxD3d12CommandList l{};l.device=&d;
  AGX_D3D12_PRESENTATION back{32,{501},{{71}}},window{0,{601},{{81}}};
  AgxD3d12Heap hb{},hw{},plain{};hb.presentation=&back;hb.allocation=501;hw.presentation=&window;hw.allocation=601;
@@ -117,9 +127,51 @@ int main(int,char**argv){
   present(q,nullptr,1);later.join();
   for(int i=0;i<2000;++i){AcquireSRWLockExclusive(&q.ingress->lock);const bool empty=!q.ingress->gate.count;ReleaseSRWLockExclusive(&q.ingress->lock);if(empty)break;Sleep(1);}
   assert(q.ingress->gate.dropped==2&&done().empty());q.gone();}
+ if(on){/* removed while the worker is held up in its replay: it can answer nobody, the fence does */
+  Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{65})==S_OK);
+  owner.lock.lock();cpu_signal(f,1);Sleep(50); /* this thread has the owner lock, the worker wants it */
+  std::thread later([&]{Sleep(50);std::lock_guard<std::mutex> l(big);*fences[q.ingress->ingress_fence]=~0ull;});
+  present(q,nullptr,1);later.join();assert(!q.ingress->gate.replayed&&!q.ingress->gate.dropped);owner.lock.unlock();q.gone();done();}
  if(on){/* a wait of more than one look: still behind the rendering */
   Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{71})==S_OK);
   std::thread later([&]{Sleep(1300);cpu_signal(f,1);});auto o=present(q,nullptr,1);assert(windows(o,92));later.join();assert(done()==V({71,32,92}));q.gone();}
+ /* the kernel's copy is queued behind our back: neither side is released before it has ended */
+ auto busy=[](bool b){std::lock_guard<std::mutex> l(big);gpu_busy=b;if(!b)run_locked();};
+ using R=std::vector<int>;
+ const std::string end="measure-present-end";
+ for(int side=0;side<2;++side)for(int bridged=0;bridged<2;++bridged){
+  Queue q(&d);auto f=fence_new();released.clear();receipts.clear();AgxD3d12Heap mine=side?hw:hb,other=side?hb:hw;int native;mine.native=other.native=&native;
+  if(bridged){q.wait(f,1);assert(once(q,{81})==S_OK);} /* the bridge's worker needs the owner lock to let the queue come to the copy */
+  else busy(true);
+  if(on){auto o=present(q,&w,1);assert(windows(o,93));present(q,&w,1);
+   std::thread later([&]{Sleep(150);if(bridged)cpu_signal(f,1);else busy(false);});
+   ReleaseHeap(&d,&mine);later.join();assert(got(end.c_str())==1);
+   ReleaseHeap(&d,&other);assert(released==(side?R{0,32}:R{32,0})&&got(end.c_str())==2);
+   ReleaseHeap(&d,&(mine=hw));}
+  else{ReleaseHeap(&d,&mine);ReleaseHeap(&d,&other);assert(released.size()==2&&!got(end.c_str()));busy(false);cpu_signal(f,1);}
+  q.gone();done();}
+ if(on){int native;
+  {/* the queue goes first: its copies end with it, and nobody asks its context afterwards */
+   Queue q(&d);auto f=fence_new();released.clear();receipts.clear();AgxD3d12Heap s1=hb,d1=hw;s1.native=d1.native=&native;
+   q.wait(f,1);assert(once(q,{82})==S_OK);assert(windows(present(q,&w,1),94));
+   std::thread later([&]{Sleep(150);cpu_signal(f,1);});q.gone();later.join();assert(done()==V({82,32,94})&&got(end.c_str())==1);
+   ReleaseHeap(&d,&s1);ReleaseHeap(&d,&d1);assert(released==R({32,0})&&got(end.c_str())==1&&!owner.Blts);}
+  {/* two queues presented it: both are waited for */
+   Queue q(&d),r(&d);released.clear();receipts.clear();AgxD3d12Heap d1=hw,s1=hb;s1.native=d1.native=&native;busy(true);
+   assert(windows(present(q,&w,1),95)&&windows(present(r,&w,1),96));std::thread later([&]{Sleep(150);busy(false);});
+   const int before=live;ReleaseHeap(&d,&d1);later.join();assert(got(end.c_str())==2&&live==before-2); /* both notes, no event left */
+   ReleaseHeap(&d,&s1);q.gone();r.gone();done();}
+  {/* the device is removed and signals no event: seen in the value */
+   Queue q(&d);released.clear();AgxD3d12Heap d1=hw,s1=hb;s1.native=d1.native=&native;busy(true);assert(windows(present(q,&w,1),97));
+   std::thread later([&]{Sleep(150);std::lock_guard<std::mutex> l(big);for(auto&x:fences)*x.second=~0ull;});may_be_queued=true;
+   const auto t=std::chrono::steady_clock::now();ReleaseHeap(&d,&d1);later.join();
+   assert(std::chrono::steady_clock::now()-t<std::chrono::milliseconds(2000));
+   {std::lock_guard<std::mutex> l(big);contexts[q.context].clear();}busy(false);ReleaseHeap(&d,&s1);q.gone();}
+  {/* a queue the application stopped for good: the release comes back */
+   AGX_D3D12_OWNER fresh;fresh.Runtime=owner.Runtime;AgxD3d12Device e=device(&fresh);l.device=&e;
+   Queue q(&e);released.clear();AgxD3d12Heap d1=hw;d1.native=&native;busy(true);assert(windows(present(q,&w,1),98));
+   ReleaseHeap(&e,&d1);assert(released==R({0}));busy(false);AgxD3d12Heap s1=hb;s1.native=&native;ReleaseHeap(&e,&s1);q.gone();assert(!fresh.Blts);}
+ }
  return 0;}
 '''
 
@@ -130,6 +182,8 @@ D3D10 = r'''
 #include <vector>
 typedef int32_t HRESULT; typedef unsigned UINT; typedef int BOOL; typedef void*PVOID; typedef uintptr_t UINT_PTR;
 #define S_OK 0
+#define TRUE 1
+#define FALSE 0
 #define E_INVALIDARG ((HRESULT)0x80070057)
 #define E_FAIL ((HRESULT)0x80004005)
 #define SUCCEEDED(h) ((h)>=0)
@@ -140,11 +194,14 @@ typedef int32_t HRESULT; typedef unsigned UINT; typedef int BOOL; typedef void*P
 #define AGX_WIN32_DEVICE_FEATURE_GDI_ACCEL @@BIT@@
 enum{DXGI_DDI_FLIP_INTERVAL_IMMEDIATE=0,DXGI_DDI_FLIP_INTERVAL_ONE=1};
 struct DXGI_DDI_ARG_PRESENT{uintptr_t hDevice,hSurfaceToPresent;UINT SrcSubResourceIndex;uintptr_t hDstResource;UINT DstSubResourceIndex;void*pDXGIContext;struct{UINT Value;}Flags;int FlipInterval;};
-struct ADMISSION_UMD_RESOURCE{UINT Magic,KernelAllocation;}; struct ADMISSION_UMD_DEVICE{void*KernelContext;};
+struct ADMISSION_UMD_RESOURCE{UINT Magic,KernelAllocation;}; struct ADMISSION_UMD_DEVICE{void*KernelContext;struct{void*handle;}RuntimeDevice;};
+typedef uintptr_t ULONG_PTR; struct D3D10DDI_HDEVICE{void*pDrvPrivate;}; struct D3D10DDI_HRESOURCE{void*pDrvPrivate;};
+#define FAILED(h) ((h)<0)
 struct DXGIDDICB_PRESENT{UINT hSrcAllocation,hDstAllocation;void*pDXGIContext,*hContext;};
-struct Adapter{struct{struct{UINT Features;}DeviceInfo;}Runtime;}; enum{AgxD3d10DeviceReady=3};
-struct AGX_D3D10_WINDOWS_DEVICE{int Stage;Adapter*Adapter;ADMISSION_UMD_DEVICE Runtime;};
-struct AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE{AGX_D3D10_WINDOWS_DEVICE*Device;ADMISSION_UMD_RESOURCE Resource;struct{struct{uint64_t Token;}Transport;}RenderBuffer;};
+struct Adapter{struct{struct{UINT Features;}DeviceInfo;}Runtime;}; enum{AgxD3d10DeviceRuntimeReady=1,AgxD3d10DeviceReady=3,AgxD3d10DeviceRuntimeReleased=5};
+struct pipe_context{void(*flush)(pipe_context*,void*,UINT);};struct AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE;
+struct AGX_D3D10_WINDOWS_DEVICE{int Stage;Adapter*Adapter;ADMISSION_UMD_DEVICE Runtime;pipe_context*Context;AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE*PendingPresentations;BOOL BltPresented;};
+struct AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE{AGX_D3D10_WINDOWS_DEVICE*Device;ADMISSION_UMD_RESOURCE Resource;struct{struct{uint64_t Token;}Transport;}RenderBuffer;void*Private,*Chroma,*RenderResource;AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE*Next;};
 struct Device{AGX_D3D10_WINDOWS_DEVICE*windows;}; struct Resource{Device*owner_device;AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE*presentation;};
 static Device*CastDevice(uintptr_t h){return (Device*)h;} static Resource*CastResource(uintptr_t h){return (Resource*)h;}
 static void AgxD3d10WindowsDiagnostic(const char*,HRESULT,const UINT*,UINT){} static void AdmissionUmdDiagnostic(const char*,HRESULT,const UINT*,UINT){}
@@ -155,6 +212,9 @@ static HRESULT AdmissionUmdSubmitPresent(ADMISSION_UMD_DEVICE*Device,ADMISSION_U
   DXGIDDICB_PRESENT present;
 @@FILL@@
   sent=present;order.push_back('p');return S_OK;}
+static HRESULT AdmissionUmdPresentsEnd(ADMISSION_UMD_DEVICE*d,void*c){assert(c==d->KernelContext);order.push_back('e');return S_OK;}
+static void AgxWin32AsahiResourceRelease(void**){} static void AdmissionUmdSetError(ADMISSION_UMD_DEVICE*,HRESULT){} static HRESULT collect_presentations(AGX_D3D10_WINDOWS_DEVICE*){return S_OK;}
+static HRESULT AdmissionUmdReleaseRuntimeResource(D3D10DDI_HDEVICE,D3D10DDI_HRESOURCE){order.push_back('r');return S_OK;}
 @@WINSYS@@
 static HRESULT AgxD3d10WindowsPresentationSubmit(AGX_D3D10_WINDOWS_DEVICE*d,AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE*r,void*c){order.push_back('s');return AdmissionUmdSubmitPresent(&d->Runtime,&r->Resource,nullptr,c);}
 static HRESULT Present(DXGI_DDI_ARG_PRESENT*pPresentData){
@@ -178,6 +238,12 @@ int main(int,char**argv){
   order.clear();settle=0;assert(Present(&a)==E_FAIL&&order==std::vector<char>({'f','d'}));settle=1;
   order.clear();flush=E_FAIL;assert(Present(&a)==E_FAIL&&order==std::vector<char>({'f'}));}
  assert(Present(nullptr)==E_INVALIDARG);
+ /* the kernel copies between two of them: the first release after a present with a destination waits, the next need not */
+ {settle=1;flush=S_OK;auto gone=[&](AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE r){auto*p=&r;order.clear();assert(AgxD3d10WindowsPresentationDestroy(&wd,&p)==S_OK&&!p);return order;};
+  using O=std::vector<char>;(void)gone(pb);assert(gone(pb)==O({'r'}));
+  DXGI_DDI_ARG_PRESENT a={(uintptr_t)&d,(uintptr_t)&b,0,(uintptr_t)&w,0,&c,{1},0};(void)Present(&a);
+  assert(gone(pb)==(on?O({'e','r'}):O({'r'}))&&gone(pw)==O({'r'}));
+  a.hDstResource=0;assert(Present(&a)==S_OK&&gone(pb)==O({'r'}));}
  return 0;}
 '''
 
@@ -190,7 +256,14 @@ class GdiPresentDestination(unittest.TestCase):
     def test_d3d12_and_the_bridge(self):
         shim = ingress.SHIM.replace('//DEVICE_ERROR', ingress.device_error()).replace(
             '//HEAP_RANGE_TYPES', ingress.heap_ranges.types(ingress.DDI.read_text()))
-        shim = once(shim, 'HRESULT result=S_OK;};', 'HRESULT result=S_OK;struct{struct{struct{UINT Features;}Info;}Screen;}Runtime={};void*Context=this;};')
+        shim = once(shim, 'HRESULT result=S_OK;};', 'HRESULT result=S_OK;ADMISSION_UMD_DEVICE Runtime={};void*Context=this;struct AGX_D3D12_BLT*Blts=nullptr;};')
+        shim = once(shim, 'struct AGX_D3D12_OWNER{', 'struct ADMISSION_UMD_DEVICE{struct{struct{UINT Features;}Info;}Screen;const D3DDDI_DEVICECALLBACKS*KernelCallbacks;struct{HANDLE handle;}RuntimeDevice;};\nstruct AGX_D3D12_OWNER{')
+        shim = once(shim, 'HRESULT(*pfnWaitForSynchronizationObjectFromGpuCb)(HANDLE,const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU*);};', 'HRESULT(*pfnWaitForSynchronizationObjectFromGpuCb)(HANDLE,const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU*);HRESULT(*pfnSignalSynchronizationObjectFromGpu2Cb)(HANDLE,const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2*);};')
+        shim = once(shim, 'struct D3DDDI_DEVICECALLBACKS{', '''struct D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2{UINT ObjectCount;const D3DKMT_HANDLE*ObjectHandleArray;UINT BroadcastContextCount;const HANDLE*BroadcastContextArray;const UINT64*MonitoredFenceValueArray;};
+static HRESULT k_signal2(HANDLE d,const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2*s){assert(d==RT&&s->ObjectCount==1&&s->BroadcastContextCount==1);put(*s->BroadcastContextArray,{1,*s->ObjectHandleArray,*s->MonitoredFenceValueArray,0});return S_OK;}
+struct D3DDDI_DEVICECALLBACKS{''')
+        shim = once(shim, 'k_wait_cpu,k_wait};', 'k_wait_cpu,k_wait,k_signal2};')
+        shim = once(shim, 'static void AgxD3d12OwnerPresentsEnd(AGX_D3D12_OWNER*,void*,HANDLE){}', 'static void AgxD3d12OwnerPresentsEnd(AGX_D3D12_OWNER*,void*,HANDLE);')
         shim = once(shim, 'volatile LONG worker_error;};', 'volatile LONG worker_error,present_thread;};')
         shim = once(shim, 'AGX_TILE_GEOMETRY*geometry;};', 'AGX_TILE_GEOMETRY*geometry;void*presentation;D3DKMT_HANDLE allocation;};')
         shim = once(shim, 'struct AgxD3d12Resource{AgxD3d12Heap*heap;};', 'struct AgxD3d12Resource{AgxD3d12Heap*heap;UINT format,width,height;UINT64 bytes;};')
@@ -202,9 +275,18 @@ class GdiPresentDestination(unittest.TestCase):
         shim += 'static void IngressDrained(AgxD3d12CommandQueue*);\n'
         helpers = ingress.MAIN[:ingress.MAIN.index('int main(')]
         helpers += 'static size_t gpu_count(){std::lock_guard<std::mutex> l(big);return gpu.size();}\n'
+        winsys = (WINSYS / 'agx_d3d12_windows.cpp').read_text().replace('\r\n', '\n')
+        at = winsys.index('struct AGX_D3D12_BLT {\n')
+        blts = winsys[at:winsys.index('\n};\n', at) + 4] + winsys[winsys.index('static bool blt_note('):winsys.index('extern "C" HRESULT AgxD3d12OwnerPresentDestination(')]
+        release = function(ingress.DDI, 'static void ReleaseHeap(')
+        release = release[:release.index('    if (heap->stub) {')] + '#endif\n}\n'
         source = (shim + D3D12_TYPES.replace('@@BIT@@', BIT) + ingress.bridge() +
-                  function(WINSYS / 'agx_d3d12_windows.cpp', 'extern "C" HRESULT AgxD3d12OwnerPresentDestination(') +
+                  re.search(r'#define ADMISSION_UMD_PRESENT_END_MS .*\n', (UMD / 'umd_internal.h').read_text()).group(0) +
+                  function(UMD / 'umd_gpuva_windows.c', 'HRESULT AdmissionUmdPresentsEnd(') +
                   function(WINSYS / 'agx_d3d12_windows.cpp', 'extern "C" BOOL AgxD3d12OwnerGdiAccel(') +
+                  blts.replace('extern "C" void AgxD3d12OwnerPresentsEnd', 'static void AgxD3d12OwnerPresentsEnd') +
+                  function(WINSYS / 'agx_d3d12_windows.cpp', 'extern "C" HRESULT AgxD3d12OwnerPresentDestination(') +
+                  release +
                   function(ingress.DDI, 'static VOID APIENTRY Present(') + helpers + D3D12_MAIN)
         self.check(build_and_run(source, 'on', 'off', include=('-I', str(ingress.D3D12))))
 
@@ -217,7 +299,7 @@ class GdiPresentDestination(unittest.TestCase):
         winsys = WINSYS / 'agx_d3d10_windows.cpp'
         source = (D3D10.replace('@@BIT@@', BIT).replace('@@FILL@@', fill).replace('@@PRESENT@@', present)
                   .replace('@@WINSYS@@', function(winsys, 'BOOL AgxD3d10WindowsKernelGdiAccel(') +
-                           function(winsys, 'HRESULT AgxD3d10WindowsPresentationSubmitTo(')))
+                           function(winsys, 'HRESULT AgxD3d10WindowsPresentationDestroy(') + function(winsys, 'HRESULT AgxD3d10WindowsPresentationSubmitTo(')))
         self.check(build_and_run(source, 'on', 'off'))
 
     def test_a_destination_without_a_mapping_is_refused(self):

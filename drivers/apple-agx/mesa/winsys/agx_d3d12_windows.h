@@ -499,9 +499,15 @@ void AgxD3d12OwnerDestroyPresentationTexture(AGX_D3D12_OWNER *Owner, void *Prese
 HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *Owner, void *Presentation, UINT *Allocation);
 /* GDI-2: the KMD's Wom1GdiAccel is effective. */
 BOOL AgxD3d12OwnerGdiAccel(AGX_D3D12_OWNER *Owner);
-/* GDI-2: a blt present into the window's shared surface Presentation: its
- * D3DKMT allocation, mapped and resident, in *Allocation; 0 on a refusal. */
-HRESULT AgxD3d12OwnerPresentDestination(AGX_D3D12_OWNER *Owner, void *Presentation, UINT *Allocation);
+/* GDI-2: a blt present of Source into the window's shared surface Presentation:
+ * its D3DKMT allocation, mapped and resident, in *Allocation; 0 on a refusal.
+ * The runtime queues the kernel's copy on Context after this call. */
+HRESULT AgxD3d12OwnerPresentDestination(AGX_D3D12_OWNER *Owner, void *Source, void *Presentation, HANDLE Context,
+                                        UINT *Allocation);
+/* GDI-2: before Presentation is released (or, with NULL, before Context goes):
+ * waits for the kernel's copies that name it. The caller does not hold the
+ * owner lock, which a queue may need to come to them. */
+void AgxD3d12OwnerPresentsEnd(AGX_D3D12_OWNER *Owner, void *Presentation, HANDLE Context);
 /* C8b: a GPU copy between texture regions of the same format class
  * (resource_copy_region); Layers counts array layers from each layer start. */
 HRESULT AgxD3d12OwnerCopyTextureRegion(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Dst, unsigned DstLevel,

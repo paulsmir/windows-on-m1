@@ -77,9 +77,9 @@ struct Object{bool manual,set;std::thread *thread;};
 static HANDLE CreateEventW(void*,BOOL manual,BOOL set,void*){{std::lock_guard<std::mutex> l(live_lock);++live;}return new Object{manual!=0,set!=0,nullptr};}
 static void SetEvent(HANDLE h){std::lock_guard<std::mutex> l(big);((Object*)h)->set=true;changed.notify_all();}
 static DWORD WaitForMultipleObjects(DWORD n,const HANDLE*h,BOOL,DWORD ms){
- std::unique_lock<std::mutex> l(big);
+ std::unique_lock<std::mutex> l(big);const auto end=std::chrono::steady_clock::now()+std::chrono::milliseconds(ms==INFINITE?0:ms);
  for(;;){for(DWORD i=0;i<n;++i){auto*o=(Object*)h[i];if(o->set){if(!o->manual)o->set=false;return i;}}
-  if(!ms)return WAIT_TIMEOUT; changed.wait(l);}
+  if(ms==INFINITE)changed.wait(l);else if(std::chrono::steady_clock::now()>=end)return WAIT_TIMEOUT;else changed.wait_until(l,end);}
 }
 static DWORD WaitForSingleObject(HANDLE h,DWORD ms){return WaitForMultipleObjects(1,&h,FALSE,ms);}
 static HANDLE CreateThread(void*,size_t,DWORD(*f)(void*),void*c,DWORD,DWORD*){auto*o=(Object*)CreateEventW(nullptr,1,0,nullptr);o->thread=new std::thread([=]{f(c);SetEvent(o);});return o;}
@@ -183,6 +183,7 @@ static HRESULT AgxD3d12QueueWaitForOwner(const D3DDDI_DEVICECALLBACKS*k,HANDLE d
 static HRESULT AgxD3d12OwnerSubmitForQueue(AGX_D3D12_OWNER*o,HANDLE c){put(o->context,{1,o->fence,++o->value,0});return AgxD3d12QueueWaitForOwner(&kernel,RT,c,o->fence,o->value);}
 static HRESULT AgxD3d12OwnerSubmitAndWait(AGX_D3D12_OWNER*){abort();}
 static HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER*o,void*record,UINT*){put(o->context,{2,0,0,*(int*)record});return S_OK;}
+static void AgxD3d12OwnerPresentsEnd(AGX_D3D12_OWNER*,void*,HANDLE){}
 static void ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE q,HRESULT e){SetDeviceError(((AgxD3d12CommandQueue*)q.pDrvPrivate)->device,e);}
 /* ASYNC_PSO: the compiles an Execute waits for; a failed one is its answer */
 static std::atomic<HRESULT> pipelines{S_OK};

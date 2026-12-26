@@ -44,6 +44,7 @@ static HRESULT AgxD3d12OwnerCreateReservedTexture2D(AGX_D3D12_OWNER *o, int, UIN
     return make_buffer(o, 4 * 65536, b);
 }
 static void AgxD3d12OwnerDestroyBuffer(AGX_D3D12_OWNER *o, AGX_D3D12_BUFFER *b) { CHECK(b->Resource); std::free(b->Resource); --o->live; }
+static void AgxD3d12OwnerPresentsEnd(AGX_D3D12_OWNER *, void *, void *) {}
 static void AgxD3d12OwnerDestroyPresentationTexture(AGX_D3D12_OWNER *, void *) { std::abort(); }
 static D3DKMT_HANDLE AgxD3d12OwnerBufferAllocation(AGX_D3D12_OWNER *, const AGX_D3D12_BUFFER *) { return 7; }
 static void AgxD3d12OwnerLock(AGX_D3D12_OWNER *) {}

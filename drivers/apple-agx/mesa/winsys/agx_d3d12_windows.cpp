@@ -158,6 +158,7 @@ struct AGX_D3D12_OWNER {
   void *NoDepthDsa;
   UINT StripReceipts; /* strip_receipt lines since the last present */
   struct AGX_D3D12_PRESENTATION *PendingPresentations; /* C7b: released, kernel allocation still registered */
+  struct AGX_D3D12_BLT *Blts; /* GDI-2: one per presentation and context that a blt present named together */
   /* C70 (EXP1905/1906 GravityMark D3D12): the linear texture every upload
    * into a compressed texture stages through. Asahi's texture_map made a
    * new staging texture per map; hundreds of mip uploads in a burst held
@@ -444,6 +445,12 @@ extern "C" void AgxD3d12OwnerMeasureHeapStaging(AGX_D3D12_OWNER *owner, BOOL beg
 #endif
 }
 
+/* GDI-2: the kernel may still copy for a blt present on Context that named Presentation */
+struct AGX_D3D12_BLT {
+  struct AGX_D3D12_BLT *Next;
+  const void *Presentation;
+  HANDLE Context;
+};
 /* C7b: a presentation texture (agx_d3d10_windows.cpp
  * AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE) */
 struct AGX_D3D12_PRESENTATION {
@@ -2135,6 +2142,10 @@ extern "C" HRESULT AgxD3d12OwnerDestroy(AGX_D3D12_OWNER *owner) {
   hr = destroy_kernel_context(owner);
   if (FAILED(hr)) return hr;
   DeleteCriticalSection(&owner->Lock);
+  while (struct AGX_D3D12_BLT *b = owner->Blts) {
+    owner->Blts = b->Next;
+    HeapFree(GetProcessHeap(), 0, b);
+  }
   HeapFree(GetProcessHeap(), 0, owner);
   return S_OK;
 }
@@ -4756,14 +4767,50 @@ extern "C" HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *owner, void *pre
   return hr;
 }
 
-extern "C" HRESULT AgxD3d12OwnerPresentDestination(AGX_D3D12_OWNER *owner, void *presentation, UINT *allocation) {
+static bool blt_note(AGX_D3D12_OWNER *owner, const void *presentation, HANDLE context) {
+  for (const struct AGX_D3D12_BLT *b = owner->Blts; b; b = b->Next)
+    if (b->Presentation == presentation && b->Context == context) return true;
+  auto *b = static_cast<struct AGX_D3D12_BLT *>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(struct AGX_D3D12_BLT)));
+  if (!b) return false;
+  *b = {owner->Blts, presentation, context};
+  owner->Blts = b;
+  return true;
+}
+/* One context to wait for, its note removed; without a presentation all notes of the context. NULL: none is left. */
+static HANDLE blt_take(AGX_D3D12_OWNER *owner, const void *presentation, HANDLE context) {
+  OwnerLock lock(owner);
+  HANDLE found = NULL;
+  for (struct AGX_D3D12_BLT **link = &owner->Blts; *link;) {
+    struct AGX_D3D12_BLT *b = *link;
+    if (presentation ? b->Presentation != presentation : b->Context != context) {
+      link = &b->Next;
+      continue;
+    }
+    found = b->Context;
+    *link = b->Next;
+    HeapFree(GetProcessHeap(), 0, b);
+    if (presentation) break;
+  }
+  return found;
+}
+extern "C" void AgxD3d12OwnerPresentsEnd(AGX_D3D12_OWNER *owner, void *presentation, HANDLE context) {
+  if (!AgxD3d12OwnerGdiAccel(owner)) return;
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  while (HANDLE on = blt_take(owner, presentation, context)) (void)AdmissionUmdPresentsEnd(&owner->Runtime, on);
+#else
+  (void)presentation; (void)context;
+#endif
+}
+extern "C" HRESULT AgxD3d12OwnerPresentDestination(AGX_D3D12_OWNER *owner, void *source, void *presentation, HANDLE context,
+                                                   UINT *allocation) {
   OwnerLock lock(owner);
   auto *record = static_cast<struct AGX_D3D12_PRESENTATION *>(presentation);
   if (allocation) *allocation = 0;
-  if (!owner || !record || !allocation || !record->Resource.KernelAllocation) return E_INVALIDARG;
+  if (!owner || !source || !record || !context || !allocation || !record->Resource.KernelAllocation) return E_INVALIDARG;
 #ifdef APPLE_AGX_GPUVA_WINSYS
   if (!AdmissionUmdGpuvaPresentDestination(&owner->Runtime, record->RenderBuffer.Transport.Token)) return E_FAIL;
 #endif
+  if (!blt_note(owner, source, context) || !blt_note(owner, record, context)) return E_OUTOFMEMORY;
   *allocation = record->Resource.KernelAllocation;
   return S_OK;
 }

@@ -600,6 +600,13 @@ class D3d12AbiGate(unittest.TestCase):
                 text = owner[m.start():owner.index('\n}\n', m.start())]
                 self.assertEqual(re.findall(r'owner->[\w.]+', text), ['owner->Runtime.Screen.Info.Features'])
                 continue
+            # PresentsEnd (GDI-2) waits, and a queue may need the lock to come to the end: only blt_take holds it
+            if m.group(1) == 'PresentsEnd':
+                text = owner[m.start():owner.index('\n}\n', m.start())]
+                self.assertEqual(re.findall(r'owner->[\w.]+', text), ['owner->Runtime'])
+                take = owner[owner.index('static HANDLE blt_take(AGX_D3D12_OWNER *owner'):]
+                self.assertEqual(take[:take.index('\n}\n')].split('\n')[1].strip(), 'OwnerLock lock(owner);')
+                continue
             first = m.group(2).strip()
             # a forwarder: the function it only calls takes the lock itself
             forward = re.fullmatch(r'return (owner_\w+)\(owner, .*\);', first)
