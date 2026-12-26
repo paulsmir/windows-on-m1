@@ -13,7 +13,8 @@ nothing at all happens in a process that opened no foreign texture. A tile
 mapping update stays behind the queue's deferred Executes; work dropped with
 its queue never lets the application's fence pass; the worker never enters the
 runtime's error callback, whose lock the thread destroying the queue may hold.
-A replay that fails does not let the queue pass work still on the GPU.
+A replay that fails does not let the queue pass work still on the GPU. A device
+removed while an entry is replayed does not free that entry twice.
 """
 from pathlib import Path
 import os
@@ -105,7 +106,7 @@ static void run_locked(){
   for(auto&c:contexts)while(!c.second.empty()){auto p=c.second.front();
    if(p.kind==0&&*fences[p.fence]<p.value)break;
    if(p.kind==2&&gpu_busy)break;
-   if(p.kind==1)*fences[p.fence]=p.value; /* written as it stands, also backwards */
+   if(p.kind==1&&*fences[p.fence]!=~0ull)*fences[p.fence]=p.value; /* written as it stands, also backwards; a removed device's stay */
    if(p.kind==2)gpu.push_back(p.work);
    c.second.pop_front();again=true;}}
  for(auto w=waiters.begin();w!=waiters.end();)if(*fences[w->fence]>=w->value){w->event->set=true;w=waiters.erase(w);}else ++w;
@@ -341,6 +342,15 @@ int main(int argc,char**argv){
   owner.result=DXGI_ERROR_DEVICE_HUNG;cpu_signal(f,1);assert(until(g,1)&&done().empty());
   assert(errors.empty()&&once(q,{63})==DXGI_ERROR_DEVICE_HUNG&&errors==std::vector<HRESULT>({DXGI_ERROR_DEVICE_HUNG}));
   assert(once(q,{64})==DXGI_ERROR_DEVICE_REMOVED&&done().empty());q.gone();errors.clear();}
+ owner.result=S_OK;
+ {/* the device is removed while the worker replays, and an application thread sees it first: the entry is freed once */
+  Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{66})==S_OK&&once(q,{67})==S_OK);
+  {std::lock_guard<std::recursive_mutex> o(owner.lock);cpu_signal(f,1);Sleep(50); /* the worker stands in its replay */
+   {std::lock_guard<std::mutex> l(big);*fences[q.ingress->ingress_fence]=~0ull;}
+   assert(once(q,{68})==DXGI_ERROR_DEVICE_REMOVED);assert(q.ingress->gate.state==AGX_C2_REMOVED&&q.ingress->gate.count==2);}
+  for(int i=0;i<2000;++i){AcquireSRWLockExclusive(&q.ingress->lock);const bool empty=!q.ingress->gate.count;ReleaseSRWLockExclusive(&q.ingress->lock);if(empty)break;Sleep(1);}
+  assert(q.ingress->gate.dropped==2&&!q.ingress->gate.replayed);q.gone();done();errors.clear();}
+ owner.result=DXGI_ERROR_DEVICE_HUNG;
  {/* the same while the runtime destroys the queue under its lock: no deadlock, reported by the destroying thread */
   Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{65})==S_OK);
   std::lock_guard<std::recursive_mutex> r(runtime_lock);cpu_signal(f,1);Sleep(30);q.gone();

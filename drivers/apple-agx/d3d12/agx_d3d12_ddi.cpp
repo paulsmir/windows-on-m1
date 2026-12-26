@@ -9856,7 +9856,8 @@ static DWORD WINAPI IngressWorker(void *context) {
         HRESULT egress = removed ? hr : IngressSignalGpu(queue->device, in->egress_context, in->egress_fence, head.egress);
         if (FAILED(hr) && FAILED(egress)) egress = IngressSignalCpu(queue->device, in->egress_fence, head.egress);
         AcquireSRWLockExclusive(&in->lock);
-        (void)agx_c2_replayed(&in->gate, removed ? 1 : 0, &ended);
+        /* 0: another thread saw the device removed meanwhile. The entry is still the head, and the drop step frees it. */
+        const bool left = agx_c2_replayed(&in->gate, removed ? 1 : 0, &ended) == 1;
         const UINT pending = in->gate.count;
         const int state = in->gate.state;
         ReleaseSRWLockExclusive(&in->lock);
@@ -9873,7 +9874,7 @@ static DWORD WINAPI IngressWorker(void *context) {
             IngressFail(kIngressEgressSignal, head, state, egress);
             ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE{queue}, egress);
         }
-        IngressRelease(head);
+        if (left) IngressRelease(head);
     }
     while (IngressDrop(queue, kIngressShutdownDrop)) {} /* their waits have not passed */
     return 0;
