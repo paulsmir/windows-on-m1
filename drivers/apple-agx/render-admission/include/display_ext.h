@@ -171,6 +171,9 @@ struct DEX_UNIT {
 DEX_UNIT *DexUnitCreate(_In_ DEX_ADAPTER *Adapter, _In_ const DCP_TABLE_PIPE *Row,
                         _In_ ULONG Target);
 NTSTATUS DexUnitStart(_Inout_ DEX_UNIT *Unit);
+/* The pipe stops: its coprocessor is reset, its port given back.  TRUE: before
+ * the time (of the interrupt clock, 0 = whenever).  DexUnitStart begins again. */
+BOOLEAN DexUnitEnd(_Inout_ DEX_UNIT *Unit, LONGLONG Until);
 /* Returns when nothing of it runs any more.  The interrupt may still come.
  * FALSE: the pipe is not confirmed to be stopped; its tables stay for ever. */
 BOOLEAN DexUnitStop(_Inout_ DEX_UNIT *Unit);

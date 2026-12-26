@@ -49,10 +49,11 @@ static BOOLEAN SameName(const WCHAR *a, const WCHAR *b) {
     a++, b++;
   return *a == *b;
 }
+static BOOLEAN NoRegistry; /* the system shuts down */
 VOID AdmissionRecordService(PUNICODE_STRING Path, PCWSTR Name, ULONG Value) {
   ULONG i, n;
 
-  CHECK(K.Irql == 0);
+  CHECK(K.Irql == 0 && !NoRegistry);
   for (i = 0; Receipts[i].Name[0] != 0; i++)
     if (SameName(Receipts[i].Name, Name))
       break;
@@ -1074,11 +1075,13 @@ NTSTATUS AdmissionDdiRemoveDevice(PVOID Context) {
   free(Context);
   return STATUS_SUCCESS;
 }
+static ULONG PanelPower;
 NTSTATUS AdmissionDdiSetPowerState(PVOID Context, ULONG Uid,
                                    DEVICE_POWER_STATE State,
                                    POWER_ACTION Action) {
   CHECK(Uid == 0 || Uid == DISPLAY_ADAPTER_HW_ID);
   Note(8, Uid, State);
+  PanelPower = (ULONG)State;
   return STATUS_SUCCESS;
 }
 BOOLEAN AdmissionDdiInterruptRoutine(PVOID Context, ULONG Message) {
@@ -3023,6 +3026,32 @@ static VOID Dead(VOID) {
 
 /* ---- begin and end ------------------------------------------------------------------------------------------------------------------------------------ */
 
+static VOID Power(DEVICE_POWER_STATE state, POWER_ACTION action) {
+  NoRegistry = state != PowerDeviceD0;
+  CHECK(Ddi.DxgkDdiSetPowerState(Panel, DISPLAY_ADAPTER_HW_ID, state, action) ==
+        STATUS_SUCCESS);
+  CHECK(PanelPower == (ULONG)state);
+}
+/* It cannot be stopped when the system shuts down. */
+static VOID DeadAtPower(VOID) {
+  static const ULONG both[TARGETS] = {0, 0, DEX_NO_SOURCE};
+  ULONGLONG begin;
+
+  Begin(21, 0);
+  Settle();
+  Describe("shutdown with a pipe that does not stop");
+  CHECK(Show(both, FALSE) == STATUS_SUCCESS);
+  Play(1500 * MS);
+  Alive(300, 20);
+  Expired = TRUE;
+  Machine[0]->Broken(1000, 1000000);
+  begin = K.Clock;
+  Power(PowerDeviceD3, PowerActionShutdown);
+  CHECK(K.Clock - begin < 2100 * MS);
+  CHECK(((const DEX_UNIT *)Attached[0])->Pipe.Dead && !Machine[1]->Running());
+  Play(500 * MS);
+}
+
 static VOID Restarts(VOID) {
   Begin(11, 60);
   for (ULONG i = 0; i < 6; i++) {
@@ -3968,6 +3997,90 @@ static VOID PanelBack(VOID) {
   End();
 }
 
+static BOOLEAN Quiet(VOID) {
+  ULONGLONG found[MACHINE_READS];
+
+  for (ULONG p = 0; p < PIPES; p++)
+    if (Machine[p]->Running() || Machine[p]->Reads(found) != 0)
+      return FALSE;
+  return TRUE;
+}
+/* The adapter loses its power: nothing reads any more, and nobody waits long. */
+static VOID PowerStates(VOID) {
+  static const ULONG both[TARGETS] = {0, 0, DEX_NO_SOURCE};
+
+  Begin(20, 12);
+  Settle();
+  Describe("it has its power already");
+  {
+    const ULONG restarts = StartsAgain(0);
+
+    Power(PowerDeviceD0, PowerActionNone);
+    Play(500 * MS);
+    CHECK(Child.Connected[1] && StartsAgain(0) == restarts);
+  }
+  for (ULONG i = 0; i < 12; i++) {
+    const BOOLEAN stuck = i % 3 == 1;
+    ULONGLONG begin;
+
+    Describe("power off, round %u", i);
+    Settle();
+    CHECK(Show(both, FALSE) == STATUS_SUCCESS);
+    Play(1500 * MS);
+    Alive(300, 20);
+    CHECK(!Quiet());
+    if (stuck)
+      K.Asleep = K.Clock + (i % 2 == 0 ? 2500 : 8000) * MS;
+    for (ULONG n = 0; i % 3 == 2 && n < 2; n++)
+      if (Port[n].Held != 0 && Port[n].Pipe == 1) /* one stands, one goes */
+        Port[n].Blocked = K.Clock + 3000 * MS;
+    begin = K.Clock;
+    Power(PowerDeviceD3, i % 2 == 0 ? PowerActionShutdown : PowerActionSleep);
+    CHECK(K.Clock - begin < 2100 * MS);
+    CHECK(stuck || Quiet());
+    Power(PowerDeviceD3, PowerActionShutdownOff);
+    CHECK(K.Clock - begin < 4200 * MS);
+    Play(700 * MS);
+    CHECK(Child.Connected[0] && (stuck || !Child.Connected[1]));
+    if (stuck && i % 2 != 0) {
+      Power(PowerDeviceD0, PowerActionNone); /* while it is still held */
+      CHECK(K.Clock - begin < 7000 * MS);
+      Play(5000 * MS);
+      CHECK(Quiet());
+      Power(PowerDeviceD3, PowerActionSleep);
+    }
+    Play(1000 * MS);
+    CHECK(Quiet());
+    Source[0].MaxGap = 0;
+    Play(500 * MS);
+    CHECK(Source[0].MaxGap < 100 * MS); /* the panel's code goes on */
+    if (i % 4 == 3) { /* a stop and a start without power between them */
+      NoRegistry = FALSE;
+      StopAdapter();
+      RtlZeroMemory(Source, sizeof(Source));
+      RtlZeroMemory(Receipts, sizeof(Receipts));
+      CHECK(StartAdapter() == STATUS_SUCCESS);
+      CHECK(Receipt(L"Wom1DisplayExtStart") == 0); /* it is written again */
+      AskChildren();
+      Vsync(TRUE);
+    } else {
+      Power(PowerDeviceD0, PowerActionNone);
+    }
+    Play(5000 * MS);
+    CHECK(Child.Connected[1] && Child.Connected[2]);
+    if (i % 4 == 0) { /* the registry is written again */
+      RtlZeroMemory(Receipts, sizeof(Receipts));
+      Leave(&Port[1], FALSE);
+      Arrive(&Port[1]);
+      CHECK(Receipt(L"Wom1DisplayExtPort") == 0);
+    }
+  }
+  Settle();
+  Power(PowerDeviceD3, PowerActionShutdown);
+  NoRegistry = FALSE;
+  End();
+}
+
 /* The monitor says something, but it is the same one. */
 static VOID SameMonitor(VOID) {
   ULONG before;
@@ -4150,11 +4263,13 @@ int main(int argc, char **argv) {
     Machine[p]->Load(argv + 1);
   PanelAlone();
   Apart(Dead);
+  Apart(DeadAtPower);
   NoMonitor();
   Moves();
   Commits();
   Sleepers();
   PanelBack();
+  PowerStates();
   SameMonitor();
   OnePipe();
   Race();

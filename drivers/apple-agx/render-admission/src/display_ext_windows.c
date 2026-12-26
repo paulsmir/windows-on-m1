@@ -17,6 +17,7 @@ static struct {
   PDRIVER_OBJECT Driver;
   DEX_ADAPTER *volatile Adapter[DEX_MAX_STARTS];
   volatile LONG Dead; /* one bit per pipe: off until the next boot */
+  volatile LONG Silent; /* no registry: the system may be shutting down */
   DXGKCB_NOTIFY_INTERRUPT NotifyInterrupt;
   UNICODE_STRING Service;
   WCHAR ServiceBuffer[256];
@@ -48,7 +49,8 @@ PDRIVER_OBJECT DexDriverObject(VOID) {
 }
 
 VOID DexRecord(PCWSTR Name, ULONG Value) {
-  AdmissionRecordService(&G.Service, Name, Value);
+  if (ReadAcquire(&G.Silent) == 0)
+    AdmissionRecordService(&G.Service, Name, Value);
 }
 
 /* Also between a stop and the next start, when it has no units. */
@@ -363,6 +365,7 @@ static NTSTATUS APIENTRY DexStartDevice(PVOID MiniportDeviceContext,
   NTSTATUS status, pipes;
   ULONG units;
 
+  InterlockedExchange(&G.Silent, 0);
   if (a != NULL)
     FreePipes(a); /* of an earlier start, ended by its stop */
   status = DexStartPanel(panel, StartInfo, Interface, Sources, Children, &found);
@@ -414,15 +417,44 @@ static NTSTATUS APIENTRY DexRemoveDevice(PVOID Context) {
   return status;
 }
 
+/*
+ * Before the adapter loses its power, also at a shutdown: nothing may go on
+ * reading memory that the next system owns.  Whatever holds a worker cannot hold
+ * the machine: after a time it goes on without it.  Flips still complete, and
+ * the units and their ports stay for the way back.
+ */
+static VOID PowerPipes(DEX_ADAPTER *a, BOOLEAN on) {
+  const LONGLONG until = (LONGLONG)KeQueryInterruptTime() + DEX_COMMIT_LIMIT;
+  ULONG i;
+
+  if (!on) {
+    InterlockedExchange(&G.Silent, 1); /* the registry is closed by then */
+    for (i = 0u; i < a->Units; ++i)
+      (VOID)DexUnitEnd(a->Unit[i], 1); /* all at once */
+  }
+  for (i = 0u; i < a->Units; ++i)
+    if ((!on || a->Unit[i]->Stop != 0) && DexUnitEnd(a->Unit[i], until) && on)
+      (VOID)DexUnitStart(a->Unit[i]); /* else it stays without a monitor */
+  if (on)
+    InterlockedExchange(&G.Silent, 0);
+}
+
 /* The monitors have no power states of their own here. */
 static NTSTATUS APIENTRY DexSetPowerState(PVOID Context, ULONG DeviceUid,
                                           DEVICE_POWER_STATE State,
                                           POWER_ACTION Action) {
-  const DEX_ADAPTER *a = DexFind(Context);
+  DEX_ADAPTER *a = DexFind(Context);
+  const BOOLEAN adapter = a != NULL && DeviceUid == DISPLAY_ADAPTER_HW_ID;
+  NTSTATUS status;
 
   if (a != NULL && DeviceUid != 0u && DexUnitOf(a, DeviceUid) != NULL)
     return STATUS_SUCCESS;
-  return DexPanel->DxgkDdiSetPowerState(Context, DeviceUid, State, Action);
+  if (adapter && State != PowerDeviceD0)
+    PowerPipes(a, FALSE);
+  status = DexPanel->DxgkDdiSetPowerState(Context, DeviceUid, State, Action);
+  if (adapter && State == PowerDeviceD0)
+    PowerPipes(a, TRUE);
+  return status;
 }
 
 static BOOLEAN APIENTRY DexInterruptRoutine(PVOID Context, ULONG Message) {

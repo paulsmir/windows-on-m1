@@ -677,17 +677,28 @@ NTSTATUS DexUnitStart(DEX_UNIT *Unit) {
   return status;
 }
 
+BOOLEAN DexUnitEnd(DEX_UNIT *Unit, LONGLONG Until) {
+  LARGE_INTEGER left;
+
+  InterlockedExchange(&Unit->Stop, 1);
+  if (Unit->Thread == NULL)
+    return TRUE;
+  DexUnitWake(Unit);
+  left.QuadPart = (LONGLONG)KeQueryInterruptTime() - Until;
+  if (left.QuadPart > 0)
+    left.QuadPart = 0;
+  if (KeWaitForSingleObject(Unit->Thread, Executive, KernelMode, FALSE,
+                            Until == 0 ? NULL : &left) != STATUS_SUCCESS)
+    return FALSE;
+  ObDereferenceObject(Unit->Thread);
+  Unit->Thread = NULL;
+  return TRUE;
+}
+
 BOOLEAN DexUnitStop(DEX_UNIT *Unit) {
   PEX_TIMER tick = Unit->Tick;
 
-  if (Unit->Thread != NULL) {
-    InterlockedExchange(&Unit->Stop, 1);
-    DexUnitWake(Unit);
-    (VOID)KeWaitForSingleObject(Unit->Thread, Executive, KernelMode, FALSE,
-                                NULL);
-    ObDereferenceObject(Unit->Thread);
-    Unit->Thread = NULL;
-  }
+  (VOID)DexUnitEnd(Unit, 0);
   OsWaitInterrupt(Unit); /* one that has not seen the end may queue a DPC */
   (VOID)KeCancelTimer(&Unit->Timer);
   /* Its routine may queue the DPC and set it once more; the latter does nothing
