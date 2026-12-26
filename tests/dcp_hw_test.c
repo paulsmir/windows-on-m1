@@ -159,6 +159,9 @@ static void TestMappings(void) {
   bool w;
 
   Start();
+  Hw.Power = false; /* before the first reset: no register is touched */
+  CHECK(DcpBackendMapFrame(&B, pages, 4, &c) == DcpBusy && c == 0);
+  Hw.Power = true;
   CHECK(DcpBackendOps.Reset(&B) == DcpOk);
   CHECK(DcpBackendOps.Map(&B, DcpSpaceFirmware, 0x850000000ull, 0x8000, 0x4000,
                           &a) == DcpOk);
@@ -173,7 +176,7 @@ static void TestMappings(void) {
                           &c) == DcpBusy);
   c = 0;
   CHECK(DcpBackendOps.Map(&B, DcpSpaceFirmware, 0x870000001ull, 0x4000, 0x4000,
-                          &c) == DcpInvalid);
+                          &c) == DcpUnsupported); /* refused, all is well */
 
   /* Register DMA: the very same number, in its own stream. */
   c = a;
