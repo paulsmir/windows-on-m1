@@ -114247,3 +114247,10 @@ EXP3386 NOTE 2026-12-26 (30.0.3135.0, step 5 of the kit sheet: two replays of th
 - Disk cache: s5a stored nothing for the game, so s5b was the cold run: 513 reads, 5 hits, 506 stores, 0 bad. The warm start is not measured.
 - 0 resets, 0 bugchecks, dwm the same process 1340, saves unchanged in both runs.
 Verdict: step 5 not passed. By the rule of the sheet 3135 stops here; steps 6, 7, 8 and 10 are not run. Decision by the architect.
+
+EXP3386 NOTE 2026-12-26 (who held the pieces in s5a; read from Wom1G3PrivateProcs and Wom1G3PrivatePressure, layout from the writer at 1da348c40, reader bench-tools/p2s135/poolstate.py)
+- CORRECTION to the step 5 note: the length asked for is known after all. Wom1G3PrivatePressure after s5a: failed bytes 0x400000, that is 64 units, requester the game (pid 9696). The largest free run was 46 units.
+- The driver did evict before it refused: 43 releases of idle scenes of other processes in this boot, none before s5a (receipt absent). After the last one, 651 to 643 units, 379 more units were free in pieces, still without a run of 64. So releasing idle scenes was not enough; heaps and scenes that are not idle stay where they are.
+- Before s5a: 782 units used, 242 free in ONE run. After s5a: 823 used, 201 free, largest run 72. A new process, pid 5812, held 150 units with a render of 2304x1536 and a heap of 32 blocks; its name was not recorded, it had ended when the names were read. In s5b a process of the same shape (pid 3712) held 153.
+- Holders at 20:47Z with Steam closed: 632 used, 392 free, largest run 165. dwm 190, explorer 78, SystemSettings 72, two msedgewebview2 54 and 38, StartMenuExperienceHost 52, ApplicationFrameHost 50, ShellExperienceHost 36, SearchHost 29, M365Copilot 29, svchost 4.
+- s5b: 58 releases in total at its end, the pool was at 1010 of 1024 units at the last one, largest run after it 6 units. The clean run was therefore close to the edge too.
