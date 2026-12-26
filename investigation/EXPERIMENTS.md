@@ -113922,3 +113922,20 @@ EXP3366 HARDWARE BEFORE 2026-12-26T14:14:06Z: replay of the owner's Portal 2 rec
 - WHY: page table copy, lock path and job refusal changed without a switch; a real game shows what short tests do not. EXPECTED: about 46 fps, first start of the game in this boot. STOP: new or changed refusal, submit failure, poison, reset, bugcheck, dwm restarted. A changed Wom1G3PrivateAcquireFailure with decision 3 is counted by the rule of the architect. RECOVERY: 3133.
 
 EXP3367 HARDWARE BEFORE 2026-12-26T14:14:06Z: the owner's CS 1.6 recording on 30.0.3134.0, same boot, after EXP3366 passed. Two runs: without a driver log (EXP3348 and EXP3336 for comparison), then with the log for the refusal check only. Same checks, stops and recovery as EXP3366.
+
+EXP3366 HARDWARE ACTUAL 2026-12-26 (Portal 2 replay on 30.0.3134.0 = 69024fdb0089730869bbfc37cec0165b278f7b93, boot EXP3365-vis, first start of the game in this boot)
+- Replay complete, game and Steam closed, saves unchanged. dwm 1316, 0 resets, 0 bugchecks. No new or changed refusal, poison, reset or fault value, 155820 driver log lines with 0 reject-native-envelope and 0 reject-batch.
+- Frames against the first start on 3133 (EXP3347): whole replay 46.0 fps (45.8), first 60 s 36.7 (36.5), rest 51.0 (50.9), median 17.6 ms (17.7), p99 53.2 (54.2), above 100 ms 25 (26), above 500 ms 3 (3), longest 1926 ms (2016).
+Verdict: passed, no difference to 3133.
+
+EXP3367 HARDWARE ACTUAL 2026-12-26 (CS 1.6 recording on 30.0.3134.0, same boot)
+- Without a driver log 54.229 fps (3133: 54.179, 3132: 53.756), with the log 57.118 fps in the warm run (57.076), 3771 frames each. No new or changed value, 462 log lines without a refusal, health OK.
+Verdict: passed, no difference to 3133.
+
+EXP3368 HARDWARE BEFORE 2026-12-26T14:25:56Z: four Portal 2 replays on 30.0.3134.0, same boot, order of the architect 2026-12-26: L0 with LOCK2 not set, L2 with LOCK2=2, L0b not set again, L2a with LOCK2=2 and ASYNC_PSO=1. SINGLE VARIABLE from L0 to L2: APPLE_AGX_D3D12_LOCK2, set only for the game's process. The rule that all switches are absent does not apply to this labelled series. The disk cache stays off.
+- HYPOTHESIS: the waits of the presenting thread in slow-buffer-wait lines with first word 1 and the labels Executable and Linked executable come from pfnLockCb waiting for the whole device; with pfnLock2Cb they go away.
+- WHY THIS HYPOTHESIS: 1. dry run EXP3362 on 3133: 6519 ms in 376 waits and 1484 ms in 390 on that thread; 2. dxgmms2 waits for all work of the device in the old lock (reading of the architect); 3. the parallel C76A of EXP3365 used the new lock with the right pictures.
+- WINDOWS CONTRACT: pfnLock2Cb gives a CPU address without waiting, the driver keeps order itself. AGX/ASAHI CONTRACT: shader memory in use by the GPU must not change. TRANSLATION: a buffer is mapped with Lock2 only when its last use has completed. WHAT IS STILL UNKNOWN: whether the wait goes away or moves to the submission.
+- EXPECTED: the sum on the presenting thread falls from 6 to 7 s to below 1 s in L2, fps and gaps over 100 ms not worse. REJECTED if the sum stays within the difference of L0 and L0b.
+- STOP: reject-lock2, a new native allocation refusal, a wrong picture that L0 does not have, any refusal, reset, poison, bugcheck, dwm restarted. RECOVERY: the switch exists only in the game's process; 3133.
+- Tool .local/bench-tools/p2lock2 (SHA256SUMS sha256 6e6aa75a03ebf1f8fada39592238b1cbafff999210ea6a0d58861bb7d6e2f5c9). Evidence .local/experiments/EXP3368-p2lock2/. Saves compared before and after each run.
