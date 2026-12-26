@@ -291,7 +291,13 @@ typedef struct {
   unsigned LastFirmwareRecoveryMs, MaxFirmwareRecoveryMs;
   unsigned PublishedDeadlineExpiries, LongestJobMs, LongestJobFence;
   ULONGLONG JobSubmitMs;
+  int HaltResumed; unsigned ResumedHaltCount;
+  int HangUnpublished;
+  ADMISSION_GPU_HANG_RECEIPT Hang;
 } ADMISSION_PLATFORM_RUNTIME;
+/* test_gpu_hang_stream.py runs it. */
+static void AdmissionHangStreamCapture(ADMISSION_PLATFORM_RUNTIME *r, unsigned f,
+    unsigned s, unsigned k) { (void)r; (void)f; (void)s; (void)k; }
 static ADMISSION_GPU_FAULT_EVENT capture_event;
 static void AdmissionGpuFaultCapture(ADMISSION_PLATFORM_RUNTIME *r, unsigned f,
     unsigned k, const volatile unsigned *s, ADMISSION_GPU_FAULT_EVENT *e) {

@@ -49,9 +49,9 @@ def blank(version, size):
 class ReceiptV6(unittest.TestCase):
     def test_c_layout_decodes_the_observation(self):
         data = run_c(PROGRAM, includes=(RENDER / "include",))
-        self.assertEqual(len(data), DECODER.RESET_V6)
+        self.assertEqual(len(data), DECODER.RESET_V7)
         reset = DECODER.decode_reset(data)
-        self.assertEqual(reset['version'], 6)
+        self.assertEqual(reset['version'], 7)
         self.assertEqual(reset['tdr_halt_observe'], {
             'observe': 'ran', 'skip_reason': 'none', 'worker_wait_ms': 4,
             'endpoint': '0x21', 'sent_n': 2, 'message': '0x0085000000000002',

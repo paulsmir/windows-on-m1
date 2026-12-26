@@ -8,6 +8,12 @@
  * matching hardware FAULT_INFO. This is a command-fetch READ, not a shader
  * data-load or a software-only device-removal test. Nothing runs by default
  * in the normal probe suite. Use only with the preregistered recovery artifact.
+ *
+ * Second drill, a job that never ends: agx_gpu_fault_probe.exe <log.txt> hang
+ * runs a correct render, then a compute loop that ends only when its buffer
+ * holds 0, then a correct render again. The first dispatch of the loop finds
+ * 0 and must end. No KMD drill switch is involved: the GPU really runs, no
+ * address is wrong. Without a working reset Windows stops with 0x116.
  */
 #define COBJMACROS
 #define INITGUID
@@ -147,6 +153,48 @@ static int fault_child(void) {
   say("AGX_GPU_FAULT_INJECTED: PASS"); return 0;
 }
 
+/* The same shader first ends at once (buffer 0), then never (buffer 1). The
+ * condition is an atomic, so no compiler may take the read out of the loop. */
+static int hang_child(void) {
+  ID3D11Device *d=NULL; ID3D11DeviceContext *ctx=NULL; LUID luid={0};
+  ID3D11Buffer *buffer=NULL; ID3D11UnorderedAccessView *uav=NULL;
+  ID3D11ComputeShader *cs=NULL; ID3DBlob *blob=NULL; ID3D11Query *query=NULL;
+  D3D11_BUFFER_DESC bd={0}; D3D11_UNORDERED_ACCESS_VIEW_DESC ud={0};
+  D3D11_QUERY_DESC qd={D3D11_QUERY_EVENT,0}; UINT value[4]={0,0,0,0};
+  ULONGLONG start; HRESULT hr=open_device(&d,&ctx,&luid), removed;
+  bd.ByteWidth=16; bd.Usage=D3D11_USAGE_DEFAULT; bd.BindFlags=D3D11_BIND_UNORDERED_ACCESS;
+  bd.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+  if (SUCCEEDED(hr)) hr=ID3D11Device_CreateBuffer(d,&bd,NULL,&buffer);
+  ud.Format=DXGI_FORMAT_R32_TYPELESS; ud.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;
+  ud.Buffer.NumElements=4; ud.Buffer.Flags=D3D11_BUFFER_UAV_FLAG_RAW;
+  if (SUCCEEDED(hr)) hr=ID3D11Device_CreateUnorderedAccessView(d,(ID3D11Resource *)buffer,&ud,&uav);
+  if (SUCCEEDED(hr)) hr=shader("RWByteAddressBuffer b:register(u0); [numthreads(1,1,1)] "
+      "void main(){uint v; [loop] do { b.InterlockedOr(0,0,v); } while(v!=0); b.Store(4,1);}","cs_5_0",&blob);
+  if (SUCCEEDED(hr)) hr=ID3D11Device_CreateComputeShader(d,ID3D10Blob_GetBufferPointer(blob),
+      ID3D10Blob_GetBufferSize(blob),NULL,&cs);
+  if (SUCCEEDED(hr)) hr=ID3D11Device_CreateQuery(d,&qd,&query);
+  say("HANG_CHILD pid=%lu setup=%08lx",GetCurrentProcessId(),(unsigned long)hr);
+  if (FAILED(hr)) return 1;
+  ID3D11DeviceContext_CSSetShader(ctx,cs,NULL,0);
+  ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx,0,1,&uav,NULL);
+  ID3D11DeviceContext_ClearUnorderedAccessViewUint(ctx,uav,value);
+  ID3D11DeviceContext_Dispatch(ctx,1,1,1);
+  ID3D11DeviceContext_End(ctx,(ID3D11Asynchronous *)query); ID3D11DeviceContext_Flush(ctx);
+  hr=wait_query(d,ctx,query); say("LOOP_ENDS %08lx",(unsigned long)hr);
+  if (FAILED(hr)) return 1;
+  value[0]=value[1]=value[2]=value[3]=1;
+  ID3D11DeviceContext_ClearUnorderedAccessViewUint(ctx,uav,value);
+  say("HANG_DISPATCH"); start=GetTickCount64();
+  ID3D11DeviceContext_Dispatch(ctx,1,1,1);
+  ID3D11DeviceContext_End(ctx,(ID3D11Asynchronous *)query); ID3D11DeviceContext_Flush(ctx);
+  hr=wait_query(d,ctx,query); removed=ID3D11Device_GetDeviceRemovedReason(d);
+  say("HANG_RESULT wait=%08lx removed=%08lx after_ms=%llu",(unsigned long)hr,
+      (unsigned long)removed,GetTickCount64()-start);
+  if (hr==S_OK) { say("AGX_GPU_HANG: VOID the loop ended"); return 1; }
+  if (!FAILED(removed)) return 1;
+  say("AGX_GPU_HANG_DEVICE_LOST: PASS"); return 0;
+}
+
 static int render_child(void) {
   ID3D11Device *d=NULL; ID3D11DeviceContext *ctx=NULL; LUID luid={0};
   ID3D11Texture2D *target=NULL,*readback=NULL; ID3D11RenderTargetView *rtv=NULL;
@@ -228,14 +276,15 @@ static int child(const char *log_path, const char *mode) {
 
 int main(int argc, char **argv) {
   DWORD before; HANDLE dwm; int result;
-  if (argc<2 || argc>3) { puts("usage: agx_gpu_fault_probe.exe <log.txt> [fault|render]"); return 2; }
+  if (argc<2 || argc>3) { puts("usage: agx_gpu_fault_probe.exe <log.txt> [hang]"); return 2; }
   log_file=CreateFileA(argv[1],GENERIC_WRITE,FILE_SHARE_READ,NULL,CREATE_ALWAYS,
       FILE_ATTRIBUTE_NORMAL|FILE_FLAG_WRITE_THROUGH,NULL);
   if (log_file==INVALID_HANDLE_VALUE) return 2;
   if (argc==3) {
     if (!strcmp(argv[2],"fault")) return fault_child();
     if (!strcmp(argv[2],"render")) return render_child();
-    return 2;
+    if (!strcmp(argv[2],"hang-child")) return hang_child();
+    if (strcmp(argv[2],"hang")) return 2;
   }
   before=dwm_pid(); dwm=before ? OpenProcess(SYNCHRONIZE,FALSE,before) : NULL;
   say("RC37_START pid=%lu dwm=%lu",GetCurrentProcessId(),before);
@@ -243,9 +292,9 @@ int main(int argc, char **argv) {
   if (!before) { say("DWM_PROCESS_UNAVAILABLE"); return 1; }
   if (!dwm) say("DWM_HANDLE_UNAVAILABLE err=%lu pid-only", GetLastError());
   result=child(argv[1],"render");
-  if (!result) result=child(argv[1],"fault");
+  if (!result) result=child(argv[1],argc==3 ? "hang-child" : "fault");
   if (!result) result=child(argv[1],"render");
   if ((dwm && WaitForSingleObject(dwm,0)!=WAIT_TIMEOUT) || dwm_pid()!=before) result=1;
   if (dwm) CloseHandle(dwm);
-  say("AGX_GPU_FAULT_RECOVERY: %s",result ? "FAIL" : "PASS"); return result;
+  say("%s: %s",argc==3 ? "AGX_GPU_HANG_RECOVERY" : "AGX_GPU_FAULT_RECOVERY",result ? "FAIL" : "PASS"); return result;
 }

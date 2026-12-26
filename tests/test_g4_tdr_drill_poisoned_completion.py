@@ -264,6 +264,12 @@ typedef struct {
   struct { APPLE_AGX_RENDER_SHARED_MEMORY_OWNER RenderSharedMemory; } Initdata;
   ADMISSION_RC_SAMPLE RcCurrent;
 } ADMISSION_PLATFORM_RUNTIME;
+/* Wom1GpuHangStream: test_gpu_hang_stream.py runs it. */
+#define ADMISSION_GPU_HANG_SOURCE_RESET 2u
+static void AdmissionHangStreamCapture(ADMISSION_PLATFORM_RUNTIME *r, unsigned fence,
+                                       unsigned source, unsigned kind) {
+  (void)r; (void)fence; (void)source; (void)kind;
+}
 /* Read-only GPU diagnostic is tested with real mapped words in test_render_rc_progress. */
 static void AdmissionRcSampleWindows(ADMISSION_PLATFORM_RUNTIME *r, unsigned stage,
                                      unsigned fence, unsigned status) {
@@ -324,6 +330,13 @@ static void AdmissionPublishPostResume(ADMISSION_PLATFORM_RUNTIME *r) { (void)r;
 /* Wom1GpuReset v5 class capture: covered by test_render_fw_restart. */
 static void AdmissionGpuResetCaptureClass(ADMISSION_PLATFORM_RUNTIME *r, ULONG outcome,
     ADMISSION_GPU_RESET_RECEIPT *receipt) { (void)r; (void)outcome; (void)receipt; }
+/* TDR-3H-R1 quiescence sample: nothing is armed in this replay. */
+static void AdmissionTdrRecoverQuiesceSample(ADMISSION_PLATFORM_RUNTIME *r,
+    ADMISSION_GPU_RESET_RECEIPT *g, ULONG d, BOOLEAN f) {
+  (void)r; (void)g; (void)d; (void)f; }
+/* A late host halt: test_render_tdr_halt_recover.py runs it. */
+static void AdmissionTdrRecoverQuiesceLate(ADMISSION_PLATFORM_RUNTIME *r,
+    ADMISSION_GPU_RESET_RECEIPT *g) { (void)r; (void)g; }
 static APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionDrainRuntime(int *s, int *io,
     unsigned limit, APPLE_AGX_RTKIT_U32 *n) { (void)s; (void)io; (void)limit; *n = 0; return AppleAgxRtkitSessionResultOk; }
 APPLE_AGX_G13_QUEUE_RUNTIME_RESULT AppleAgxG13QueueRuntimeForceChannelRecovery(

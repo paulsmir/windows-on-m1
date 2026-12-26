@@ -139,6 +139,7 @@ class TdrResetQuiesce(unittest.TestCase):
                                 'apple_agx_rtkit', 'apple_agx_asc_transport',
                                 'apple_agx_gfx_handoff')],
                             str(SHARED / 'src/apple_agx_scheduler.c'),
+                            str(RENDER / 'src/render_gpu_fault.c'),
                             str(RENDER / 'src/render_submission.c'), '-o', str(binary)],
                            check=True)
             subprocess.run([str(binary)], check=True, timeout=20,
@@ -254,6 +255,12 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
   ADMISSION_GPU_POST_RESUME_RECEIPT PostResume;
   ULONG Depth2KickedFence; /* rc102: the successor kicked behind the job */
 } ADMISSION_PLATFORM_RUNTIME;
+/* Wom1GpuHangStream: test_gpu_hang_stream.py runs it. */
+#define ADMISSION_GPU_HANG_SOURCE_RESET 2u
+static void AdmissionHangStreamCapture(ADMISSION_PLATFORM_RUNTIME *r, ULONG fence, ULONG source,
+                                       ULONG kind) {
+  (void)r; (void)fence; (void)source; (void)kind;
+}
 struct _ADMISSION_CONTEXT {
   int SchedulerLock, PagingLock, BackendImage;
   volatile LONG SchedulerInitialized, SchedulerFaulted, RenderDpcFence;
@@ -492,6 +499,13 @@ static void AdmissionPlatformRuntimeResetState(ADMISSION_CONTEXT *c, ADMISSION_G
 /* TDR-H0 halt observation: the switch is off in this replay. */
 static void AdmissionPlatformRuntimeTdrHaltObserve(ADMISSION_CONTEXT *c,
     ADMISSION_GPU_TDR_HALT_OBSERVE *o) { (void)c; (void)o; }
+/* TDR-3H-R1 quiescence sample: nothing is armed with the switch off. */
+static void AdmissionTdrRecoverQuiesceSample(ADMISSION_PLATFORM_RUNTIME *r,
+    ADMISSION_GPU_RESET_RECEIPT *g, ULONG d, BOOLEAN f) {
+  (void)r; (void)g; (void)d; (void)f; }
+/* A late host halt: test_render_tdr_halt_recover.py runs it. */
+static void AdmissionTdrRecoverQuiesceLate(ADMISSION_PLATFORM_RUNTIME *r,
+    ADMISSION_GPU_RESET_RECEIPT *g) { (void)r; (void)g; }
 static void AdmissionRecordGpuReset(ADMISSION_CONTEXT *c) {
   assert(!lock_depth); ++recorded; last_recorded = c->GpuReset; }
 '''

@@ -1533,6 +1533,100 @@ static const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *AdmissionG3CopyPte(
   return &shadow->ResidentPtes[(UINT)((va>>12)&8191u)];
 }
 
+/* Wom1GpuHangStream: copy Bytes of a running job's stream (G3 lock held).
+ * Every page needs the GPU's own acknowledged leaf and a valid resident page
+ * of Windows naming the same memory; the lock keeps both. Reserved memory is
+ * read through its permanent mapping, everything else by MmCopyMemory, which
+ * refuses instead of faulting. *Bytes becomes the count copied. */
+static ULONG AdmissionG3HangRead(ADMISSION_G3_PROCESS *p,
+    const ADMISSION_SCANOUT_MEMORY_VIEW *local, ULONGLONG va, UCHAR *out,
+    unsigned int *Bytes, ULONGLONG *ipa0, ULONGLONG *failVa) {
+  const ULONG wanted = *Bytes;
+  ULONG done = 0u, status = AdmissionGpuHangCopied;
+  while (done < wanted) {
+    const ULONGLONG at = va + done;
+    ULONG part = (ULONG)(0x1000ULL - (at & 0xfffULL));
+    const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *pte;
+    ULONGLONG ipa = 0ULL;
+    if (part > wanted - done) part = wanted - done;
+    status = AdmissionGpuHangNoNative;
+    if (!AppleAgxGpuvaG3GraphTranslateVa(&p->Graph, at, &ipa) || !ipa) break;
+    status = AdmissionGpuHangNoLogical;
+    pte = AdmissionG3CopyPte(p, at);
+    if (!pte || !(pte->Flags & APPLE_AGX_GPUVA_G3_VALID) || !pte->GuestIpa)
+      break;
+    status = AdmissionGpuHangMismatch;
+    if (pte->GuestIpa != (ipa & ~0xfffULL)) break;
+    if (AppleAgxGpuvaG3TableSpanWithinLocal(local->GuestIpaAddress,
+            local->Bytes, pte->GuestIpa, 0x1000ULL)) {
+      RtlCopyMemory(out + done, (PUCHAR)local->CpuAddress +
+          (SIZE_T)(ipa - local->GuestIpaAddress), part);
+    } else {
+      MM_COPY_ADDRESS source;
+      SIZE_T copied = 0u;
+      source.PhysicalAddress.QuadPart = (LONGLONG)ipa;
+      status = AdmissionGpuHangCopyFailed;
+      if (!NT_SUCCESS(MmCopyMemory(out + done, source, part,
+              MM_COPY_MEMORY_PHYSICAL, &copied)) || copied != part) break;
+    }
+    if (done == 0u && ipa0 != NULL) *ipa0 = ipa;
+    status = AdmissionGpuHangCopied;
+    done += part;
+  }
+  if (status != AdmissionGpuHangCopied) *failVa = va + done;
+  *Bytes = done;
+  return status;
+}
+
+static VOID AdmissionG3HangStream(ADMISSION_G3_PROCESS *p,
+    const ADMISSION_SCANOUT_MEMORY_VIEW *local, ADMISSION_GPU_HANG_STREAM *s) {
+  if (s->HeadBytes != 0u)
+    s->HeadStatus = AdmissionG3HangRead(p, local, s->Va, s->Head,
+        &s->HeadBytes, &s->HeadIpa, &s->FailVa);
+  if (s->TailBytes != 0u)
+    s->TailStatus = AdmissionG3HangRead(p, local, s->TailVa, s->Tail,
+        &s->TailBytes, NULL, &s->FailVa);
+}
+
+/* The job of Capture->Fence, while it still owns its page tables: JOB_BEGIN
+ * without JOB_END, so no mapping can be taken from it. Never waits. */
+VOID AdmissionGpuvaG3CaptureHangStreams(ADMISSION_CONTEXT *Adapter,
+    ADMISSION_GPU_HANG_CAPTURE *Capture) {
+  ADMISSION_G3_STATE *state;
+  ADMISSION_G3_PROCESS *process;
+  ADMISSION_SCANOUT_MEMORY_VIEW local;
+  if (Adapter == NULL || Capture == NULL ||
+      Capture->Status == AdmissionGpuHangUnknownJob)
+    return;
+  Capture->Status = AdmissionGpuHangIdentity;
+  if (KeGetCurrentIrql() != PASSIVE_LEVEL || Adapter->GpuvaG3State == NULL)
+    return;
+  state = (ADMISSION_G3_STATE *)Adapter->GpuvaG3State;
+  Capture->Status = AdmissionGpuHangBusy;
+  if (!ExTryToAcquireFastMutex(&state->Lock)) return;
+  Capture->Status = AdmissionGpuHangIdentity;
+  process = state->ActiveProcess;
+  if (process != NULL && state->SuccessorProcess != NULL &&
+      state->SuccessorFence != 0u && state->SuccessorFence == Capture->Fence)
+    process = state->SuccessorProcess;
+  else if (process != NULL && state->ActiveFence != Capture->Fence)
+    process = NULL;
+  if (process != NULL) {
+    Capture->ProcessId = process->OsProcessId;
+    Capture->VmSlot = process->Graph.Slot;
+    Capture->Status = AdmissionGpuHangUncertain;
+    if (!process->Graph.Uncertain && process->Graph.JobInFlight &&
+        process->Graph.LeaseToken && !process->CpuOnlyMappings &&
+        NT_SUCCESS(AdmissionMemoryRuntimeLocalView(Adapter, &local)) &&
+        local.CpuAddress != NULL) {
+      AdmissionG3HangStream(process, &local, &Capture->Cdm);
+      AdmissionG3HangStream(process, &local, &Capture->Vdm);
+      Capture->Status = AdmissionGpuHangCopied;
+    }
+  }
+  ExReleaseFastMutex(&state->Lock);
+}
+
 /* Every native mutation uses the graph callback, including private helpers,
  * rollback and table retirement. Private-only leaves have no VidMm shadow
  * and cannot invalidate an authenticated user allocation. */

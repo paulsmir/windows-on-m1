@@ -59,6 +59,7 @@ typedef struct {
   unsigned LastFirmwareRecoveryKind, LastFirmwareRecoveryFence;
   unsigned LastFirmwareRecoveryMs, MaxFirmwareRecoveryMs, FirmwareRecoveryUnpublished;
   ULONGLONG JobSubmitMs;
+  BOOLEAN HaltResumed; ULONG ResumedHaltCount;
 } ADMISSION_PLATFORM_RUNTIME;
 static unsigned irql, now, barriers, observed_resume;
 static ULONG status_words[0x80/4];
@@ -120,6 +121,14 @@ int main(void) {
   r=init();
   assert(!AdmissionTransportRecover(&r, 38, 4));
   assert(!status_words[0x30/4] && pending[1] == 0x200);
+  /* No job: only a host halt (kind 0x85) is resumed. */
+  r=init(); r.Provider.QueueProvider.PendingFence=0;
+  assert(!AdmissionTransportRecover(&r, 0, 4) && !status_words[0x30/4]);
+  assert(AdmissionTransportRecover(&r, 0, ADMISSION_TDR_HOST_HALT_EVENT_KIND));
+  assert(status_words[0x30/4] == 1 && r.LastFirmwareRecoveryFence == 0);
+  r=init();
+  assert(!AdmissionTransportRecover(&r, 0, ADMISSION_TDR_HOST_HALT_EVENT_KIND));
+  assert(!status_words[0x30/4]);
   r=init(); irql=2;
   assert(!AdmissionTransportRecover(&r, 37, 4));
   return 0;
