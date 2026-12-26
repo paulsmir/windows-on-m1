@@ -113974,3 +113974,18 @@ EXP3370 HARDWARE BEFORE 2026-12-26T14:58:58Z: LOCK2=2 as candidate for the defau
 - EXPECTED: 18 of 18, short run within 1 percent of 62.63 to 62.84, CS near 54.2 and 57.1 fps. FAILURE: a case that passed before does not pass, reject-lock2, refusal, reset, bugcheck, short run more than 1 percent lower.
 - RECOVERY: the switch is deleted and read back at the end and after any stop (trap in run.sh); 3133.
 - Tool .local/bench-tools/lock2on (SHA256SUMS sha256 253d577a291a4f0329300303a6767ffafbb35f7f060f56266f24d1e6445c3792). Evidence .local/experiments/EXP3370-lock2on/.
+
+EXP3370 HARDWARE ACTUAL 2026-12-26 (LOCK2=2 in the user environment, 30.0.3134.0, boot EXP3365-vis, 14:59Z to 15:14Z)
+- Smoke: 18 of 18 cases the same as in EXP3365 without the switch; 54 maps with the new lock.
+- One short GravityMark run 62.8 fps (without the switch 62.842, 62.694, 62.630); 66 maps with the new lock. The run could show a drop of about 1 percent or more, there is none.
+- CS 1.6: 56.908 fps without the log, 57.287 with it. EXP3367 had 54.229 and 57.118; its first run was the first start of the game in the boot, so the first pair is not comparable. Only 1 map with the new lock in this game: it says next to nothing about LOCK2.
+- reject-lock2 0 in all three logs, refusals NONE after each step, dwm 1316, 0 resets, 0 bugchecks.
+- The switch was deleted at the end: no APPLE_AGX value left in the user environment, SWITCHES_CLEAR.
+Verdict: passed. By the order of the architect LOCK2=2 becomes the default in 3135.
+
+EXP3374 HARDWARE BEFORE 2026-12-26T15:14:56Z: trace of two D3D12 suites at once, 30.0.3134.0, boot EXP3365-vis, LOCK2 not set, disk cache off, order of the architect. Numbers 3371 to 3373 are reserved for the three boots of the brightness block. SINGLE VARIABLE against T0 of EXP3369: an ETW trace of 30 s in memory from about 90 s on (context switches and ready-thread events with stacks, DxgKrnl level 5).
+- HYPOTHESIS: in the common stops both processes wait for the same object, which one system thread or the GPU driver holds or signals.
+- WHY THIS HYPOTHESIS: 1. both stand still together for 294.0 of 299.5 s in T0; 2. LOCK2 changed little (EXP3369), so the wait is not in pfnLockCb.
+- EXPECTED: for at least three long stops the wait stack of both main threads, the thread that wakes them and what it did before. INCONCLUSIVE if the trace holds fewer than three stops or no stacks.
+- STOP: refusal, reset, bugcheck, C: below 5120 MB. RECOVERY: wpr -cancel, end the test programs; 3133.
+- Tool .local/experiments/KIT-DISKC/twotrace.sh sha256 e287ccf76a7bc40fecc1928e98a4d3a84a6dfd10d58a9aa53b49fbc59d8cbc27, twotrace.ps1 c4494e0e9e766622cbffa5f6996288e3fb8967b6fe55c612970ee63e53916a8b, two.wprp 6f36bfcffcfe98f19b942840c2fc5aeddf7a8261b8f02f5de2a75102d744c381. Evidence .local/experiments/EXP3374-twotrace/.
