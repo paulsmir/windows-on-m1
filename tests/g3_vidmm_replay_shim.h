@@ -897,7 +897,8 @@ static void AdmissionG3GdiBounceEnsure(ADMISSION_G3_PROCESS *p) { (void)p; }
 #ifndef InterlockedDecrement
 #define InterlockedDecrement(p) (--*(p))
 #endif
-static void AdmissionGdiBounceFree(void *memory) { (void)memory; assert(0); }
+static void *gdi_bounce_freed;
+static void AdmissionGdiBounceFree(void *memory) { assert(memory); gdi_bounce_freed = memory; }
 static void AdmissionGpuvaG3DetachContext(ADMISSION_RENDER_CONTEXT *);
 #if defined(G3_PRIVATE_COMBINED)
 #include "g3_r137_completion_shim.h"
