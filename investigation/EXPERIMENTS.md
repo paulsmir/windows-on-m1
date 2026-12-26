@@ -113390,3 +113390,18 @@ EXP3336 HARDWARE ACTUAL 2026-12-26 (Counter-Strike 1.6 recorded walk, one cold r
 - Least free memory in the run 2058 MB. Mac load mean 3.04 before and 1.96 after. The game was ended by the bench script as always, Steam closed in order.
 - 0 resets, 0 bugchecks, dwm the same process.
 Verdict: valid as a cold reference for 3133. In the range of earlier cold runs, no verdict on speed from one run.
+
+EXP3337 HARDWARE BEFORE 2026-12-26T05:02:49Z:
+Silent speaker boot: S0 and the drills D1 to D4 of SPEAKER_BENCH_SILENT.md at 1e32e5907 (page reviewed at cc2a134e7, the reviewer's three additions are in the newer commit). Order: architect 2026-12-26. Level mute only; D5 to D7, run 1 and every audible tone are closed and not in this kit.
+What silent means: during a run both amplifiers are on and hold the mute code 0xc8, about 0.1 mV of the tone; before and after they are down. The owner's standing word for speaker checks at the lowest level covers this, PAVEL-OK-SPK10.txt.
+Pair for this boot only: m1n1 86cda775 (release guard) + Mu 2f460aae, as in EXP3318. GPU package 30.0.3132.0 (fc5a6a0bf) stays bound from EXP3327. Base of the driver line is STANDING 30.0.3119.0; 3113 only the emergency fallback. Started from the Mac only, nothing is written to the boot partition.
+Audio package 0.1.12.30, sys a9b57cdf4756bfe7, player spk.exe 2aa7804cb93214f0, judge e64d6bb86ceae548, watch 80bb4ee13a8c584e, decoder 63984192cbb3d894. First run of this package.
+SINGLE VARIABLE against EXP3318: the audio package with its new player, judge and watch. The GPU package differs too, 3132 instead of 3123; it takes no part in the audio path.
+HYPOTHESIS: the player keeps the speakers muted and ends every run by itself, whether it is asked to stop, loses the connection, loses the Mac, meets a foreign sound or is killed.
+WHY THIS HYPOTHESIS: 1. spk.exe check passed on this machine without sound, both lines bad=0; 2. the muted runs of EXP3318 gave the calculated level on both sides; 3. the rules were reviewed.
+WINDOWS CONTRACT: shared render endpoint, mute and level through the endpoint volume. AGX/ASAHI CONTRACT: ADMAC channel 4 through the audio DART, amplifiers released by the guard in m1n1. TRANSLATION: the driver writes the mute code and the release lease. WHAT IS STILL UNKNOWN: how the player and the amplifiers behave on the machine when a run is cut off.
+STEPS: checks after the boot; a helper keeps the display awake without changing a setting; step 1 to 7 of the page in order; every run has its own device restart; run.log is copied off the machine after each run and before the next prep.
+EXPECTED: S0 exit 0 from the watch and the judge, both sides 1 kHz V 0.15 to 0.27 and I 0.11 to 0.23 LSB peak, codes 0xc8 and 0x0a, no fault. D1 STOP_ASKED, D2a connection lost and STOP_ASKED, D2b NO_BEAT within 11 s after the kill, D3 FOREIGN_SOUND with the program named, D4 no player left after 15 s.
+STOP: any exit or value not as on the page, mute not confirmed, amplifier fault, guard violation, link fault, lease expiry, any sound. Then mute, speaker model off, device restart, report; a failed run is not repeated with something changed.
+RECOVERY: the way back is EXP3338, the standing pair 750619fa + 170a91b4 with 3132, audio package removed.
+- Launcher launch-kbd3337.sh sha256 cc930e363a8c55dc (launch-kbd.sh 7a1e552094f7eb2c); m1n1 86cda77560ebac7d8ca86479f9b1ed2a1ba11558514ab14c5d23fefad77ce654; Mu 2f460aae0592b4f0f6c1ace12798c642c72c0c70f2e7bd68dc4ba068678c9ec1; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 4d90aa129.
