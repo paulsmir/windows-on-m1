@@ -54,7 +54,7 @@ static unsigned hashes;
 static unsigned long long counting_hash(const void *d, unsigned long long n) {
   ++hashes; return AdmissionUmdStagingHash(d, n); }
 #define AdmissionUmdStagingHash counting_hash
-struct D3DDDICB_LOCK { D3DKMT_HANDLE hAllocation; struct { unsigned LockEntire, ReadOnly; } Flags; void *pData; };
+struct D3DDDICB_LOCK { D3DKMT_HANDLE hAllocation; struct { unsigned LockEntire, ReadOnly, Value; } Flags; void *pData; };
 struct D3DDDICB_UNLOCK { UINT NumAllocations; const D3DKMT_HANDLE *phAllocations; };
 static BYTE vidmm[17u<<20];
 static bool fail_lock, fail_unlock;

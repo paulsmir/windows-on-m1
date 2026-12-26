@@ -1536,11 +1536,15 @@ static int AdmissionUmdScreenMapBuffer(void *Context, APPLE_AGX_U64 Token,
       unsigned wait_pfnLockCb_1=AdmissionUmdWaitBegin(AgxWaitLock);
 #ifdef APPLE_AGX_GPUVA_WINSYS
       const long long slow_start = AdmissionUmdSlowWaitBegin();
+      struct AgxUmdLockRecord record;
+      /* Transition keeps the slot; slots never move. */
+      AdmissionUmdLockBegin(&record, device, buffer, AgxWaitLock, allocation, lock.Flags.Value);
       (void)AdmissionUmdWaitOutside(device, 1);
 #endif
       result = device->KernelCallbacks->pfnLockCb(
           device->RuntimeDevice.handle, &lock);
 #ifdef APPLE_AGX_GPUVA_WINSYS
+      AdmissionUmdLockEnd(&record, device, result);
       AdmissionUmdSlowWaitEnd(device, AgxSlowWaitLock, 0u, Token, slow_start);
       (void)AdmissionUmdWaitOutside(device, 0);
 #endif
@@ -1665,8 +1669,12 @@ static int AdmissionUmdScreenUnmapBuffer(void *Context,
     result = S_OK; /* EXP1022: ordinary memory, nothing to unlock */
   else
 #endif
-  result = device->KernelCallbacks->pfnUnlockCb(
-      device->RuntimeDevice.handle, &unlock);
+  {
+    AdmissionUmdKernelEnter(AgxUmdKernelUnlock);
+    result = device->KernelCallbacks->pfnUnlockCb(
+        device->RuntimeDevice.handle, &unlock);
+    AdmissionUmdKernelLeave();
+  }
   if (FAILED(result)) {
     AcquireSRWLockExclusive(&device->ScreenBufferLock);
     buffer = AdmissionUmdScreenFind(device, Token);
@@ -1793,7 +1801,9 @@ static int AdmissionUmdScreenDestroyBuffer(void *Context,
     if (!allocation) continue;
     ZeroMemory(&deallocate,sizeof(deallocate));
     deallocate.NumAllocations=1; deallocate.HandleList=&allocation;
+    AdmissionUmdKernelEnter(AgxUmdKernelDeallocate);
     result=device->KernelCallbacks->pfnDeallocateCb(device->RuntimeDevice.handle,&deallocate);
+    AdmissionUmdKernelLeave();
     AdmissionUmdVaRecordDeallocate(device,buffer->Token,allocation,
                                    buffer->CanonicalGpuVa,result);
     AcquireSRWLockExclusive(&device->ScreenBufferLock);

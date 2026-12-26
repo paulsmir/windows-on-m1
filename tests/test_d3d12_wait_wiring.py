@@ -20,21 +20,30 @@ class WaitWiring(unittest.TestCase):
 #include <cassert>
 #include "agx_win32_wait.h"
 #define S_OK 0
-static unsigned calls,starts,ends;
+static unsigned calls,starts,ends,records,Token=1,allocation=5,buffer;
+static bool standing; /* the record exists before the call enters the kernel */
 unsigned AdmissionUmdWaitBegin(unsigned){++starts;return 1;}
 void AdmissionUmdWaitEnd(unsigned){++ends;}
-struct Lock {void *pData;};
-static int cb(void *,Lock *p){++calls;p->pData=(void *)22;return 7;}
+extern "C" {
+long long AdmissionUmdSlowWaitBegin(void){return 0;}
+void AdmissionUmdSlowWaitEnd(void *,unsigned,unsigned,unsigned long long,long long){}
+int AdmissionUmdWaitOutside(void *,int){return 0;}
+void AdmissionUmdLockBegin(AgxUmdLockRecord *,const void *,const void *,unsigned site,unsigned a,unsigned flags){
+ assert(site==AgxWaitLock && a==5 && flags==16 && !standing);standing=true;}
+void AdmissionUmdLockEnd(AgxUmdLockRecord *,const void *,long hr){assert(standing && hr==7);standing=false;++records;}
+}
+struct Lock {void *pData;struct {unsigned Value;} Flags;};
+static int cb(void *,Lock *p){assert(standing);++calls;p->pData=(void *)22;return 7;}
 struct Callbacks {int (*pfnLockCb)(void *,Lock *);};
 struct Device {Callbacks *KernelCallbacks;struct {void *handle;}RuntimeDevice;};
 static void test(void *privateStaging){
- Lock lock={};int result=-1;Callbacks callbacks{cb};Device d{&callbacks,{}};Device *device=&d;
+ Lock lock={};lock.Flags.Value=16;int result=-1;Callbacks callbacks{cb};Device d{&callbacks,{}};Device *device=&d;unsigned *buffer=&::buffer;
 '''+s[start:end]+'''
  if(privateStaging){assert(result==0 && lock.pData==privateStaging);}
  else{assert(result==7 && lock.pData==(void*)22);}
 }
-int main(){test((void*)11);assert(!calls && !starts && !ends);
- test(nullptr);assert(calls==1 && starts==1 && ends==1);}
+int main(){test((void*)11);assert(!calls && !starts && !ends && !records);
+ test(nullptr);assert(calls==1 && starts==1 && ends==1 && records==1 && !standing);}
 '''
         with tempfile.TemporaryDirectory() as d:
             src=Path(d)/'map.cpp';src.write_text(code);exe=Path(d)/'map'

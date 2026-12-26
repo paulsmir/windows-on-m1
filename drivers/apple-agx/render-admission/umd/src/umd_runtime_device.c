@@ -12,6 +12,7 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
 extern "C" {
 #endif
 #include "umd_internal.h"
+#include "../../../mesa/winsys/agx_win32_wait.h"
 #if defined(__cplusplus)
 }
 #endif
@@ -444,8 +445,10 @@ static HRESULT APIENTRY AdmissionUmdDeallocateResource(
   } else {
     deallocate.hResource = runtimeResource;
   }
+  AdmissionUmdKernelEnter(AgxUmdKernelDeallocate);
   result = device->KernelCallbacks->pfnDeallocateCb(
       device->RuntimeDevice.handle, &deallocate);
+  AdmissionUmdKernelLeave();
   if (FAILED(result)) {
     receipt[0] = 2u;
     AdmissionUmdDiagnostic("umd-deallocate-failure", result, receipt,
@@ -927,9 +930,76 @@ HRESULT AdmissionUmdRuntimeDeviceFinalize(ADMISSION_UMD_DEVICE *device,
   return terminalError;
 }
 
-/* RC42: no allocation, global lock, environment lookup or clock read at
- * inactive sites. Each Execute thread owns its accumulator and nesting stack. */
+/* RC42: no allocation, global lock, environment lookup or performance counter
+ * read at inactive sites. Each Execute thread owns its accumulator and nesting
+ * stack. Every site also stands in AgxUmdKernelThreads while it lasts. */
 #include "umd_wait_profile.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+struct AgxUmdKernelThreads AgxUmdKernelThreads = {AGX_UMD_KERNEL_MAGIC};
+#ifdef __cplusplus
+}
+#endif
+static __declspec(thread) unsigned AdmissionKernelDepth;
+static __declspec(thread) struct AgxUmdKernelThread *AdmissionKernelEntry;
+void AdmissionUmdKernelEnter(unsigned site) {
+  struct AgxUmdKernelThread *entry = AdmissionKernelEntry;
+  const unsigned depth = AdmissionKernelDepth++;
+  if (!depth) {
+    const LONG thread = (LONG)GetCurrentThreadId();
+    unsigned i;
+    entry = NULL;
+    for (i = 0u; i < AGX_UMD_KERNEL_THREADS && !entry; ++i) {
+      struct AgxUmdKernelThread *at = &AgxUmdKernelThreads.Entry[
+          (((unsigned)thread >> 2) + i) % AGX_UMD_KERNEL_THREADS];
+      if (!at->Thread && InterlockedCompareExchange(&at->Thread, thread, 0) == 0) entry = at;
+    }
+    AdmissionKernelEntry = entry;
+  }
+  if (!entry) return; /* more threads than entries */
+  if (depth < AGX_UMD_KERNEL_DEPTH) {
+    entry->Site[depth] = site;
+    entry->Tick[depth] = (unsigned)GetTickCount64();
+  }
+  entry->Depth = depth + 1u;
+}
+void AdmissionUmdKernelLeave(void) {
+  struct AgxUmdKernelThread *entry = AdmissionKernelEntry;
+  if (!AdmissionKernelDepth) return;
+  --AdmissionKernelDepth;
+  if (!entry) return;
+  entry->Depth = AdmissionKernelDepth;
+  if (!AdmissionKernelDepth) {
+    AdmissionKernelEntry = NULL;
+    (void)InterlockedExchange(&entry->Thread, 0);
+  }
+}
+unsigned AdmissionUmdKernelOthers(struct AgxUmdKernelOther *out, unsigned limit) {
+  const LONG self = (LONG)GetCurrentThreadId();
+  const unsigned now = (unsigned)GetTickCount64();
+  unsigned i, k, found = 0u;
+  for (i = 0u; i < AGX_UMD_KERNEL_THREADS; ++i) {
+    const struct AgxUmdKernelThread *at = &AgxUmdKernelThreads.Entry[i];
+    const LONG thread = at->Thread;
+    const unsigned depth = at->Depth;
+    struct AgxUmdKernelOther other;
+    unsigned inner;
+    if (!thread || thread == self || !depth) continue;
+    inner = (depth < AGX_UMD_KERNEL_DEPTH ? depth : AGX_UMD_KERNEL_DEPTH) - 1u;
+    other.Thread = (unsigned)thread;
+    other.Site = at->Site[inner] | at->Site[0] << 16;
+    other.Ms = now - at->Tick[inner];
+    if ((int)other.Ms < 0) other.Ms = 0u; /* it began after now was read */
+    for (k = found < limit ? found : limit; k && out[k - 1u].Ms < other.Ms; --k)
+      if (k < limit) out[k] = out[k - 1u];
+    if (k < limit) out[k] = other;
+    ++found;
+  }
+  return found;
+}
+/* Set in every token: End is then also called at a site without a profile. */
+#define ADMISSION_WAIT_ENTERED 0x80000000u
 static __declspec(thread) AgxWaitProfile AdmissionWait;
 static volatile LONG AdmissionWaitSerial;
 int AdmissionUmdWaitExecuteBegin(void) {
@@ -958,12 +1028,17 @@ void AdmissionUmdWaitSetPhase(unsigned phase) {
 }
 unsigned AdmissionUmdWaitBegin(unsigned site) {
   LARGE_INTEGER now;
-  if (!AdmissionWait.Active) return 0;
+  AdmissionUmdKernelEnter(site);
+  if (!AdmissionWait.Active) return ADMISSION_WAIT_ENTERED;
   QueryPerformanceCounter(&now);
-  return AgxWaitPush(&AdmissionWait,site,(unsigned long long)now.QuadPart);
+  return ADMISSION_WAIT_ENTERED |
+      AgxWaitPush(&AdmissionWait,site,(unsigned long long)now.QuadPart);
 }
 void AdmissionUmdWaitEnd(unsigned token) {
   LARGE_INTEGER now;
+  if (!token) return;
+  AdmissionUmdKernelLeave();
+  token &= ~ADMISSION_WAIT_ENTERED;
   if (!token || !AdmissionWait.Active) return;
   QueryPerformanceCounter(&now);
   AgxWaitPop(&AdmissionWait,token,(unsigned long long)now.QuadPart);

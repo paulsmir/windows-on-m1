@@ -2,6 +2,7 @@
 #include <cstring>
 #include <cstdint>
 #include <cstdio>
+enum { AgxUmdKernelHeapLock }; struct AgxUmdKernelScope { explicit AgxUmdKernelScope(int) {} };
 using UINT=unsigned;using UINT64=unsigned long long;using BOOL=int;using D3DKMT_HANDLE=unsigned;using HRESULT=int;using VOID=void;
 #define APIENTRY
 #define S_OK 0

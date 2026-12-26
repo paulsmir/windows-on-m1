@@ -25,6 +25,9 @@ class UmdDeallocateModeTests(unittest.TestCase):
 #include <assert.h>
 #include <stdint.h>
 #include <string.h>
+enum { AgxUmdKernelDeallocate, AgxUmdKernelUnlock };
+static void AdmissionUmdKernelEnter(unsigned site) { (void)site; }
+static void AdmissionUmdKernelLeave(void) {}
 typedef void *HANDLE;
 typedef unsigned UINT;
 typedef UINT D3DKMT_HANDLE;

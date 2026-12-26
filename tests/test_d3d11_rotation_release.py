@@ -75,6 +75,9 @@ struct D3D10DDI_HRTRESOURCE {HANDLE handle;};
 struct D3DDDICB_DEALLOCATE {HANDLE hResource;UINT NumAllocations;const D3DKMT_HANDLE*HandleList;};
 struct CALLBACKS {HRESULT(*pfnDeallocateCb)(HANDLE,const D3DDDICB_DEALLOCATE*);};
 struct ADMISSION_UMD_SCREEN_BUFFER {BOOL Active,Borrowed,Transition,Direct;UINT SubmissionHolds,SourceHolds;unsigned long long Token;D3DKMT_HANDLE KernelAllocation,StagingAllocation;};
+enum { AgxUmdKernelDeallocate, AgxUmdKernelUnlock };
+static void AdmissionUmdKernelEnter(unsigned site) { (void)site; }
+static void AdmissionUmdKernelLeave(void) {}
 #include "umd_slot_array.h"
 struct ADMISSION_UMD_DEVICE {ADMISSION_UMD_RETIREMENT_QUEUE Retirement;ADMISSION_UMD_PRIMARY_RETENTION PrimaryRetention;CALLBACKS*KernelCallbacks;struct{HANDLE handle;}RuntimeDevice;SRWLOCK ScreenBufferLock;ADMISSION_UMD_SLOT_ARRAY<ADMISSION_UMD_SCREEN_BUFFER,4> ScreenBuffers;};
 #define ADMISSION_UMD_SCREEN_BUFFER_SCAN(d) 4u
