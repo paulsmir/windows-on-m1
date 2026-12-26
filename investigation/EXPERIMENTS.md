@@ -113425,3 +113425,8 @@ EXP3339 HARDWARE BEFORE 2026-12-26T05:22:26Z (silent S0 and drills D1 to D4, con
 - WINDOWS CONTRACT, AGX/ASAHI CONTRACT, TRANSLATION and what is unknown: as in EXP3337.
 - EXPECTED and STOP: as in EXP3337. Evidence: EXP3337-vis/evidence/spk3339.
 - RECOVERY: EXP3338, the standing pair with 3132, audio package removed.
+
+EXP3339 NOTE 2026-12-26T05:23:55Z (stop before any run by an error of the bench script, 05:23:12Z)
+- silent.sh stopped at step 2. All values of the machine were as on the page: check exit 0, bad=0 twice, build e0e0a21f2. The script compared with the old build 39503e4fe, because one line of KIT-SPK10 was left in and overwrote the new value.
+- No prep, no run, no stream. The stop ran as planned: mute confirmed=1 amps_down=1, SpeakerProtection 0, device restarted, endpoint gone, guard violations=0 link_faults=0 expiries=0.
+- Changed: that line removed; the stop file of the display helper is deleted before the helper starts. Nothing else. Kit now SHA256SUMS d23dd1a3cfa01086. First attempt kept in evidence/spk3339-try1. The same experiment is started again from step 1.
