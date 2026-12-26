@@ -479,6 +479,18 @@ OVERLAID = ('src/asahi/compiler/agx_compiler.h', 'src/asahi/compiler/agx_pack.c'
             'src/util/lut.h')
 
 
+LOST_BITS = (
+    ('src/asahi/compiler/agx_pack.c',
+     '((I->src[1].type == AGX_INDEX_IMMEDIATE) ? (1ul << 58) : 0)',
+     '((I->src[1].type == AGX_INDEX_IMMEDIATE) ? (1ull << 58) : 0)'),
+    ('src/asahi/compiler/agx_opcodes.h.py',
+     'enum agx_immediate {\n% for i, imm in enumerate(immediates):\n'
+     '   AGX_IMMEDIATE_${imm.upper()} = (1ull << ${i}),\n% endfor\n};\n',
+     '% for i, imm in enumerate(immediates):\n'
+     '#define AGX_IMMEDIATE_${imm.upper()} (1ull << ${i})\n% endfor\n'),
+)
+
+
 def read(path):
     return path.read_bytes().replace(b'\r\n', b'\n').decode('utf-8')
 
@@ -714,6 +726,14 @@ def main():
         once(text, old, name)
         text = text.replace(old, new)
     (args.output / name).write_bytes(text.encode('utf-8'))
+    # Two values that need 64 bits and lose them here, where long and an
+    # enumerator have 32. Without bit 58 the preshader takes the offset of a
+    # descriptor from a register that nothing writes (EXP3322, a hung GPU);
+    # without bit 32 every subgroup reduction is an AND (EXP1306).
+    for name, old, new in LOST_BITS:
+        text = read(args.output / name)
+        once(text, old, name)
+        (args.output / name).write_bytes(text.replace(old, new).encode('utf-8'))
     # the same signed enum bit-fields in Mesa's shader_info; this projector checks its own hash
     project = runpy.run_path(str(VULKAN.parent / 'scripts/project-shader-info-abi.py'))['project']
     name = 'src/compiler/shader_info.h'
