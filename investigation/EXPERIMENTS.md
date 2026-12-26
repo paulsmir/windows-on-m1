@@ -113319,3 +113319,10 @@ EXP3332 HARDWARE BEFORE 2026-12-26T01:52:30Z: one replay of the owner's Portal 2
 - STOP: reset, bugcheck, dwm restarted, a Steam window that asks for something. RECOVERY: end of the game, 3131 by the kit with a restart.
 
 EXP3332 NOTE 2026-12-26T01:54:00Z: first start 01:53:06Z stopped before the game: the Mac script read the watcher's line through a buffered pipe and saw nothing, although the trace may have run. The game and Steam were not started. The check now reads the log file on the guest, before the silent part; everything else as in the BEFORE.
+
+EXP3332 HARDWARE ACTUAL 2026-12-26 (one replay of the owner's Portal 2 recording on 30.0.3132.0 = fc5a6a0bf50017d8525fea5df79bfad79e5d0fd3, boot EXP3327-vis)
+- Game started 01:54:42Z, playdemo 01:55:18Z accepted, disconnect 01:58:08Z while the level ran, 90 s in the menu, quit 01:59:38Z, process gone 01:59:40Z.
+- No standstill: the largest gap in the driver log is 2.2 s, at the start of the game. No lock call in a draw over 20 ms, no single wait over 0.2 s in any receipt. So the watcher saved no trace and no dump.
+- 14795 presents, median 17.8 ms, p99 46.6 ms, 28 frames over 100 ms.
+- 0 resets, 0 bugchecks, dwm the same process. Saves unchanged in hash and time. The game wrote its own config.cfg at the exit, as it always does.
+Verdict: not reproduced by one replay. The defect of EXP3331 is neither explained nor gone. Still different from the owner's run: the repeated record command after the close of a recording, the recording itself, the exit through the game's menu, and input by hand.
