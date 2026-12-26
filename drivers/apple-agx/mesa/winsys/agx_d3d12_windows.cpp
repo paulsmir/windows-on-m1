@@ -244,9 +244,9 @@ extern "C" void (*AgxWin32CompileOutsideHook)(int leave);
 extern "C" void AgxD3d12OwnerLock(AGX_D3D12_OWNER *owner) { if (owner) EnterCriticalSection(&owner->Lock); }
 extern "C" void AgxD3d12OwnerUnlock(AGX_D3D12_OWNER *owner) {
   if (!owner) return;
-  /* the end of an execution that used spares */
-  const HANDLE wake = owner->Lock.RecursionCount == 1 && owner->Backend.CodeSpareCount < owner->Backend.CodeSpareWanted
-      ? owner->SpareWake : NULL;
+  /* the end of an execution that used spares; not in the pause after a refusal */
+  const HANDLE wake = owner->Lock.RecursionCount == 1 && owner->Backend.CodeSpareCount < owner->Backend.CodeSpareWanted &&
+      os_time_get_nano() >= owner->Backend.CodeSpareUntil ? owner->SpareWake : NULL;
   LeaveCriticalSection(&owner->Lock);
   if (wake) SetEvent(wake);
 }

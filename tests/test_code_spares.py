@@ -7,7 +7,7 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
    in the kernel (creation, paging wait or lock): then the spares cost what
    they should save;
 3. spares kept while an allocation of the program was refused, or refilled at
-   once in its place;
+   once in its place, or a thread woken by every execution of the pause;
 4. a refused spare that retries or ends the device;
 5. a thread that uses the owner after its end, or a spare that is not released;
 6. a switch that is on when absent, or unbounded;
@@ -61,7 +61,8 @@ static LONG InterlockedCompareExchange(volatile LONG *v, LONG n, LONG c) { __ato
 struct Object { std::mutex m; std::condition_variable c; bool set = false; std::thread t; };
 static std::atomic<int> objects;
 static HANDLE CreateEventW(void *, BOOL, BOOL, void *) { ++objects; return new Object; }
-static void SetEvent(HANDLE h) { auto *o = (Object *)h; std::lock_guard<std::mutex> l(o->m); o->set = true; o->c.notify_one(); }
+static std::atomic<int> wakes;
+static void SetEvent(HANDLE h) { ++wakes; auto *o = (Object *)h; std::lock_guard<std::mutex> l(o->m); o->set = true; o->c.notify_one(); }
 static HANDLE CreateThread(void *, size_t, DWORD (*f)(void *), void *a, DWORD, void *) { ++objects; auto *o = new Object; o->t = std::thread([=] { f(a); }); return o; }
 static DWORD WaitForSingleObject(HANDLE h, DWORD ms) { auto *o = (Object *)h; if (o->t.joinable()) { o->t.join(); return 0; }
   std::unique_lock<std::mutex> l(o->m); if (ms == INFINITE) o->c.wait(l, [&] { return o->set; }); else o->c.wait_for(l, std::chrono::milliseconds(ms), [&] { return o->set; });
@@ -144,8 +145,8 @@ static void lock_is_free() {
     d.execute(25); d.execute(1); CHECK(inside == step && !d.count() && d.stat(AgxWin32CodeSpareMissed) == 5); gate = 0; d.full(2); d.end(); } }
 static void refusal() {
   Device d("4"); d.full(4); gate = 3; d.execute(1); until(inside, 3); d.lock(); CHECK(d.b.CodeSpareCount == 3 && create_reclaim(&d.b) == 3 && !d.b.CodeSpareCount); d.unlock();
-  gate = 0; for (int i = 0; i < 50; ++i) { d.execute(1); std::this_thread::sleep_for(std::chrono::microseconds(200)); }
-  CHECK(!d.count() && d.stat(AgxWin32CodeSpareRefilled) == 4 && calls == 5 && d.stat(AgxWin32CodeSpareDropped) == 3);
+  const int woken = wakes; gate = 0; for (int i = 0; i < 50; ++i) { d.execute(1); std::this_thread::sleep_for(std::chrono::microseconds(200)); }
+  CHECK(wakes == woken && !d.count() && d.stat(AgxWin32CodeSpareRefilled) == 4 && calls == 5 && d.stat(AgxWin32CodeSpareDropped) == 3);
   now += 6000000000; d.execute(1); d.full(4); d.end(); }
 static void refused_spare() {
   Device d("4"); d.full(4); const int before = calls; refuse = 1; d.execute(1);
@@ -219,6 +220,7 @@ class CodeSpares(unittest.TestCase):
                 (2, ('OWNER', 'if (t_wait_outside && leave >= 0) owner_create_outside(leave);', '')),
                 (3, ('WINSYS', '  if(mapped && !b->Failed && os_time_get_nano()>=b->CodeSpareUntil) {', '  if(mapped && !b->Failed) {')),
                 (3, ('WINSYS', '  unsigned released=code_spares_drop(b);\n', '  unsigned released=0;\n')),
+                (3, ('OWNER', ' &&\n      os_time_get_nano() >= owner->Backend.CodeSpareUntil', '')),
                 (4, ('WINSYS', '    ++b->CodeSpareStats[AgxWin32CodeSpareRefused];\n    b->CodeSpareUntil=os_time_get_nano()+AGX_WIN32_CODE_SPARE_PAUSE_NS;\n',
                      '    ++b->CodeSpareStats[AgxWin32CodeSpareRefused];\n')),
                 (5, ('OWNER', '    (void)WaitForSingleObject(owner->SpareThread, INFINITE);\n', '')),
