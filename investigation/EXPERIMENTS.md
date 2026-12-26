@@ -113630,3 +113630,10 @@ EXP3349 NOTE 2026-12-26 (ruling of the architect on EXP3346 to EXP3349)
 - The refusal is the documented lease reclaim path: 3 refusals, 3 scene-wait lines after them, no error to the game. New rule: Wom1G3PrivateAcquireFailure with decision 3 and as many scene-wait lines after a refusal as refusals is counted and reported, not a stop. Any other decision, a missing scene-wait line, a poison or a batch refusal stays a stop.
 - Limit formula 242 against 246 units held is a separate defect, planned for 3134.
 - Portal 2 speed: 45.8 and 46.5 fps against 46.7, first 60 s 36.5 and 38.8 against 39.2. Two runs, inside the expected spread, and no improvement.
+
+EXP3350 HARDWARE BEFORE 2026-12-26T08:52:48Z: rehearsal of the stall watcher for Portal 2 on 30.0.3133.0 (3c80239f31793fcacd0440405cd095c7be295c67), boot EXP3346-vis, standing pair, no install. Tools .local/bench-tools/p2stall, order of the architect 2026-12-26.
+- One replay of the owner's recording, started through the owner's future start file P2-watch.cmd. No level start, saves compared before and after.
+- SINGLE VARIABLE against EXP3349: the watcher. It holds a memory trace (DxgKrnl, context switches with stacks) from the moment the level runs and reads the new part of the driver log twice a second.
+- After the replay, 75 s into the menu, the script suspends the game it started for 25 s. This stands in for a standstill and tries the detector and all saved files. It is not the defect of EXP3331.
+- EXPECTED: replay near 46.5 fps, first 60 s near 38.8; a stall seen at 10 s; kernel stacks, dump of the game, driver receipts and two traces saved and readable; the owner's part needs no administrator question.
+- FAIL: replay more than 3 percent below EXP3349 with no other reason, stall not seen, a file missing. STOP: poison, batch refusal, reset, bugcheck, dwm restarted. A limit refusal with its scene-wait line is counted only. RECOVERY: 3132.
