@@ -2279,6 +2279,10 @@ DXGKDDI_SYSTEM_DISPLAY_WRITE AdmissionDdiSystemDisplayWrite;
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionBugcheckDisplayRegister(_In_ PUNICODE_STRING RegistryPath,
                                       _Inout_ DRIVER_INITIALIZATION_DATA *Initialization);
+/* Must be the last one that changes the table before DxgkInitialize. */
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionDisplayExtRegister(_In_ PUNICODE_STRING RegistryPath,
+                                 _Inout_ DRIVER_INITIALIZATION_DATA *Initialization);
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionBugcheckDisplayMap(_Inout_ ADMISSION_CONTEXT *Context);
 _IRQL_requires_(PASSIVE_LEVEL)

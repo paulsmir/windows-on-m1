@@ -28,13 +28,13 @@
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
-      <AdditionalIncludeDirectories>include;..\shared\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>include;..\shared\include;..\..\apple-dcp\core\include;..\..\apple-dcp\hw;..\..\apple-extdisplay\common\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>DXGKDDI_INTERFACE_VERSION=$(AppleAgxWddmInterface);ADMISSION_GPUVA_G1B_PAGE_PROFILE=$(AppleAgxGpuvaG1bPageProfile);ADMISSION_GPUVA_G1B_ALLOCATION_HINT=$(AppleAgxGpuvaG1bAllocationHint);APPLE_AGX_PLATFORM_EXTERNAL_RENDER_ONLY=1;APPLE_AGX_FULL_CONTEXT0_BROKER=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <DisableSpecificWarnings>4127;%(DisableSpecificWarnings)</DisableSpecificWarnings>
       <TreatWarningAsError>true</TreatWarningAsError>
     </ClCompile>
     <Link>
-      <AdditionalDependencies>displib.lib;ntoskrnl.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>displib.lib;ntoskrnl.lib;aux_klib.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(AppleAgxManagementQualification)'=='true'">
@@ -177,6 +177,26 @@
     <ClCompile Include="src\scanout_windows.c" />
     <ClCompile Include="src\post_display_windows.c" />
     <ClCompile Include="src\bugcheck_display_windows.c" />
+    <ClCompile Include="src\display_ext_windows.c" />
+    <ClCompile Include="src\display_ext_route.c" />
+    <ClCompile Include="src\display_ext_pipe.c" />
+    <ClCompile Include="..\..\apple-dcp\core\src\dcp_abi_v13_5.c" />
+    <ClCompile Include="..\..\apple-dcp\core\src\dcp_afk.c" />
+    <ClCompile Include="..\..\apple-dcp\core\src\dcp_core.c" />
+    <ClCompile Include="..\..\apple-dcp\core\src\dcp_core_display.c" />
+    <ClCompile Include="..\..\apple-dcp\core\src\dcp_core_epic.c" />
+    <ClCompile Include="..\..\apple-dcp\core\src\dcp_core_iomfb.c" />
+    <ClCompile Include="..\..\apple-dcp\core\src\dcp_dart.c" />
+    <ClCompile Include="..\..\apple-dcp\core\src\dcp_edid.c" />
+    <ClCompile Include="..\..\apple-dcp\core\src\dcp_frame.c" />
+    <ClCompile Include="..\..\apple-dcp\core\src\dcp_iomfb.c" />
+    <ClCompile Include="..\..\apple-dcp\core\src\dcp_modes.c" />
+    <ClCompile Include="..\..\apple-dcp\core\src\dcp_rtkit.c" />
+    <ClCompile Include="..\..\apple-dcp\hw\dcp_backend.c" />
+    <ClCompile Include="..\..\apple-dcp\hw\dcp_chips.c" />
+    <ClCompile Include="..\..\apple-dcp\hw\dcp_hw.c" />
+    <ClCompile Include="..\..\apple-dcp\hw\dcp_table.c" />
+    <ClCompile Include="..\..\apple-extdisplay\common\src\axd_dptx.c" />
     <ClCompile Include="src\device_values_windows.c" />
     <ClCompile Include="src\brightness_windows.c" />
     <ClCompile Include="src\scheduler_windows.c" />
