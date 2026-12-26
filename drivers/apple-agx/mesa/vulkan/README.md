@@ -46,6 +46,7 @@ address space and the driver uses fixed addresses. Sparse binding is off.
 - `tests/blit_layers_test.py`: the split of a blit into layers, against the layered
   formula of Mesa; host only.
 - `tests/run-steps.ps1`: the series for the guest; stops at the first failure.
+- `tests/hang-receipts.ps1`: the driver switches it needs, on before and off after.
 
 Licence: Mesa is MIT (recorded in `../mesa-source.lock.json`);
 Honeykrisp, libasahi, poly, the Vulkan runtime and WSI files carry MIT terms, as

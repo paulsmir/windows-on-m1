@@ -86,7 +86,9 @@ static const struct draw_case draw_cases[] = {
 enum layer_case { BLIT_ARRAY, BLIT_3D, RESOLVE_ARRAY, LAYER_CASES };
 static const char *const layer_names[] = {
    "blit of three layers", "mirrored blit of three slices", "resolve of three layers"};
-#define CASES (DRAWS + LAYER_CASES)
+/* Then two smaller forms of draw 1: its copy alone, from an image the CPU fills,
+ * and its render and copy in a submission of one command buffer. */
+enum { COPY_ALONE = DRAWS + LAYER_CASES, SINGLE, CASES };
 
 static int
 has_stencil(VkFormat format)
@@ -273,10 +275,11 @@ struct draw_context {
    VkFence fence;
    unsigned rounds;
    int executed, check;
+   int single; /* one command buffer in a submission */
 };
 
-/* Runs `commands` rounds times, twice in one submission: a command then follows
- * another one, and with "no target" a render is also the last. 1: failed; 2: only
+/* Submits `commands` once, with two of it in the submission unless `single`: a command
+ * then follows another one, and with "no target" a render is also the last. 1: failed; 2: only
  * asked, as AGX_VK_SUBMIT=check wants it; 0: done. */
 static int
 draw_submit(struct draw_context *t, const char *name, VkCommandBuffer commands)
@@ -288,7 +291,7 @@ draw_submit(struct draw_context *t, const char *name, VkCommandBuffer commands)
    DEVICE(vkResetFences);
    const VkCommandBuffer twice[2] = {commands, commands};
    VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
-   submit.commandBufferCount = 2;
+   submit.commandBufferCount = t->single ? 1 : 2;
    submit.pCommandBuffers = twice;
    memset(t->map, 0xa5, 2 << 20);
    VkResult result = vkQueueSubmit(t->queue, 1, &submit, t->fence);
@@ -607,6 +610,102 @@ layer_run(struct draw_context *t, enum layer_case which)
    return state;
 }
 
+/* One image-to-buffer copy and nothing else: no render, no clear, no second command
+ * buffer. The image is linear, in memory the CPU sees and fills. */
+static int
+copy_run(struct draw_context *t, const char *name)
+{
+   PFN_vkGetDeviceProcAddr vkGetDeviceProcAddr = t->get;
+   VkDevice device = t->device;
+   DEVICE(vkCreateImage);
+   DEVICE(vkDestroyImage);
+   DEVICE(vkGetImageMemoryRequirements);
+   DEVICE(vkGetImageSubresourceLayout);
+   DEVICE(vkAllocateMemory);
+   DEVICE(vkFreeMemory);
+   DEVICE(vkBindImageMemory);
+   DEVICE(vkMapMemory);
+   DEVICE(vkAllocateCommandBuffers);
+   DEVICE(vkFreeCommandBuffers);
+   DEVICE(vkBeginCommandBuffer);
+   DEVICE(vkEndCommandBuffer);
+   DEVICE(vkCmdPipelineBarrier);
+   DEVICE(vkCmdCopyImageToBuffer);
+
+   VkImageCreateInfo info = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+   info.imageType = VK_IMAGE_TYPE_2D;
+   info.format = VK_FORMAT_R8G8B8A8_UNORM;
+   info.extent = (VkExtent3D){SIZE, SIZE, 1};
+   info.mipLevels = info.arrayLayers = 1;
+   info.samples = VK_SAMPLE_COUNT_1_BIT;
+   info.tiling = VK_IMAGE_TILING_LINEAR;
+   info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+   info.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+   VkImage image;
+   VkDeviceMemory memory;
+   uint8_t *map;
+   CHECK(!vkCreateImage(device, &info, NULL, &image));
+   VkMemoryRequirements needs;
+   vkGetImageMemoryRequirements(device, image, &needs);
+   CHECK(needs.memoryTypeBits & 2);
+   VkMemoryAllocateInfo allocate = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, needs.size, 1};
+   CHECK(!vkAllocateMemory(device, &allocate, NULL, &memory));
+   CHECK(!vkBindImageMemory(device, image, memory, 0));
+   CHECK(!vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, (void **)&map));
+   const VkImageSubresource part = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+   VkSubresourceLayout at;
+   vkGetImageSubresourceLayout(device, image, &part, &at);
+   CHECK(at.rowPitch >= 4 * SIZE && at.offset + at.rowPitch * SIZE <= needs.size);
+   memset(map, 0x3c, needs.size);
+   for (unsigned y = 0; y < SIZE; ++y)
+      for (unsigned x = 0; x < SIZE; ++x)
+         ((uint32_t *)(map + at.offset + y * at.rowPitch))[x] = pattern(1, x, y);
+
+   VkCommandBufferAllocateInfo buffer_info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                              NULL, t->pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+   VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+   VkCommandBuffer commands;
+   CHECK(!vkAllocateCommandBuffers(device, &buffer_info, &commands));
+   CHECK(!vkBeginCommandBuffer(commands, &begin));
+   const VkImageMemoryBarrier filled = {
+      VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_HOST_WRITE_BIT,
+      VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_PREINITIALIZED, VK_IMAGE_LAYOUT_GENERAL,
+      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, image,
+      {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+   vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                        0, NULL, 0, NULL, 1, &filled);
+   VkBufferImageCopy copy = {0};
+   copy.imageSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+   copy.imageExtent = info.extent;
+   vkCmdCopyImageToBuffer(commands, image, VK_IMAGE_LAYOUT_GENERAL, t->buffer, 1, &copy);
+   draw_barrier(t, commands);
+   CHECK(!vkEndCommandBuffer(commands));
+
+   int state = 0;
+   for (unsigned round = 0; round < t->rounds && !state; ++round) {
+      state = draw_submit(t, name, commands);
+      if (state == 1)
+         return 1;
+      if (state)
+         break;
+      /* behind the copy the buffer keeps what draw_submit put there */
+      unsigned wrong = 0;
+      for (unsigned i = 0; i < 2 * SIZE * SIZE; ++i) {
+         const uint32_t want =
+            i < SIZE * SIZE ? pattern(1, i % SIZE, i / SIZE) : 0xa5a5a5a5u;
+         if (t->map[i] != want && !wrong++ && t->executed)
+            printf("%s: word %u is 0x%08x, not 0x%08x\n", name, i, t->map[i], want);
+      }
+      if (wrong && t->executed)
+         printf("%s: %u words are wrong\n", name, wrong);
+      CHECK((wrong == 0) == t->executed);
+   }
+   vkFreeCommandBuffers(device, t->pool, 1, &commands);
+   vkDestroyImage(device, image, NULL);
+   vkFreeMemory(device, memory, NULL);
+   return state;
+}
+
 /* Case `only`, counted from 1, or all with 0. */
 static int
 draw_test(PFN_vkGetDeviceProcAddr vkGetDeviceProcAddr, VkDevice device, VkQueue queue,
@@ -655,13 +754,19 @@ draw_test(PFN_vkGetDeviceProcAddr vkGetDeviceProcAddr, VkDevice device, VkQueue 
    for (unsigned n = 0; n < CASES; ++n) {
       if (only && n + 1 != only)
          continue;
-      const int state =
-         n < DRAWS ? draw_run(&t, &draw_cases[n]) : layer_run(&t, (enum layer_case)(n - DRAWS));
+      const char *name = n < DRAWS        ? draw_cases[n].name
+                         : n < COPY_ALONE  ? layer_names[n - DRAWS]
+                         : n == COPY_ALONE ? "copy alone"
+                                           : "one target, one command buffer";
+      t.single = n >= COPY_ALONE;
+      const int state = n < DRAWS        ? draw_run(&t, &draw_cases[n])
+                        : n < COPY_ALONE  ? layer_run(&t, (enum layer_case)(n - DRAWS))
+                        : n == COPY_ALONE ? copy_run(&t, name)
+                                          : draw_run(&t, &draw_cases[0]);
       CHECK(state != 1);
       if (state == 2)
          break; /* the device is lost */
-      printf("draw %u, %s: %u times, %s\n", n + 1,
-             n < DRAWS ? draw_cases[n].name : layer_names[n - DRAWS], rounds,
+      printf("draw %u, %s: %u times, %s\n", n + 1, name, rounds,
              executed ? "every pixel right" : "accepted");
    }
    vkDestroyFence(device, t.fence, NULL);
