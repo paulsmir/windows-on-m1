@@ -266,9 +266,21 @@ static VOID Attach(VOID);
 /* The pipe whose reset pulse is under way, plus 1: a register access of an
  * interrupt routine would hang. */
 static ULONG Pulsing;
+/* A real second processor in the interrupt routine: 1 = it comes, 2 = it stands
+ * at a register, 3 = it goes on, 4 = it has left. */
+static volatile LONG Second;
+int usleep(unsigned int microseconds);
+static VOID StandThere(VOID) {
+  if (Second != 1)
+    return;
+  Second = 2;
+  usleep(100000);
+  Second = 3;
+}
 #define NOT_IN_PULSE()                                                         \
   CHECK(K.Irql != DEVICE_LEVEL || Pulsing != Mapped[i].Pipe + 1)
 unsigned int NtRead32(const volatile VOID *Register) {
+  StandThere();
   FIND(at);
   NOT_IN_PULSE();
   Attach();
@@ -1070,7 +1082,7 @@ NTSTATUS AdmissionDdiSetPowerState(PVOID Context, ULONG Uid,
   return STATUS_SUCCESS;
 }
 BOOLEAN AdmissionDdiInterruptRoutine(PVOID Context, ULONG Message) {
-  CHECK(Message <= 1 && K.Irql == DEVICE_LEVEL);
+  CHECK(Message <= 1 && (Second != 0 || K.Irql == DEVICE_LEVEL));
   return FALSE;
 }
 NTSTATUS AdmissionDdiControlInterrupt(CONST HANDLE Context,
@@ -2940,10 +2952,17 @@ static VOID PanelRefuses(VOID) {
   End();
 }
 
+static void *SecondProcessor(void *unused) {
+  (void)Ddi.DxgkDdiInterruptRoutine(Panel, 0);
+  Second = 4;
+  return NULL;
+}
+
 /* Not confirmed that it has stopped: off for good, the panel goes on. */
 static VOID Dead(VOID) {
   static const ULONG both[TARGETS] = {0, 0, DEX_NO_SOURCE},
                      alone[TARGETS] = {0, DEX_NO_SOURCE, DEX_NO_SOURCE};
+  void *second;
   ULONG resets;
 
   Begin(10, 0);
@@ -2980,11 +2999,18 @@ static VOID Dead(VOID) {
   CHECK(Child.Connected[2]); /* the other pipe serves its port now */
   Machine[0]->Chatter();
   Play(100 * MS);
-  /* Nor after a restart of the adapter; the other pipe works. */
+  /* Nor after a restart of the adapter; the other pipe works.  An interrupt
+   * comes before the start and is still being looked at. */
   StopAdapter();
   CHECK(Receipt(L"Wom1DisplayExtDead") == 1);
   RtlZeroMemory(Source, sizeof(Source));
+  Second = 1;
+  CHECK(pthread_create(&second, NULL, SecondProcessor, NULL) == 0);
+  while (Second == 1)
+    usleep(100);
   CHECK(StartAdapter() == STATUS_SUCCESS);
+  CHECK(pthread_join(second, NULL) == 0 && Second == 4);
+  Second = 0;
   CHECK(Receipt(L"Wom1DisplayExtPipes") == 1 && Sources == 2);
   AskChildren();
   Vsync(TRUE);

@@ -207,6 +207,7 @@ struct DEX_ADAPTER {
   DXGKRNL_INTERFACE Windows;
   ULONG Units;
   DEX_UNIT *Unit[DCP_TABLE_MAX_PIPES];
+  volatile LONG InInterrupt; /* processors that may use a unit there */
   ULONGLONG SegmentBase, SegmentPhysical, SegmentBytes;
 
   KSPIN_LOCK FlipLock; /* only through DexFlipLock: any IRQL */

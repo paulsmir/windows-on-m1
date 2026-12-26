@@ -188,8 +188,10 @@ VOID DexPanelNotify(DEX_ADAPTER *Adapter,
 /* ---- vertical sync of the pipes ------------------------------------------------ */
 
 static VOID ArmTick(DEX_UNIT *unit, uint64_t next, uint64_t now) {
-  if (next != 0ull && unit->Tick != NULL)
-    (VOID)ExSetTimer(unit->Tick, -(LONGLONG)(next > now ? next - now : 1ull), 0,
+  PEX_TIMER tick = ReadPointerAcquire((PVOID volatile *)&unit->Tick);
+
+  if (next != 0ull && tick != NULL)
+    (VOID)ExSetTimer(tick, -(LONGLONG)(next > now ? next - now : 1ull), 0,
                      NULL);
 }
 

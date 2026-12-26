@@ -51,16 +51,23 @@ VOID DexRecord(PCWSTR Name, ULONG Value) {
   AdmissionRecordService(&G.Service, Name, Value);
 }
 
-DEX_ADAPTER *DexFind(const VOID *MiniportDeviceContext) {
+/* Also between a stop and the next start, when it has no units. */
+static DEX_ADAPTER *AdapterOf(const VOID *context) {
   ULONG i;
 
   for (i = 0u; i < DEX_MAX_STARTS; ++i) {
     DEX_ADAPTER *a = ReadPointerAcquire((PVOID volatile *)&G.Adapter[i]);
 
-    if (a != NULL && a->Panel == MiniportDeviceContext)
-      return a->Units != 0u ? a : NULL;
+    if (a != NULL && a->Panel == context)
+      return a;
   }
   return NULL;
+}
+
+DEX_ADAPTER *DexFind(const VOID *MiniportDeviceContext) {
+  DEX_ADAPTER *a = AdapterOf(MiniportDeviceContext);
+
+  return a != NULL && a->Units != 0u ? a : NULL;
 }
 
 /* ---- resources ------------------------------------------------------------- */
@@ -248,12 +255,15 @@ static VOID EndPipes(DEX_ADAPTER *a) {
   DexPortsStop(a);
 }
 
-/* The interrupt is gone too. */
+/* Nothing of them runs any more, except perhaps the interrupt routine. */
 static VOID FreePipes(DEX_ADAPTER *a) {
   const ULONG units = a->Units;
   ULONG i;
 
-  a->Units = 0u;
+  WriteULongRelease(&a->Units, 0u);
+  KeMemoryBarrier(); /* one that comes later finds none */
+  while (ReadAcquire(&a->InInterrupt) != 0)
+    YieldProcessor();
   for (i = 0u; i < units; ++i)
     DexUnitFree(a->Unit[i]);
 }
@@ -311,7 +321,6 @@ static NTSTATUS BeginPipes(ADMISSION_CONTEXT *panel,
   *units = 0u;
   if (a == NULL)
     return STATUS_INSUFFICIENT_RESOURCES;
-  FreePipes(a); /* of an earlier start */
   a->Device = windows->DeviceHandle;
   a->Windows = *windows;
   status = FindSegment(a);
@@ -349,10 +358,13 @@ static NTSTATUS APIENTRY DexStartDevice(PVOID MiniportDeviceContext,
                                         PDXGKRNL_INTERFACE Interface,
                                         PULONG Sources, PULONG Children) {
   ADMISSION_CONTEXT *panel = MiniportDeviceContext;
+  DEX_ADAPTER *a = AdapterOf(panel);
   DEX_RESOURCES found;
   NTSTATUS status, pipes;
   ULONG units;
 
+  if (a != NULL)
+    FreePipes(a); /* of an earlier start, ended by its stop */
   status = DexStartPanel(panel, StartInfo, Interface, Sources, Children, &found);
   DexRecord(L"Wom1DisplayExtHidden", found.Hidden);
   if (!NT_SUCCESS(status) || found.Hidden == 0u)
@@ -414,13 +426,18 @@ static NTSTATUS APIENTRY DexSetPowerState(PVOID Context, ULONG DeviceUid,
 }
 
 static BOOLEAN APIENTRY DexInterruptRoutine(PVOID Context, ULONG Message) {
-  const DEX_ADAPTER *a = DexFind(Context);
+  DEX_ADAPTER *a = AdapterOf(Context);
   BOOLEAN handled = FALSE;
-  ULONG i;
+  ULONG i, units;
 
-  /* Which line it is Windows does not say, so all are asked. */
-  for (i = 0u; a != NULL && i < a->Units; ++i)
-    handled = DexUnitInterrupt(a->Unit[i]) || handled;
+  if (a != NULL) {
+    InterlockedIncrement(&a->InInterrupt);
+    units = ReadULongAcquire(&a->Units);
+    /* Which line it is Windows does not say, so all are asked. */
+    for (i = 0u; i < units; ++i)
+      handled = DexUnitInterrupt(a->Unit[i]) || handled;
+    InterlockedDecrement(&a->InInterrupt);
+  }
   /* The panel's code knows two messages and treats them alike. */
   if (a != NULL && Message > 1u)
     Message = 0u;

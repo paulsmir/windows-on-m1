@@ -678,6 +678,8 @@ NTSTATUS DexUnitStart(DEX_UNIT *Unit) {
 }
 
 BOOLEAN DexUnitStop(DEX_UNIT *Unit) {
+  PEX_TIMER tick = Unit->Tick;
+
   if (Unit->Thread != NULL) {
     InterlockedExchange(&Unit->Stop, 1);
     DexUnitWake(Unit);
@@ -688,6 +690,11 @@ BOOLEAN DexUnitStop(DEX_UNIT *Unit) {
   }
   OsWaitInterrupt(Unit); /* one that has not seen the end may queue a DPC */
   (VOID)KeCancelTimer(&Unit->Timer);
+  /* Its routine may queue the DPC and set it once more; the latter does nothing
+   * for a timer that is being deleted, and this waits for the routine. */
+  WritePointerRelease((PVOID volatile *)&Unit->Tick, NULL);
+  if (tick != NULL)
+    (VOID)ExDeleteTimer(tick, TRUE, TRUE, NULL);
   KeFlushQueuedDpcs(); /* its DPCs and timers have ended */
   return !Unit->Pipe.Dead;
 }
@@ -695,8 +702,6 @@ BOOLEAN DexUnitStop(DEX_UNIT *Unit) {
 VOID DexUnitFree(DEX_UNIT *Unit) {
   ULONG i;
 
-  if (Unit->Tick != NULL)
-    (VOID)ExDeleteTimer(Unit->Tick, TRUE, TRUE, NULL);
   /* What a device may still read is not freed; the list is forgotten. */
   if (Unit->Made)
     (VOID)DcpBackendFree(&Unit->Backend);
