@@ -113532,3 +113532,17 @@ FAILURE: a black or damaged desktop, a lost or refused job. STOP: 0x116, a bugch
 RECOVERY: by SSH receipts and a capture first, then the value removed and a restart; without SSH the recovery guest; then 3131 with all 8 files, then 3123; emergency only 3113.
 Evidence: .local/experiments/EXP3342-vis and EXP3342-gdi1; captures stay local.
 - Launcher launch-kbd3342.sh sha256 c3af8963faa742dd (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 816f7d13d.
+
+EXP3342 HARDWARE ACTUAL 2026-12-26 (GDI acceleration, arm 1, Wom1GdiAccel=1, launch 05:52:23Z, 30.0.3132.0 on the standing pair)
+- Boot: desktop, network and SSH as always; launch contract equal; 0 bugchecks, no GPU reset, dwm 1404 and explorer 6340 the same processes to the end.
+- Receipts 2 minutes after the start: Wom1GdiSurface word 1 = 3, words 5 and 7 = 3 and 2; Wom1GdiJobs word 0 = 2, 21 calls, 6 GPU jobs, 15 drawn by the CPU, word 16 = 7 (a surface without a GPU mapping). Words 5, 7, 8, 11, 17 = 0.
+- Wom1GdiSurface words 36 and 37 = 121 and 1883: 1883 of 2004 staging groups are scattered 4 KiB system pages. UNKNOWN 3 of the sheet is answered: the staging surface does not fill 16 KiB groups, the CPU draws most jobs.
+- At the end: 1564 calls, 449 GPU jobs, 1298 drawn by the CPU, 1705 operations out of the reach of the GPU, operations seen 222 (BitBlt, ColorFill, Alpha, Stretch, Transparent, ClearType), words 5, 7, 8, 11, 17 still 0.
+- Picture: right. Against EXP3341 the scene captures differ by at most 1 in a colour channel (9040 of 1400000 pixels, only in the alpha blend and text area), wallpaper, taskbar, Start menu and menus the same. The console window opened at another place, its text is complete.
+- Speed of classic drawing: 100 full repaints 14258 ms (control 1835), 667 scroll steps 36152 ms (control 458), 66 resizes in 10 s (control 524), moves 3562 ms (control 3515).
+- Blt-model windows do not work. D3D10 and D3D11: the first Present fails with 0x887a0005, at 2560x1600 and 1280x720, ARM64, x64 and x86; flip model 60.94 frames per second as in the control. Wom1GdiSurface words 38 to 43 stay 0.
+- Cause of the D3D10/D3D11 failure, from the UMD trace and the source: dxgkrnl now gives the program the shared surface of the window (presentation-open succeeds, 1280x720, B8G8R8X8) and Present has a destination resource; _Present in build-native-asahi-state.py returns E_INVALIDARG for hDstResource != 0, before any kernel call. UNKNOWN 1 of the sheet is answered with yes.
+- D3D9: 4 of 5 blt cases hang in Present, the fifth is refused with 0x80004005. The hung programs cannot be ended: the process is marked as exited, one thread waits in the kernel (Executive). Five such processes stayed until the restart. The cause is OPEN; a DxgKrnl trace and the UMD trace of one case are in evidence/tr2.
+- dxv smoke: 6 PASS, 3 NOT_PROVABLE, 4 hung, 5 refused; control 15 PASS, 3 NOT_PROVABLE. dxv full, Counter-Strike and GravityMark not run.
+- Bench errors: the first trace task did not start (script policy); the stack of the hung child was not taken.
+Verdict: rejected as a switch for users in this package. The desktop is right with it, but blt windows break, D3D9 programs hang for good and classic drawing is 8 to 79 times slower. The value is removed in EXP3344.
