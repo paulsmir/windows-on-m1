@@ -113501,3 +113501,19 @@ EXP3343 HARDWARE BEFORE 2026-12-26T05:48:28Z (POOLZERO on 30.0.3132.0, the contr
 - HYPOTHESIS: 3132 can show foreign data. WHY THIS HYPOTHESIS: 1. the clearing of used pool memory is new in 3133 (arch/pool-zero); 2. 3132 has no field cleared_slots.
 - EXPECTED: a FAIL with secret words above 0. A PASS on 3132 means that the test does not tell the packages apart here. STOP: GPU reset, bugcheck, device removal.
 - RECOVERY: nothing is installed or changed; 3131 with all 8 files, then 3123.
+
+EXP3341 HARDWARE ACTUAL 2026-12-26 (GDI acceleration control, switch absent, 05:44Z to 05:48Z, boot EXP3338-vis)
+- Wom1GdiSurface word 1 = 0, all surface and present counters 0; Wom1GdiJobs absent. The same after all steps: the switch does not leak.
+- Window speed, own tool bltfps, D3D11, clear and Present(0): blt model 2560x1600 14.39, 14.38 (ARM64) and 14.36 (x64) frames per second, median 69.2 ms; blt model 1280x720 60.60; flip model 2560x1600 60.62. The screen showed the last colour each time.
+- Scene tool: 301 moves in 3515 ms, 524 resizes in 10 s, 100 full repaints in 1835 ms, 667 scroll steps in 458 ms. The scene after moving, after resizing and after minimise and restore is pixel for pixel equal to the first one (0 differing pixels). 13 captures.
+- dxv smoke: 15 PASS, 3 NOT_PROVABLE (independent flip), no failure; the 9 lines marked different are the windows that became visible since 3119.
+- Wom1PresentStaging after the smoke set: 1851 GPU jobs, 316 with a format change, 0 skipped, 0 failed. No reset, dwm 1408 unchanged.
+- Correction to the plan: the sheet named about 10 frames per second for a game; the own tool draws nothing but a clear, so its control value is 14.4.
+Verdict: control confirmed. Reference for EXP3342.
+
+EXP3343 HARDWARE ACTUAL 2026-12-26 (POOLZERO on 30.0.3132.0, 05:48Z to 05:50Z)
+- Planted word found: FAIL as wanted (secret=1).
+- wait=3000 twice and wait=0 once: PASS, zero=201326592 own=0 secret=0 other=0 each.
+- Not only the foreign mark, also the own mark of the process never came back: all memory was zero in 3132 too.
+- No reset, dwm unchanged.
+Verdict: hypothesis rejected for this test. In this state of the machine the test does not tell 3132 and 3133 apart; a PASS on 3133 alone will not prove the new clearing, the field cleared_slots has to show it.
