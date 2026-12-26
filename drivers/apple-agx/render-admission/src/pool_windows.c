@@ -2116,8 +2116,11 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolReclaim(ADMISSION_CONTEXT *Contex
 /* Clears used free slots before their next use, so that a commit, which runs
  * inside a page-table update, seldom has to. One short run per hold of the
  * pool lock: a free slot is always either available or being cleared under the
- * lock, so a waiting commit never misses it and never waits long. */
+ * lock, so a waiting commit never misses it. The lock is not fair: whoever
+ * asks first gets it, so without a gap this loop could take it again and again
+ * past a page-table update that waits for it and holds the G3 lock. */
 #define ADMISSION_POOL_CLEAN_RUN 8u       /* 512 KiB per hold */
+#define ADMISSION_POOL_CLEAN_GAP_US 50u   /* without the lock, after each */
 #define ADMISSION_POOL_CLEAN_GRANULES 512u /* 32 MiB per wake */
 static VOID AdmissionPoolCleanAhead(ADMISSION_POOL_RUNTIME *Pool) {
   ULONG left = ADMISSION_POOL_CLEAN_GRANULES;
@@ -2147,6 +2150,8 @@ static VOID AdmissionPoolCleanAhead(ADMISSION_POOL_RUNTIME *Pool) {
     AdmissionMemoryPoolUnlock(Pool->Context);
     if (!cleared) return;
     left -= count;
+    if (left == 0u || InterlockedCompareExchange(&Pool->Stopping, 0, 0) != 0) return;
+    KeStallExecutionProcessor(ADMISSION_POOL_CLEAN_GAP_US);
   }
 }
 

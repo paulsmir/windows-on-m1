@@ -65,7 +65,7 @@ static ADMISSION_CONTEXT context;
 static ADMISSION_POOL_GRANULE granules[N];
 static ULONGLONG candidates[N];
 static unsigned char *memory, *window, slab_used[SLABS];
-static int fd, locked, fail_mapping, fail_map_at;
+static int fd, locked, fail_mapping, fail_map_at, gaps, stop_after;
 static ULONGLONG cleared_bytes;
 
 static LARGE_INTEGER KeQueryPerformanceCounter(void *f) {
@@ -84,7 +84,18 @@ static ADMISSION_POOL_DEMAND *AdmissionMemoryPoolLock(ADMISSION_CONTEXT *c) {
   assert(!locked++);
   return &c->PoolDemand->Demand;
 }
-static void AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *c) { (void)c; assert(locked-- == 1); }
+static int holds; /* lock holds of the worker since the last gap */
+static void AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *c) {
+  (void)c;
+  assert(locked-- == 1);
+  assert(++holds == 1); /* never twice without a gap for the others */
+  if (stop_after && --stop_after == 0) c->PoolDemand->Stopping = 1;
+}
+static void KeStallExecutionProcessor(ULONG us) {
+  assert(!locked && us && us <= 50 && !context.PoolDemand->Stopping);
+  ++gaps;
+  holds = 0;
+}
 
 static ULONG AdmissionPoolWindowRange(ADMISSION_CONTEXT *c, ULONG cmd, ULONGLONG at,
                                       ULONGLONG pa, ULONGLONG bytes) {
@@ -123,6 +134,11 @@ static void *MmMapLockedPagesSpecifyCache(PMDL m, int a, int b, void *c, int d, 
 static void MmUnmapLockedPages(void *p, PMDL m) { (void)p; (void)m; }
 
 #include "pool_zero.inc"
+
+static void Worker(void) {
+  holds = 0;
+  AdmissionPoolCleanAhead(&pool);
+}
 
 static ADMISSION_POOL_SLAB *NewSlab(void *c) {
   ADMISSION_POOL_SLAB *s;
@@ -167,6 +183,7 @@ static void Reset(void) {
   pool.Slabs.ReserveCap = N;
   pool.Slabs.PrivateCap = 64;
   cleared_bytes = 0;
+  gaps = holds = stop_after = 0;
   fail_mapping = fail_map_at = 0;
 }
 
@@ -208,7 +225,7 @@ static void test_other_process_reads_zero(int worker, int mapping_fails) {
   End(&p2);
   assert(pool.Slabs.DirtyFree == Dirty() && Dirty() == 32);
   fail_mapping = mapping_fails;
-  if (worker) AdmissionPoolCleanAhead(&pool);
+  if (worker) Worker();
   Place(&p1, 0, 4); /* its own old address, no Fill */
   assert(Holds(0, 4, 0));
   if (worker && !mapping_fails)
@@ -255,7 +272,7 @@ static void test_random(unsigned seed) {
       }
     } else if (what < 8) {
       fail_mapping = (r >> 50) % 4u == 0;
-      AdmissionPoolCleanAhead(&pool);
+      Worker();
     } else if (what == 8) {
       ADMISSION_POOL_PRIVATE *l = &lease[i & 7u];
       if (l->Slab) {
@@ -290,10 +307,15 @@ static void test_worker_bounds(void) {
   Write(0, 64, 1);
   End(&a);
   pool.Stopping = 1;
-  AdmissionPoolCleanAhead(&pool);
+  Worker();
   assert(pool.AheadZeroGranules == 0 && Dirty() == 64);
+  /* Stop arrives during a run: no gap and no other run after it. */
   pool.Stopping = 0;
-  AdmissionPoolCleanAhead(&pool);
+  stop_after = 2;
+  Worker();
+  assert(pool.AheadZeroGranules == 2 * ADMISSION_POOL_CLEAN_RUN && gaps == 1);
+  pool.Stopping = 0;
+  Worker();
   assert(Dirty() == 0 && pool.AheadZeroGranules == 64 &&
          pool.AheadZeroUs == 64 / ADMISSION_POOL_CLEAN_RUN && pool.StageExact);
 }
