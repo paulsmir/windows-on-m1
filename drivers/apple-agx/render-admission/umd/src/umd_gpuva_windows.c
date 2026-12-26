@@ -1502,7 +1502,7 @@ int AdmissionUmdGpuvaWaitLastUse(ADMISSION_UMD_DEVICE *device, uint64_t fence) {
 }
 
 /* The temporary lock of a staging copy, *two: with pfnLock2Cb (umd_lock2.h).
- * A borrowed copy has other devices. While one of them holds it the one way,
+ * A shared copy has other devices. While one of them holds it the one way,
  * Windows refuses the other: then the lock is tried that way. */
 static HRESULT staging_lock(ADMISSION_UMD_DEVICE *device,
                             const ADMISSION_UMD_SCREEN_BUFFER *slot, UINT site,
@@ -1518,10 +1518,8 @@ static HRESULT staging_lock(ADMISSION_UMD_DEVICE *device,
   AdmissionUmdLockBegin(&record,device,slot,site,lock->hAllocation,lock->Flags.Value);
   HRESULT hr=device->KernelCallbacks->pfnLockCb(device->RuntimeDevice.handle,lock);
   AdmissionUmdLockEnd(&record,device,hr);
-  if(FAILED(hr) && way==ADMISSION_UMD_LOCK2_WAY_OLD && slot->Borrowed && !device->DrawTerminal &&
-     device->KernelCallbacks->pfnLock2Cb && device->KernelCallbacks->pfnUnlock2Cb &&
-     AdmissionUmdGpuvaWaitLastUse(device,slot->LastUseFence) &&
-     AdmissionUmdScreenLock2(device,slot,site,lock)) {
+  if(FAILED(hr) && way==ADMISSION_UMD_LOCK2_WAY_OLD &&
+     AdmissionUmdScreenLock2Shared(device,slot,site,slot->LastUseFence,lock)) {
     *two=true;return S_OK;
   }
   return hr;

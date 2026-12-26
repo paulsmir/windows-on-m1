@@ -283,7 +283,7 @@ static inline int InterlockedIncrement(volatile int *v) { return __sync_add_and_
 struct CB {''')
         prefix = prefix.replace('HRESULT(*pfnEvictCb)(HANDLE,const D3DDDICB_EVICT*);',
                                 'HRESULT(*pfnEvictCb)(HANDLE,const D3DDDICB_EVICT*); HRESULT(*pfnLockCb)(HANDLE,D3DDDICB_LOCK*); HRESULT(*pfnUnlockCb)(HANDLE,D3DDDICB_UNLOCK*);')
-        prefix = prefix.replace('UINT Magic; ADMISSION_UMD_SLOT_ARRAY<SLOT,16> ScreenBuffers', 'HRESULT LastScreenError; UINT Lock2Mode; volatile int Lock2Refused, Lock2Ingress; volatile unsigned long long *RenderFenceAddress; volatile long long RenderCompletedFence; BOOL DirectCpuPool; ADAPTER *Adapter; HANDLE KernelContext; UINT Magic; ADMISSION_UMD_SLOT_ARRAY<SLOT,16> ScreenBuffers')
+        prefix = prefix.replace('UINT Magic; ADMISSION_UMD_SLOT_ARRAY<SLOT,16> ScreenBuffers', 'HRESULT LastScreenError; UINT Lock2Mode; volatile int Lock2Refused, Lock2RefusedTotal, Lock2Ingress; volatile unsigned long long *RenderFenceAddress; volatile long long RenderCompletedFence; BOOL DirectCpuPool; ADAPTER *Adapter; HANDLE KernelContext; UINT Magic; ADMISSION_UMD_SLOT_ARRAY<SLOT,16> ScreenBuffers')
         prefix = prefix.replace('struct CB {', 'struct ADAPTER { UINT Magic; struct { HANDLE handle; } RuntimeAdapter; };\nstruct D3DDDICB_ESCAPE { HANDLE hDevice,hContext; void *pPrivateDriverData; UINT PrivateDriverDataSize; };\nstruct CB {')
         prefix = prefix.replace('HRESULT(*pfnUnlockCb)(HANDLE,D3DDDICB_UNLOCK*);', 'HRESULT(*pfnUnlockCb)(HANDLE,D3DDDICB_UNLOCK*); HRESULT(*pfnEscapeCb)(HANDLE,D3DDDICB_ESCAPE*); HRESULT(*pfnLock2Cb)(HANDLE,D3DDDICB_LOCK2*); HRESULT(*pfnUnlock2Cb)(HANDLE,D3DDDICB_UNLOCK2*);')
         prefix += '#include "apple_agx_g3_copy_abi.h"\n#define ADMISSION_UMD_ADAPTER_MAGIC 0x66u\n#define AppleAgxG3WalkLeafAbsent 1u\n#define AppleAgxG3WalkLeafNotPublished 2u\n'
@@ -304,7 +304,7 @@ struct CB {''')
         funcs += '\n' + function(gpu,'AdmissionUmdGpuvaRestoreCpuMapResidency',required=False)
         funcs += '\n' + function(gpu,'placement_query') + '\n' + function(gpu,'AdmissionUmdGpuvaDeferCpuPoolMap')
         funcs += '\n' + function(gpu,'AdmissionUmdGpuvaValidateCpuPoolMap',required=False)
-        funcs += '\n' + '\n'.join(function(screen,n) for n in ('AdmissionUmdScreenUnlock','AdmissionUmdScreenLock2Way','AdmissionUmdScreenLock2','AdmissionUmdScreenCpuAllocation','AdmissionUmdScreenFind','AdmissionUmdScreenMapBuffer','AdmissionUmdScreenUnmapBuffer'))
+        funcs += '\n' + '\n'.join(function(screen,n) for n in ('AdmissionUmdScreenUnlock','AdmissionUmdScreenLock2Way','AdmissionUmdScreenLock2','AdmissionUmdScreenLock2Shared','AdmissionUmdScreenCpuAllocation','AdmissionUmdScreenFind','AdmissionUmdScreenMapBuffer','AdmissionUmdScreenUnmapBuffer'))
         with tempfile.TemporaryDirectory(prefix='t6b-residency-') as tmp:
             src,exe=Path(tmp)/'test.cpp',Path(tmp)/'test'
             src.write_text(prefix+extra.replace('@@PRODUCTION@@',funcs))

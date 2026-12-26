@@ -65,7 +65,8 @@ static HRESULT lock_cb(void *, D3DDDICB_LOCK *l) { assert(!held); ++olds; held =
 static HRESULT unlock_cb(void *, D3DDDICB_UNLOCK *) { return fail_unlock ? -1 : 0; }
 struct CALLBACKS { HRESULT (*pfnLockCb)(void *, D3DDDICB_LOCK *); HRESULT (*pfnUnlockCb)(void *, D3DDDICB_UNLOCK *); void *pfnLock2Cb, *pfnUnlock2Cb; };
 struct ADMISSION_UMD_SCREEN_BUFFER { BOOL Mapped, Borrowed, WriteWatch; PVOID LockedBase; BYTE *PrivateStaging;
-  D3DKMT_HANDLE StagingAllocation; unsigned long long Bytes; ADMISSION_UMD_STAGING_SYNC Sync; unsigned long long Token; ADMISSION_UMD_CPU_ACCESS CpuAccess; BOOL Lock2Held; unsigned long long LastUseFence; };
+  D3DKMT_HANDLE StagingAllocation; unsigned long long Bytes; ADMISSION_UMD_STAGING_SYNC Sync; unsigned long long Token; ADMISSION_UMD_CPU_ACCESS CpuAccess; BOOL Lock2Held, FailedCpuLock; UINT Flags; unsigned long long LastUseFence; };
+enum { AppleAgxWin32BufferShareable = 0x100 };
 struct ADMISSION_UMD_DEVICE { const CALLBACKS *KernelCallbacks; struct { void *handle; } RuntimeDevice;
   int ScreenBufferLock; BOOL DrawTerminal; ADMISSION_UMD_SCREEN_BUFFER *Watched; };
 /* the kernel: one lock kind at a time, each with its own unlock */
@@ -90,6 +91,7 @@ typedef void VOID; typedef unsigned long long APPLE_AGX_U64;
 static ADMISSION_UMD_SCREEN_BUFFER *AdmissionUmdScreenFind(ADMISSION_UMD_DEVICE *d, APPLE_AGX_U64 token) {
   return d->Watched && d->Watched->Token==token ? d->Watched : nullptr;
 }
+typedef unsigned long long ULONGLONG;
 @@EVENT@@
 @@FUNCS@@
 int main() {
@@ -148,7 +150,9 @@ int main() {
   /* A copy of several devices, held the new way by another one: the old way is refused. */
   int some=0;cb.pfnLock2Cb=cb.pfnUnlock2Cb=&some;
   fresh();way=ADMISSION_UMD_LOCK2_WAY_OLD;slot.Borrowed=TRUE;fail_lock=true;assert(staging_unchanged(&device,&slot)==1 && olds==1 && twos==1 && un_two==1 && !held);
-  fresh();slot.Borrowed=FALSE;fail_lock=true;assert(staging_unchanged(&device,&slot)==0 && olds==1 && !twos);
+  fresh();slot.Flags=AppleAgxWin32BufferShareable;fail_lock=true;assert(staging_unchanged(&device,&slot)==1 && olds==1 && twos==1 && waited==1 && un_two==1 && !held);
+  fresh();slot.Flags=AppleAgxWin32BufferShareable;fail_lock=wait_fails=true;assert(staging_unchanged(&device,&slot)==0 && olds==1 && !twos);
+  fresh();fail_lock=true;assert(staging_unchanged(&device,&slot)==0 && olds==1 && !twos);
   puts("EXP1083 staging write watch: PASS");
   return 0;
 }
@@ -169,7 +173,7 @@ class StagingWriteWatch(unittest.TestCase):
             event = extract(screen, 'AdmissionUmdScreenCpuAccessEvent')
             # EXP1918U3 live rows: the receipt itself is covered by test_umd_cpu_access
             event = ('static void AdmissionUmdScreenCpuAccessReceipt(ADMISSION_UMD_DEVICE *, '
-                     'const ADMISSION_UMD_SCREEN_BUFFER *, HRESULT, UINT) {}\n') + event
+                     'const ADMISSION_UMD_SCREEN_BUFFER *, HRESULT, UINT) {}\n') + event + '\n' + extract(screen, 'AdmissionUmdScreenLock2Shared')
             src.write_text(BODY.replace('@@FUNCS@@', funcs).replace('@@EVENT@@', event))
             built = subprocess.run(['clang++', '-std=c++17', '-include', str(ROOT/'tests/d3d12_wait_disabled_fixture.h'), '-Wall', '-Wextra', '-Wno-unused-function',
                                     '-Wno-missing-field-initializers', '-I', str(INC),

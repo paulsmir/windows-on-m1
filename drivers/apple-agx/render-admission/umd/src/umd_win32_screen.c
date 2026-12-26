@@ -111,13 +111,31 @@ BOOL AdmissionUmdScreenLock2(ADMISSION_UMD_DEVICE *Device,
   if (SUCCEEDED(result))
     (void)AdmissionUmdScreenUnlock(Device, Lock->hAllocation, TRUE);
   {
-    UINT values[2];
+    /* {allocation, refusals in a row, in all}: the first four, then each time
+     * their number has doubled. With deferred work every map asks again. */
+    UINT values[3];
     values[0] = Lock->hAllocation;
     values[1] = (UINT)InterlockedIncrement(&Device->Lock2Refused);
-    AdmissionUmdDiagnostic("reject-lock2", SUCCEEDED(result) ? E_FAIL : result,
-                           values, ARRAYSIZE(values));
+    values[2] = (UINT)InterlockedIncrement(&Device->Lock2RefusedTotal);
+    if (values[2] <= 4u || (values[2] & (values[2] - 1u)) == 0u)
+      AdmissionUmdDiagnostic("reject-lock2", SUCCEEDED(result) ? E_FAIL : result,
+                             values, ARRAYSIZE(values));
   }
   return FALSE;
+}
+
+/* pfnLockCb failed, by the rule of this device. A shared buffer has other
+ * devices, and one of them may hold it with pfnLock2Cb, which refuses the old
+ * way until it lets go: one try that way. TRUE: as AdmissionUmdScreenLock2. */
+BOOL AdmissionUmdScreenLock2Shared(ADMISSION_UMD_DEVICE *Device,
+                                   const ADMISSION_UMD_SCREEN_BUFFER *Buffer,
+                                   UINT Site, ULONGLONG LastUse,
+                                   D3DDDICB_LOCK *Lock) {
+  return (Buffer->Borrowed || (Buffer->Flags & AppleAgxWin32BufferShareable)) &&
+      !Buffer->FailedCpuLock && !Device->DrawTerminal &&
+      Device->KernelCallbacks->pfnLock2Cb && Device->KernelCallbacks->pfnUnlock2Cb &&
+      AdmissionUmdGpuvaWaitLastUse(Device, LastUse) &&
+      AdmissionUmdScreenLock2(Device, Buffer, Site, Lock);
 }
 #endif
 
@@ -1677,6 +1695,11 @@ static int AdmissionUmdScreenMapBuffer(void *Context, APPLE_AGX_U64 Token,
           device->RuntimeDevice.handle, &lock);
 #ifdef APPLE_AGX_GPUVA_WINSYS
       if (old) AdmissionUmdLockEnd(&record, device, result);
+      if (old && FAILED(result) && lockWay == ADMISSION_UMD_LOCK2_WAY_OLD &&
+          AdmissionUmdScreenLock2Shared(device, buffer, AgxWaitLock, lastUse, &lock)) {
+        lock2 = TRUE;
+        result = S_OK;
+      }
       AdmissionUmdSlowWaitEnd(device, AgxSlowWaitLock, 0u, Token, slow_start);
       (void)AdmissionUmdWaitOutside(device, 0);
 #endif

@@ -308,6 +308,7 @@ typedef struct _ADMISSION_UMD_DEVICE {
   BOOL HeapStaging;
   UINT Lock2Mode; /* ADMISSION_UMD_LOCK2_* (umd_lock2.h) */
   volatile LONG Lock2Refused; /* in a row */
+  volatile LONG Lock2RefusedTotal;
   volatile LONG Lock2Ingress; /* a queue has deferred work: pfnLock2Cb for all (umd_lock2.h) */
   BOOL DirectCpuPool; /* RC25: opt-in canonical WC maps with pool proof */
 #ifdef APPLE_AGX_NATIVE_STAGING
@@ -691,6 +692,12 @@ int AdmissionUmdScreenLock2Way(const ADMISSION_UMD_DEVICE *Device,
 BOOL AdmissionUmdScreenLock2(ADMISSION_UMD_DEVICE *Device,
                              const ADMISSION_UMD_SCREEN_BUFFER *Buffer,
                              UINT Site, D3DDDICB_LOCK *Lock);
+#endif
+#ifdef APPLE_AGX_GPUVA_WINSYS
+BOOL AdmissionUmdScreenLock2Shared(ADMISSION_UMD_DEVICE *Device,
+                                   const ADMISSION_UMD_SCREEN_BUFFER *Buffer,
+                                   UINT Site, ULONGLONG LastUse,
+                                   D3DDDICB_LOCK *Lock);
 #endif
 HRESULT AdmissionUmdScreenUnlock(ADMISSION_UMD_DEVICE *Device,
                                  D3DKMT_HANDLE Allocation, BOOL Lock2);

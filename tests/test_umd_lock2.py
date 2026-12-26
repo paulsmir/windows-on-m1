@@ -26,17 +26,22 @@ from test_umd_deallocated_slot_no_evict import function
 
 SCREEN = (GPUVA.parent / 'umd_win32_screen.c').read_text()
 
-BODY = '#define _WIN64 1\n' + residency.EXTRA[:residency.EXTRA.index('int main() {')] + r'''
+BODY = '#define _WIN64 1\n' + r'''static unsigned lock2_rejects;
+static void told(const char *name) { if (!strcmp(name, "reject-lock2")) ++lock2_rejects; }
+#define AdmissionUmdDiagnostic(name, ...) told(name)
+''' + residency.EXTRA[:residency.EXTRA.index('int main() {')] + r'''
 static int kind; /* what the kernel holds: 0 none, 1 Lock, 2 Lock2 */
 static unsigned one, two, un1, un2, refuse2, null2, placed_out, unpublished;
 static unsigned long long gpu, busy_until; /* the work that uses the buffer */
+static unsigned refuse1; /* another device holds it with pfnLock2Cb */
 static HRESULT k_lock(HANDLE, D3DDDICB_LOCK *r) {
+ if (refuse1) { ++one; ++locks; return E_FAIL; }
  assert(!kind && lock_outside); ++one; ++locks; gpu = gpu < busy_until ? busy_until : gpu; /* it waits */
  kind = 1; r->pData = data; return S_OK; }
 static HRESULT k_unlock(HANDLE, D3DDDICB_UNLOCK *r) {
  assert(kind == 1 && r->NumAllocations == 1 && *r->phAllocations == 0x100); ++un1; if (fail_unlock) return E_FAIL; kind = 0; return S_OK; }
 static HRESULT k_lock2(HANDLE, D3DDDICB_LOCK2 *r) {
- assert(!kind && lock_outside && r->hAllocation == 0x100 && !r->Flags.Value); ++two; locks += !refuse2 && !null2;
+ assert(!kind && lock_outside && r->hAllocation == 0x100 && !r->Flags.Value); ++two; locks += !refuse2 && !null2 && !refuse1; /* one interval for both tries */
  assert(gpu != ~0ull && gpu >= busy_until && "Lock2 on a buffer the GPU still uses");
  if (refuse2) return E_FAIL; kind = 2; r->pData = null2 ? NULL : data; return S_OK; }
 static HRESULT k_unlock2(HANDLE, D3DDDICB_UNLOCK2 *r) {
@@ -62,7 +67,7 @@ struct Bench {
   d.KernelContext = (HANDLE)2; d.RuntimeDevice.handle = (HANDLE)3; d.RenderFenceAddress = &gpu; d.Lock2Mode = mode; current = &d;
   s.Active = TRUE; s.Token = 10; s.KernelAllocation = 0x100; s.SystemDirect = TRUE; s.Bytes = 65536; s.Flags = 3; s.CanonicalGpuVa = 0x10000; s.Resident = TRUE;
   kind = 0; one = two = un1 = un2 = refuse2 = null2 = placed_out = unpublished = locks = lock_receipts = queries = touches = 0; gpu = 100; busy_until = 0;
-  own_waits = lost = 0;
+  own_waits = lost = refuse1 = 0;
   reject_pool = escape_fail = fail_unlock = deferred = touch_fail = touch_refuse = false; }
  int map() { return AdmissionUmdScreenMapBuffer(&d, 10, 0, 4, 3, &address); }
  int unmap() { return AdmissionUmdScreenUnmapBuffer(&d, 10); }
@@ -105,6 +110,13 @@ int main() {
  { Bench b(0); b.d.Lock2Ingress = 1; b.s.LastUseFence = busy_until = 101; lost = 1; assert(!b.map() && !one && !two && !kind && !b.s.Transition && !b.s.Mapped); }
  { Bench b(0); b.d.Lock2Ingress = 1; refuse2 = 1; b.way(1, 1); }                                    /* another device holds it the old way */
  { Bench b(0); assert(b.map() && kind == 1); b.d.Lock2Ingress = 1; assert(b.unmap() && un1 == 1 && !un2); } /* mapped before */
+ /* this device goes the old way and another one holds the shared buffer the new way */
+ for (unsigned kind_of = 0; kind_of < 2; ++kind_of) { Bench b(0); if (kind_of) b.s.Borrowed = TRUE; else b.s.Flags |= AppleAgxWin32BufferShareable;
+   refuse1 = 1; b.s.LastUseFence = busy_until = 101; one = two = un1 = un2 = 0;
+   assert(b.map() && b.s.Lock2Held && kind == 2 && one == 1 && two == 1 && own_waits == 1 && b.unmap() && !kind && un2 == 1 && !un1); }
+ { Bench b(0); refuse1 = 1; assert(!b.map() && one == 1 && !two && !kind && !b.s.Lock2Held); }        /* its own buffer: a plain failure */
+ { Bench b(0); b.s.Flags |= AppleAgxWin32BufferShareable; refuse1 = refuse2 = 1; assert(!b.map() && one == 1 && two == 1 && !kind); }
+ { Bench b(0); b.d.Lock2Ingress = 1; refuse2 = 1; lock2_rejects = 0; for (int i = 0; i < 1000; ++i) b.way(1, 1); assert(lock2_rejects == 4 + 7); } /* 8 to 512 */
  puts("lock2: PASS");
 }
 '''

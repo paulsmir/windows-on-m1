@@ -20,6 +20,8 @@ class WaitWiring(unittest.TestCase):
 #include <cassert>
 #include "agx_win32_wait.h"
 #define S_OK 0
+#define TRUE 1
+#define FAILED(h) ((h)<0)
 #define E_FAIL -1
 #define SUCCEEDED(h) ((h)>=0)
 typedef int BOOL;
@@ -41,6 +43,7 @@ static int cb(void *,Lock *p){assert(standing);++calls;p->pData=(void *)22;retur
 struct Callbacks {int (*pfnLockCb)(void *,Lock *);};
 struct Device {Callbacks *KernelCallbacks;struct {void *handle;}RuntimeDevice;};
 static bool AdmissionUmdScreenLock2(Device *,unsigned *,unsigned,Lock *){assert(!"the switch is off");return false;}
+static bool AdmissionUmdScreenLock2Shared(Device *,unsigned *,unsigned,unsigned long long,Lock *){return false;} /* its own buffer */
 static int AdmissionUmdGpuvaWaitLastUse(Device *,unsigned long long){assert(!"nothing deferred");return 0;}
 static void test(void *privateStaging){
  bool lock2=false;int lockWay=ADMISSION_UMD_LOCK2_WAY_OLD;unsigned long long lastUse=9;Lock lock={};lock.Flags.Value=16;int result=-1;Callbacks callbacks{cb};Device d{&callbacks,{}};Device *device=&d;unsigned *buffer=&::buffer;
