@@ -743,6 +743,10 @@ NTSTATUS AdmissionGpuvaG3BrokerTable(
   RtlZeroMemory(entry->Memory.CpuAddress, 0x4000u);
   KeMemoryBarrier();
   entry->OriginalIpa = original_ipa;
+  entry->CopiedEpoch = 0;
+  InterlockedOr((volatile LONG *)&process->State->LeafWork.TablePages[
+                    APPLE_AGX_GPUVA_G3_TABLE_PAGE_WORD(original_ipa >> 14)],
+                (LONG)(1u << ((original_ipa >> 14) & 31u)));
   entry->Next = process->TableShadows;
   process->TableShadows = entry;
   {
@@ -759,17 +763,31 @@ Invalid:
   return STATUS_INVALID_ADDRESS;
 }
 
+/* Copies the broker's table back to VidMm's page: its entries [first, first +
+ * count) if that is all that can differ, else the whole page. The source is
+ * not cached, so every byte counts (EXP3334: 64 us for a whole page). */
 NTSTATUS AdmissionGpuvaG3MirrorTable(
     ADMISSION_G3_PROCESS *process, ULONGLONG original_ipa,
-    PVOID original_cpu_address) {
+    PVOID original_cpu_address, UINT first, UINT count) {
   ADMISSION_G3_TABLE_SHADOW *entry;
-  if (process == NULL || original_cpu_address == NULL)
+  LONGLONG epoch;
+  if (process == NULL || original_cpu_address == NULL || first > 2048u ||
+      count > 2048u - first)
     return STATUS_INVALID_PARAMETER;
   for (entry = process->TableShadows; entry != NULL; entry = entry->Next)
     if (entry->OriginalIpa == original_ipa &&
         entry->Memory.CpuAddress != NULL) {
-      RtlCopyMemory(original_cpu_address, entry->Memory.CpuAddress, 0x4000u);
+      epoch = InterlockedCompareExchange64(
+          &process->State->LeafWork.CopyEpoch, 0, 0) + 1;
+      if (entry->CopiedEpoch != epoch) {
+        first = 0u;
+        count = 2048u;
+      }
+      RtlCopyMemory((PUCHAR)original_cpu_address + first * sizeof(ULONGLONG),
+                    (PUCHAR)entry->Memory.CpuAddress + first * sizeof(ULONGLONG),
+                    count * sizeof(ULONGLONG));
       KeMemoryBarrier();
+      entry->CopiedEpoch = epoch;
       return STATUS_SUCCESS;
     }
   return STATUS_INVALID_ADDRESS;

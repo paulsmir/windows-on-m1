@@ -92,6 +92,8 @@ static BOOLEAN AdmissionG3RetireSystemSubtree(ADMISSION_G3_PROCESS *process,
   ADMISSION_G3_TABLE_SHADOW *shadow;
   if (!table_ipa || table_ipa == process->Graph.RootIpa) return TRUE;
   if (depth > 2u) return FALSE;
+  /* Clears leaves of tables that this update does not copy back. */
+  InterlockedIncrement64(&process->State->LeafWork.CopyEpoch);
   for (edge = process->Graph.Parents; edge; edge = edge->Next)
     if (edge->AuxIpa == table_ipa && !edge->SystemRetired &&
         edge->Ipa != retired_parent) return TRUE;
@@ -1640,6 +1642,25 @@ static NTSTATUS AdmissionG3EncodeVirtualPaging(
       STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
 }
 
+/* A write of the paging or GDI executor to the local segment, called before
+ * and after it. One into a page that ever held a table ends the copy epoch. */
+static VOID AdmissionG3NoteLocalWrite(ADMISSION_CONTEXT *adapter,
+    ULONGLONG ipa, UINT segment, UINT bytes) {
+  ADMISSION_G3_STATE *state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
+  ULONGLONG page, last;
+  if (state == NULL || segment != ADMISSION_MEMORY_LOCAL_SEGMENT) return;
+  last = (ipa + bytes - 1u) >> 14;
+  for (page = ipa >> 14; page <= last; ++page) {
+    LONG pages = InterlockedCompareExchange((volatile LONG *)
+        &state->LeafWork.TablePages[APPLE_AGX_GPUVA_G3_TABLE_PAGE_WORD(page)],
+        0, 0);
+    if (((ULONG)pages >> (page & 31u)) & 1u) {
+      InterlockedIncrement64(&state->LeafWork.CopyEpoch);
+      return;
+    }
+  }
+}
+
 static NTSTATUS AdmissionG3MapPagingIpa(
     ADMISSION_CONTEXT *adapter, const ADMISSION_SCANOUT_MEMORY_VIEW *view,
     ULONGLONG ipa, UINT segment, UINT bytes, PUCHAR *address,
@@ -1729,6 +1750,8 @@ NTSTATUS AdmissionG3ExecuteVirtualPaging(
       record->DestinationIpa, record->DestinationSegment, record->Bytes,
       &destination, &destination_mapping);
   if (!NT_SUCCESS(status)) return status;
+  AdmissionG3NoteLocalWrite(adapter, record->DestinationIpa,
+                            record->DestinationSegment, record->Bytes);
   if (record->Kind == AdmissionPagingVirtualTransfer) {
     status = AdmissionG3MapPagingIpa(adapter, &view,
         record->SourceIpa, record->SourceSegment, record->Bytes,
@@ -1747,6 +1770,8 @@ NTSTATUS AdmissionG3ExecuteVirtualPaging(
         destination[index] = value[record->PatternOffset + index];
   }
   KeMemoryBarrier();
+  AdmissionG3NoteLocalWrite(adapter, record->DestinationIpa,
+                            record->DestinationSegment, record->Bytes);
   if (source_mapping != NULL) MmUnmapIoSpace(source_mapping,
       ((SIZE_T)(record->SourceIpa & 0xfffu) + record->Bytes + 0xfffu) &
           ~(SIZE_T)0xfffu);
@@ -1786,6 +1811,9 @@ static unsigned char *AdmissionG3GdiCpuPage(void *opaque, unsigned long long va,
           APPLE_AGX_GDI_CPU_PAGE_BYTES - (UINT)(ipa & 0xfffu), &address,
           &cpu->Mapping[role])))
     return NULL;
+  if (role == APPLE_AGX_GDI_CPU_DESTINATION)
+    AdmissionG3NoteLocalWrite(adapter, ipa, segment,
+        APPLE_AGX_GDI_CPU_PAGE_BYTES - (UINT)(ipa & 0xfffu));
   return address;
 }
 
@@ -2204,6 +2232,7 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *adapter,
   ULONGLONG *table_words;
   UINT limit;
   UINT word_index;
+  UINT copy_first, copy_count;
   UINT wait_ms;
   const UINT job_wait_limit_ms = 3000u; /* > TdrDelay (2 s) */
   LARGE_INTEGER delay;
@@ -2543,6 +2572,9 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *adapter,
     for (table = process->Graph.Tables; table != NULL; table = table->Next)
       if (table->Ipa == table_ipa &&
           table->Level == 2u - update->PageTableLevel) break;
+    /* VidMm may have used the page for something else since its last copy. */
+    if (table == NULL || update->Flags.InitialUpdate)
+      InterlockedIncrement64(&state->LeafWork.CopyEpoch);
     if (table == NULL) {
       for (word_index = 0u; word_index < 0x4000u / sizeof(*table_words);
            ++word_index) {
@@ -2576,10 +2608,20 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *adapter,
                                          &failure);
       }
     }
+    if (update->PageTableLevel == 0u) {
+      /* 16-KiB leaves: all that this update can have changed. */
+      UINT scale = update->Flags.Use64KBPages ? 16u : 1u;
+      copy_first = update->StartIndex * scale / 4u;
+      copy_count = ((update->StartIndex + update->NumPageTableEntries) * scale +
+                    3u) / 4u - copy_first;
+    } else {
+      copy_first = 0u;
+      copy_count = 2048u;
+    }
     phase = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
     if (NT_SUCCESS(status) &&
         !NT_SUCCESS(AdmissionGpuvaG3MirrorTable(
-            process, original_table_ipa, table_words)))
+            process, original_table_ipa, table_words, copy_first, copy_count)))
       status = AdmissionG3RejectPaging(&failure,
           AdmissionG3PagingFailureTableMirror, MAXULONG, NULL, 0ULL,
           STATUS_DEVICE_HARDWARE_ERROR);

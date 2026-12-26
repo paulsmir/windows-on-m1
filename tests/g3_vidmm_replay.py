@@ -51,7 +51,7 @@ FUNCTIONS = {
         "AdmissionG3LeafHandle", "AdmissionG3GcSegment", "AdmissionG3GcCount", "AdmissionG3LeafGpuPrivate", "AdmissionG3GroupComplete", "AdmissionG3MapGroupRun", "AdmissionG3UpdateLeaf", "AdmissionG3RecordLeaf", "AdmissionG3RecordLeafEarly", "AdmissionG3FindPagingEdge",
         "AdmissionG3ResolveLogicalVa", "AdmissionG3SnapshotAperture",
         "AdmissionG3EncodeVirtualPaging",
-        "AdmissionG3MapPagingIpa", "AdmissionG3FillPattern", "AdmissionG3ExecuteVirtualPaging",
+        "AdmissionG3NoteLocalWrite", "AdmissionG3MapPagingIpa", "AdmissionG3FillPattern", "AdmissionG3ExecuteVirtualPaging",
         "AdmissionG3NotePagingWait", "AdmissionG3SnapPagingWait", "AdmissionG3LiveWaitSnapshot", "AdmissionG3LiveTable", "AdmissionG3LiveUpdateReason", "AdmissionGpuvaG3NoteAllocationPaging", "AdmissionGpuvaG3BuildPagingBuffer",
     ],
     "work_queue_windows.c": ["AdmissionGdiCpuHoldsContext"],
@@ -150,6 +150,7 @@ def generate(revision=None, function_revisions=None):
                     "AdmissionG3ResolveLogicalVa",
                     "AdmissionG3SnapshotAperture",
                     "AdmissionG3EncodeVirtualPaging",
+                    "AdmissionG3NoteLocalWrite",
                     "AdmissionG3MapPagingIpa",
                     "AdmissionG3FillPattern",
                     "AdmissionG3ExecuteVirtualPaging"):
@@ -235,6 +236,8 @@ def main(revision=None, function_revisions=None, old_context_flags=False):
                 "apple_agx_g4_builder.c", "apple_agx_render_template.generated.c",
                 "apple_agx_render_template_rebase.c", "apple_agx_render_template_vm_slot.c",
                 "apple_agx_relocation.c", "apple_agx_exp208_adapter.c")]
+        if os.environ.get("G3_REPLAY_TABLE_COPY"):
+            command[1:1] = ["-O1", "-fsanitize=address,undefined"]
         if os.environ.get("G3_REPLAY_R132") or os.environ.get("G3_REPLAY_R133"):
             command[1:1] = ["-fsanitize=address,undefined"]
         if any(os.environ.get(k) for k in ("G3_REPLAY_R134", "G3_REPLAY_R135", "G3_REPLAY_R137", "G3_REPLAY_R145")):
