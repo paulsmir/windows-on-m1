@@ -110,7 +110,16 @@ int main(int,char**argv){
  if(on){/* the device is lost while the application waits for the bridge: the wait ends */
   Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{51})==S_OK);
   std::thread later([&]{Sleep(50);{std::lock_guard<std::recursive_mutex> o(owner.lock);owner.result=DXGI_ERROR_DEVICE_HUNG;}cpu_signal(f,1);});
-  present(q,nullptr,1);later.join();q.gone();}
+  present(q,nullptr,1);later.join();q.gone();owner.result=S_OK;done();}
+ if(on){/* removed, and nobody signals the event the worker sleeps on: the wait ends all the same, and the worker lets the queue go */
+  Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{61})==S_OK);
+  std::thread later([&]{Sleep(50);std::lock_guard<std::mutex> l(big);*fences[q.ingress->ingress_fence]=~0ull;});
+  present(q,nullptr,1);later.join();
+  for(int i=0;i<2000;++i){AcquireSRWLockExclusive(&q.ingress->lock);const bool empty=!q.ingress->gate.count;ReleaseSRWLockExclusive(&q.ingress->lock);if(empty)break;Sleep(1);}
+  assert(q.ingress->gate.dropped==2&&done().empty());q.gone();}
+ if(on){/* a wait of more than one look: still behind the rendering */
+  Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{71})==S_OK);
+  std::thread later([&]{Sleep(1300);cpu_signal(f,1);});auto o=present(q,nullptr,1);assert(windows(o,92));later.join();assert(done()==V({71,32,92}));q.gone();}
  return 0;}
 '''
 

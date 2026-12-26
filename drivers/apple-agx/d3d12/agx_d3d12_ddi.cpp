@@ -10076,13 +10076,19 @@ static HRESULT IngressAdmit(AgxD3d12CommandQueue *queue, UINT kind, UINT count, 
     if (reason) IngressFail(reason, e, state, hr);
     return hr;
 }
-/* GDI-2: what is pending now has been replayed and its egress signalled, or was dropped after a removal. */
+/* GDI-2: what is pending now has been replayed and its egress signalled, or was dropped after a removal. The worker may
+ * sleep on an event that a removed device never signals, and no other call of the application comes to wake it while this
+ * one waits: so once a second it is woken here, and a fence that says "removed" ends the wait. */
+constexpr DWORD kIngressLook = 1000;
 static void IngressDrained(AgxD3d12CommandQueue *queue) {
     AgxD3d12Ingress *in = queue->ingress;
     AcquireSRWLockExclusive(&in->lock);
     const unsigned long long until = in->gate.replayed + in->gate.dropped + in->gate.count;
-    while (in->gate.replayed + in->gate.dropped < until)
-        (void)SleepConditionVariableSRW(&in->left, &in->lock, INFINITE, 0);
+    while (in->gate.replayed + in->gate.dropped < until) {
+        if (SleepConditionVariableSRW(&in->left, &in->lock, kIngressLook, 0)) continue;
+        SetEvent(in->wake);
+        if (*in->ingress_value == AGX_C2_COMPLETED_REMOVED) break;
+    }
     ReleaseSRWLockExclusive(&in->lock);
 }
 /* The one test in Execute and Present of every other process. */
