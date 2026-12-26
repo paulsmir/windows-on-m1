@@ -113601,3 +113601,18 @@ EXP3347 HARDWARE BEFORE 2026-12-26T08:26:36Z: replay of the owner's Portal 2 rec
 - WHY: KEEP passed; 3133 changes pool clearing and adds submit checks, a real game shows a refused command that short tests do not. EXPECTED: about 47 fps over the replay as in EXP3335 (first 60 s 39.2, rest 50.7), and no new or changed Wom1G4PreflightRefusal, Wom1G4BeginRefusal, Wom1G4SubmitFailure, Wom1G4BindRefusal, Wom1G3Poison, no reject-native-envelope, no reject-batch of kind 3. STOP: any of them, a reset, a bugcheck, dwm restarted. RECOVERY: 3132.
 
 EXP3348 HARDWARE BEFORE 2026-12-26T08:26:36Z: the owner's CS 1.6 recording on 30.0.3133.0, same boot, after EXP3347 passed. Two runs: without a driver log, compared with EXP3336 (3132, 53.756 fps in a cold run), then with the log for the refusal check only. Same checks, stops and recovery as EXP3347.
+
+EXP3347 HARDWARE ACTUAL 2026-12-26 (Portal 2 replay on 30.0.3133.0 = 3c80239f31793fcacd0440405cd095c7be295c67, boot EXP3346-vis)
+- Replay complete, game and Steam closed, saves unchanged. dwm 1384, 0 resets, 0 bugchecks. No new or changed refusal, poison, reset or fault value; 155453 driver log lines with 0 reject-native-envelope and 0 reject-batch.
+- Frames against EXP3335: whole replay 45.8 fps (46.7), first 60 s 36.5 (39.2), rest 50.9 (50.7); median 17.7 ms in both; p99 54.2 (52.9); above 100 ms 26 (25), above 500 ms 3 (1), longest 2016 ms (745).
+- The two longest gaps, 909 and 2016 ms, lie at 1.4 and 2.3 s of the replay, where the level is loaded. In them the driver log is silent on the game's thread after a finished wait; at the same place 3132 had 358 and 253 ms. No receipt points to the driver. It was the first start of the game in this boot, EXP3335 was not.
+- The log has 1908 lines measure-slow-buffer-wait. This is a new measuring line of 3133, 3132 cannot write it, so its count is no comparison.
+Verdict: refusal check passed; the longer load gap is not explained by this run alone. Next: one repeat in the same boot, EXP3349.
+
+EXP3348 HARDWARE ACTUAL 2026-12-26 (CS 1.6 recording on 30.0.3133.0, boot EXP3346-vis)
+- Without a driver log 54.179 fps (3132 in EXP3336: 53.756), with the log 57.076 fps, 3771 frames each. The second run was a warm one, so the two are not a measure of the log's cost. Least free memory 2307 and 2294 MB.
+- dwm 1384, 0 resets, 0 bugchecks. No new or changed refusal, poison, reset or fault value; 470 log lines with 0 reject-native-envelope and 0 reject-batch. The program is ended by the script, so the last buffered log lines may be missing.
+Verdict: passed.
+
+EXP3349 HARDWARE BEFORE 2026-12-26T08:38:05Z: repeat of EXP3347 in the same boot, same script, no change. SINGLE VARIABLE: the game files were read before in this boot.
+- WHY THIS HYPOTHESIS: the long gaps are at the level load, the driver is silent in them, and EXP3335 had Portal starts before it in its boot. EXPECTED if the files were cold: no gap above 1000 ms and first 60 s near 39 fps. If the gap stays near 2 s, it belongs to 3133 and goes to the architect. STOP and RECOVERY as EXP3347.
