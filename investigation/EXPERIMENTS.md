@@ -113678,3 +113678,12 @@ EXP3355 NOTE 2026-12-26 (third): 30.0.3133.0 (3c80239f31793fcacd0440405cd095c7be
 - Basis: KEEP PASS EXP3346, games EXP3347 to EXP3349, owner's run EXP3355.
 - The 76.5 s stall of EXP3331 (seen on 3132) is unexplained and was not seen on 3133. P2-watch.cmd stays on the guest desktop, so that a later run of the owner can catch it.
 - STANDING.json updated, base folder BASE-3133-bench with 11 files, hashes equal to the sheet.
+
+EXP3356 HARDWARE BEFORE 2026-12-26T10:36:39Z: one replay of the owner's pavel1.dem with a trace of the level start, on STANDING 30.0.3133.0 (3c80239f3), boot EXP3346-vis, pair 750619fa + 170a91b4, no install (order of the architect, permission for the replay PAVEL-OK-P2REPLAY.txt).
+- QUESTION: what fills the three longest gaps after the level start: file reading, processor time of the game, of D3D9On12 or of our driver, or waiting for another thread.
+- SINGLE VARIABLE against EXP3349: the observers. A trace in memory (thread switches and ready threads with stacks, disk, file reads and page faults, DxgKrnl) and a sampler that reads the instruction pointer and 2 KB of stack of the three busiest threads every 5 ms. The game ends after the window instead of after 170 s.
+- WHY THIS HYPOTHESIS (most of the unexplained time is processor time or file reading above our driver): 1. in EXP3355 80 percent of the gaps had no measured wait or compilation; 2. the first gap has one piece of 1584 ms without any driver line; 3. the long gap was 2016 ms with cold files (EXP3347) and 906 ms warm (EXP3349).
+- LIMITS: the guest has no processor sampling in ETW, so functions come from the sampler and cover 32-bit code only. This is the warm case, the game ran at 10:27Z on the same boot. A replay may load another way than a save. The observers cost time.
+- EXPECTED: gaps near those of EXP3349 (606, 336 and 906 ms). If they are more than 50 percent longer, the observers changed the picture and the split is given with that caution.
+- STOP: GPU reset, bugcheck, dwm restarted, saves changed, sign-in or update window. RECOVERY: end the game, 3132, 3119.
+- Tool .local/bench-tools/p2load, SHA256SUMS sha256 dc3a74c59c9d6095cff340aaff9d58e2eeed95fc8bba68632891c8c263414bae. Evidence .local/experiments/EXP3356-p2load/.
