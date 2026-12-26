@@ -114254,3 +114254,11 @@ EXP3386 NOTE 2026-12-26 (who held the pieces in s5a; read from Wom1G3PrivateProc
 - Before s5a: 782 units used, 242 free in ONE run. After s5a: 823 used, 201 free, largest run 72. A new process, pid 5812, held 150 units with a render of 2304x1536 and a heap of 32 blocks; its name was not recorded, it had ended when the names were read. In s5b a process of the same shape (pid 3712) held 153.
 - Holders at 20:47Z with Steam closed: 632 used, 392 free, largest run 165. dwm 190, explorer 78, SystemSettings 72, two msedgewebview2 54 and 38, StartMenuExperienceHost 52, ApplicationFrameHost 50, ShellExperienceHost 36, SearchHost 29, M365Copilot 29, svchost 4.
 - s5b: 58 releases in total at its end, the pool was at 1010 of 1024 units at the last one, largest run after it 6 units. The clean run was therefore close to the edge too.
+
+EXP3386 NOTE 2026-12-26 (30.0.3135.0, step 5 again: one replay with the warm shader cache, same boot, order of the architect, pool state read before and after)
+- Clean: CHECK_OK, UMDLINES_OK, G4_REFUSAL NONE, private receipt unchanged, 0 shortage lines, saves unchanged, dwm 1340. The picture looked at is correct.
+- 49.6 fps, first 60 s 43.0, rest 53.1, p99 34.7 ms, 11 frames over 100 ms, 3 over 300, longest 611 ms. Cold cache in the same boot (s5b): 48.3, 39.5, 53.1, 35.4 ms, 21, 5, longest 1968 ms.
+- Disk cache: 481 reads, 480 hits, 0 bad, 0 stores in the game. Compile lines on the presenting thread 2197 ms instead of 3984 ms.
+- Limit: one run each, and the second run also finds the game's files in memory, so the shorter gaps are not all due to the shader cache. Another job loaded the Mac while the game was starting.
+- Pool before: 632 of 1024 used, longest free run 165. After: 832 used, longest run 70. 17 more releases of idle scenes (58 to 75), the last at 975 units with a longest run of 6 after it.
+Verdict: warm replay passed. Step 5 stays not passed as a whole, because of s5a.
