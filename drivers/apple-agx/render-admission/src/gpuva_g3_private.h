@@ -89,6 +89,11 @@ typedef struct _ADMISSION_GDI_BOUNCE_MEMORY {
   PVOID Window; /* ... and the reserved address they are mapped at */
 } ADMISSION_GDI_BOUNCE_MEMORY;
 
+typedef struct _ADMISSION_G3_PRIVATE_HEAPS {
+  ULONG Version, Bytes, First, FirstSplit, Grown, GrownSplit, MaxRuns,
+      Waits, WaitGranted, WaitRefused, WaitEnded, WaitMsMax;
+} ADMISSION_G3_PRIVATE_HEAPS;
+
 typedef struct _ADMISSION_G3_STATE {
   ADMISSION_CONTEXT *Adapter;
   FAST_MUTEX Lock;
@@ -157,6 +162,12 @@ typedef struct _ADMISSION_G3_STATE {
     ULONG EvictGrown, GrownInWindow;
     ULONGLONG GrownWindow, GrownEvicted, GrownRefused;
   } SceneFit;
+  /* Wom1G3PrivateHeaps, receipt-only, under Lock: heaps given to processes
+   * and, of these, heaps in more than one run of the pool; the same for later
+   * growth; the most runs one heap has. Then ACQUIREs of a process without a
+   * scene that waited for the pool: all, granted, refused, given up (its
+   * thread ends or the adapter resets), and the longest wait in ms. */
+  ADMISSION_G3_PRIVATE_HEAPS PrivateHeaps;
   ULONG PrivatePressure[12]; /* successful foreign-cache reclaim, version 1 */
   /* EXP1114 receipt-only, under Lock: last per-process snapshot (QPC). */
   LONGLONG ProcessReceiptQpc;
