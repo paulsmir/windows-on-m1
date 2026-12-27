@@ -114460,3 +114460,12 @@ PREPARATION, the same in both boots: settle, memory cleaned the same way, one sh
 WINDOWS CONTRACT / AGX CONTRACT / TRANSLATION: as in EXP3364, no change. WHAT IS STILL UNKNOWN: whether the 0.26 percent of the first pair belong to the package or to the boots.
 STOP: hang, bugcheck, SError, GPU reset, installed files not those of the package. Not reachable over Wi-Fi 15 minutes after the launch: leave the machine as it is.
 - Launcher launch-kbd3396.sh sha256 0be3f91e4863a3b2 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 9ffaa530a.
+
+EXP3396 ACTUAL 2026-12-27 (second same-evening pair, second half: 30.0.3136.0 staged over 3133, fresh boot, one short and one FULL GravityMark, end 01:05:32Z)
+- Validity, judged before the score: both runs VALID, 3136 read back bound, SSH over Wi-Fi 27 s after the launch, contract the same, m1n1 fault lines 0, dwm 1308 from start to end, refusals NONE, 0 resets, 0 bugchecks.
+- Preparation: settle 257 s, short run 844 s after the launch, FULL 1078 s after the launch (18 minutes; EXP3395 had 24, EXP3394 16, EXP3393 11), free memory at the start 4017 and 4213 MB. Defender used 130 CPU seconds in the 623 s around the short run and 17.6 around the FULL run (EXP3395: 13.9 and 17.3).
+- Short run 62.678 fps. FULL 10043. Mean GPU clock 1224 and 1259 MHz.
+- JUDGEMENT by the rule fixed before the runs: mean of 3136 is 10076.5 (10110 and 10043), mean of 3133 is 10124.5 (10136 and 10113). The difference is minus 0.47 percent, the limit was minus 0.2 percent (10104.25). NOT PASSED.
+- Both FULL runs of 3136 are below both FULL runs of 3133. The cause inside the package is not known; the runs do not separate the disk cache from the other new defaults.
+Verdict: 30.0.3136.0 is not standing. 3133 is staged again in EXP3397. No third pair.
+- Evidence: .local/experiments/EXP3396-vis/evidence/full.
