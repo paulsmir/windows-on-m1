@@ -114680,3 +114680,14 @@ SILENT: jack empty, zero samples or endpoint at volume 0 and muted; ForceJackPlu
 EXPECTED: contract routes 15, failed_mask=0x0; AddStep 301, D0Step 499; endpoints unplugged 0x8; steps 1 to 4 clean, admacErrors 0; wasapi-glitch without starvation (muted, so its full verdict stays with EXP3299); two short GravityMark runs, each at least 62.515 fps (0.3 percent below 62.703).
 STOP: bugcheck, reset, hang, changed HV line, a stream error, an endpoint that reads plugged. RECOVERY: audio package removed, 750619fa + 170a91b4 with 3137.
 - Launcher launch-kbd3406.sh sha256 20a6232d08860681 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 a41c5572451b7d3885b07cc774b059bf7572e09cf6b87d436046614cf0e2a64c; Mu 9a198bb5a564369405609b75ef1e1da236f2cd5ab209c3e2359245436c8d1322; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 66deef2d3.
+
+### EXP3406 ACTUAL (2026-12-27, 12:05Z to 12:40Z): PASS, headphones and microphone silent steps 1 to 4 on GPU 3137
+
+- Boot a41c5572 + 9a198bb5, RAM only, cable in, GPU 3137. The chain ended with BOOT NOT_PASSED at the Wi-Fi gate: address and calibration were still staged in the driver key from earlier boots, so the gate refused its facts line (staged_mac=1, staged_cal=1; ACPI source already in use, result 0). The staged values were cleared at 12:08Z and the same read passed: mac=1/0 cal=1/2112. Contract maps 61/61, routes 15/15, failed_mask 0, only APPL0006 and APPL8900 without a driver, no ACPI or WHEA events.
+- AppleAudio 0.1.12.12 installed, sys 524BCB3C, inf F0029EFB, cat FEAA8FC8. AddStep 301, D0Step 499, status 0. Headphones and microphone read unplugged (0x8).
+- First try of step D stopped by a wrong check of the kit, not by the driver: JackRcpt is written only when the jack state changes, so forcedPlugged stays 0 with an empty jack. KIT-AU3B checks the endpoint state 0x1 instead. Files of the first try are kept as *-try1.txt.
+- Steps 1 to 4, zero samples, volume 0 and muted: exclusive event 100 completions a second, exclusive timer 187, shared 37.5; 20 of 20 repeated starts clean; admacErrors 0; maxIsrToDpcUs 13 to 27.
+- wasapi-glitch v3, muted, chrome and deep, 60 s each: verdict pass, starvations 0. The verdict with a real signal stays with EXP3299.
+- Two short GravityMark runs with an open silent stream: 62.694 and 62.628 fps, limit 62.515. Audio interrupts live before, between and after (375 in 10 s). No refusals, no reset, dwm unchanged. During the second run maxIsrToDpcUs rose to 2310 (196 after the first), admacErrors 0; written down, no limit exists for it under GPU load.
+- End: ForceJackPlugged 0, endpoints unplugged, HV PACED 0 STORM 0 BUGCHECK 0 DART 0. Display, USB input, SSH, storage alive.
+- Verdict: confirmed. Not tested on this image: a real headset, plug and unplug, real sound, recording. That is step 5 with the owner.
