@@ -114746,3 +114746,10 @@ STOP: bugcheck, reset, hang, changed HV line, a stream error, an endpoint that r
 - Tone 1 kHz, -20 dBFS, 10 s each: 2 percent (yes: Хорошо, подключил), 20 percent (yes: Давай), 20 percent repeated on the owner's request (Я не слышал, может повторить). After the first 20 percent tone the owner had heard nothing, after the repeat: Слышала отлично. admacErrors 0, maxIsrToDpcUs 23 to 44, muted after each.
 - The owner then played music from YouTube on their own: в наушниках все отлично, звук чистый. Driver: 2162 completions, about 58 s, admacErrors 0, maxIsrToDpcUs 41. One interval of 1986343 us about 20 s after the start of that stream, not explained yet; the owner reported no gap.
 - HV clean. Open in step 5: 10 minutes of music, unplug and plug, microphone. The owner also said: Можно продолжать с динамиками. Speaker part B is not released by the architect.
+
+### EXP3408 ACTUAL, part 3 (2026-12-27, 14:16Z to 14:19Z): microphone and replug
+
+- Unplug and plug by the owner: the jack receipt went from 1 change to 3, no poll errors, headphones and microphone plugged again (0x1), HV unchanged.
+- Microphone, level only, no samples kept. 14:16:55Z, 10 s, the owner did not speak: peak -48.1 dBFS, RMS -78.1. 14:18:11Z, 20 s, the owner had been asked to speak: peak -41.1, RMS -68.6. Both without errors, no silent packets. The same peak as in EXP2745 in November; the level is low for speech, a point for the audio line.
+- About the interval of 1986343 us in part 2: that stream counts 5 RUN and 5 PAUSE for 4 created streams, so it was paused and started again about 20 s in. Not a lost interrupt by this evidence.
+- Open in step 5: 10 minutes of music.
