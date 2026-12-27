@@ -30,8 +30,9 @@ static BOOLEAN AdmissionG3GdiBounceMapLocked(ADMISSION_G3_PROCESS *p) {
   return gdi_bounce_arena ? TRUE : FALSE;
 }
 static BOOLEAN AdmissionG3GdiBounceCopyLocked(ADMISSION_G3_STATE *state,
-    ADMISSION_RENDER_CONTEXT *context, const APPLE_AGX_GDI_BOUNCE *plan,
-    BOOLEAN out) {
+    ADMISSION_RENDER_CONTEXT *context, const APPLE_AGX_GDI_JOB *job,
+    const APPLE_AGX_GDI_BOUNCE *plan, BOOLEAN out) {
+  assert(!job == !!out);
   assert(plan->Count && (!out || (plan->Out && state->GdiBounce.Fence)));
   if (gdi_bounce_copy_fails) return FALSE;
   if (out) ++gdi_bounce_out; else ++gdi_bounce_in;

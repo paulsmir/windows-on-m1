@@ -91,6 +91,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQuerySegment5(
   RtlZeroMemory(output->Reserved, sizeof(output->Reserved));
   AdmissionDescribeSegment5(&Context->Memory.Topology.Aperture,
                             &output->SegmentDescriptors[0]);
+  /* Wom1GdiAccel: see AdmissionGdiAccelCaps. */
+  output->SegmentDescriptors[0].Flags.CacheCoherent =
+      Context->GdiAccel ? 1u : 0u;
   local = Context->Memory.Topology.Local;
   /* CUR-1 v2: VidMm's segment 2 ends below the scan-out scratch. */
   local.Size = AdmissionMemoryVidMmLocalBytes(&Context->Memory);
@@ -178,6 +181,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQuerySegment4(
     return STATUS_INVALID_DEVICE_STATE;
 #endif
   AdmissionDescribeSegment(&Context->Memory.Topology.Aperture, aperture);
+  aperture->Flags.CacheCoherent = Context->GdiAccel ? 1u : 0u;
   local_segment = Context->Memory.Topology.Local;
   /* CUR-1 v2: VidMm's segment 2 ends below the scan-out scratch. */
   local_segment.Size = AdmissionMemoryVidMmLocalBytes(&Context->Memory);

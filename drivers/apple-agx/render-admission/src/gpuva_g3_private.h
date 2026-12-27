@@ -502,10 +502,12 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *Adapter,
 BOOLEAN AdmissionG3DrawGdiLocked(ADMISSION_G3_STATE *State,
                                  ADMISSION_RENDER_CONTEXT *Context,
                                  APPLE_AGX_GDI_JOB *Job);
-/* Copy a planned job's surfaces into the bounce arena, or its results out.
+/* Copy a planned job's surfaces into the bounce arena, or its results out
+ * (Job is not used then).
  * Lock as for AdmissionG3DrawGdiLocked. FALSE: not everything was copied. */
 BOOLEAN AdmissionG3GdiBounceCopyLocked(ADMISSION_G3_STATE *State,
                                        ADMISSION_RENDER_CONTEXT *Context,
+                                       const APPLE_AGX_GDI_JOB *Job,
                                        const APPLE_AGX_GDI_BOUNCE *Plan,
                                        BOOLEAN Out);
 NTSTATUS AdmissionG3ExecuteVirtualPaging(

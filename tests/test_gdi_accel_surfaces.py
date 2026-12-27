@@ -15,6 +15,7 @@ The production functions are executed on the host.
 """
 from pathlib import Path
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -119,7 +120,7 @@ int main(void) {
   MAKE();
   assert(info.PreferredSegment.SegmentId0 == 3u && !info.PreferredSegment.SegmentId1);
   assert(info.SupportedReadSegmentSet == 4u && info.SupportedWriteSegmentSet == 4u);
-  assert(!info.FlagsWddm2.AccessedPhysically && !info.FlagsWddm2.CpuVisible);
+  assert(!info.FlagsWddm2.AccessedPhysically && !info.FlagsWddm2.CpuVisible && !info.FlagsWddm2.Cached);
   assert(!handle->ScanoutCapable && !handle->NativeLayout && handle->GdiType == 1u);
   assert(handle->PoolReserved == info.Size && !replay_target_pool && !replay_charge_calls);
   assert(replay_gdi_created == 1 && replay_gdi_segment == 3u && replay_gdi_bytes == info.Size);
@@ -138,7 +139,8 @@ int main(void) {
   MAKE();
   assert(info.PreferredSegment.SegmentId0 == 1u && !info.PreferredSegment.SegmentId1);
   assert(info.SupportedReadSegmentSet == 1u && info.SupportedWriteSegmentSet == 1u);
-  assert(info.FlagsWddm2.CpuVisible && !info.FlagsWddm2.AccessedPhysically);
+  /* cached: the CPU reads there (EXP3392: 225 MB/s from write-combined pages) */
+  assert(info.FlagsWddm2.CpuVisible && info.FlagsWddm2.Cached && !info.FlagsWddm2.AccessedPhysically);
   assert(!replay_reserved && !(info.Size & 0xffffu) && replay_gdi_segment == 1u);
   free(handle);
   /* The shared primary (no resource data) keeps its place and its display. */
@@ -162,7 +164,7 @@ typedef void VOID;typedef unsigned UINT;
 %s
 int main(void){DXGK_PRESENTATIONCAPS c;c.Value=0;AdmissionGdiAccelCaps(&c);
  assert(sizeof(c)==4);
- assert(c.Value==((1u<<2)|(0x1fu<<3)|(4u<<10)|(2u<<14)|(2u<<17)|(7u<<20)|(3u<<24)|(1u<<27)|(1u<<29)));
+ assert(c.Value==((1u<<2)|(0x1fu<<3)|(4u<<10)|(2u<<14)|(2u<<17)|(7u<<20)|(3u<<24)|(1u<<27)));
  return 0;}
 '''
 
@@ -335,6 +337,17 @@ class GdiAccelSurfaces(unittest.TestCase):
         self.assertIn('#define ADMISSION_GDI_RENDER_IMPLEMENTED ', header)
         self.assertIn('Context->GdiAccelRequested && ADMISSION_GDI_RENDER_IMPLEMENTED != 0;',
                       (RENDER / 'src/pool_windows.c').read_text())
+
+    def test_the_aperture_is_cache_coherent_with_the_switch_only(self):
+        source = (RENDER / 'src/memory_windows.c').read_text()
+        # both segment queries; no other segment, no other condition
+        self.assertEqual(len(re.findall(r'CacheCoherent =\s+Context->GdiAccel \? 1u : 0u;', source)), 2)
+        self.assertEqual(source.count('CacheCoherent ='), 2)
+        # Windows may mark the pages of such a segment; without the switch the
+        # bit is refused as before.
+        paging = (RENDER / 'src/gpuva_g3_paging_windows.c').read_text()
+        self.assertEqual(len(re.findall(r'\(pte->CacheCoherent && ![aA]dapter->GdiAccel\)', paging)), 2)
+        self.assertEqual(paging.count('pte->CacheCoherent'), 2)
 
     def test_caps_are_one_contract_and_absent_without_the_switch(self):
         source = (RENDER / 'src/lifecycle.c').read_text()

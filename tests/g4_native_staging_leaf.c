@@ -57,7 +57,7 @@ typedef long LONG;
 typedef struct {long long QuadPart;} QPC;
 static QPC KeQueryPerformanceCounter(void *p) {(void)p;return (QPC){123};}
 
-typedef struct _ADMISSION_CONTEXT {int Id, PoolEvictTrack;} ADMISSION_CONTEXT;
+typedef struct _ADMISSION_CONTEXT {int Id, PoolEvictTrack, GdiAccel;} ADMISSION_CONTEXT;
 typedef struct { int unused; } ADMISSION_G3_PAGING_FAILURE;
 typedef struct { void *Owner; } *PEPROCESS;
 typedef struct { PFN_NUMBER *Pfn; } MDL, *PMDL;

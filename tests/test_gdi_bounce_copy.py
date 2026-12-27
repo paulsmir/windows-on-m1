@@ -66,7 +66,7 @@ static void KeFlushIoBuffers(MDL *m,BOOLEAN read,BOOLEAN dma){assert(m==&part&&d
 COPY_MAIN = r'''
 static unsigned char arena[APPLE_AGX_GDI_BOUNCE_BYTES],old[sizeof(sys)],oldarena[sizeof(arena)];
 static ADMISSION_GDI_BOUNCE_MEMORY memory={&whole,arena,&part,&whole,shown};
-static MDL view;
+static MDL view;static const APPLE_AGX_GDI_JOB none; /* whole segments only */
 /* 24 scattered pages, all of `sys` but the last 8 */
 #define FRAME(i) (((i)*7u+3u)%24u)
 #define AT(o) (sys+FRAME((unsigned)((o)>>12))*4096u+((o)&4095u))
@@ -77,7 +77,7 @@ static void poison(void){if(gaps==1){process.Poisoned=1;memcpy(old,sys,sizeof(sy
 static void move(void){if(gaps==1){/* the last page moves to frame 30; its old frame has a new owner */
  memcpy(sys+30*4096,AT(23*4096u),4096);memset(AT(23*4096u),0x77,4096);map(DST+23*4096ULL,SYSTEM+30*4096ULL,0,APPLE_AGX_GPUVA_G3_VALID|APPLE_AGX_GPUVA_G3_WRITE);}}
 static ADMISSION_CONTEXT adapter;static ADMISSION_G3_STATE state;static ADMISSION_RENDER_CONTEXT context;
-static BOOLEAN copy(const APPLE_AGX_GDI_BOUNCE *p,BOOLEAN out){BOOLEAN r;state.Lock=1;lock=&state.Lock;taken=now;gaps=0;held=0;r=AdmissionG3GdiBounceCopyLocked(&state,&context,p,out);assert(state.Lock==1&&!mapped);if(now-taken>held)held=now-taken;state.Lock=0;return r;}
+static BOOLEAN copy(const APPLE_AGX_GDI_BOUNCE *p,BOOLEAN out){BOOLEAN r;state.Lock=1;lock=&state.Lock;taken=now;gaps=0;held=0;r=AdmissionG3GdiBounceCopyLocked(&state,&context,out?NULL:&none,p,out);assert(state.Lock==1&&!mapped);if(now-taken>held)held=now-taken;state.Lock=0;return r;}
 int main(void){
  APPLE_AGX_GPUVA_G3_NODE middle={0},root={0};ADMISSION_G3_TABLE_SHADOW shadow={NULL,3,ptes};
  static const struct{ULONG start,pitch,bytes,rows;}shape[]={
