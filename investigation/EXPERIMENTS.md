@@ -114784,3 +114784,12 @@ WINDOWS CONTRACT, AGX/ASAHI CONTRACT, TRANSLATION: as EXP3406. WHAT IS STILL UNK
 EXPECTED: contract routes 15, failed_mask=0x0, AddStep 301, D0Step 499, endpoints unplugged 0x8 at the start; then 37.5 completions a second for ten minutes, admacErrors 0, the owner hears no gap.
 STOP: bugcheck, reset, hang, changed HV line, a stream error. RECOVERY: audio package removed, 750619fa + 170a91b4 with 3137.
 - Launcher launch-kbd3410.sh sha256 0c81d5d89ce1c1e5 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 a41c5572451b7d3885b07cc774b059bf7572e09cf6b87d436046614cf0e2a64c; Mu 9a198bb5a564369405609b75ef1e1da236f2cd5ab209c3e2359245436c8d1322; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 43368beee.
+
+EXP3410 HARDWARE ACTUAL (part 1: boot and silent install; the music did not run):
+- Verdict: the boot and the silent install are CONFIRMED again on this pair; ten minutes of music INCONCLUSIVE, not run. The owner put the headphone tests on hold and wants only the speakers.
+- Boot: KIT_LAUNCH_ACTUAL 15:16:58Z, BOOT PASS 15:20:11Z. GPU guard: ACCEPT mode=experiment phase=post source=live package-30.0.3137.0-matches-record. APPL0002 CM_PROB_NONE with driver 30.0.3137.0, so the launcher sentence about no AppleAgx package in the BEFORE does not describe this boot.
+- AppleAudio 0.1.12.12 installed: GUEST_HASH 524BCB3C, DEVICE OK 0.1.12.12, ADDSTEP 301, D0STEP 499, D0STATUS 0x00000000; both endpoints state 0x8 (jack empty). STEP_C PASS.
+- HV at the end: PACED=0 STORM=0 UNH=0 BUGCHECK=0 DART=0 SERR=1.
+- Not confirmed: the muted state. The volume script printed VOL0 active=0 bad=0 NOT_OK, because no endpoint is active while the jack is empty. No tone or music was started from the bench in this boot.
+- Alive: Windows and its network (all steps ran in the guest). USB input and RDP were not checked.
+- Evidence: EXP3410-vis/evidence, evidence/aud/run.log, chain3410.log. Next: a speaker boot with the new driver version once it is built and reviewed.
