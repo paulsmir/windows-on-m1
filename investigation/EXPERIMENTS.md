@@ -114658,3 +114658,14 @@ EXPECTED: boot PASS, smoke equal to EXP3400, no new device problem, Wi-Fi with t
 STOP: bugcheck, GPU reset, dead desktop, a refusal of the driver.
 RECOVERY: 3133 (BASE-3133-bench) on the same pair.
 - Launcher launch-kbd3405.sh sha256 363d0c3032c327af (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD b8958d46c.
+
+EXP3387 NOTE 2026-12-27 (comparison with earlier runs)
+- The right side is not worse than before. R I / R V noise over all chunks, highest value in LSB rms: EXP3318 97.9 to 107.8 / 57.9 to 64.1; EXP3337 S0 86.3 / 51.7; EXP3381 S0 85.7 / 51.9; EXP3387 85.9 / 51.8. The same short disturbance was there in every run. My message to the architect said the right side stands out; that is corrected here.
+- New is only the rule that judges it: by the architect the limit is 23 LSB while nothing is sent. A false alarm at start or stop is likely, not proven. The audio line works on it, and on the late report that the amplifiers are down.
+- No speaker boot before a fixed package and an order of the architect.
+
+EXP3405 HARDWARE ACTUAL 2026-12-27 (way back from EXP3387: audio package removed, standing pair m1n1 750619fa + Mu 170a91b4, 30.0.3137.0; dwm start 11:34:00Z)
+- Audio package deleted, 0 left. Boot: contract SAME as the reference, 0 PACED, 0 STORM, 0 BUGCHECK, 0 DART. Wired link up, Wi-Fi connected and SSH over it. One device with a problem: ACPI/APPL8900 code 28.
+- Smoke: 18 of 18 cases as in EXP3365. No refusal, no private pool block, GDI switch off.
+- Short GravityMark 62.756 fps, VALID (EXP3400 62.703 and 62.735, EXP3402 62.736). 0 resets, 0 bugchecks, dwm unchanged. End 11:59:41Z.
+Verdict: PASS. 3137 has now run on the standing Mu; STANDING.json updated. The guest rests there.
