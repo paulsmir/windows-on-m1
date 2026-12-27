@@ -266,9 +266,10 @@ typedef struct _ADMISSION_POOL_PARALLEL {
 /* Stock ahead of demand (REG_DWORD Wom1PoolStockAhead: most slabs, absent
  * STOCK_AHEAD_SLABS, 0 off). EXP3251: with parallel allocation an
  * application's first large frame still waited 0.8 s for 280 slabs and 0.4 s
- * for 64 TVB slabs, after seconds without demand. Once a burst of growth is
- * QUIET_MS old, the Wom1PoolParallel helpers allocate up to half of what the
- * pool holds, one slab per call, without the pool lock.
+ * for 64 TVB slabs, after seconds without demand. Once a burst of growth and
+ * the last slab a user took from Windows are QUIET_MS old, the
+ * Wom1PoolParallel helpers allocate up to half of what the pool holds, one
+ * slab per call, without the pool lock.
  * Stocked slabs live in Ahead.List / Ahead.Count only, in no Slabs counter:
  * Trim, the spare cache and HeldGranules do not see them until
  * AdmissionPoolNewSlab hands one out as a new slab. Held plus stocked slabs
@@ -356,7 +357,7 @@ typedef struct _ADMISSION_POOL_AHEAD {
   ULONGLONG BaseSlabs, HeldAtStart;
   ULONGLONG Want, Done; /* slabs of this stock: to make, made */
   ULONG InFlight;       /* helpers inside an allocation call */
-  /* Last new slab for a user; last slab stocked or used. */
+  /* Last slab a user took from Windows; last slab stocked or used. */
   ULONGLONG LastDemandMs, LastMs;
   LARGE_INTEGER OverlapStart;
   /* Receipt. Made = Used + Unused + Count. */
@@ -787,7 +788,10 @@ static ADMISSION_POOL_SLAB *AdmissionPoolAheadTake(ADMISSION_POOL_RUNTIME *Pool,
   LONG limit = InterlockedCompareExchange(&Pool->Parallel.Limit, 0, 0);
   if (InterlockedCompareExchange(&ahead->Cap, 0, 0) > 0 && limit > 0) {
     ULONGLONG held = Pool->Slabs.Stats.Slabs;
-    ahead->LastDemandMs = AdmissionPoolNowMs();
+    /* A slab from the stock keeps nobody waiting for Windows: the helpers go
+     * on. EXP3396: such uses paused a stock during a fast load, and the first
+     * large frames found it short (1.16 s and 0.49 s, else about 0.3 s). */
+    if (!Take || ahead->List == NULL) ahead->LastDemandMs = AdmissionPoolNowMs();
     if (held < ahead->BaseSlabs) ahead->BaseSlabs = held;
     if (AdmissionPoolAheadBurst(held + 1ULL, ahead->BaseSlabs) &&
         InterlockedCompareExchange(&ahead->Armed, 1, 0) == 0)
@@ -1568,7 +1572,7 @@ static ULONG AdmissionPoolAheadStep(ADMISSION_POOL_RUNTIME *Pool) {
     ExReleaseFastMutex(&Pool->Lock);
     return ADMISSION_POOL_AHEAD_TICK_MS;
   }
-  /* A foreground job or fresh demand goes first. */
+  /* A foreground job or fresh demand on Windows goes first. */
   if (InterlockedCompareExchange(&Pool->Parallel.Busy, 0, 0) != 0 ||
       now - ahead->LastDemandMs < ADMISSION_POOL_AHEAD_QUIET_MS) {
     if (ahead->Filling && !ahead->Paused) {
