@@ -114802,3 +114802,12 @@ WINDOWS CONTRACT, AGX/ASAHI CONTRACT, TRANSLATION: as EXP3407. WHAT IS STILL UNK
 EXPECTED: contract maps 64 and routes 15, failed_mask=0x0, SDZ low, guard page layout 5 release armed, APPL0006 present with problem 28 (no driver), STEP_B PASS.
 STOP: bugcheck, reset, hang, any read not as in EXP3409. RECOVERY: the standing pair 750619fa + 170a91b4 with 3137.
 - Launcher launch-kbd3412.sh sha256 59f0965729cfd8a9 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 86cda77560ebac7d8ca86479f9b1ed2a1ba11558514ab14c5d23fefad77ce654; Mu 03d706a5cc35cec9a15b09e851ff945e8880baab6ec56153ef55da2abcf030d9; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 4f920e0a8.
+
+EXP3412 HARDWARE ACTUAL:
+- Verdict: CONFIRMED. The speaker pair boots as in EXP3409; it waits without a speaker driver for the next package.
+- KIT_LAUNCH_ACTUAL 15:27:25Z, LAUNCH_WIFI_3412_READY, STEP_B PASS 15:30:18Z, CHAIN3412_END rc=0.
+- Contract: maps=64/64 routes=15/15, legacy and errors 0; the difference list is identical to EXP3409 (370 lines against the reference without audio).
+- Guard: failed_mask=0x0, refused=0, SDZ boot word 0x00076a02 (low), guard page layout 5 release, armed=1, amp_getter=1, ret=0. PREFLIGHT_LOG rc=0.
+- GPU guard: ACCEPT mode=experiment phase=post source=live package-30.0.3137.0-matches-record. APPL0006 problem 28 present True, AUDIO_PACKAGES 0.
+- HV PACED=0 STORM=0 BUGCHECK=0 DART=0. Alive: wired SSH, SSH over Wi-Fi, WIFIFREE_END verdict=PASS. Nothing audible was started.
+- Evidence: EXP3412-vis/evidence, chain3412.log. Next: install and silent part A of the new package, own BEFORE, after its hash and page.
