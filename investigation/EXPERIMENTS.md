@@ -114912,3 +114912,10 @@ EXP3414 HARDWARE ACTUAL (part A of 0.1.17.40, second start, muted):
 - The stop was slow: the mute answered 6 s after the check, the guard report came 94 s later, while the load still ran. MUTE stop read confirmed=1 amps_down=0 because the muted sound still played; then the loop was ended, SpeakerProtection 0 and the device restarted.
 - Repair: KIT-SPK23, SHA256SUMS 9354a833e26c6159, one thread pinned to each core and power throttling off for that process; tried without sound: all 8 cores 100 percent. It runs only A6, after a new device start. On a stop it mutes and then ends the load before the receipts. It needs the word of the architect.
 - Evidence: EXP3412-vis/evidence/q40.
+
+EXP3414 NOTE (before the third start, only A6): word of the architect 2026-12-27.
+- A1 to A5 are accepted, with the refused silent recording written beside the three good ones. Only A6 is repeated, muted, with a fresh device start and counters from zero.
+- The load: 8 threads, one pinned to each core, process and threads at NORMAL priority (not the BelowNormal of a scheduled task, not higher), power throttling off for that process. All 8 cores busy is a gate before the first reading.
+- Pass: no doubt, no lost grant, past the lease 0. A tick late by a whole period is a report, no failure. Timer hold up to 10000 us a note, above that report, above 20000 us stop. Slow answers of the bench under this load are no failure of the driver.
+- Mute time under the load of the second start: about 6 s from the failed check to the answer of the mute command over the network; not the mute key itself.
+- Kit KIT-SPK23, SHA256SUMS 857d82bf8bbb17f9 (the priority is now written and checked; the sum in the ACTUAL above was the draft before that).
