@@ -114739,3 +114739,10 @@ STOP: bugcheck, reset, hang, changed HV line, a stream error, an endpoint that r
 - AppleAudio 0.1.12.12 installed by hash: AddStep 301, D0Step 499, status 0; headphones and microphone unplugged (0x8).
 - Rehearsal of the step 5 script with zero samples, jack empty and forced: volume set to 2 percent and read back, 10 s played, admacErrors 0, maxIsrToDpcUs 21, muted at the end, jack no longer forced. HV clean.
 - Pending: step 5 with the owner (tone at the lowest level, music, unplug and plug, microphone), each audible part with its own yes. No real headset has been in the jack in this boot.
+
+### EXP3408 ACTUAL, part 2 (2026-12-27, 14:08Z to 14:15Z): real headset, tones and music heard clean
+
+- Headset with microphone plugged in by the owner: headphones and microphone both plugged (0x1), jack raw 0x0c, one change.
+- Tone 1 kHz, -20 dBFS, 10 s each: 2 percent (yes: Хорошо, подключил), 20 percent (yes: Давай), 20 percent repeated on the owner's request (Я не слышал, может повторить). After the first 20 percent tone the owner had heard nothing, after the repeat: Слышала отлично. admacErrors 0, maxIsrToDpcUs 23 to 44, muted after each.
+- The owner then played music from YouTube on their own: в наушниках все отлично, звук чистый. Driver: 2162 completions, about 58 s, admacErrors 0, maxIsrToDpcUs 41. One interval of 1986343 us about 20 s after the start of that stream, not explained yet; the owner reported no gap.
+- HV clean. Open in step 5: 10 minutes of music, unplug and plug, microphone. The owner also said: Можно продолжать с динамиками. Speaker part B is not released by the architect.
