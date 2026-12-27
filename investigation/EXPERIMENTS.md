@@ -114622,3 +114622,8 @@ HYPOTHESIS: the desktop is as in EXP3402 and Wom1GdiSurface word 1 is 0. WHY THI
 WINDOWS CONTRACT / AGX CONTRACT / TRANSLATION: no change. WHAT IS STILL UNKNOWN: nothing, this is a recovery boot.
 STOP: hang, bugcheck, SError, GPU reset. Not reachable over Wi-Fi 15 minutes after the launch: leave the machine as it is.
 - Launcher launch-kbd3404.sh sha256 2b6c12107f60c75b (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD cc72db785.
+
+EXP3404 HARDWARE ACTUAL 2026-12-27 (Wom1GdiAccel removed again, 30.0.3137.0 STANDING, m1n1 750619fa + Mu d911b738, Wi-Fi alone; dwm start 04:20:10Z)
+- Boot PASS, Wi-Fi check PASS, SSH 28 s after the launch. Wom1GdiAccel read back absent before the restart and after it; Wom1GdiSurface word 1 is 0; GDIREAD_OK for the switch off. 0 resets, 0 bugchecks.
+- The guest stays up on 3137. Ready for a way back, read by hash: 3133 in the guest folder EXP3401b/package and BASE-3133-bench, 3132 in EXP3327/package and BASE-3132-bench.
+Verdict: back on defaults, clean.
