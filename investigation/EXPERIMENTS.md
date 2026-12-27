@@ -114494,3 +114494,13 @@ DECIDING NUMBER: GPU busy share inside the frames over 20 ms. Above 90 percent =
 VALID ONLY IF: 25 s or more of the steady part in the trace, 0 lost events, steady part within 3 percent of 50.7 fps.
 STOP: refusal, reset, bugcheck, saves changed, a Steam window that wants an answer. RECOVERY: none needed, nothing is installed; end the trace, close the game by the standing permission.
 - Scripts: bench-tools/p2limit, sheet experiments/P2LIMIT/SHEET.txt, profile p2lim.wprp sha256 0f089da4f557a5a2. Evidence: .local/experiments/EXP3397-vis/evidence/p2lim.
+
+EXP3398 HARDWARE ACTUAL 2026-12-27 (one traced Portal 2 replay on 30.0.3133.0 in boot EXP3397, game from 01:17:21Z to 01:21:51Z)
+- Validity: trace 01:19:21Z to 01:19:54Z, 30.1 s between the first and last frame, 1368 frames, 0 lost events, 0 lost buffers; steady part 49.9 fps, 1.6 percent below 50.7. VALID. Saves unchanged, refusal receipt NONE, one private refusal followed by a scene-wait, dwm 1320 unchanged, game and Steam closed.
+- DECIDING NUMBER: GPU busy in the 558 frames over 20 ms is 81.9 percent by DmaPacket and 82.9 percent by the firmware stamps. They differ by 1 point. The value lies between 75 and 90, so by the rule fixed before the run there is NO VERDICT for the slow frames as a whole.
+- The stamps of render jobs hold the time from the submit or the previous firmware end, so both numbers are upper limits. The certain part, fragment end minus tiling end, is 57.3 percent in the slow frames and 65.7 in the frames up to 18 ms.
+- READING AFTER THE RUN, not registered before: the slow frames are two groups. 393 frames without a pipeline build in them or beside them: mean 24.8 ms, busy 94.0 percent (stamps 94.1), 38.8 jobs. 165 frames with a pipeline build there: mean 38.0 ms, busy 63.2 percent (stamps 65.5). Frames up to 18 ms without a build: 24.0 jobs, busy 92.0 percent.
+- In the second group the replay thread waits while pipelines are built. In the 32 s from 69 s on, frames over 40 ms were 61 here and 44 to 55 on 3133 and 3134 with the light log (EXP3347, EXP3349, EXP3366), but 8 to 10 on 3135 and 3136 (EXP3386 s5b and s5w, EXP3391 q1 and q2), which have the disk cache. So the long frames are not made by the full log.
+- CLOCK (reading c): highest power state 94.5 percent of the sampled time, below target 5.3 percent. One interval of 2 s had 72 and one 79.5 percent. A low clock is not the main cause.
+Verdict: inconclusive by the registered rule; the split points to the GPU work of about 39 jobs per frame for most slow frames and to pipeline builds for the longest ones.
+- Evidence: .local/experiments/EXP3397-vis/evidence/p2lim, scripts experiments/P2LIMIT (stamps.py, dma.py, perf.py, long.py, idle.py, wake.py).
