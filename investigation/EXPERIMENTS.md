@@ -114852,3 +114852,9 @@ EXP3413 NOTE (before C3): ruling of the architect 2026-12-27 on C3 (-40 dB), one
 - Fixed beforehand: left V tone / I tone 1.08 to 1.18 counts as bounded, anything else as not bounded. Left I tone 173.5 to 177.0 LSB. Harmonics in I on both sides and in V on the right below 1 percent of their tone. Otherwise C3 has not passed. One doubt of any kind: stop, receipts saved, no repeat; a LOW on the left counts as not passed.
 - The limits for timer hold, late period and lease and all other stops stay. After C3, whatever the result: muted, SpeakerProtection 0, nothing louder, no music. The owner's own yes for C3 is still needed.
 - Kit: KIT-SPK19, copy of KIT-SPK18, runs only C3, SHA256SUMS f7aa6aff228690d0. On a stop it mutes first, saves the receipts, then closes.
+
+EXP3413 HARDWARE ACTUAL (C3, first attempt):
+- Verdict: INCONCLUSIVE, no tone was played. STEP_BEGIN C3 16:30:51Z, stop at 16:31:08Z: the mute before the step read confirmed=0 amps_down=0. No player was started: neither a player log nor a watch file of C3 exists. m1n1: gen=4 as after C2, violations, link_faults, expiries 0.
+- Cause: a defect of the bench kit. The session had been closed after C2 with SpeakerProtection 0, so Windows had no active speaker endpoint (Speakers state 0x4) and the mute had nothing to confirm. ready.sh of KIT-SPK19 did not arm the speakers again and did not test the mute. Its line READY C3 was therefore wrong, and the owner was asked too early. The mute icon would not have confirmed either; without an active endpoint and with the speaker model off nothing could play.
+- After the stop: SpeakerProtection 0, SESSION_END PASS, HV PACED=0 STORM=0 UNH=0 BUGCHECK=0 DART=0 SERR=1.
+- Next: KIT-SPK20 (SHA256SUMS 8073f9ea0994c67f) arms muted and demands a confirmed mute and an active endpoint before the owner is asked; everything of C3 itself is unchanged. It runs only with the word of the architect and a new yes of the owner.
