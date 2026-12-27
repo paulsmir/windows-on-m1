@@ -114440,3 +114440,12 @@ PREPARATION, the same in both boots: settle, memory cleaned the same way, one sh
 WINDOWS CONTRACT / AGX CONTRACT / TRANSLATION: as in EXP3364, no change. WHAT IS STILL UNKNOWN: whether the 0.26 percent of the first pair belong to the package or to the boots.
 STOP: hang, bugcheck, SError, GPU reset, installed files not those of the package. Not reachable over Wi-Fi 15 minutes after the launch: leave the machine as it is.
 - Launcher launch-kbd3395.sh sha256 54ef2697cde2ce95 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD c652086a0.
+
+EXP3395 ACTUAL 2026-12-27 (second same-evening pair, first half: the standing 30.0.3133.0 in a fresh boot, one short and one FULL GravityMark, end 00:37:58Z)
+- Validity, judged before the score: both runs VALID, installed files those of the package, SSH over Wi-Fi 35 s after the launch, contract the same, m1n1 fault lines 0, dwm 1368 from start to end, refusals NONE, 0 resets, 0 bugchecks.
+- Preparation: settle 1020 s, short run 1204 s after the launch, FULL 1439 s after the launch (24 minutes), free memory at the start 4107 and 4250 MB.
+- Short run 62.893 fps. FULL 10113. Mean GPU clock 1236 and 1256 MHz.
+- Mean of the two FULL runs of 3133 is 10124.5 (10136 and 10113). The limit for the mean of 3136 is minus 0.2 percent, 10104.25, so EXP3396 needs 10099 or more.
+- The two FULL runs of the same package differ by 0.23 percent between two boots, about as much as the first pair (0.26 percent).
+Verdict: valid control. No judgement of 3136 before EXP3396.
+- Evidence: .local/experiments/EXP3395-vis/evidence/full.
