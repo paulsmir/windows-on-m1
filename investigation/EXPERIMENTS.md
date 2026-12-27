@@ -114567,3 +114567,12 @@ EXP3401 HARDWARE ACTUAL 2026-12-27 (control of the pair, 30.0.3133.0 on m1n1 750
 - The FULL limit for 3137 in EXP3402 follows as 10087.8 (minus 0.2 percent); a second pair if 3137 lies between 10067.6 and 10108.
 Verdict: valid control run.
 - Evidence: .local/experiments/EXP3401-vis/evidence/full.
+
+EXP3402 HARDWARE BEFORE 2026-12-27T03:39:15Z:
+Standing pair of 30.0.3137.0, second side: the package under test (AGX-S137-5e3c787c0-signed) is staged over the STANDING package 30.0.3133.0 and boots on m1n1 750619fa + Mu MUWLANMAC01 d911b738, over Wi-Fi alone, by KIT-VIS3137-5e3c787c0 (SHA256SUMS sha256 b58efcbbe133947ee165a17e07c37d0f9f5cf8231b52aa9bf4f0012e2dd79c7f). Order of the architect 2026-12-27.
+SINGLE VARIABLE against EXP3401: the GPU package. Same preparation, same gates, same waiting time (PAIR3137/full37.sh), nothing set.
+RULE, GATES, HYPOTHESIS and WHAT IS STILL UNKNOWN: as written in EXP3401 before the runs. WHY THIS HYPOTHESIS: as there.
+ATOMIC CONTRACT: KMD, UMDs and OpenGL drivers are one unit of one build; a mixed set is invalid. WINDOWS CONTRACT / AGX CONTRACT / TRANSLATION: as in EXP3400.
+STOP: as in EXP3400. The display stays on. Not reachable over Wi-Fi 15 minutes after the launch: leave the machine as it is.
+Launch: CAND_DIR=AGX-S137-5e3c787c0-signed/package promo-boot.sh 3402 3401 EXP3401-vis bef3402body.txt, started by chain3402.sh. Recovery: 3133 through RESTAGE=1 promo-boot.sh of the same kit, then 3132.
+- Launcher launch-kbd3402.sh sha256 e9cc97f5062fb592 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD cd81fe9bb.
