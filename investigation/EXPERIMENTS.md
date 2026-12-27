@@ -114420,3 +114420,13 @@ HYPOTHESIS: the FULL GravityMark of 3136 (EXP3393) is at least this control minu
 WINDOWS CONTRACT / AGX CONTRACT / TRANSLATION: as in EXP3364, no change. WHAT IS STILL UNKNOWN: the difference between the two packages in one evening.
 STOP: hang, bugcheck, SError, GPU reset, installed files not those of 3133. Not reachable over Wi-Fi 15 minutes after the launch: leave the machine as it is.
 - Launcher launch-kbd3394.sh sha256 e2aaf11d3da20005 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 143f7789f.
+
+EXP3394 ACTUAL 2026-12-27 (same-evening control: 30.0.3133.0 staged again over 3136, boot on the same Wi-Fi pair, one short and one FULL GravityMark, end 00:02:14Z)
+- First try of the restage stopped at 23:35:46Z before any change to the driver: the script expected a guest folder of this number, which only an install creates. The folder is now made first; second try clean, 3136 removed, 3133 staged and bound. The files of the first try are in EXP3394-vis-try1.
+- SSH over Wi-Fi 28 s after the launch, contract the same, m1n1 fault lines 0, dwm 1320 from start to end, refusals NONE, 0 resets, 0 bugchecks.
+- Preparation as in EXP3393: settle 256 s, free memory at the start 3936 MB, one short run first. DIFFERENCE: the FULL run started 16 minutes after the launch instead of 11, because the gate waited for the Edge updater and Windows Update; free memory 4363 MB against 4176 MB.
+- Short run 62.847 fps (3136: 62.673 in EXP3393, 62.835 in EXP3391). FULL 10136 (3136: 10110).
+- JUDGEMENT of 3136: the limit is the control minus 0.2 percent, 10115.7. 3136 has 10110, that is 0.26 percent below the control. NOT PASSED, by 6 points. One pair only: the two short runs of 3136 differ by the same 0.26 percent between two boots, so one pair cannot tell a loss of the package from the spread of the boots. No repeat was made.
+- Also different: 3136 took the shaders from the disk cache in EXP3393 (234 of 234 and 262 of 263), 3133 has no such cache and compiled them.
+Verdict: the hypothesis is not confirmed. 3133 stays the standing package and is bound now. The decision on 3136 is with the architect.
+- Evidence: .local/experiments/EXP3394-vis/evidence/full.
