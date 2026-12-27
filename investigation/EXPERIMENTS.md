@@ -114732,3 +114732,10 @@ WINDOWS CONTRACT, AGX/ASAHI CONTRACT, TRANSLATION: as EXP3406. WHAT IS STILL UNK
 EXPECTED: contract routes 15, failed_mask=0x0, AddStep 301, D0Step 499, endpoints unplugged 0x8; a rehearsal of the step 5 script with zero samples and an empty jack passes.
 STOP: bugcheck, reset, hang, changed HV line, a stream error, an endpoint that reads plugged with an empty jack. RECOVERY: audio package removed, 750619fa + 170a91b4 with 3137.
 - Launcher launch-kbd3408.sh sha256 4e5b531d12db1a2e (launch-kbd.sh 7a1e552094f7eb2c); m1n1 a41c5572451b7d3885b07cc774b059bf7572e09cf6b87d436046614cf0e2a64c; Mu 9a198bb5a564369405609b75ef1e1da236f2cd5ab209c3e2359245436c8d1322; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 31cd9823f.
+
+### EXP3408 ACTUAL, part 1 (2026-12-27, 13:40Z to 13:45Z): headphone pair up, ready for step 5
+
+- The speaker package was removed and the store read back empty before the reboot. Boot PASS at the first try: maps 61/61, routes 15/15, failed_mask 0, Wi-Fi address from ACPI, GPU 3137, no ACPI or WHEA events, display, USB input and SSH alive.
+- AppleAudio 0.1.12.12 installed by hash: AddStep 301, D0Step 499, status 0; headphones and microphone unplugged (0x8).
+- Rehearsal of the step 5 script with zero samples, jack empty and forced: volume set to 2 percent and read back, 10 s played, admacErrors 0, maxIsrToDpcUs 21, muted at the end, jack no longer forced. HV clean.
+- Pending: step 5 with the owner (tone at the lowest level, music, unplug and plug, microphone), each audible part with its own yes. No real headset has been in the jack in this boot.
