@@ -114478,3 +114478,19 @@ AFTER: one replay of Portal 2 with a trace, under its own number, in the same bo
 WINDOWS CONTRACT / AGX CONTRACT / TRANSLATION: as in EXP3364, no change. WHAT IS STILL UNKNOWN: nothing about the package, this is a recovery boot.
 STOP: hang, bugcheck, SError, GPU reset, installed files not those of 3133. Not reachable over Wi-Fi 15 minutes after the launch: leave the machine as it is.
 - Launcher launch-kbd3397.sh sha256 074776094bae1015 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 4b9b8f55d.
+
+EXP3397 ACTUAL 2026-12-27 (way back: the standing 30.0.3133.0 staged again over 3136, boot on the same Wi-Fi pair)
+- 3136 removed, 3133 staged at 01:08:05Z and read back bound after the boot. SSH over Wi-Fi, contract the same, 0 m1n1 fault lines, BOOT PASS 01:11:16Z.
+Verdict: confirmed. 3133 is the standing package and is bound.
+- Evidence: .local/experiments/EXP3397-vis.
+
+EXP3398 HARDWARE BEFORE 2026-12-27T01:11:52Z:
+One replay of the owner's own Portal 2 recording with an event trace inside it, in the running boot EXP3397: 30.0.3133.0 (3c80239f3), m1n1 750619fa + Mu MUWLANMAC01 d911b738, Wi-Fi alone. Permission of the owner for replays: PAVEL-OK-P2REPLAY.txt. Released by the architect 2026-12-27.
+SINGLE VARIABLE against a normal replay: observation only, that is the event trace from 70 to 100 s and the full driver log instead of the light one. No driver switch, no driver change.
+QUESTION: while the replay thread waits for GPU fences, does the GPU work all that time (a), does it stand idle between jobs (b), or does it run at a lower clock (c)?
+WHY THIS HYPOTHESIS: EXP3391 q2 has 8.7 ms per frame in the wait for a free submission slot, 10 times per frame; EXP3361 D1 shows about 41 jobs in a slow frame and at most 78.9 percent of it busy by the firmware stamps, but in another part of the recording.
+WINDOWS CONTRACT: DmaPacket start and stop of DxgKrnl give the time a job is with the hardware, driver and completion path included. AGX/ASAHI CONTRACT: up to the window limit of jobs in flight, one completion each, with firmware stamps. TRANSLATION: none, the driver is not changed. WHAT IS STILL UNKNOWN: the GPU busy share inside the slow frames.
+DECIDING NUMBER: GPU busy share inside the frames over 20 ms. Above 90 percent = (a), below 75 percent = (b), between = no verdict. If the trace and the firmware stamps differ by more than 10 points, the stamps decide.
+VALID ONLY IF: 25 s or more of the steady part in the trace, 0 lost events, steady part within 3 percent of 50.7 fps.
+STOP: refusal, reset, bugcheck, saves changed, a Steam window that wants an answer. RECOVERY: none needed, nothing is installed; end the trace, close the game by the standing permission.
+- Scripts: bench-tools/p2limit, sheet experiments/P2LIMIT/SHEET.txt, profile p2lim.wprp sha256 0f089da4f557a5a2. Evidence: .local/experiments/EXP3397-vis/evidence/p2lim.
