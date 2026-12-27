@@ -114883,3 +114883,12 @@ WINDOWS CONTRACT, AGX/ASAHI CONTRACT, TRANSLATION: as EXP3407. WHAT IS STILL UNK
 EXPECTED: state=PROTECTED while sound runs, doubts, implausible, strikes, dropped, gaps, fault 0; retries, revokes, shortGrants, past the lease 0; grants one more than drops while playing, equal afterwards; volume code 0xc8; rate 19.9 to 20.1 a second.
 TIMES by the ruling of the architect: timer hold up to 10000 us with a note, above that report, above 20000 us stop; late by a whole period in A6 is a report, not a failure.
 STOP: mute, save the receipts, report, then SpeakerProtection 0 and restart of the audio device; no repeat. RECOVERY: audio package removed, standing pair 750619fa + 170a91b4 with 3137.
+
+EXP3414 HARDWARE ACTUAL (part A of 0.1.17.40, muted):
+- Verdict: INCONCLUSIVE, stopped in A1 by the judge of the recording. A0 PASS (file properties, ceilingCdB=-4000, stage=4, SpeakerReceipts=1). A2 to A6 not run. Nothing audible was played.
+- A1: silent tone started 17:08:05Z, 60108 ms, RUN COUNTS, MUTE CONFIRMED. Judge: NOT PASSED, one reason only: right 1 kHz in I 0.2398 LSB, allowed 0.1125 to 0.2251.
+- Comparison, right I of the earlier silent runs with the same judge: 0.1856 (EXP3407), 0.1837 (EXP3409), 0.1959 and 0.1859 (EXP3413). The noise the judge gives for right I is 0.0171 LSB here, 0.0107 to 0.0127 there. Left V, left I and right V are as before.
+- Reading, not proven: the excess is about 0.05 LSB, three times the noise of this run, at a level of a fifth of one LSB. It can be a noisy recording and says nothing sure about the driver. A single run cannot tell whether 0.1.17.40 changed anything here.
+- Protection at 32 s: state=PROTECTED, doubts, implausible, strikes, dropped, gaps, fault 0, grants=1 drops=0, ioFailed=0, volume 0xc8. Times: timer 1282 us, event 30581, read 3740, latest tick 3263, late by a whole period 0, past the lease 0. The reading after the tone was not made because of the stop. m1n1 violations, link_faults, expiries 0.
+- After the stop, in the order of the page: mute confirmed, receipts saved (raw-stop, rawdev-stop), report, SpeakerProtection 0, restart. 0.1.17.40 stays installed. No repeat without the word of the architect.
+- Evidence: EXP3412-vis/evidence/q40.
