@@ -114765,3 +114765,13 @@ EXPECTED: SpkFeedRcpt state=PROTECTED, fault, doubts, implausible, strikes, drop
 STOP: the word of the owner, any value not as on the page, a gap, a lost grant, mute not confirmed, an amplifier fault. Then mute, SpeakerProtection 0, restart of the audio device, report, no repeat. Nothing louder than -60 dB.
 RECOVERY: audio package removed, the standing pair 750619fa + 170a91b4 with 3137.
 - Launcher launch-kbd3409.sh sha256 f0208918c40123db (launch-kbd.sh 7a1e552094f7eb2c); m1n1 86cda77560ebac7d8ca86479f9b1ed2a1ba11558514ab14c5d23fefad77ce654; Mu 03d706a5cc35cec9a15b09e851ff945e8880baab6ec56153ef55da2abcf030d9; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 8bb30ce2d.
+
+### EXP3409 ACTUAL (2026-12-27, 14:21Z to 15:14Z): speaker session 2 with the owner, all steps passed
+
+- Boot PASS at the first try: speaker release pair 86cda775 + 03d706a5, GPU 3137, 0.1.14.60 installed after the headphone package was removed. S0 passed, the owner tried the mute icon (confirmed=1 amps_down=1), jack empty.
+- B1 at -95.5 dB, 60 s: PASS, volume 0xbf. D5 player killed at 20.2 s: muted and amplifiers down in the status read at 26.4 s. D6 render half killed at 20.0 s: PLAYER_ENDED after 20735 ms. D7 watch killed at 20.1 s: NO_BEAT after 29838 ms. The owner heard nothing.
+- B2 at -70 dB, 60 s: PASS, volume 0x8c, 1 kHz V 6.73 left and 6.50 right, I 5.55 and 5.75. Judge: UNCLEAR on both sides, no obstacle by the page. The owner after it: Все ок играй.
+- B3 at -60 dB, 60 s: PASS, volume 0x78, V 20.81 and 20.53, I 17.59 and 18.22. In every step doubts, implausible, strikes, faults, gaps and dropped 0, past the lease 0; m1n1 violations, link faults and expiries 0.
+- S-HARM by the rule fixed before the session, from B3 alone, left side: ONLY IN THE V SENSE. h2 is 0.529 in V (2.5 percent) and 0.007 in I, h3 0.255 and 0.012; a bent output would give 0.447 and 0.215 in I. Right side CLEAN. Growth of h2 1.75 +-0.12 against run 1 of EXP3381 and 1.72 +-0.09 against B2: the two agree, the driver version does not matter.
+- Timer: latest tick 51063 us late (D5, once a whole period), known finding for the audio line.
+- The words of the owner about the sound of B3 follow in a NOTE. Nothing louder than -60 dB was played; the session was ended with mute, SpeakerProtection 0 and a device restart.
