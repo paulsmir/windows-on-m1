@@ -114449,3 +114449,14 @@ EXP3395 ACTUAL 2026-12-27 (second same-evening pair, first half: the standing 30
 - The two FULL runs of the same package differ by 0.23 percent between two boots, about as much as the first pair (0.26 percent).
 Verdict: valid control. No judgement of 3136 before EXP3396.
 - Evidence: .local/experiments/EXP3395-vis/evidence/full.
+
+EXP3396 HARDWARE BEFORE 2026-12-27T00:41:09Z:
+Second same-evening pair, second half: 30.0.3136.0 (fed53ad56) is staged again over the STANDING package 30.0.3133.0 and boots on m1n1 750619fa + Mu MUWLANMAC01 d911b738, over Wi-Fi alone. Order of the architect 2026-12-27.
+SINGLE VARIABLE against EXP3395: the GPU package.
+HYPOTHESIS: the mean of 3136 is within the limit. WHY THIS HYPOTHESIS: the short runs of 3136 alone differ by 0.26 percent between two boots, as much as the first pair.
+AFTER: passed = 3136 stays bound, the architect decides on standing. Not passed = 3133 is staged again.
+RULE, fixed by the architect before this run: mean of the two FULL scores of 3136 (EXP3393: 10110, and EXP3396) against the mean of the two of 3133 (EXP3394: 10136, and EXP3395), limit minus 0.2 percent. Both pairs count, nothing is left out except a run that is invalid by the existing validity rules, judged before its score is read. No third pair, whatever comes out.
+PREPARATION, the same in both boots: settle, memory cleaned the same way, one short run, then the FULL run not earlier than 16 minutes after the launch, the same gate for the updaters. The disk cache stays as the package has it, it is part of 3136.
+WINDOWS CONTRACT / AGX CONTRACT / TRANSLATION: as in EXP3364, no change. WHAT IS STILL UNKNOWN: whether the 0.26 percent of the first pair belong to the package or to the boots.
+STOP: hang, bugcheck, SError, GPU reset, installed files not those of the package. Not reachable over Wi-Fi 15 minutes after the launch: leave the machine as it is.
+- Launcher launch-kbd3396.sh sha256 0be3f91e4863a3b2 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 9ffaa530a.
