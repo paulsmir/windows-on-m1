@@ -158,6 +158,7 @@ typedef struct {
   ADMISSION_MPO_SCRATCH_STATE MpoScratch;
   ULONGLONG MpoScratchPoolOffset; PUCHAR MpoScratchCpu;
   ADMISSION_HIDDEN_SOURCE_RECEIPT HiddenSource;
+  ULONG GdiAccel;
 } ADMISSION_CONTEXT;
 /* The two-plane switch is off here: the scan-out start this test checks is the
  * one every access keeps "as before S2" (scanout_windows.c). */

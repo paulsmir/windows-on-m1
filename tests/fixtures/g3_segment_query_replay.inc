@@ -10,7 +10,7 @@
 #define DXGK_SEGMENTTYPE_SYSMEM 1
 #define DXGK_SEGMENTTYPE_LOCAL 2
 #define ADMISSION_PAGING_PRIVATE_BYTES 4096u
-typedef struct { unsigned Aperture,Use64KBPages,CpuVisible,PopulatedFromSystemMemory,PopulatedByReservedDDRByFirmware,SupportsCpuHostAperture,LocalBudgetGroup,NonLocalBudgetGroup,DirectFlip; } DXGK_SEGMENTFLAGS;
+typedef struct { unsigned Aperture,Use64KBPages,CpuVisible,PopulatedFromSystemMemory,PopulatedByReservedDDRByFirmware,SupportsCpuHostAperture,LocalBudgetGroup,NonLocalBudgetGroup,DirectFlip,CacheCoherent; } DXGK_SEGMENTFLAGS;
 typedef struct { DXGK_SEGMENTFLAGS Flags; PHYSICAL_ADDRESS BaseAddress; SIZE_T Size,CommitLimit; PHYSICAL_ADDRESS CpuTranslatedAddress; } DXGK_SEGMENTDESCRIPTOR4;
 typedef struct { unsigned SegmentType; DXGK_SEGMENTFLAGS Flags; PHYSICAL_ADDRESS BaseAddress; ULONGLONG Size; unsigned SlabSize; PHYSICAL_ADDRESS CpuTranslatedAddress; } DXGK_SEGMENTDESCRIPTOR5;
 typedef struct { UINT PhysicalAdapterIndex; } DXGK_QUERYSEGMENTIN4;
@@ -43,6 +43,7 @@ static void replay_segment_queries(ADMISSION_CONTEXT *context) {
  for(unsigned n=0;n<2;++n) {
   assert(d4[n].Flags.LocalBudgetGroup==n && d4[n].Flags.NonLocalBudgetGroup==1-n && d4[n].Flags.DirectFlip==n);
   assert(d5[n].Flags.LocalBudgetGroup==n && d5[n].Flags.NonLocalBudgetGroup==1-n && d5[n].Flags.DirectFlip==n);
+  assert(!d4[n].Flags.CacheCoherent && !d5[n].Flags.CacheCoherent);
  }
  assert(d4[1].CpuTranslatedAddress.QuadPart==(LONGLONG)context->LocalReserveReceipt.GuestIpa);
  assert(d5[1].CpuTranslatedAddress.QuadPart==d4[1].CpuTranslatedAddress.QuadPart);
