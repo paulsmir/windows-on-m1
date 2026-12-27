@@ -114718,3 +114718,8 @@ RECOVERY: the standing pair 750619fa + 170a91b4 with 3137, audio package removed
 - SpkTimeRcpt, largest over all streams: tick 52312 us late (once late by a whole period, at the start of A5), past the lease 0; SpkLock held 54284 us (event), 36014 us (timer), register reading in the timer 36009 us; timer waited 51981 us; StreamLock 13102 us by the sense DPC. Above the 10000 us of the page: report, not a stop.
 - m1n1 at the end: violations 0, link faults 0, expiries 0, status low. HV PACED 0 STORM 0 BUGCHECK 0 DART 0. Display, USB input, SSH, storage alive. SpeakerProtection back to 0, package still installed.
 - Verdict: confirmed for part A, muted. Nothing audible was played; part B is not released.
+
+### EXP3407 CORRECTION (2026-12-27)
+
+- The ACTUAL sets the right I noise of 20.93 LSB rms beside the level 23 of the HIGH rule. That comparison is wrong. In the source (Judge in speaker_supervisor.c) HIGH compares the voltage V of a block, RMS with its DC part, with the level sent plus 10000 uV, about 23 LSB of V. The current I is not judged by it.
+- Largest right V noise in A3: 13.42 LSB rms over 35449 active blocks, without the DC part. The receipt gives no largest value with DC; the DC of the last block was -0.74 LSB. Left V: 9.19.
