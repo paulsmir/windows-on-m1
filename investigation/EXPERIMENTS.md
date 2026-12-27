@@ -114527,3 +114527,24 @@ EXP3400 HARDWARE ACTUAL 2026-12-27 (first run of 30.0.3137.0 on m1n1 750619fa + 
 - My mistake: the guest folder q1 of EXP3391 was used again, so the new driver log was appended to the old one. The old part is byte-identical to the archived log; the new part was separated by process id into evidence/p2/q1c, and all values above come from there. The judge gave the same stop on both.
 Verdict: step 2 NOT PASSED by the letter of the stop rule. The second replay and steps 3 to 6 were not run; decision by the architect.
 - Evidence: .local/experiments/EXP3400-vis/evidence/after and p2.
+
+EXP3400 NOTE 2026-12-27 (30.0.3137.0, step 2 repeated by order of the architect: warm Portal 2 replay w37b, Edge started with a driver log of its own, nothing else changed)
+- RULE FIXED BEFORE THE RUN, by the architect: a decision 1 refusal is normal waiting if the refused process has scenes, its log shows a scene-wait of the same thread after it, and no reject-batch or 0x887a0006 follows. Without a refusal the designed path stays likely, not proven, and the steps go on.
+- Result: CHECK_OK, UMDLINES_OK, PRIVPOOL_NONE, GDIREAD_OK, saves unchanged, dwm unchanged, 0 resets. No refusal receipt changed; the log of the Edge GPU process (pid 7028, the same before and after) has no reject line and no scene-wait. So the recovery of a refused process with scenes stays LIKELY, NOT PROVEN.
+- Frames: 48.8 fps, first minute 41.0, after it 53.0; 11 frames over 100 ms, all in the first 26 s; limits 20 and 51.5 kept. EXP3391 q2: 49.4, 42.8, 53.0 and 13. Between 60 and 165 s 53.0 against 52.8 fps, 14 frames over 40 ms in both.
+- The longest gap is 1935 ms at 2.3 s of the recording, 317 ms at the same place in EXP3391 q2. In EXP3347 and EXP3349 the same gap went from 2016 to 336 ms and was explained by files not yet in memory. I did not check the cause here.
+- Pool before the start: 252 units free, longest run 85. One first heap was split, at most 12 runs in one heap since the start. 0 waits, 39 idle scenes released.
+- Stock: PAUSES 0, 893 slabs made ahead, 256 used, 637 returned, 396 missed, 10 foreground stocks with 221 slabs in 947 ms. EXP3391 q2: 2 pauses, 377 missed, 9 foreground stocks with 211 slabs in 802 ms. All of it lies in the first seconds, not in the steady part.
+- Open point of the architect for the next package: a scene range still needs one free run. In the first replay 10 units were free, 4 were asked, the longest run was 2. Not against 3137.
+Verdict: step 2 PASS under the rule fixed before the run.
+
+EXP3400 NOTE 2026-12-27 (30.0.3137.0, steps 3, 4 and 5 of the sheet, same boot, dwm 1312, end 03:09:51Z)
+- Two bench windows (Edge, Settings) and one Explorer window opened for step 2 were closed first, by force.
+- Step 3, short GravityMark after a settle of 321 s: 62.703 fps. 3136 had 62.835 and 62.678. No refusal. PASS.
+- Step 4, D3D12 suites once each: x86 126 of 126 in 6.8 s, x64 126 of 126 in 6.5 s, 0 failed, no memory refusal, no reject-lock2. PASS.
+- gdimix with Wom1GdiAccel absent: arm64 seeds 1 and 2, x64 seed 3, 400 rounds each on the bitmap and in the window, 0 wrong. The window part has now run for the first time; the test itself is sound.
+- Step 5, second short GravityMark, warm cache, settle 261 s: 62.735 fps. Frames 2 and 3 took 446 and 162 ms, together 608 ms. PAUSES 0, 700 missed, 677 made ahead and all used, 16 foreground stocks with 677 slabs in 726 ms.
+- For comparison, frames 2 and 3 together: first short run of this boot 710 ms (2 pauses, 340 missed, 303 foreground slabs), EXP3391 639 ms, EXP3396 684 ms, EXP3395 (3133) 788 ms, all short runs. The slow case of EXP3396 (1161 and 493 ms) was a FULL run with little free memory; it is not reproduced here, free plus zeroed was 2782 MB before both runs.
+- Whole slabs only 32 of 1378 and 33 of 1377, after two replays of Portal 2. For the pair fresh boots are used and the gate of 500 applies.
+- 0 resets, 0 bugchecks. Steps 1 to 5 are clean. NEXT: standing pair, EXP3401 (3133) and EXP3402 (3137).
+- Evidence: .local/experiments/EXP3400-vis/evidence/gm, suites, gdimix-off, gm2.
