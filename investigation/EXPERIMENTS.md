@@ -114576,3 +114576,14 @@ ATOMIC CONTRACT: KMD, UMDs and OpenGL drivers are one unit of one build; a mixed
 STOP: as in EXP3400. The display stays on. Not reachable over Wi-Fi 15 minutes after the launch: leave the machine as it is.
 Launch: CAND_DIR=AGX-S137-5e3c787c0-signed/package promo-boot.sh 3402 3401 EXP3401-vis bef3402body.txt, started by chain3402.sh. Recovery: 3133 through RESTAGE=1 promo-boot.sh of the same kit, then 3132.
 - Launcher launch-kbd3402.sh sha256 e9cc97f5062fb592 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD cd81fe9bb.
+
+EXP3402 HARDWARE ACTUAL 2026-12-27 (second side of the pair, 30.0.3137.0 on m1n1 750619fa + Mu d911b738, Wi-Fi alone; dwm start 03:39:13Z, end 04:10:24Z)
+- Boot PASS: 3137 bound by hash, contract equal, 0 resets, 0 bugchecks, nothing set.
+- Short run: gate free plus zeroed 1640 MB, available 4235 MB; whole slabs 640 of 1433; 62.736 fps (3133 in EXP3401: 62.745).
+- FULL: gate free plus zeroed 3146 MB, available 4304 MB; whole slabs 784 of 1427; score 10113, valid. 3133 in EXP3401: 10108. Difference plus 0.05 percent, limit minus 0.2 percent.
+- Start of the FULL run: frames 2, 3 and 4 took 287, 146 and 69 ms, against 322, 241 and 242 ms with 3133; the first 10 frames together 0.62 s against 0.94 s. In the 10 s blocks after frame 10 the sum is 10104 against 10099 frames.
+- Stock over both runs: PAUSES 0, 1784 slabs made ahead and all used, 1096 missed, 33 foreground stocks with 1031 slabs in 30 ms.
+- NOT EQUAL: the FULL started at a boot age of 24 minutes here and 16 minutes in EXP3401. The settle took 1029 s instead of 256 s, because the update service and app installs of Windows were active again three times. The gates were met and are the same on both sides; the effect of the 8 minutes is not known.
+- No refusal, PRIVPOOL_NONE, GDIREAD_OK, health OK, on AC power.
+Verdict: PASS by the rule fixed in EXP3401. The difference is not between minus 0.4 and 0.0 percent, so the first pair decides and there is no second one. One FULL per side: this shows no loss, it does not prove a gain.
+- Evidence: .local/experiments/EXP3402-vis/evidence/full, reader experiments/PAIR3137/frames2.py.
