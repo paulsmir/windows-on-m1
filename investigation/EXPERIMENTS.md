@@ -114845,3 +114845,10 @@ EXP3413 HARDWARE ACTUAL (part B of 0.1.15.40, with the owner at the machine):
 - Heard by the owner: C1 (words of the owner, kept in ok-C2.txt and heard-C2.txt) да, чисто давай 50. During the C2 step, received by 16:24:06Z, came (words of the owner, kept in ok-C2.txt and heard-C2.txt) звучал тоже чисто.; taken as C2 because of the word too, the tone had ended about 16:23:57Z.
 - Session closed: mute confirmed, SpeakerProtection 0, SESSION_END PASS. Nothing louder than -50 dB was played.
 - Evidence: EXP3412-vis/evidence/spk (judge-C1, judge-C2, judge-both, gain-C1C2). Next: the left V sense, before any -40 dB.
+
+EXP3413 NOTE (before C3): ruling of the architect 2026-12-27 on C3 (-40 dB), one run of 1 kHz for 60 s on the installed 0.1.15.40.
+- Old gate: L V gain error C1 to C2 from -3.00 to +3.00 percent; measured -4.90, so C3 was closed. The architect opens it after seeing that value, on the ground of a calculation from the recordings (AUDIO-LEFTV-CURVE, audio worktree) and its review (32): yes with conditions.
+- Calculation: ratio of the measured to the sent left V at -40 dB 0.91 to 0.99 for a bounded reading error (the ruling says 0.88 to 0.99), 0.802 for the worst assumed course; the protection mutes below 0.8. The cause of the reading error is not known.
+- Fixed beforehand: left V tone / I tone 1.08 to 1.18 counts as bounded, anything else as not bounded. Left I tone 173.5 to 177.0 LSB. Harmonics in I on both sides and in V on the right below 1 percent of their tone. Otherwise C3 has not passed. One doubt of any kind: stop, receipts saved, no repeat; a LOW on the left counts as not passed.
+- The limits for timer hold, late period and lease and all other stops stay. After C3, whatever the result: muted, SpeakerProtection 0, nothing louder, no music. The owner's own yes for C3 is still needed.
+- Kit: KIT-SPK19, copy of KIT-SPK18, runs only C3, SHA256SUMS f7aa6aff228690d0. On a stop it mutes first, saves the receipts, then closes.
