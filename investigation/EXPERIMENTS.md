@@ -114669,3 +114669,14 @@ EXP3405 HARDWARE ACTUAL 2026-12-27 (way back from EXP3387: audio package removed
 - Smoke: 18 of 18 cases as in EXP3365. No refusal, no private pool block, GDI switch off.
 - Short GravityMark 62.756 fps, VALID (EXP3400 62.703 and 62.735, EXP3402 62.736). 0 resets, 0 bugchecks, dwm unchanged. End 11:59:41Z.
 Verdict: PASS. 3137 has now run on the standing Mu; STANDING.json updated. The guest rests there.
+
+EXP3406 HARDWARE BEFORE 2026-12-27T12:05:33Z:
+Headphones and microphone, silent steps 1 to 4 of HEADPHONES_ON_STANDING.md, order of the architect 2026-12-27 on the priority the owner set today: finish the sound. No audible step.
+Pair: m1n1 a41c5572 (standing source plus the audio parts, speaker amplifiers held in hardware shutdown) + Mu MUWLANAUDHP001 9a198bb5 (audio device and WLAN node). Started from the Mac only, nothing is written to the boot partition. The cable stays in. GPU package 30.0.3137.0 (5e3c787c0), the STANDING package, stays bound. AppleAudio 0.1.12.12 (sys 524bcb3c, no speaker code) is installed after the boot.
+SINGLE VARIABLE against EXP3299: GPU 3137 instead of 3123 and the Mu with the WLAN node. The same pair booted in EXP3388 and EXP3389 without an audio driver.
+HYPOTHESIS: the headset path works on 3137 as in EXP3299, and an open silent stream costs GravityMark nothing. WHY THIS HYPOTHESIS: 1. the same driver file and the same m1n1 image passed all these steps in EXP3299; 2. the pair passed its silent boots in EXP3388 and EXP3389; 3. the audio interrupts are 37 a second.
+WINDOWS CONTRACT: render and capture endpoints of the headset codec, shared and exclusive streams. AGX/ASAHI CONTRACT: ADMAC and MCA powered by m1n1, amplifiers held in shutdown. TRANSLATION: unchanged driver. WHAT IS STILL UNKNOWN: whether 3137 or the open stream disturbs one another.
+SILENT: jack empty, zero samples or endpoint at volume 0 and muted; ForceJackPlugged only while the silent streams run.
+EXPECTED: contract routes 15, failed_mask=0x0; AddStep 301, D0Step 499; endpoints unplugged 0x8; steps 1 to 4 clean, admacErrors 0; wasapi-glitch without starvation (muted, so its full verdict stays with EXP3299); two short GravityMark runs, each at least 62.515 fps (0.3 percent below 62.703).
+STOP: bugcheck, reset, hang, changed HV line, a stream error, an endpoint that reads plugged. RECOVERY: audio package removed, 750619fa + 170a91b4 with 3137.
+- Launcher launch-kbd3406.sh sha256 20a6232d08860681 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 a41c5572451b7d3885b07cc774b059bf7572e09cf6b87d436046614cf0e2a64c; Mu 9a198bb5a564369405609b75ef1e1da236f2cd5ab209c3e2359245436c8d1322; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 66deef2d3.
