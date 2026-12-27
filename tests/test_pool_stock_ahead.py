@@ -110,10 +110,31 @@ int main(void) {
   start(3, 384); assert(reserve(100)); advance(QUIET); UNTIL(IDLE && A.Count == 50);
   unreserve(60); UNTIL(!A.Count && !PENDING); CHECK(LIVE == 40 && A.Ends[AdmissionPoolAheadShrunk] == 1); stop();
 
-  /* Demand during a stock: takes what is there, the stock pauses, then goes on. */
+  /* Demand that goes to Windows during a stock, in one job or slab by slab:
+   * takes what is there, the stock pauses, then goes on. */
   half_way(); assert(reserve(60)); CHECK(pool.Slabs.Stats.Slabs == 460 && A.Used >= 5);
   UNTIL(A.Paused && !A.InFlight); { int before; lock(); before = CALLS; unlock(); usleep(20000); CHECK(CALLS == before); }
   CHECK(A.Pauses >= 1 && A.Filling); advance(QUIET); UNTIL(IDLE && A.Done == 200); stop();
+  { ULONGLONG n, jobs; start(3, 384); assert(reserve(400)); lock(); pace = 20000; unlock(); advance(QUIET); UNTIL(A.Count >= 3);
+    lock(); n = A.Count + 7; jobs = pool.Parallel.Stocks; unlock(); /* at most 3 calls are in flight */
+    assert(reserve(n)); UNTIL(A.Paused && !A.InFlight); CHECK(pool.Parallel.Stocks == jobs && A.Pauses == 1); stop(); }
+  /* Demand the stock serves does not pause it: no time passes here. */
+  half_way(); UNTIL(A.Count >= 20); assert(reserve(10)); UNTIL(IDLE && A.Done == 200); CHECK(!A.Pauses && A.Used == 10 && CALLS == 600); stop();
+
+  /* The FULL run of EXP3396: about 770 slabs held, then a load that takes 245
+   * slabs, never 250 ms apart, and two frames that take 400. The stock was
+   * paused four times and the frames took at least 221 slabs from Windows. */
+  start(3, 384); InterlockedExchange(&A.Refill, 1); assert(reserve(773)); lock(); pace = 300; unlock(); advance(QUIET); {
+    ULONGLONG missed;
+    UNTIL(A.Count >= 7); lock(); missed = A.Missed; unlock();
+    for (int i = 0; i < 35; ++i) { UNTIL(A.Count >= 7); assert(reserve(7)); advance(100); }
+    /* A refill waits for 32 used slabs, so up to 31 may be short. */
+    UNTIL(IDLE && A.Count > 384 - 32); CHECK(!A.Pauses && A.Missed == missed && A.Used == 245 && A.CountMax <= 384);
+    CHECK(LIVE == 773 + 245 + (int)A.Count);
+    assert(reserve(400)); CHECK(A.Missed - missed <= 16 + 31);
+    /* As before the stock goes back when nobody uses it. */
+    advance(QUIET); UNTIL(IDLE && A.Count > 384 - 32); advance(ADMISSION_POOL_AHEAD_HOLD_MS); UNTIL(!A.Count && IDLE && !PENDING);
+  } stop();
 
   /* The signals change during a stock: all of it goes back. */
   half_way(); add(&high, 0, 1); UNTIL(!A.Count && IDLE && !PENDING);
