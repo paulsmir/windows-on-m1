@@ -114793,3 +114793,12 @@ EXP3410 HARDWARE ACTUAL (part 1: boot and silent install; the music did not run)
 - Not confirmed: the muted state. The volume script printed VOL0 active=0 bad=0 NOT_OK, because no endpoint is active while the jack is empty. No tone or music was started from the bench in this boot.
 - Alive: Windows and its network (all steps ran in the guest). USB input and RDP were not checked.
 - Evidence: EXP3410-vis/evidence, evidence/aud/run.log, chain3410.log. Next: a speaker boot with the new driver version once it is built and reviewed.
+
+EXP3412 HARDWARE BEFORE 2026-12-27T15:28:04Z:
+Boot of the speaker pair without a speaker package, so that the next driver version can be installed and tested at once when it is built and reviewed. Order: architect 2026-12-27. Nothing audible: no audio driver is installed in this boot step, the amplifiers stay down. The install, the silent part A and every tone get their own BEFORE with the hash and the page of the new package; every tone needs the owner's own yes.
+Pair for this boot only: m1n1 86cda775 (release guard) + Mu MUWLANAUDSPK001 03d706a5, as in EXP3409. GPU package 30.0.3137.0 (5e3c787c0), the STANDING package, stays bound. Started from the Mac only, nothing is written to the boot partition. The cable stays in. The headphone package 0.1.12.12 is removed first. The headphone jack is empty.
+SINGLE VARIABLE against EXP3409: none in the boot, the same pair and GPU package. HYPOTHESIS: the pair boots with the same contract and guard lines as in EXP3407 and EXP3409. WHY THIS HYPOTHESIS: 1. EXP3407 and EXP3409 passed the same reads on this pair; 2. EXP3410 between them wrote nothing to the boot partition.
+WINDOWS CONTRACT, AGX/ASAHI CONTRACT, TRANSLATION: as EXP3407. WHAT IS STILL UNKNOWN: nothing about the pair; the boot is the base for the test of the new driver version.
+EXPECTED: contract maps 64 and routes 15, failed_mask=0x0, SDZ low, guard page layout 5 release armed, APPL0006 present with problem 28 (no driver), STEP_B PASS.
+STOP: bugcheck, reset, hang, any read not as in EXP3409. RECOVERY: the standing pair 750619fa + 170a91b4 with 3137.
+- Launcher launch-kbd3412.sh sha256 59f0965729cfd8a9 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 86cda77560ebac7d8ca86479f9b1ed2a1ba11558514ab14c5d23fefad77ce654; Mu 03d706a5cc35cec9a15b09e851ff945e8880baab6ec56153ef55da2abcf030d9; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 4f920e0a8.
