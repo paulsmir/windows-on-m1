@@ -114587,3 +114587,13 @@ EXP3402 HARDWARE ACTUAL 2026-12-27 (second side of the pair, 30.0.3137.0 on m1n1
 - No refusal, PRIVPOOL_NONE, GDIREAD_OK, health OK, on AC power.
 Verdict: PASS by the rule fixed in EXP3401. The difference is not between minus 0.4 and 0.0 percent, so the first pair decides and there is no second one. One FULL per side: this shows no loss, it does not prove a gain.
 - Evidence: .local/experiments/EXP3402-vis/evidence/full, reader experiments/PAIR3137/frames2.py.
+
+EXP3403 HARDWARE BEFORE 2026-12-27T04:12:40Z:
+Step 7 of the kit sheet of 3137: the switch Wom1GdiAccel=1 in a boot of its own. GPU 30.0.3137.0 (5e3c787c0) stays bound, it is under test (pair passed in EXP3402, not yet entered as standing); the STANDING package is 30.0.3133.0. Pair m1n1 750619fa + Mu MUWLANMAC01 d911b738, over Wi-Fi alone. Order of the architect 2026-12-27.
+SINGLE VARIABLE against EXP3402: Wom1GdiAccel=1 (REG_DWORD in the device key of APPL0002), read by the driver at its start.
+HYPOTHESIS: classic drawing stays right by pixel and scrolling is near the time without the switch. WHY THIS HYPOTHESIS: 1. EXP3392 scrolled in 12941 ms instead of about 450, with 13.7 ms per job in the bounce arena; 2. 3137 keeps staging memory cached and copies only the pieces that are read; 3. gdimix with the switch off passed in EXP3400, so the test itself is sound.
+WINDOWS CONTRACT: a GDI job may read and write system memory surfaces that the CPU also draws to, in order. AGX/ASAHI CONTRACT: the GPU sees cached CPU memory coherently. TRANSLATION: cached staging surfaces and a bounce arena for what the GPU cannot map. WHAT IS STILL UNKNOWN: coherence of the cached surfaces after each change between CPU and GPU, and the time of a scroll.
+STEPS: Wom1GdiSurface word 1 must be 3; gdimix arm64 400 1, arm64 400 2, x64 400 3; the scene against the pictures without the switch and its times; tr3 (D3D9 window); bltfps with interval 1.
+STOP: gdimix FAIL or WRONG, a wrong picture, pixels not written back, a hang, a lost or refused job, GPU reset, bugcheck, dwm restarted. Not reachable over Wi-Fi 15 minutes after the launch: leave the machine as it is.
+RECOVERY: remove the value, read back that it is absent, restart. No desktop 5 minutes after the start: remove the value by SSH and restart.
+- Launcher launch-kbd3403.sh sha256 4ed817cc565fb6a9 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 4bb4c2e1c.
