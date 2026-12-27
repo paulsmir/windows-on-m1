@@ -114558,3 +114558,12 @@ HYPOTHESIS: with the refill of the stock during use the start of 3137 is not slo
 WINDOWS CONTRACT / AGX CONTRACT / TRANSLATION: as in EXP3400, no change. WHAT IS STILL UNKNOWN: the difference between the two packages in one night.
 STOP: hang, bugcheck, SError, GPU reset, installed files not those of 3133. Not reachable over Wi-Fi 15 minutes after the launch: leave the machine as it is.
 - Launcher launch-kbd3401.sh sha256 1439dc0f816cbb05 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 5acd8f830.
+
+EXP3401 HARDWARE ACTUAL 2026-12-27 (control of the pair, 30.0.3133.0 on m1n1 750619fa + Mu d911b738, Wi-Fi alone; dwm start 03:12:45Z, end 03:35:04Z)
+- Boot PASS: 3133 bound, contract equal, Wi-Fi check PASS, 0 resets, 0 bugchecks, Wom1GdiAccel absent.
+- Short run: gate free plus zeroed 1727 MB, available 3950 MB; whole slabs 709 of 1460; 62.745 fps.
+- FULL at a boot age of 16 minutes: gate free plus zeroed 2998 MB, available 4215 MB; whole slabs 778 of 1439; score 10108, valid.
+- No refusal, PRIVPOOL_NONE, health OK, on AC power.
+- The FULL limit for 3137 in EXP3402 follows as 10087.8 (minus 0.2 percent); a second pair if 3137 lies between 10067.6 and 10108.
+Verdict: valid control run.
+- Evidence: .local/experiments/EXP3401-vis/evidence/full.
