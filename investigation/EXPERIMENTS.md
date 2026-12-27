@@ -114821,3 +114821,12 @@ HYPOTHESIS: with the register reading out of the protection timer the ticks are 
 WINDOWS CONTRACT, AGX/ASAHI CONTRACT, TRANSLATION: as EXP3407. WHAT IS STILL UNKNOWN: the real tick and lock times of this version; whether the V sense of the left side loses more at -50 dB.
 EXPECTED: state=PROTECTED, doubts, implausible, strikes, dropped, gaps, fault 0, past the lease 0; late by a whole period 0, timer below 5000 us, event below 40000 us, read and one piece at most 10000 us; volume code 0xc8 muted, 0x78, 0x64, 0x50.
 STOP: as on the page; mute, SpeakerProtection 0, restart of the audio device, report, no repeat. A time over its limit closes part B until the architect answers. RECOVERY: audio package removed, standing pair 750619fa + 170a91b4 with 3137.
+
+EXP3413 HARDWARE ACTUAL (part A of 0.1.15.40, muted):
+- Verdict of part A: A0, A2 (S0), A3 and A4 PASS without a stop. One time is over the limit of the page, so part B is closed until the architect answers. The hypothesis is CONFIRMED for the register reading: it is out of the timer.
+- A0 15:53:21Z: file properties, ceilingCdB=-4000, stage=4. S0 15:55:03Z: RECORDING GOOD, SILENT RUN, slot PERIODIC without a FAIL. A3: rate 20.007 blocks a second over 605 s. A4: player ended by force, 3 s later muted=1 confirmed=1 amps_down=1; the guard receipt read about 7 s after it was clean.
+- Protection line in every reading: doubts, implausible, strikes, dropped, gaps, fault 0; retries, revokes, faults, hards, shortGrants, dropsFailed 0; m1n1 violations, link_faults, expiries 0.
+- Times, maxima since the device start. S0: timer 2636 us, event 30807, read 3674, latest tick 18633, lock wait 18264. A3 at 303 s: timer 2801, event 31030, read 4031, latest 8704, lock wait 8149. A3 at the end: timer 8122 us (limit 5000, OVER), event 31030, read 4064, latest 8704, lock wait 8149. Late by a whole period 0 and past the lease 0 everywhere. EXP3407 had timer 35515, event 52941, latest 34951.
+- The one timer hold of 8122 us fell into the second half of A3; the receipt holds only the maximum, so how often it happened and why is not known. The sense DPC took up to 11171 us in A3; that such a DPC interrupted the timer is a hypothesis, not shown.
+- State: muted and armed, nothing audible was played. HV PACED=0 STORM=0 UNH=0 BUGCHECK=0 DART=0 SERR=1.
+- Evidence: EXP3412-vis/evidence/spk. Next: C1 only after the answer of the architect and the own yes of the owner.
