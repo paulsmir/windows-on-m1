@@ -114868,3 +114868,7 @@ EXP3413 HARDWARE ACTUAL (C3 at -40 dB, second start):
 - Protection: doubts, implausible, strikes, dropped, gaps, fault 0; past the lease 0, late by a whole period 0; timer hold 1264 us, event 32197, read 3715, latest tick 18303. m1n1 violations, link_faults, expiries 0.
 - Afterwards mute confirmed, SpeakerProtection 0, SESSION_END PASS, HV PACED=0 STORM=0 UNH=0 BUGCHECK=0 DART=0 SERR=1. Nothing louder, no music.
 - Evidence: EXP3412-vis/evidence/spk (judge-C3, limits-C3, judge-C2C3, dec-C3-run, dec-C3-end).
+
+EXP3413 NOTE (C3 heard by the owner):
+- Asked whether the tone at -40 dB sounded clean, without rattle or gaps, on the left and on the right, the owner answered (kept in heard-C3.txt): да все отлично
+- With this C3 is PASS by the rule of the architect. C1, C2 and C3 of 0.1.15.40 have passed. This covers a 1 kHz tone of 60 s up to -40 dB, not music and nothing louder.
