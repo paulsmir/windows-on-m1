@@ -114614,3 +114614,11 @@ EXP3403 HARDWARE ACTUAL 2026-12-27 (step 7 of the sheet: Wom1GdiAccel=1 on 30.0.
 - No refusal, 0 resets, 0 bugchecks, dwm unchanged.
 Verdict: function PASS. Scrolling is about 15 times faster than in EXP3392, but still about twice the time without the switch; repaints and moves lie at the times without it. The switch goes back to absent in EXP3404.
 - Evidence: .local/experiments/EXP3403-vis/evidence/gdimix-on and gdi.
+
+EXP3404 HARDWARE BEFORE 2026-12-27T04:20:10Z:
+Restart with Wom1GdiAccel removed after step 7 of the kit sheet of 3137. GPU 30.0.3137.0 (5e3c787c0) stays bound; STANDING is 30.0.3133.0 until the architect enters 3137. Pair m1n1 750619fa + Mu MUWLANMAC01 d911b738, over Wi-Fi alone.
+SINGLE VARIABLE against EXP3403: Wom1GdiAccel absent again.
+HYPOTHESIS: the desktop is as in EXP3402 and Wom1GdiSurface word 1 is 0. WHY THIS HYPOTHESIS: the switch is read only at the start of the driver, and it was absent in EXP3402.
+WINDOWS CONTRACT / AGX CONTRACT / TRANSLATION: no change. WHAT IS STILL UNKNOWN: nothing, this is a recovery boot.
+STOP: hang, bugcheck, SError, GPU reset. Not reachable over Wi-Fi 15 minutes after the launch: leave the machine as it is.
+- Launcher launch-kbd3404.sh sha256 2b6c12107f60c75b (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD cc72db785.
