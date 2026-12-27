@@ -114892,3 +114892,11 @@ EXP3414 HARDWARE ACTUAL (part A of 0.1.17.40, muted):
 - Protection at 32 s: state=PROTECTED, doubts, implausible, strikes, dropped, gaps, fault 0, grants=1 drops=0, ioFailed=0, volume 0xc8. Times: timer 1282 us, event 30581, read 3740, latest tick 3263, late by a whole period 0, past the lease 0. The reading after the tone was not made because of the stop. m1n1 violations, link_faults, expiries 0.
 - After the stop, in the order of the page: mute confirmed, receipts saved (raw-stop, rawdev-stop), report, SpeakerProtection 0, restart. 0.1.17.40 stays installed. No repeat without the word of the architect.
 - Evidence: EXP3412-vis/evidence/q40.
+
+EXP3414 NOTE (before the second start of part A): ruling of the architect 2026-12-27 on the refused silent run.
+- CORRECTION to the ACTUAL above: the first silent run S0 of 17:08:05Z counts as FAILED, not as inconclusive. Part A can now only become a PASS with one refused silent recording, with all values of right I listed.
+- The silent run is made three times, unchanged, with the limits of the judge as they are (right I 0.1125 to 0.2251 LSB). Rule fixed before the runs: all three inside means the first one was an outlier and A2 to A6 follow; the first one outside ends part A, no further run, and the audio line looks at right I.
+- Grounds named by the architect: muted, protection clean, the difference to 0.1.16.40 lies in change counters, one repeated register read and the receipts, as far as known not in the sound data or the sense path; ioFailed was 0.
+- For each run: what used the processors in the machine from just before the device start to the end of the tone, and the time from the device start to the tone.
+- raw-S0.txt is kept for the audio line, sha256 6a0260e7cc52102adf807dd1b224aa6ef64442023bb707cdb9d415f9d52b5ae9.
+- Kit KIT-SPK22, SHA256SUMS 8bed5aa59008acb1, copy of KIT-SPK21; nothing is installed or removed, the running 0.1.17.40 is checked by its hash. Steps A2 to A6 are unchanged.
