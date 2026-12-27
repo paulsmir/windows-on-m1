@@ -114597,3 +114597,20 @@ STEPS: Wom1GdiSurface word 1 must be 3; gdimix arm64 400 1, arm64 400 2, x64 400
 STOP: gdimix FAIL or WRONG, a wrong picture, pixels not written back, a hang, a lost or refused job, GPU reset, bugcheck, dwm restarted. Not reachable over Wi-Fi 15 minutes after the launch: leave the machine as it is.
 RECOVERY: remove the value, read back that it is absent, restart. No desktop 5 minutes after the start: remove the value by SSH and restart.
 - Launcher launch-kbd3403.sh sha256 4ed817cc565fb6a9 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 4bb4c2e1c.
+
+EXP3402 NOTE 2026-12-27 (standing package, decision of the architect)
+- 30.0.3137.0 is accepted as the STANDING package. STANDING.json updated, base folder BASE-3137-bench with 11 files, hashes equal to the sheet. Way back: 3133, then 3132. m1n1 750619fa and Mu 170a91b4 of the standing pair are unchanged.
+- Reasons given: the rule was fixed before the pair, all gates were met on both sides, both FULL runs had many whole slabs (778 and 784), and no evidence is known that 16 against 24 minutes of boot age matters. The unequal ages stay recorded. The result is no loss, not a gain.
+- 3137 has run only on Mu d911b738 (170a91b4 plus the WLAN node) so far, not on 170a91b4 itself.
+
+EXP3403 HARDWARE ACTUAL 2026-12-27 (step 7 of the sheet: Wom1GdiAccel=1 on 30.0.3137.0, dwm start 04:12:42Z, parts end 04:18:23Z, Notepad after it)
+- Boot PASS, switch read back 0x1, Wom1GdiSurface word 1 is 3 (effective).
+- gdimix: arm64 seeds 1 and 2, x64 seed 3, 400 rounds each on the bitmap and in the window, 0 wrong. The GPU did take part: Wom1GdiJobs calls 32 to 1618, queued 43 to 1671. So no old or missing cache line was found.
+- Pictures of the scene against EXP3341 without the switch: at most 1 level of colour in 7722 to 9040 pixels, text area, the same as in EXP3392. Notepad was moved and resized 120 times in 4.1 s.
+- Times, this run / EXP3392 / switch off in EXP3341: scroll 874 / 12941 / 458 and 442 ms; 100 repaints 1972 / 3325 / 1835 and 2184 ms; 301 moves 3489 / 3625 / 3515 and 3668 ms.
+- Bounce arena in the scene: 2317 jobs, 2253366 KiB copied instead of a span of 5223671 KiB, 282 us in per job (EXP3392: 13.7 ms), of it 107 us finding and mapping pages, 5689 MB/s copying (EXP3392: 225). not-written-back 0, lost 0, rejected 0, refused 0.
+- D3D9 window (d3d9-discard-x8-win, x86): PASS, ended by itself, 101 presents; bridge wait median 0.9 ms, longest 1.6 ms, settled=0 in 0 cases (EXP3392: median 1.7, longest 6.4 ms). The two INVISIBLE lines in its log are the negative controls of the test.
+- bltfps: 1280x720 interval 1 60.15 fps, 2560x1600 interval 1 59.99 fps, 2560x1600 interval 0 448.64 fps, all MATCH.
+- No refusal, 0 resets, 0 bugchecks, dwm unchanged.
+Verdict: function PASS. Scrolling is about 15 times faster than in EXP3392, but still about twice the time without the switch; repaints and moves lie at the times without it. The switch goes back to absent in EXP3404.
+- Evidence: .local/experiments/EXP3403-vis/evidence/gdimix-on and gdi.
