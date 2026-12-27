@@ -21,14 +21,14 @@ SHARED = ROOT / "drivers/apple-agx/shared"
 M1N1 = m1n1_path("src")
 
 FUNCTIONS = {
-    "receipts.c": ["AdmissionRecordG3CopyQueryFailure", "AdmissionRecordG3LeafHistory", "AdmissionRecordG3CopyTransferFailure", "AdmissionRecordG3PrivateFailure", "AdmissionRecordG3PrivateProcesses", "AdmissionRecordG3PrivatePressure"],
+    "receipts.c": ["AdmissionRecordG3CopyQueryFailure", "AdmissionRecordG3LeafHistory", "AdmissionRecordG3CopyTransferFailure", "AdmissionRecordG3PrivateFailure", "AdmissionRecordG3PrivateProcesses", "AdmissionRecordG3PrivatePressure", "AdmissionRecordG3PrivateHeaps"],
     "gpuva_g3_windows.c": [
         "AdmissionG3AllocateNode", "AdmissionG3FreeNode", "AdmissionG4RecordRefusal",
         "AdmissionGpuvaG3FindProcess", "AdmissionG3BootstrapRoot",
         "AdmissionGpuvaG3BrokerTable", "AdmissionGpuvaG3MirrorTable",
         "AdmissionG3Fnv", "AdmissionG3UscVa", "AdmissionG3TraceUpload", "AdmissionG3VerifyUploads",
         "AdmissionG3CopyPte", "AdmissionG3NativeInvalidate", "AdmissionGpuvaG3NativeQueryEscape", "AdmissionG3CaptureCopyQueryFailure", "AdmissionGpuvaG3CopyEscape",
-        "AdmissionG3PreparePrivateStorageObserved","AdmissionG3PreparePrivateStorage","AdmissionG3PrivateFreeExtent","AdmissionG3PrivateMapExtentObserved","AdmissionG3PrivateMapExtent","AdmissionG3PrivateTables","AdmissionG3PrivateReleaseScene","AdmissionG3PrivateCacheScene","AdmissionG3PrivateTrimCache","AdmissionG3PrivateCachedScene","AdmissionG3PrivateReuseScene","AdmissionG3PrivateEvictCached","AdmissionG3PrivateIdleScene","AdmissionG3PrivateSceneInRun","AdmissionG3PrivateGrownVictim","AdmissionG3PrivateEvictPressure","AdmissionGpuvaG3PrivateCancel","AdmissionGpuvaG3PrivatePreempt","AdmissionG3PrivateSlotClear","AdmissionG3PrivateSlotPreempted","AdmissionG3PrivateSlotCancelled","AdmissionG3PrivateReap","AdmissionGpuvaG3PrivateReset","AdmissionGpuvaG3PrivateReported","AdmissionGpuvaG3PrivateRetireContext","AdmissionG3PrivateDestroyStorage","AdmissionG3CapturePrivateFailure","AdmissionG3GrowPrivateHeap","AdmissionG3ManagerWord","AdmissionG3TvbUsedPages","AdmissionG3TvbTargetFor","AdmissionG3TvbNowMs","AdmissionG3TvbWantsIdle","AdmissionG3TvbUnmapPages","AdmissionG3TvbEnsureLeaf","AdmissionG3TvbMapBlock","AdmissionG3TvbMapBlocks","AdmissionG3TvbNoteGrowth","AdmissionG3TvbGrow","AdmissionG3TvbRelease","AdmissionG3TvbReturnLeases","AdmissionG3SnapshotProcesses","AdmissionGpuvaG3PrivateEscape",
+        "AdmissionG3PreparePrivateStorageObserved","AdmissionG3PreparePrivateStorage","AdmissionG3PrivateFreeExtent","AdmissionG3PrivateMapExtentObserved","AdmissionG3PrivateMapExtent","AdmissionG3PrivateTables","AdmissionG3PrivateReleaseScene","AdmissionG3PrivateCacheScene","AdmissionG3PrivateTrimCache","AdmissionG3PrivateCachedScene","AdmissionG3PrivateReuseScene","AdmissionG3PrivateEvictCached","AdmissionG3PrivateIdleScene","AdmissionG3PrivateSceneInRun","AdmissionG3PrivateGrownVictim","AdmissionG3PrivateEvictPressure","AdmissionGpuvaG3PrivateCancel","AdmissionGpuvaG3PrivatePreempt","AdmissionG3PrivateSlotClear","AdmissionG3PrivateSlotPreempted","AdmissionG3PrivateSlotCancelled","AdmissionG3PrivateReap","AdmissionGpuvaG3PrivateReset","AdmissionGpuvaG3PrivateReported","AdmissionGpuvaG3PrivateRetireContext","AdmissionG3PrivateDestroyStorage","AdmissionG3CapturePrivateFailure","AdmissionG3NotePrivateHeap","AdmissionG3PrivateMayWait","AdmissionG3PrivatePoolStep","AdmissionG3GrowPrivateHeap","AdmissionG3ManagerWord","AdmissionG3TvbUsedPages","AdmissionG3TvbTargetFor","AdmissionG3TvbNowMs","AdmissionG3TvbWantsIdle","AdmissionG3TvbUnmapPages","AdmissionG3TvbEnsureLeaf","AdmissionG3TvbMapBlock","AdmissionG3TvbMapBlocks","AdmissionG3TvbNoteGrowth","AdmissionG3TvbGrow","AdmissionG3TvbRelease","AdmissionG3TvbReturnLeases","AdmissionG3SnapshotProcesses","AdmissionGpuvaG3PrivateEscape",
         "AdmissionPagingSwitchOn", "AdmissionPagingIndexGrowOn", "AdmissionG3LeafBufferApply", "AdmissionG3PagingIndexApply",
         "AdmissionDdiCreateProcess", "AdmissionDdiDestroyProcess",
         "AdmissionG3KernelArenaEnsure", "AdmissionGpuvaG3EnsurePresentArena",
@@ -94,7 +94,7 @@ def generate(revision=None, function_revisions=None):
     function_revisions = function_revisions or {}
     parts = ['#define G3_REPLAY_ALL_DDI 1\n#include "g3_vidmm_replay_shim.h"\n', body((SRC / 'gpuva_g3_private.h').read_text().replace('static inline ', 'static '), 'AdmissionG3NativeInvalidatePtes') + '\n']
     # The production defaults of the switches and the retained slot range.
-    for filename, names in (("gpuva_g3_windows.c", r"ADMISSION_\w+_DEFAULT"),
+    for filename, names in (("gpuva_g3_windows.c", r"ADMISSION_(?:\w+_DEFAULT|G3_PRIVATE_POOL_\w+_MS)"),
                             ("gpuva_g3_private.h", r"ADMISSION_G3_RETAINED_\w+")):
         parts.extend(re.findall(r"(?m)^#define " + names + r" \w+$",
                                 (SRC / filename).read_text()))
@@ -131,7 +131,7 @@ def generate(revision=None, function_revisions=None):
             parts.append(f'#line 1 "{filename}:{name}"\n')
             function_source = source
             if revision is not None and name in (
-                    "AdmissionG3PreparePrivateStorageObserved", "AdmissionG3PrivateMapExtentObserved", "AdmissionG3CapturePrivateFailure",
+                    "AdmissionG3PreparePrivateStorageObserved", "AdmissionG3PrivateMapExtentObserved", "AdmissionG3CapturePrivateFailure","AdmissionG3NotePrivateHeap","AdmissionG3PrivateMayWait","AdmissionG3PrivatePoolStep",
                     "AdmissionG3PreparePrivateStorage","AdmissionG3PrivateFreeExtent","AdmissionG3PrivateMapExtent","AdmissionG3PrivateTables","AdmissionG3PrivateReleaseScene","AdmissionG3PrivateCacheScene","AdmissionG3PrivateTrimCache","AdmissionG3PrivateCachedScene","AdmissionG3PrivateReuseScene","AdmissionG3PrivateEvictCached","AdmissionG3PrivateIdleScene","AdmissionG3PrivateSceneInRun","AdmissionG3PrivateGrownVictim","AdmissionG3PrivateEvictPressure","AdmissionGpuvaG3PrivateCancel","AdmissionGpuvaG3PrivatePreempt","AdmissionG3PrivateSlotClear","AdmissionG3PrivateSlotPreempted","AdmissionG3PrivateSlotCancelled","AdmissionG3PrivateReap","AdmissionGpuvaG3PrivateReset","AdmissionGpuvaG3PrivateReported","AdmissionGpuvaG3PrivateRetireContext","AdmissionG3PrivateDestroyStorage","AdmissionGpuvaG3PrivateEscape", "AdmissionDdiEscape",
                     "AdmissionGpuvaG3BrokerTable",
                     "AdmissionG3RecordTableEvent", "AdmissionG3RecordUnmapOwners", "AdmissionG3PoolPagingRefs", "AdmissionG3PoolPlace",

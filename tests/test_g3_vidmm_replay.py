@@ -101,6 +101,13 @@ class G3VidMmReplayTests(unittest.TestCase):
                      G3_REPLAY_R137_PIECES="1"), text=True, capture_output=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
+    def test_process_without_a_scene_waits_for_the_pool(self):
+        # EXP3386: a refusal at its first render cost a new process its device.
+        r = subprocess.run([sys.executable, str(REPLAY)], cwd=ROOT,
+            env=dict(os.environ, G3_REPLAY_R137="1", G3_REPLAY_R137_COMBINED="1",
+                     G3_REPLAY_R137_WAIT="1"), text=True, capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_heap_growth_is_counted_once(self):
         # Receipt-only: one growth of the TVB heap is one HEAP_GROW count.
         r = subprocess.run([sys.executable, str(REPLAY)], cwd=ROOT,

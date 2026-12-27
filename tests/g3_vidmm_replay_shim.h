@@ -148,6 +148,11 @@ static NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE m, BOOLEAN a, LARGE_INTEG
   (void)m;(void)a;assert(i && i->QuadPart<0);assert(replay_irql==PASSIVE_LEVEL);
   replay_interrupt_time+=(unsigned long long)(-i->QuadPart);
   ++replay_delay_calls; if(replay_delay_hook) replay_delay_hook(); return 0; }
+typedef void *PETHREAD;
+#define NTKERNELAPI static
+#define PsGetCurrentThread() ((PETHREAD)0)
+static BOOLEAN replay_thread_dies;
+static BOOLEAN PsIsThreadTerminating(PETHREAD t) {(void)t;return replay_thread_dies;}
 /* EXP1138: the G3 job event; a timed wait behaves like the old delay. */
 typedef struct { int Signaled; } KEVENT;
 typedef enum { NotificationEvent, SynchronizationEvent } EVENT_TYPE;
@@ -402,7 +407,8 @@ typedef struct { ULONGLONG ProcessId,Va; ULONG Bytes,Hash,GpuHash,Checks; } ADMI
 #include "render_omitted_leaves.h"
 #endif
 #include "gdi_bounce_replay.h"
-typedef struct _ADMISSION_G3_STATE { ADMISSION_G3_GDI_BOUNCE GdiBounce; ADMISSION_CONTEXT *Adapter; FAST_MUTEX Lock; KEVENT JobEvent; LIST_ENTRY Processes; APPLE_AGX_GPUVA_V5_CLIENT Client; APPLE_AGX_GPUVA_G3_REGISTRY Registry; APPLE_AGX_G3_PRIVATE_POOL PrivatePool; ULONGLONG NextProcessId; ULONG ProcessCount; ADMISSION_G3_PROCESS *ActiveProcess; void *ActiveContext; ULONG ActiveFence,LastCompletedFence,PrivateCompletionFence; ULONGLONG UnpublishedGroups[32]; ULONGLONG Leaf64KPtes[32]; ULONGLONG SystemGroups[8]; ADMISSION_G3_SYSTEM_SHAPE SystemShapes[ADMISSION_G3_SYSTEM_SHAPE_COUNT]; ULONG SystemShapesGeneration; ADMISSION_G3_UPLOAD_TRACE UploadTrace[ADMISSION_G3_UPLOAD_TRACE_COUNT]; ULONG UploadTraceNext,UploadVerifyChecks,UploadVerifyMismatch,UploadVerifyUnmapped; ADMISSION_G3_UPLOAD_TRACE UploadFirstMismatch; ADMISSION_G3_LEAF_HISTORY LeafHistory[ADMISSION_G3_LEAF_RING]; ULONG LeafHistoryNext; ADMISSION_G3_ALLOC_TRACK AllocTrack[ADMISSION_G3_ALLOC_TRACK_COUNT]; ULONGLONG PrivateStats[16]; struct { ULONG On; ULONGLONG Reused[2],Bytes,Misses,Waits[2],WaitTicks[2]; ULONG EvictGrown,GrownInWindow; ULONGLONG GrownWindow,GrownEvicted,GrownRefused; } SceneFit; ULONG PrivatePressure[12]; LONGLONG ProcessReceiptQpc; LONG ReserveMade,ReserveRefused,PresentArenasMade,PresentArenasRefused; LONG TvbMapRuns; struct { ULONGLONG Steps,Pages,Us,UsMax,Runs,Refused; } TvbGrowth[2]; ULONG TvbGrowthReason;
+typedef struct { ULONG Version,Bytes,First,FirstSplit,Grown,GrownSplit,MaxRuns,Waits,WaitGranted,WaitRefused,WaitEnded,WaitMsMax; } ADMISSION_G3_PRIVATE_HEAPS;
+typedef struct _ADMISSION_G3_STATE { ADMISSION_G3_GDI_BOUNCE GdiBounce; ADMISSION_CONTEXT *Adapter; FAST_MUTEX Lock; KEVENT JobEvent; LIST_ENTRY Processes; APPLE_AGX_GPUVA_V5_CLIENT Client; APPLE_AGX_GPUVA_G3_REGISTRY Registry; APPLE_AGX_G3_PRIVATE_POOL PrivatePool; ULONGLONG NextProcessId; ULONG ProcessCount; ADMISSION_G3_PROCESS *ActiveProcess; void *ActiveContext; ULONG ActiveFence,LastCompletedFence,PrivateCompletionFence; ULONGLONG UnpublishedGroups[32]; ULONGLONG Leaf64KPtes[32]; ULONGLONG SystemGroups[8]; ADMISSION_G3_SYSTEM_SHAPE SystemShapes[ADMISSION_G3_SYSTEM_SHAPE_COUNT]; ULONG SystemShapesGeneration; ADMISSION_G3_UPLOAD_TRACE UploadTrace[ADMISSION_G3_UPLOAD_TRACE_COUNT]; ULONG UploadTraceNext,UploadVerifyChecks,UploadVerifyMismatch,UploadVerifyUnmapped; ADMISSION_G3_UPLOAD_TRACE UploadFirstMismatch; ADMISSION_G3_LEAF_HISTORY LeafHistory[ADMISSION_G3_LEAF_RING]; ULONG LeafHistoryNext; ADMISSION_G3_ALLOC_TRACK AllocTrack[ADMISSION_G3_ALLOC_TRACK_COUNT]; ULONGLONG PrivateStats[16]; struct { ULONG On; ULONGLONG Reused[2],Bytes,Misses,Waits[2],WaitTicks[2]; ULONG EvictGrown,GrownInWindow; ULONGLONG GrownWindow,GrownEvicted,GrownRefused; } SceneFit; ADMISSION_G3_PRIVATE_HEAPS PrivateHeaps; ULONG PrivatePressure[12]; LONGLONG ProcessReceiptQpc; LONG ReserveMade,ReserveRefused,PresentArenasMade,PresentArenasRefused; LONG TvbMapRuns; struct { ULONGLONG Steps,Pages,Us,UsMax,Runs,Refused; } TvbGrowth[2]; ULONG TvbGrowthReason;
 #ifdef G3_REPLAY_ALL_DDI
   APPLE_AGX_GPUVA_G3_LEAF_WORK LeafWork; ADMISSION_OMITTED_LEAVES OmittedLeaves;
   void *SuccessorContext; ULONG SuccessorFence; ADMISSION_G3_PROCESS *SuccessorProcess;
@@ -534,7 +540,7 @@ struct _ADMISSION_CONTEXT { REPLAY_PACKET RenderPacket;
   int SchedulerLock,Scheduler,PagingLock;
   LONG PagingRecordsUnsubmitted;
   ULONG CpuQueueCount,PagingFence,PagingLastSubmittedFence,PagingLastCompletedFence;
-  volatile LONG PagingPending,PagingWorkersActive,PagingDpcPending,PagingDpcsActive,SchedulerFaulted;
+  volatile LONG PagingPending,PagingWorkersActive,PagingDpcPending,PagingDpcsActive,SchedulerFaulted,PagingAdapterResetting;
   ADMISSION_BACKEND_IMAGE BackendImage;
   volatile LONG GdiJobs[AdmissionGdiJobCounters];
   volatile LONG GdiBounce[AdmissionGdiBounceCounters];
@@ -593,6 +599,7 @@ static NTSTATUS IoOpenDeviceRegistryKey(PDEVICE_OBJECT device,ULONG kind,ULONG a
 }
 static unsigned leaf_history_registry_writes;
 static unsigned private_procs_registry_writes;
+static ADMISSION_G3_PRIVATE_HEAPS private_heaps_receipt;
 static void WriteBinary(HANDLE key,const wchar_t *name,const VOID *data,ULONG bytes) {
   if (!wcscmp(name,L"Wom1G3CopyTransferFailure")) {
     assert(key==(HANDLE)0x5588 && bytes==sizeof(transfer_registry_receipt) && replay_irql==PASSIVE_LEVEL);
@@ -601,6 +608,10 @@ static void WriteBinary(HANDLE key,const wchar_t *name,const VOID *data,ULONG by
   if (!wcscmp(name,L"Wom1G3PrivateAcquireFailure")) {
     assert(key==(HANDLE)0x5588 && bytes==sizeof(private_registry_receipt) && replay_irql==PASSIVE_LEVEL);
     memcpy(&private_registry_receipt,data,bytes);++private_registry_writes;return;
+  }
+  if (!wcscmp(name,L"Wom1G3PrivateHeaps")) {
+    assert(key==(HANDLE)0x5588 && bytes==sizeof(private_heaps_receipt) && replay_irql==PASSIVE_LEVEL);
+    memcpy(&private_heaps_receipt,data,bytes);return;
   }
   if (!wcscmp(name,L"Wom1G3PrivateProcs")) {
     /* EXP1114 receipt-only snapshot; never flushed. */

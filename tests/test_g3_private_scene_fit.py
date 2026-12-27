@@ -32,13 +32,14 @@ G3 = ('AdmissionG3AllocateNode', 'AdmissionG3FreeNode', 'AdmissionGpuvaG3FindPro
       'AdmissionGpuvaG3PrivateReported', 'AdmissionG3TvbUnmapPages',
       'AdmissionG3TvbReturnLeases', 'AdmissionG3TvbRelease',
       'AdmissionGpuvaG3PrivateRetireContext', 'AdmissionG3PrivateDestroyStorage',
-      'AdmissionG3CapturePrivateFailure', 'AdmissionG3GrowPrivateHeap',
+      'AdmissionG3CapturePrivateFailure', 'AdmissionG3NotePrivateHeap',
+      'AdmissionG3PrivateMayWait', 'AdmissionG3PrivatePoolStep', 'AdmissionG3GrowPrivateHeap',
       'AdmissionG3ManagerWord', 'AdmissionG3TvbUsedPages', 'AdmissionG3TvbTargetFor',
       'AdmissionG3TvbNowMs', 'AdmissionG3TvbWantsIdle', 'AdmissionG3TvbEnsureLeaf',
       'AdmissionG3TvbMapBlock', 'AdmissionG3TvbMapBlocks', 'AdmissionG3TvbNoteGrowth', 'AdmissionG3TvbGrow', 'AdmissionG3SnapshotProcesses',
       'AdmissionG4PrivateGeometry', 'AdmissionGpuvaG3PrivateEscape')
 RECEIPTS = ('AdmissionRecordG3PrivateFailure', 'AdmissionRecordG3PrivateProcesses',
-            'AdmissionRecordG3PrivatePressure')
+            'AdmissionRecordG3PrivatePressure', 'AdmissionRecordG3PrivateHeaps')
 STUBS = r'''
 static bool gpuva_capacity_reported = true;
 static BOOLEAN AdmissionMemoryPoolTvbStock(ADMISSION_CONTEXT *a, ULONGLONG n) {(void)a;(void)n;return FALSE;}
@@ -61,6 +62,7 @@ class PrivateSceneFit(unittest.TestCase):
         parts += [replay.body(private, n) + '\n' for n in (
             'AdmissionG3AttachPrivateLeaves', 'AdmissionG3PrivateLeafSet')]
         parts += [replay.body(receipts, n) + '\n' for n in RECEIPTS]
+        parts += [l+'\n' for l in g3.splitlines() if l.startswith('#define ADMISSION_G3_PRIVATE_POOL_')]
         parts += [f'#line 1 "{n}"\n' + replay.body(g3, n) + '\n' for n in G3]
         parts += [replay.body(platform, n) + '\n' for n in ('translate_guest', 'gpuva_execute')]
         parts.append('#include "g3_private_scene_fit.c"\n')
