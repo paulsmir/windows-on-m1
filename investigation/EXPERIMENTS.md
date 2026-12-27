@@ -114830,3 +114830,9 @@ EXP3413 HARDWARE ACTUAL (part A of 0.1.15.40, muted):
 - The one timer hold of 8122 us fell into the second half of A3; the receipt holds only the maximum, so how often it happened and why is not known. The sense DPC took up to 11171 us in A3; that such a DPC interrupted the timer is a hypothesis, not shown.
 - State: muted and armed, nothing audible was played. HV PACED=0 STORM=0 UNH=0 BUGCHECK=0 DART=0 SERR=1.
 - Evidence: EXP3412-vis/evidence/spk. Next: C1 only after the answer of the architect and the own yes of the owner.
+
+EXP3413 NOTE (before C1): ruling of the architect 2026-12-27 on the timer hold of part A.
+- Part A counts as PASS with one deviation. Old limit of the page: timer hold below 5000 us, otherwise report. Measured 8122 us.
+- New limits for C1, C2 and C3, read during and after each tone: up to 10000 us go on; above 10000 and up to 20000 us finish and judge the step, no next one before the architect answers; above 20000 us stop. Late by a whole period above 0: finish and judge, no next step. Past the lease above 0, or any doubt, strike, gap, fault or revoke: stop. The gain rule of plus or minus 3 percent for C3 stays.
+- Reason given: the tick and the lease protect the speaker, none was late by a whole period or past the lease; EXP3409 ran clean at -60 dB with 25 ms of register reading in that timer. The DPC as the cause stays a hypothesis.
+- Kit for the tones: KIT-SPK18, a copy of KIT-SPK17 with only these limits changed, SHA256SUMS 6473416eb5193c26.
