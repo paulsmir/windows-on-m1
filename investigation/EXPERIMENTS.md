@@ -114469,3 +114469,12 @@ EXP3396 ACTUAL 2026-12-27 (second same-evening pair, second half: 30.0.3136.0 st
 - Both FULL runs of 3136 are below both FULL runs of 3133. The cause inside the package is not known; the runs do not separate the disk cache from the other new defaults.
 Verdict: 30.0.3136.0 is not standing. 3133 is staged again in EXP3397. No third pair.
 - Evidence: .local/experiments/EXP3396-vis/evidence/full.
+
+EXP3397 HARDWARE BEFORE 2026-12-27T01:08:50Z:
+Way back after the failed pair: the STANDING package 30.0.3133.0 (3c80239f3) is staged again in the running guest (30.0.3136.0 is removed) and boots on m1n1 750619fa + Mu MUWLANMAC01 d911b738, over Wi-Fi alone. Rule of the architect of 2026-12-27: 3136 not passed = 3133 stays bound.
+SINGLE VARIABLE against EXP3396: the GPU package.
+HYPOTHESIS: the restage gives the same bound files as in EXP3395. WHY THIS HYPOTHESIS: the same way back worked in EXP3394 with the same kit.
+AFTER: one replay of Portal 2 with a trace, under its own number, in the same boot.
+WINDOWS CONTRACT / AGX CONTRACT / TRANSLATION: as in EXP3364, no change. WHAT IS STILL UNKNOWN: nothing about the package, this is a recovery boot.
+STOP: hang, bugcheck, SError, GPU reset, installed files not those of 3133. Not reachable over Wi-Fi 15 minutes after the launch: leave the machine as it is.
+- Launcher launch-kbd3397.sh sha256 074776094bae1015 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 4b9b8f55d.
