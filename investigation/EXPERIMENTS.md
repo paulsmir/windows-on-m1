@@ -114639,3 +114639,12 @@ EXPECTED: SpkFeedRcpt state=PROTECTED fault=0 doubts=0 implausible=0 strikes=0 d
 STOP: one doubt, any value not as on the page, any sound, an amplifier fault, mute not confirmed. Then mute, SpeakerProtection 0, restart of the audio device, report, no repeat. A6 (audio service off for 30 s) runs only with the owner's own yes, otherwise it is left out.
 RECOVERY: the standing pair 750619fa + 170a91b4 with 3137, audio package removed.
 - Launcher launch-kbd3387.sh sha256 d8635dcd87797a3f (launch-kbd.sh 7a1e552094f7eb2c); m1n1 86cda77560ebac7d8ca86479f9b1ed2a1ba11558514ab14c5d23fefad77ce654; Mu 2f460aae0592b4f0f6c1ace12798c642c72c0c70f2e7bd68dc4ba068678c9ec1; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD c1d887429.
+
+EXP3387 HARDWARE ACTUAL 2026-12-27 (speaker part A of 0.1.13.60, muted; m1n1 86cda775 + Mu 2f460aae, 30.0.3137.0 bound; kit KIT-SPK13B = KIT-SPK13 with GPU 3137 instead of 3134; launch about 11:27Z, end 11:32:26Z)
+- Boot, preflight, beat check, install: as expected. 0 PACED, 0 STORM, 0 BUGCHECK, 0 DART. Running file a18bb5460dd50734, device OK 0.1.13.60.
+- A0 PASS: ceiling -60 dB, stage 3, check bad=0. A1 written down: after a device start calls=0, muted=1, requestedCdB=-9600; Windows had sent nothing yet.
+- A2 (silent run S0, endpoint muted) FAILED: SpkFeedRcpt fed=171 doubts=2 implausible=2 strikes=2 last=HIGH dropped=0 gaps=0 state=LOCKED fault=0 volume=0xffffffff. The page wants PROTECTED with 0 doubts. The player ended after 8.6 s of 60 with AMP_NOT_READ, the run does not count.
+- The amplifiers: volume code 0xc8 on both, no amplifier fault, 0 read failures. The mute was confirmed at once, amps_down became 1 only in a later line of the watch. My two mutes of the stop still read amps_down=0, so the script wrote MUTE_NOT_CONFIRMED.
+- Guard of m1n1: violations 0, link faults 0, expiries 1 (the page wants 0). Afterwards the pin word of the amplifiers reads 0x00076a02, bit 0 low = amplifiers off; no spk.exe and no loop left; SpeakerProtection 0; speaker endpoint gone.
+Verdict: STOP at A2, part A NOT passed. The protection locked itself on measured values it calls too high, while the endpoint was muted. Whether the data or the judgement is wrong is not known. A3 to A6 not run. No repeat.
+- Evidence: .local/experiments/EXP3387-vis/evidence/spk (run.log, dec-A2-run.txt, player-S0.log, watch-S0.txt, post-param.txt with the raw receipts).
