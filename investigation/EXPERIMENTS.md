@@ -114648,3 +114648,13 @@ EXP3387 HARDWARE ACTUAL 2026-12-27 (speaker part A of 0.1.13.60, muted; m1n1 86c
 - Guard of m1n1: violations 0, link faults 0, expiries 1 (the page wants 0). Afterwards the pin word of the amplifiers reads 0x00076a02, bit 0 low = amplifiers off; no spk.exe and no loop left; SpeakerProtection 0; speaker endpoint gone.
 Verdict: STOP at A2, part A NOT passed. The protection locked itself on measured values it calls too high, while the endpoint was muted. Whether the data or the judgement is wrong is not known. A3 to A6 not run. No repeat.
 - Evidence: .local/experiments/EXP3387-vis/evidence/spk (run.log, dec-A2-run.txt, player-S0.log, watch-S0.txt, post-param.txt with the raw receipts).
+
+EXP3405 HARDWARE BEFORE 2026-12-27T11:34:02Z:
+Way back from EXP3387 (speaker part A): audio package 0.1.13.60 removed, the standing pair m1n1 750619fa + Mu 170a91b4. GPU package 30.0.3137.0 (5e3c787c0), the STANDING package, stays bound, no package change. Order: architect 2026-12-27. Started from the Mac only, nothing is written to the boot partition.
+SINGLE VARIABLE against EXP3404: the Mu image, 170a91b4 instead of d911b738 (which is 170a91b4 plus the WLAN node). The cable is in again.
+HYPOTHESIS: 3137 runs on the standing Mu as it does on d911b738. WHY THIS HYPOTHESIS: 1. the two images differ only by the WLAN node in ACPI; 2. 3133 and 3134 ran on both images; 3. the driver of the GPU reads nothing of that node.
+WHAT IS STILL UNKNOWN: nothing about the mapping; this closes the open point that 3137 has not run on the standing Mu.
+EXPECTED: boot PASS, smoke equal to EXP3400, no new device problem, Wi-Fi with the address as in earlier boots on this Mu, one short GravityMark not more than 1 percent below 62.7 fps. No FULL.
+STOP: bugcheck, GPU reset, dead desktop, a refusal of the driver.
+RECOVERY: 3133 (BASE-3133-bench) on the same pair.
+- Launcher launch-kbd3405.sh sha256 363d0c3032c327af (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD b8958d46c.
