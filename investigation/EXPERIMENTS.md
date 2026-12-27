@@ -114775,3 +114775,12 @@ RECOVERY: audio package removed, the standing pair 750619fa + 170a91b4 with 3137
 - S-HARM by the rule fixed before the session, from B3 alone, left side: ONLY IN THE V SENSE. h2 is 0.529 in V (2.5 percent) and 0.007 in I, h3 0.255 and 0.012; a bent output would give 0.447 and 0.215 in I. Right side CLEAN. Growth of h2 1.75 +-0.12 against run 1 of EXP3381 and 1.72 +-0.09 against B2: the two agree, the driver version does not matter.
 - Timer: latest tick 51063 us late (D5, once a whole period), known finding for the audio line.
 - The words of the owner about the sound of B3 follow in a NOTE. Nothing louder than -60 dB was played; the session was ended with mute, SpeakerProtection 0 and a device restart.
+
+EXP3410 HARDWARE BEFORE 2026-12-27T15:17:47Z:
+Headphone pair up again for the last open part of step 5 of HEADPHONES_ON_STANDING.md: ten minutes of music in one piece, started by the owner in a browser. Order of the architect 2026-12-27 after speaker session 2 (EXP3409).
+Pair: m1n1 a41c5572 + Mu MUWLANAUDHP001 9a198bb5, RAM only, nothing is written to the boot partition. The cable stays in. GPU package 30.0.3137.0 (5e3c787c0), the STANDING package, stays bound. The speaker package 0.1.14.60 is removed before the boot, AppleAudio 0.1.12.12 (sys 524bcb3c, no speaker code) is installed after it.
+SINGLE VARIABLE against EXP3408: none, the same pair and driver. WHY THIS HYPOTHESIS: 1. EXP3408 passed tones, one minute of music, replug and microphone on exactly this pair; 2. the silent steps passed twice; 3. the speaker boot between them wrote nothing to the boot partition.
+WINDOWS CONTRACT, AGX/ASAHI CONTRACT, TRANSLATION: as EXP3406. WHAT IS STILL UNKNOWN: whether ten minutes of real playback stay without a gap on this pair.
+EXPECTED: contract routes 15, failed_mask=0x0, AddStep 301, D0Step 499, endpoints unplugged 0x8 at the start; then 37.5 completions a second for ten minutes, admacErrors 0, the owner hears no gap.
+STOP: bugcheck, reset, hang, changed HV line, a stream error. RECOVERY: audio package removed, 750619fa + 170a91b4 with 3137.
+- Launcher launch-kbd3410.sh sha256 0c81d5d89ce1c1e5 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 a41c5572451b7d3885b07cc774b059bf7572e09cf6b87d436046614cf0e2a64c; Mu 9a198bb5a564369405609b75ef1e1da236f2cd5ab209c3e2359245436c8d1322; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 43368beee.
