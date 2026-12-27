@@ -114548,3 +114548,13 @@ EXP3400 NOTE 2026-12-27 (30.0.3137.0, steps 3, 4 and 5 of the sheet, same boot, 
 - Whole slabs only 32 of 1378 and 33 of 1377, after two replays of Portal 2. For the pair fresh boots are used and the gate of 500 applies.
 - 0 resets, 0 bugchecks. Steps 1 to 5 are clean. NEXT: standing pair, EXP3401 (3133) and EXP3402 (3137).
 - Evidence: .local/experiments/EXP3400-vis/evidence/gm, suites, gdimix-off, gm2.
+
+EXP3401 HARDWARE BEFORE 2026-12-27T03:12:45Z:
+Control of the standing pair of 3137: the STANDING package 30.0.3133.0 (3c80239f3) is staged again in the running guest (30.0.3137.0 is removed) and boots on m1n1 750619fa + Mu MUWLANMAC01 d911b738, over Wi-Fi alone. Order of the architect 2026-12-27.
+SINGLE VARIABLE against the other side of the pair (EXP3402): the GPU package. Wom1GdiAccel is absent on both sides, nothing is set.
+RULE FIXED BEFORE THE RUNS: the FULL GravityMark of 3137 is not more than 0.2 percent below the FULL of 3133. A second pair in turned order only if the difference lies between minus 0.4 and 0.0 percent; then mean against mean, no third pair. Outside that range the first pair decides.
+GATES, the same for both, decided before the fps is read: available at least 3900 MB, free plus zeroed at least 1400 MB, at least 500 whole slabs in the short run before the FULL. A gate fails: one restart of the same package; a second time: stop.
+HYPOTHESIS: with the refill of the stock during use the start of 3137 is not slower than that of 3133. WHY THIS HYPOTHESIS: 1. the loss of 3136 (minus 0.47 percent) lay in the first 10 s; 2. the pauses that caused it are 0 to 2 in EXP3400.
+WINDOWS CONTRACT / AGX CONTRACT / TRANSLATION: as in EXP3400, no change. WHAT IS STILL UNKNOWN: the difference between the two packages in one night.
+STOP: hang, bugcheck, SError, GPU reset, installed files not those of 3133. Not reachable over Wi-Fi 15 minutes after the launch: leave the machine as it is.
+- Launcher launch-kbd3401.sh sha256 1439dc0f816cbb05 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 5acd8f830.
