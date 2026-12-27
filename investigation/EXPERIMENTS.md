@@ -114858,3 +114858,13 @@ EXP3413 HARDWARE ACTUAL (C3, first attempt):
 - Cause: a defect of the bench kit. The session had been closed after C2 with SpeakerProtection 0, so Windows had no active speaker endpoint (Speakers state 0x4) and the mute had nothing to confirm. ready.sh of KIT-SPK19 did not arm the speakers again and did not test the mute. Its line READY C3 was therefore wrong, and the owner was asked too early. The mute icon would not have confirmed either; without an active endpoint and with the speaker model off nothing could play.
 - After the stop: SpeakerProtection 0, SESSION_END PASS, HV PACED=0 STORM=0 UNH=0 BUGCHECK=0 DART=0 SERR=1.
 - Next: KIT-SPK20 (SHA256SUMS 8073f9ea0994c67f) arms muted and demands a confirmed mute and an active endpoint before the owner is asked; everything of C3 itself is unchanged. It runs only with the word of the architect and a new yes of the owner.
+
+EXP3413 HARDWARE ACTUAL (C3 at -40 dB, second start):
+- Verdict: all measured conditions of C3 PASS; the words of the owner about the sound follow in a NOTE. Loudest speaker tone of this driver so far.
+- Before it, with KIT-SPK20 (SHA256SUMS be06dfa5807a5d65): armed muted, silent run S1 judged RECORDING GOOD and SILENT RUN, mute confirmed, endpoint active. Then the new yes of the owner (ok-C3.txt).
+- C3 started 16:38:47Z, 60148 ms, volume code 0x50, RUN COUNTS, MUTE CONFIRMED. Left V 200.6984 I 175.2905, right V 203.9966 I 182.2010 LSB. Left I inside 173.5 to 177.0. Left V/I 1.145, inside 1.08 to 1.18: BOUNDED. Largest harmonic in I 0.017 % left and 0.073 % right, in V on the right 0.196 %.
+- Left V over V/I: 1.211, 1.188, 1.132, 1.145 at -70, -60, -50, -40 dB. The reading error did not go on growing. Left V against the sent 208.9 LSB of the calculation gives 0.961, limit of the protection 0.8.
+- Noted, below the limits: on the right side h2, h6, h8 and h10 of V are now above the noise (0.31 to 0.40 LSB); the judge asks for their growth.
+- Protection: doubts, implausible, strikes, dropped, gaps, fault 0; past the lease 0, late by a whole period 0; timer hold 1264 us, event 32197, read 3715, latest tick 18303. m1n1 violations, link_faults, expiries 0.
+- Afterwards mute confirmed, SpeakerProtection 0, SESSION_END PASS, HV PACED=0 STORM=0 UNH=0 BUGCHECK=0 DART=0 SERR=1. Nothing louder, no music.
+- Evidence: EXP3412-vis/evidence/spk (judge-C3, limits-C3, judge-C2C3, dec-C3-run, dec-C3-end).
