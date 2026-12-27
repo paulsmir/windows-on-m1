@@ -114430,3 +114430,13 @@ EXP3394 ACTUAL 2026-12-27 (same-evening control: 30.0.3133.0 staged again over 3
 - Also different: 3136 took the shaders from the disk cache in EXP3393 (234 of 234 and 262 of 263), 3133 has no such cache and compiled them.
 Verdict: the hypothesis is not confirmed. 3133 stays the standing package and is bound now. The decision on 3136 is with the architect.
 - Evidence: .local/experiments/EXP3394-vis/evidence/full.
+
+EXP3395 HARDWARE BEFORE 2026-12-27T00:07:34Z:
+Second same-evening pair, order turned round, first half: the STANDING package 30.0.3133.0 (3c80239f3) stays bound, fresh boot on m1n1 750619fa + Mu MUWLANMAC01 d911b738, over Wi-Fi alone. Order of the architect 2026-12-27.
+SINGLE VARIABLE against EXP3394: none, it is a repeat.
+HYPOTHESIS: the difference of the first pair is the spread between boots. WHY THIS HYPOTHESIS: the short runs of 3136 alone differ by 0.26 percent between EXP3391 and EXP3393, and the FULL of 3133 started 5 minutes later after its launch than the one of 3136.
+RULE, fixed by the architect before this run: mean of the two FULL scores of 3136 (EXP3393: 10110, and EXP3396) against the mean of the two of 3133 (EXP3394: 10136, and EXP3395), limit minus 0.2 percent. Both pairs count, nothing is left out except a run that is invalid by the existing validity rules, judged before its score is read. No third pair, whatever comes out.
+PREPARATION, the same in both boots: settle, memory cleaned the same way, one short run, then the FULL run not earlier than 16 minutes after the launch, the same gate for the updaters. The disk cache stays as the package has it, it is part of 3136.
+WINDOWS CONTRACT / AGX CONTRACT / TRANSLATION: as in EXP3364, no change. WHAT IS STILL UNKNOWN: whether the 0.26 percent of the first pair belong to the package or to the boots.
+STOP: hang, bugcheck, SError, GPU reset, installed files not those of the package. Not reachable over Wi-Fi 15 minutes after the launch: leave the machine as it is.
+- Launcher launch-kbd3395.sh sha256 54ef2697cde2ce95 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu d911b7387029cb2719eb239658ef0900397966a8ef9a8f8d277b3ceb1caff311; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD c652086a0.
