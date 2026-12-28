@@ -114976,3 +114976,5 @@ EXP3416 HARDWARE BEFORE (2026-12-28T17:17:37Z, protection of the speakers under 
 - PASS: doubts, lost grants, faults, hards, retries, revokes, shortGrants, ioFailed 0; past the lease 0; grants equal to drops at the end; m1n1 violations, link_faults, expiries 0. REPORT: a tick late by a whole period, timer hold above 10000 us, short value more than 1 percent below 62.7. FAIL and stop: anything else, timer hold above 20000 us. Free plus zeroed memory is noted, not a gate, as the fps is only a note.
 - Not covered: deep idle, standing m1n1 with the guard page.
 - Recovery: mute, receipts, SpeakerProtection 0, device restart; the pair 750619fa + 170a91b4 from the Mac. Evidence: EXP3412-vis/evidence/gpuload and gm-spk.
+
+EXP3416 NOTE (2026-12-28T17:21:00Z): NOT RUN. The owner does not want GravityMark now, only the sound. Nothing was started on the machine: speakers off since EXP3415, no stream, no load. The kit KIT-SPK25 stays sealed; the release of the architect is unused. Row 3 of the list (protection under graphics load) stays open and is still required before the sound is left on.
