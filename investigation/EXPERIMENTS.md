@@ -114978,3 +114978,14 @@ EXP3416 HARDWARE BEFORE (2026-12-28T17:17:37Z, protection of the speakers under 
 - Recovery: mute, receipts, SpeakerProtection 0, device restart; the pair 750619fa + 170a91b4 from the Mac. Evidence: EXP3412-vis/evidence/gpuload and gm-spk.
 
 EXP3416 NOTE (2026-12-28T17:21:00Z): NOT RUN. The owner does not want GravityMark now, only the sound. Nothing was started on the machine: speakers off since EXP3415, no stream, no load. The kit KIT-SPK25 stays sealed; the release of the architect is unused. Row 3 of the list (protection under graphics load) stays open and is still required before the sound is left on.
+
+EXP3417 HARDWARE BEFORE (2026-12-28T17:22:43Z, the missing part of the hour of EXP3415, 0.1.17.40, ceiling -40 dB):
+- Hypothesis: the protection stays without a doubt, a fault or a lost grant through slider movements, mutes, a change of program, two sounds at once, a new start after silence, five minutes of strong bass at 100 percent and one display off; and a muted stream survives one sleep and wake. Single variable against EXP3415: these steps, same driver, boot and limits.
+- WHY THIS HYPOTHESIS: EXP3415 ran 30 minutes clean, but these steps were not done and the loudest block was only 31 to 32 mV with the V over I rule acting from 28 mV, so bass is untested.
+- Release of the architect 2026-12-28. Starts only with a new yes of the owner, who is in the room, jack empty. Before it: a short muted dry run of the whole course, nobody needed.
+- State: boot EXP3412 (hashes there), 3137 (5e3c787c0), AppleAudio 0.1.17.40, source 5de5418ca9b86a0f3935cee036b28db552f0a96b, sys 9ef299613964a57c52219b3c7ec26f6fdf894aae8c276dc8fdc4cca65f282b16. No package change.
+- Command: KIT-SPK26 arm.sh, rest.sh, sleep.sh open and check; SHA256SUMS of the kit 759da73c2c6a635ae4f8d808033c4006c808a267bf402bf373aa503ab697548f.
+- Course: 29 minutes: slider, ten mutes, one change of program; music with video; two minutes of silence, new start; five minutes of bass; receipts saved, then display off one minute with music. Then muted, receipts saved, one sleep of about a minute by the owner, wake, new stream within 5 s.
+- STOP: a doubt (RATIO in the bass part is the wanted measurement: receipts, no repeat), a fault, the third lost grant, volume code below 0x50, timer hold above 20000 us, a word of the owner. REPORT: timer hold above 10000 us. The watch in the machine cannot act while the display is off, because Windows suspends desktop scripts then; the driver protects by itself.
+- Known open: mute key of the keyboard, lost-data test, start with Windows. The sound does not stay on after this.
+- Recovery: mute, receipts, SpeakerProtection 0, device restart. Evidence: EXP3412-vis/evidence/rest-dry and rest.
