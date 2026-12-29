@@ -115445,3 +115445,8 @@ EXP3441 HARDWARE ACTUAL 2026-12-29T17:48:38Z: CONFIRMED. A6, A6b, A6c, A3 and A4
 - REPORT, no stop: whole DPC up to 379 us in A6 to A6c (47 without the wait for the lock), 40 us in A3, 36 us in A4. Blocks with the level not known: 34 to 36 percent in A6 to A6c, 27.9 percent in A3, 72.8 percent in A4. Receipts lost 4 in A6, 0 in A3 and A4. Longest event 34128 us, timer 525 us, block judged at most 5477 us late.
 - m1n1: violations, link faults, expiries 0; covered_long 2. No reset, no blue screen. End: muted, SpeakerProtection 0, no speaker endpoint.
 - OPEN: A5 and the Verifier were dropped as conditions by the architect on 2026-12-29; A1 and A2 passed in EXP3435 with the same driver. Next: run 1 with 0.1.23.40, kit KIT-SPK46, simulated, not sealed until both packages exist.
+
+EXP3444 HARDWARE BEFORE 2026-12-29T17:51:49Z: control for the taskbar flicker, boot EXP3439-vis, GPU 30.0.3137.0, the STANDING package, AppleAudio 0.1.20.40, muted, nothing plays.
+- Question: does a capture of the desktop show the flicker that was seen on 3137 while the volume keys were pressed. SINGLE VARIABLE: the volume display is open or not. The same script runs again on 3140.
+- WHY THIS HYPOTHESIS: 1. it was seen by a person on 3137 during key presses with a speaker endpoint; 2. the volume display needs an endpoint, so SpeakerProtection is 1 for these seconds; 3. captures can tell a wrong picture of Windows from a fault behind the capture.
+- Course: mute and slider at 0 read back, 12 presses of volume down, captures of the taskbar strip for 9 s, mute read back, SpeakerProtection 0. STOP: mute not confirmed, a reset. Limit: a capture does not show a fault of the panel or of an overlay plane. Script PAIR3140/flick.sh. Evidence: EXP3439-vis/evidence/flick.
