@@ -246,7 +246,7 @@ static void AgxWin32AsahiBatchReadResources(pipe_context *,pipe_resource **,unsi
 static void AgxWin32AsahiBatchWriteResources(pipe_context *,pipe_resource **,unsigned,int) {++encoded;}
 '''
         marker='static HRESULT bind_heaps(' if 'static HRESULT bind_heaps(' in text else 'static void bind_heaps('
-        self.run_cpp(prefix+function(text,'static HRESULT bind_heap_samplers(')+function(text,marker)+r'''
+        self.run_cpp(prefix+'static void join_heaps(AGX_D3D12_OWNER *) {} /* tests/test_pass_join.py */\n'+function(text,'static HRESULT bind_heap_samplers(')+function(text,marker)+r'''
 int main() {
  for(nth=0;nth<=1;++nth) {
   attempts=live=bound=encoded=0;pipe_context pipe;AGX_D3D12_OWNER owner={};owner.Context=&pipe;

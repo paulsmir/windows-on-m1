@@ -229,9 +229,9 @@ class HeapBatchRollover(unittest.TestCase):
     def test_all_stage_handles_and_resources_survive_rollover(self):
         owner = (WINSYS/'agx_d3d12_windows.cpp').read_text()
         scene = (WINSYS/'agx_win32_asahi_scene.c').read_text()
-        helpers = ''
+        helpers = 'static void join_heaps(AGX_D3D12_OWNER *) {} /* tests/test_pass_join.py */\n'
         if 'static HRESULT bind_heap_samplers(' in owner:
-            helpers = function(owner, 'static HRESULT bind_heap_samplers(')
+            helpers += function(owner, 'static HRESULT bind_heap_samplers(')
         native = ''
         if 'heap_sampler_headroom(' in scene:
             native = function(scene, 'static unsigned heap_sampler_headroom(')

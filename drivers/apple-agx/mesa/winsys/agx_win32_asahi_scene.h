@@ -233,6 +233,9 @@ void AgxWin32AsahiBatchReadResources(struct pipe_context *, struct pipe_resource
 void AgxWin32AsahiBatchWriteResources(struct pipe_context *, struct pipe_resource *const *Resources,
     unsigned Count, int Compute);
 APPLE_AGX_U64 AgxWin32AsahiBatchIdentity(struct pipe_context *, int Compute);
+APPLE_AGX_U64 AgxWin32AsahiJoinedBatch(struct pipe_context *);
+int AgxWin32AsahiJoinedTarget(struct pipe_context *, struct pipe_resource *Resource);
+void AgxWin32AsahiEndJoined(struct pipe_context *);
 int AgxWin32AsahiImageDescriptors(struct pipe_context *, const struct pipe_image_view *, void *Texture,
     void *Pbe, APPLE_AGX_U64 *Key);
 unsigned AgxWin32AsahiPbeDescriptorBytes(void);

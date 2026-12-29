@@ -113,6 +113,8 @@ static void agx_win32_fold_cause(struct agx_batch *b,unsigned k){(void)b;(void)k
 static void agx_sync_batch_for_reason(struct agx_context *c,struct agx_batch *b,const char *s){
  (void)c;(void)b;(void)s;++syncs;
 }
+/* PASS-JOIN (tests/test_pass_join.py): no other view of a target in this model */
+static struct agx_batch *agx_win32_join_find(struct agx_context *c,const struct pipe_framebuffer_state *k){(void)c;(void)k;return NULL;}
 ''' + body(self.native, 'agx_cleanup_batches') + '\n' + body(
             self.native, 'agx_get_batch_for_framebuffer') + r'''
 static void init(struct agx_context *c,struct agx_device *d){

@@ -11521,6 +11521,7 @@ static int pl_box(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64
 #include "agx_d3d12_probe_bindless.h"
 #include "agx_d3d12_probe_poolzero.h"
 #include "agx_d3d12_probe_poolevict.h"
+#include "agx_d3d12_probe_passjoin.h"
 static const struct { const char *name; probe_step step; } named_steps[] = {
     /* the groups N3124 (eight), PLANES (six) and SAMPOS (five) first, run_named counts on it */
     {"INT64", n24_int64}, {"VPRTVS", n24_layer_vs}, {"VPRTDS", n24_layer_ds}, {"SREF", n24_sref},
@@ -11535,6 +11536,7 @@ static const struct { const char *name; probe_step step; } named_steps[] = {
     {"SOAK4X", soak_4x}, {"MSRES", ms_resolve},
     {"BUFRANGE", bl_ranges}, {"CBVHEAP", bl_heapcbv}, {"CBVWIDE", bl_wide}, {"DIRECTHEAP", bl_direct}, {"MANYBUFFERS", bl_many}, {"MANYARRAYS", bl_arrays},
     {"POOLZERO", pool_zero}, {"POOLZEROW", pz_writer}, {"POOLEVICT", pool_evict},
+    {"PASSJOIN", pass_join},
     {"OVPAIR", ov_pair},
     {"OVPAIRH", ov_pair_heavy},
     {"MEMBW", mem_bw},

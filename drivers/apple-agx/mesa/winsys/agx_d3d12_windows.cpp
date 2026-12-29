@@ -159,6 +159,8 @@ struct AGX_D3D12_OWNER {
   /* the whole heap (AGX_D3D12_HEAP_BINDING::WholeSerial) the open render [0]
    * and compute [1] batch hold, as reads or also as writes */
   struct { unsigned long long Batch, Serial; bool Writes; } HeldHeap[2];
+  /* PASS-JOIN: the whole heap of a stage that reaches no target of this batch */
+  struct { unsigned long long Batch, Serial; bool Writes; } JoinHeap[AGX_D3D12_HEAP_CS];
   /* C61C: + the TIR/CR viewport of a wrapped GS that reads heap ranges */
   uint32_t HeapTables[AGX_D3D12_HEAP_STAGES][4 * AGX_D3D12_HEAP_RANGES + DXBC_HEAP_SAMPLER_MAP_MAX + 4];
   /* the whole table of a stage with more than AGX_D3D12_HEAP_RANGES ranges */
@@ -6942,6 +6944,31 @@ static uint32_t *heap_table_more(AGX_D3D12_OWNER *owner, unsigned stage, const A
   memcpy(words + DXBC_HEAP_MORE_OFFSET / 4u, h.MoreFirst, more * 16u);
   return words;
 }
+/* PASS-JOIN (agx_win32_pass_join.h): a draw whose descriptors reach a target of a pass with joined views starts a pass
+ * of its own, as the change of the view did. A table's list is looked through per draw, a whole heap's once per batch. */
+static void join_heaps(AGX_D3D12_OWNER *owner) {
+  struct pipe_context *pipe = owner->Context;
+  const unsigned long long batch = AgxWin32AsahiJoinedBatch(pipe);
+  if (!batch) return;
+  for (unsigned s = 0; s < unsigned(AGX_D3D12_HEAP_CS); ++s) {
+    const AGX_D3D12_HEAP_BINDING &h = owner->PendingHeaps[s];
+    auto &seen = owner->JoinHeap[s];
+    if (h.WholeSerial && seen.Batch == batch && seen.Serial == h.WholeSerial && (seen.Writes || !h.WriteCount)) continue;
+    const AGX_D3D12_BUFFER *const reached[2] = {h.Textures, h.Writes};
+    const unsigned counts[2] = {h.TextureCount, h.WriteCount};
+    for (unsigned l = 0; l < 2u; ++l)
+      for (unsigned i = 0; i < counts[l]; ++i)
+        if (AgxWin32AsahiJoinedTarget(pipe, static_cast<struct pipe_resource *>(reached[l][i].Resource))) {
+          AgxWin32AsahiEndJoined(pipe);
+          return;
+        }
+    if (h.WholeSerial) {
+      seen.Batch = batch;
+      seen.Serial = h.WholeSerial;
+      seen.Writes = h.WriteCount != 0;
+    }
+  }
+}
 /* C47: the pending heaps of the graphics stages (or compute) become constant
  * buffers 14/15 and reads of the batch the draw (dispatch) uses: call after
  * the framebuffer and stage bindings, right before draw_vbo/launch_grid */
@@ -6950,6 +6977,7 @@ static HRESULT bind_heaps(AGX_D3D12_OWNER *owner, bool compute) {
   if (AgxWin32AsahiContextFaulted(pipe)) return owner_failure(owner, DXGI_ERROR_DEVICE_HUNG);
   const unsigned first = compute ? unsigned(AGX_D3D12_HEAP_CS) : 0u;
   const unsigned end = compute ? unsigned(AGX_D3D12_HEAP_STAGES) : unsigned(AGX_D3D12_HEAP_CS);
+  if (!compute) join_heaps(owner); /* before the samplers enter the batch */
   HRESULT hr = bind_heap_samplers(owner, compute);
   if (FAILED(hr)) return hr;
   for (unsigned s = first; s < end; ++s) {

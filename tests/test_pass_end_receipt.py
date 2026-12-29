@@ -80,25 +80,25 @@ struct pipe_resource {struct agx_bo *bo;};
 struct pipe_surface {unsigned format:16;unsigned nr_samples:16;unsigned first_layer:16;unsigned last_layer:16;unsigned level;struct pipe_resource *texture;};
 struct pipe_framebuffer_state {uint32_t width,height;uint16_t layers;uint8_t samples,nr_cbufs;struct pipe_surface cbufs[8],zsbuf;};
 struct agx_context {const char *windows_flush_cause;};
-struct agx_batch {struct agx_context *ctx;struct pipe_framebuffer_state key;unsigned clear,load,draws;};
+struct agx_batch {struct agx_context *ctx;struct pipe_framebuffer_state key;unsigned clear,load,draws,windows_joins;};
 #include "agx_win32_pass_end.h"
 int main(void){
  uint32_t v[AGX_WIN32_PASS_END_VALUES+1],w[AGX_WIN32_PASS_END_VALUES];char text[25]={0};
  _Static_assert(AGX_WIN32_PASS_END_VALUES<=32,"AdmissionUmdDiagnostic drops longer lines");
  struct agx_bo a={11},z={12};struct pipe_resource ra={&a},rz={&z};struct agx_context c={"a cause that is longer than its words"};
- struct agx_batch b={.ctx=&c,.clear=5,.load=6,.draws=70};
+ struct agx_batch b={.ctx=&c,.clear=5,.load=6,.draws=70,.windows_joins=9};
  b.key.width=1280;b.key.height=800;b.key.samples=4;b.key.nr_cbufs=8;
  for(unsigned i=0;i<8;i++)b.key.cbufs[i]=(struct pipe_surface){.format=91,.texture=i==1?0:&ra};
  b.key.zsbuf=(struct pipe_surface){.format=150,.texture=&rz};
  memset(v,0xee,sizeof(v));assert(agx_win32_pass_end_values(&b,v)==AGX_WIN32_PASS_END_VALUES&&v[AGX_WIN32_PASS_END_VALUES]==0xeeeeeeee);
  assert(v[0]==70&&v[1]==(1280|800<<16)&&v[2]==5&&v[3]==6&&v[4]==(4|8<<24));
  memcpy(text,&v[5],24);assert(!strcmp(text,"a cause that is longer t"));
- assert(v[11]==12&&v[12]==150&&v[13]==11&&v[14]==91&&!v[15]&&!v[16]);
+ assert(v[11]==12&&v[12]==150&&v[13]==11&&v[14]==91&&!v[15]&&!v[16]&&v[AGX_WIN32_PASS_END_VALUES-1]==9);
  b.key.cbufs[0].format=87;agx_win32_pass_end_values(&b,w);assert(w[14]!=v[14]&&w[13]==v[13]);
  b.key.cbufs[0].format=91;b.key.cbufs[0].level=1;agx_win32_pass_end_values(&b,w);assert(w[14]!=v[14]);
  b.key.cbufs[0].level=0;b.key.cbufs[0].first_layer=b.key.cbufs[0].last_layer=3;agx_win32_pass_end_values(&b,w);assert(w[14]!=v[14]);
  c.windows_flush_cause=0;b.key.nr_cbufs=0;b.key.zsbuf.texture=0;
- assert(agx_win32_pass_end_values(&b,w)==13&&!w[5]&&!w[10]&&!w[11]&&!w[12]);
+ assert(agx_win32_pass_end_values(&b,w)==14&&!w[5]&&!w[10]&&!w[11]&&!w[12]&&w[13]==9);
  return 0;}
 '''
 

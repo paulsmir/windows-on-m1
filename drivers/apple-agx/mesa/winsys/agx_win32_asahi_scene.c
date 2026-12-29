@@ -752,6 +752,9 @@ int AgxWin32AsahiOneLaunchCounters(struct pipe_context *pctx, unsigned out[AGX_W
 int AgxWin32AsahiClearIsFast(struct pipe_context *pctx, unsigned buffers) {
   struct agx_context *ctx=pctx?agx_context(pctx):NULL;
   if(!ctx || ctx->any_faults) return 0;
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  agx_win32_join_clear(ctx); /* as agx_clear: a clear starts a pass where joined views end */
+#endif
   struct agx_batch *batch=agx_get_batch(ctx);
   return !ctx->any_faults && batch && !(buffers & (batch->draw | batch->load));
 }
@@ -895,6 +898,34 @@ APPLE_AGX_U64 AgxWin32AsahiBatchIdentity(struct pipe_context *pctx, int compute)
   if(!batch) return 0u;
   const unsigned slot=(unsigned)(batch-ctx->batches.slots);
   return (APPLE_AGX_U64)ctx->batches.generation[slot]<<8 | (slot+1u);
+}
+/* PASS-JOIN (agx_win32_pass_join.h): the identity (AgxWin32AsahiBatchIdentity) of the bound framebuffer's batch while it
+ * holds joined views, else 0; whether that batch draws to Resource; and its end, ahead of a draw that can read it. */
+APPLE_AGX_U64 AgxWin32AsahiJoinedBatch(struct pipe_context *pctx) {
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  if(pctx && agx_win32_join_batch(agx_context(pctx))) return AgxWin32AsahiBatchIdentity(pctx,0);
+#else
+  (void)pctx;
+#endif
+  return 0u;
+}
+int AgxWin32AsahiJoinedTarget(struct pipe_context *pctx, struct pipe_resource *resource) {
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  const struct agx_batch *batch=pctx ? agx_context(pctx)->batch : NULL;
+  return batch && resource && resource->target!=PIPE_BUFFER && agx_win32_join_target(batch,resource);
+#else
+  (void)pctx;
+  (void)resource;
+  return 0;
+#endif
+}
+void AgxWin32AsahiEndJoined(struct pipe_context *pctx) {
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  struct agx_batch *batch=pctx ? agx_win32_join_batch(agx_context(pctx)) : NULL;
+  if(batch) agx_flush_batch_for_reason(agx_context(pctx),batch,"Joined views: read");
+#else
+  (void)pctx;
+#endif
 }
 /* D3D12 C46 receipt-only: the completion fence of the context's newest
  * accepted submission; fences increase with every submission. */

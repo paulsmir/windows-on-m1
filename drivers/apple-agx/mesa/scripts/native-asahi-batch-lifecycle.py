@@ -1070,6 +1070,7 @@ AgxWin32AsahiScreenCreate(AGX_WIN32_ASAHI_BACKEND *backend, AGX_WIN32_SCREEN *wi
     project_pass_store(out,save)
     project_wait_timing(out,save)
     project_pass_end(out,save)
+    project_pass_join(out,save)
 
 
 def project_query_timeline(out, save):
@@ -1955,4 +1956,91 @@ def project_pass_end(out, save):
         text = (text[:a] + '{\n#ifdef APPLE_AGX_GPUVA_WINSYS\n   const char *const outer_cause = ctx->windows_flush_cause;\n'
                 '   ctx->windows_flush_cause = reason;\n#endif' + original.rstrip() +
                 '\n#ifdef APPLE_AGX_GPUVA_WINSYS\n   ctx->windows_flush_cause = outer_cause;\n#endif\n}' + text[b:])
+    save(path, text)
+
+
+def project_pass_join(out, save):
+    """PASS-JOIN (agx_win32_pass_join.h): the sRGB and the linear view of one format share a render pass.
+
+    batch->key stays the view that opened the pass. What a draw encodes with comes from the bound framebuffer.
+    """
+    hp = 'src/gallium/drivers/asahi/agx_state.h'
+    h = (out/hp).read_text()
+    h = replace(h, 'struct agx_batch {', '''struct agx_batch {
+#ifdef APPLE_AGX_GPUVA_WINSYS
+   /* PASS-JOIN (agx_win32_pass_join.h): changes of the views inside this pass, and the targets whose view now differs
+    * from the key's */
+   unsigned windows_joins, windows_join_view;
+#endif''')
+    prototype = 'void agx_decompress_inplace(struct agx_batch *batch, struct pipe_surface *surf,'
+    h = replace(h, prototype, '#ifdef APPLE_AGX_GPUVA_WINSYS\n#include "agx_win32_pass_join.h"\n#endif\n\n' + prototype)
+    if "u_framebuffer.h" not in h:
+        h = replace(h, '#include "util/bitset.h"', '#include "util/bitset.h"\n#include "gallium/auxiliary/util/u_framebuffer.h"')
+    save(hp, h)
+
+    path = 'src/gallium/drivers/asahi/agx_batch.c'
+    text = (out/path).read_text()
+    a, b = function(text, 'agx_batch_init')
+    text = text[:a] + replace(text[a:b], '   batch->draws = 0;\n', '''   batch->draws = 0;
+#ifdef APPLE_AGX_GPUVA_WINSYS
+   batch->windows_joins = batch->windows_join_view = 0;
+#endif
+''') + text[b:]
+    a, b = function(text, 'agx_get_batch_for_framebuffer')
+    text = text[:a] + replace(text[a:b], '''         return candidate;
+      }
+   }
+
+#ifdef APPLE_AGX_GPUVA_WINSYS
+''', '''         return candidate;
+      }
+   }
+
+#ifdef APPLE_AGX_GPUVA_WINSYS
+   /* PASS-JOIN: an open pass that differs in the sRGB view only */
+   struct agx_batch *joined = agx_win32_join_find(ctx, state);
+   if (joined)
+      return joined;
+''') + text[b:]
+    a, b = function(text, 'agx_get_batch')
+    text = text[:a] + replace(text[a:b],
+        '   assert(util_framebuffer_state_equal(&ctx->framebuffer, &ctx->batch->key));',
+        '''#ifdef APPLE_AGX_GPUVA_WINSYS
+   if (took)
+      agx_win32_join_note(ctx->batch, &ctx->framebuffer);
+   assert(ctx->batch->windows_join_view
+             ? agx_win32_join_views(ctx->batch, &ctx->framebuffer)
+             : util_framebuffer_state_equal(&ctx->framebuffer, &ctx->batch->key));
+#else
+   assert(util_framebuffer_state_equal(&ctx->framebuffer, &ctx->batch->key));
+#endif''') + text[b:]
+    a, b = function(text, 'agx_get_batch')
+    text = text[:a] + replace(text[a:b], '   if (!ctx->batch || agx_batch_is_compute(ctx->batch)) {', '''   const bool took = !ctx->batch || agx_batch_is_compute(ctx->batch);
+   if (took) {''') + text[b:]
+    save(path, text)
+
+    path = 'src/gallium/drivers/asahi/agx_state.c'
+    text = (out/path).read_text()
+    a, b = function(text, 'agx_update_fs')
+    fs = text[a:b]
+    # The view of this draw, not the one that opened the pass; equal without joined views.
+    fs = replace(fs, 'key.rt_formats[i] = batch->key.cbufs[i].format;', 'key.rt_formats[i] = ctx->framebuffer.cbufs[i].format;')
+    fs = replace(fs, 'link_key.epilog.fs.rt_formats[i] = batch->key.cbufs[i].format;',
+                 'link_key.epilog.fs.rt_formats[i] = ctx->framebuffer.cbufs[i].format;')
+    text = text[:a] + fs + text[b:]
+    text = replace(text, '''   ctx->windows_draw_bindings = NULL;
+   agx_legalize_feedback_loops(ctx);
+''', '''   ctx->windows_draw_bindings = NULL;
+#ifdef APPLE_AGX_GPUVA_WINSYS
+   agx_win32_join_draw(ctx);
+#endif
+   agx_legalize_feedback_loops(ctx);
+''')
+    save(path, text)
+
+    path = 'src/gallium/drivers/asahi/agx_pipe.c'
+    text = (out/path).read_text()
+    a, b = function(text, 'agx_clear')
+    text = text[:a] + replace(text[a:b], '   struct agx_batch *batch = agx_get_batch(ctx);\n',
+                              '#ifdef APPLE_AGX_GPUVA_WINSYS\n   agx_win32_join_clear(ctx);\n#endif\n   struct agx_batch *batch = agx_get_batch(ctx);\n') + text[b:]
     save(path, text)

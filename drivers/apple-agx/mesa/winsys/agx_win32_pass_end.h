@@ -5,7 +5,8 @@
  * {draws, width | height << 16, clear mask, load mask,
  *  samples | layers << 8 | colour targets << 24,
  *  the cause's first 24 characters in 6 words (0: no cause was given),
- *  depth target {BO handle, view}, each colour target {BO handle, view}}
+ *  depth target {BO handle, view}, each colour target {BO handle, view},
+ *  the changes of the views inside the pass (agx_win32_pass_join.h)}
  * view = pipe_format | level << 16 | first layer << 20; {0, 0}: no texture.
  * Two passes that name one BO with two views had two keys. The cause is
  * ctx->windows_flush_cause, set for the length of each flush function that
@@ -17,7 +18,7 @@
 
 #define AGX_WIN32_PASS_END_CAUSE_WORDS 6u
 #define AGX_WIN32_PASS_END_COLORS 8u
-#define AGX_WIN32_PASS_END_VALUES (7u + AGX_WIN32_PASS_END_CAUSE_WORDS + 2u * AGX_WIN32_PASS_END_COLORS)
+#define AGX_WIN32_PASS_END_VALUES (8u + AGX_WIN32_PASS_END_CAUSE_WORDS + 2u * AGX_WIN32_PASS_END_COLORS)
 
 static inline void
 agx_win32_pass_end_surface(const struct pipe_surface *surface, uint32_t out[2])
@@ -55,6 +56,7 @@ agx_win32_pass_end_values(const struct agx_batch *batch,
    n += 2u;
    for (unsigned i = 0; i < colors; ++i, n += 2u)
       agx_win32_pass_end_surface(&key->cbufs[i], &values[n]);
+   values[n++] = batch->windows_joins;
    return n;
 }
 #endif
