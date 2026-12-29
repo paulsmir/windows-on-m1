@@ -115351,3 +115351,12 @@ EXP3435 HARDWARE BEFORE 2026-12-29T15:51:39Z: AppleAudio 0.1.20.40, part A witho
 - Kit KIT-SPK42, sums 2fa84d4b61a5941b; dry run on recordings passes, 11 fault cases judged as intended. RECOVERY: 0.1.19.40 from its folder on the Mac; end state muted, SpeakerProtection 0. Evidence: EXP3427-vis/evidence/q42.
 
 EXP3433 HARDWARE NOTE 2026-12-29T15:54:47Z: Pavel's own words on check 10, given after the ACTUAL. After the restart of the keyboard the volume stopped rising; the next press was not a single one, the key was held to the upper end. So the rise from 15:49:07.802Z is a hold by hand, as the timing suggested. When Fn is released first, the volume goes on rising while F12 stays held; the page allows this, the end is due at the latest at the release of F12, and the level log shows an end after every rise. Typing after the restart of the device was not answered in words.
+
+EXP3435 HARDWARE ACTUAL 2026-12-29T15:59:46Z: INCOMPLETE, stopped in A5 at 15:58:39Z by a mistake of my kit, not by the driver. A0, A1 and A2 PASS with AppleAudio 0.1.20.40 (c1a2c3ce41730268). A6, A6b, A6c, A3 and A4 not run. Boot EXP3427-vis.
+- A5: the command pnputil /disable-device was refused by Windows, because the audio device counts as critical for the system; without /force nothing is disabled. The device stayed OK, ConfigFlags 0. The refusal is known on this machine from APPL0005 and APPL0008 (EXP2428) and I should have seen it before the run. So the end of the thread was not tested. The page says not to try again when the device does not go; nothing was repeated.
+- A1: RECORDING GOOD, SILENT RUN, raw0 and run from the same driver start. The same 95 pass and 10 fail in the general receipt verdict as in EXP3430.
+- A2: 20 of 20 starts, grants 22 = drops 22 after the next start, FREE status 0.
+- Times: timer up to 518 us, event 32086 us, block at most 4534 us late, never 50 ms, longest read 3737 us, the slow part none. Lost grant 0, doubts 0, faults 0, m1n1 counters 0.
+- Two values above the limits of A3 and A4, already in A1 and A2 without load: 1. the whole DPC 77 us in A1, 184 us in A2 (limit 100), its work without the wait for the lock 69 us, so the rest is waiting for StreamLock; 2. blocks not known 33.3 percent in A1 (750 of 2250), 31.1 in A2 (1198 of 3850), 31.4 at the stop (1362 of 4342).
+- During the stop the mute was confirmed, but amps_down read 0 because the muted sound still played; the player was ended after that. End: SpeakerProtection 0, no speaker endpoint, no Windows reset.
+- Evidence: EXP3427-vis/evidence/q42.
