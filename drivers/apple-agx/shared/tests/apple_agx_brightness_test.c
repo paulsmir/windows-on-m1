@@ -122,6 +122,24 @@ static void TestCoalescing(void) {
   AppleAgxBrightnessFail(&state);
   AppleAgxBrightnessRequest(&state, 40000u);
   CHECK(AppleAgxBrightnessTakeSubmission(&state, &mnits) && mnits == 40000u);
+  AppleAgxBrightnessComplete(&state);
+  /* A newer value came during the failed swap: sent once, and a failure of
+   * that one ends it.  Back to the failed value: dropped like it. */
+  AppleAgxBrightnessRequest(&state, 70000u);
+  CHECK(AppleAgxBrightnessTakeSubmission(&state, &mnits) && mnits == 70000u);
+  AppleAgxBrightnessRequest(&state, 80000u);
+  AppleAgxBrightnessFail(&state);
+  CHECK(AppleAgxBrightnessTakeSubmission(&state, &mnits) && mnits == 80000u);
+  AppleAgxBrightnessFail(&state);
+  CHECK(!AppleAgxBrightnessTakeSubmission(&state, &mnits));
+  AppleAgxBrightnessRequest(&state, 70000u);
+  CHECK(AppleAgxBrightnessTakeSubmission(&state, &mnits));
+  AppleAgxBrightnessRequest(&state, 80000u);
+  AppleAgxBrightnessRequest(&state, 70000u);
+  AppleAgxBrightnessFail(&state);
+  CHECK(!AppleAgxBrightnessTakeSubmission(&state, &mnits));
+  AppleAgxBrightnessFail(&state); /* nothing in flight: ignored */
+  CHECK(!state.Dirty && state.Failures == 5u);
   /* Completion / busy without anything in flight are ignored. */
   AppleAgxBrightnessComplete(&state);
   AppleAgxBrightnessComplete(&state);

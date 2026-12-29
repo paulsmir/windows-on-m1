@@ -148,5 +148,9 @@ void AppleAgxBrightnessFail(APPLE_AGX_BRIGHTNESS_COALESCER *State) {
   ++State->Failures;
   State->Applied = 0u; /* never a request's value */
   State->InFlightValid = APPLE_AGX_BRIGHTNESS_FALSE;
-  State->Dirty = APPLE_AGX_BRIGHTNESS_FALSE;
+  /* Only a value newer than the failed one: it becomes InFlight when taken,
+   * so a failure repeats nothing. */
+  State->Dirty = State->Desired != State->InFlight
+                     ? APPLE_AGX_BRIGHTNESS_TRUE
+                     : APPLE_AGX_BRIGHTNESS_FALSE;
 }

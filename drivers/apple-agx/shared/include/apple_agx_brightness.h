@@ -81,7 +81,8 @@ void AppleAgxBrightnessComplete(APPLE_AGX_BRIGHTNESS_COALESCER *State);
 /* The broker (or the present gate) answered busy: nothing was queued; the
  * newest value is sent at the next opportunity. */
 void AppleAgxBrightnessBusy(APPLE_AGX_BRIGHTNESS_COALESCER *State);
-/* The request failed: dropped, no automatic retry until the next request.
+/* The request failed: its value is dropped, no automatic retry.  A newer value
+ * requested meanwhile is still sent.
  * What the broker holds is then unknown, so any next value is sent. */
 void AppleAgxBrightnessFail(APPLE_AGX_BRIGHTNESS_COALESCER *State);
 

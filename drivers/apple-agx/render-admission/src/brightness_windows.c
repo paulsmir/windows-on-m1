@@ -77,8 +77,8 @@ static VOID AdmissionBrightnessLeave(ADMISSION_CONTEXT *Context) {
 }
 
 /* Send the newest owed value while the broker stores it at once; stop at a
- * pending swap (its latch resumes from the DPC), BUSY or a failure.  Any
- * IRQL up to DISPATCH_LEVEL; the caller holds the rundown. */
+ * pending swap (its latch resumes from the DPC), BUSY or a failure without a
+ * newer value.  Any IRQL up to DISPATCH_LEVEL; the caller holds the rundown. */
 static VOID AdmissionBrightnessKick(ADMISSION_CONTEXT *Context) {
   ADMISSION_BRIGHTNESS *brightness = &Context->Brightness;
   APPLE_AGX_BRIGHTNESS_U32 mnits = 0u;
@@ -127,7 +127,8 @@ static VOID AdmissionBrightnessKick(ADMISSION_CONTEXT *Context) {
     default:
       InterlockedIncrement(&brightness->Receipt.Failed);
       InterlockedExchange(&brightness->Receipt.LastFailure, (LONG)mnits);
-      return;
+      /* A newer value may have come meanwhile; its setter left it to us. */
+      break;
     }
   }
 }
@@ -282,13 +283,13 @@ static NTSTATUS AdmissionBrightnessGetReduction(PVOID Context,
 
 /* ---- binding ---- */
 
-/* Reads the broker once per exposure: range, the seeded level, and the
- * committed target as the value the broker already holds. */
+/* Reads the broker once per exposure: range, and the target as the
+ * level and as the value the broker already holds.  Not APPLIED: RELEASE and
+ * the fail-safe show at least 99 nits whatever the user's level is. */
 static NTSTATUS AdmissionBrightnessBind(ADMISSION_CONTEXT *Context) {
   ADMISSION_BRIGHTNESS *brightness = &Context->Brightness;
   APPLE_AGX_SCANOUT_BRIGHTNESS info;
   APPLE_AGX_BRIGHTNESS_RANGE range;
-  APPLE_AGX_BRIGHTNESS_U32 seed;
   NTSTATUS status;
   KIRQL irql;
 
@@ -306,8 +307,6 @@ static NTSTATUS AdmissionBrightnessBind(ADMISSION_CONTEXT *Context) {
   if (!AppleAgxBrightnessRangeValid(&range))
     return STATUS_DEVICE_CONFIGURATION_ERROR;
   AppleAgxBrightnessRangeVisible(&range);
-  seed = info.AppliedMnits != 0u ? info.AppliedMnits
-                                 : info.TargetMnits;
   if (brightness->RundownWaited) {
     ExReInitializeRundownProtection(&brightness->Rundown);
     brightness->RundownWaited = FALSE;
@@ -315,7 +314,7 @@ static NTSTATUS AdmissionBrightnessBind(ADMISSION_CONTEXT *Context) {
   KeAcquireSpinLock(&brightness->Lock, &irql);
   brightness->Range = range;
   brightness->Level = AppleAgxBrightnessMillinitsToPercent(
-      &range, AppleAgxBrightnessClamp(&range, seed));
+      &range, AppleAgxBrightnessClamp(&range, info.TargetMnits));
   AppleAgxBrightnessCoalescerInit(&brightness->State, info.TargetMnits);
   KeReleaseSpinLock(&brightness->Lock, irql);
   InterlockedExchange(&brightness->Receipt.MinMnits, (LONG)info.MinMnits);
