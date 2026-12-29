@@ -115642,3 +115642,8 @@ EXP3450 HARDWARE NOTE 2026-12-29T22:53:38Z: first audible row of the visit, swee
 - Judge: RECORDING GOOD, the only complaint is that it needs both rows. Left 3.63 ohm at 60 Hz to 4.38 ohm at 740 Hz, right 3.64 to 4.57 ohm; the RATIO rule allows 3.43 to 14.7 ohm.
 - Driver: fed 1201, doubts 0, faults 0, level not known 0 of 1186 blocks, past the lease 0. m1n1: violations 0, link faults 0, expiries 0. Muted afterwards.
 - What the owner heard: not reported yet. NEXT: sweepb at -50 dB, only after a new own yes.
+
+EXP3450 HARDWARE NOTE 2026-12-29T23:01:20Z: second audible row of the visit, sweepb at -50 dB for 60 s, own yes of the owner, 22:59:14Z to 23:00:14Z. The judge says NOT PASSED, no verdict; the visit stopped, muted, SpeakerProtection 0. Not repeated.
+- Complaints, both left V: a tone nobody played at 1600 Hz, 21 to 24 s, 1.517 LSB; the same at 960 Hz, 48 to 51 s, 1.397 LSB. Cause not known.
+- The rest of the row: counts=1 reason=OK, doubts 0, faults 0, level not known 0 blocks, ioFailed 0. m1n1: violations 0, link faults 0, expiries 0.
+- No curve from both rows, so nothing is said about -30 dB. NEXT: the architect decides whether music at -40 dB goes on without sweepb.
