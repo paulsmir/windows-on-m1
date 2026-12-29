@@ -301,4 +301,15 @@ device is added; restart the device after a change):
   above are media keys without Fn and F-keys with Fn, as in macOS. Fn+F5/F6 does not change.
 - `MediaKeys`: 0 = no added collection, reports pass unchanged; absent = on.
 
+The INF creates them as 0 and 1 only when they are absent; an update keeps existing values.
+`install-driver.ps1 -MediaKeysFirst 0|1` sets the first one at install.
+
+`MediaKeysState` in the same key is written by the driver at each keyboard start: 1 = collection
+published, 0 = off or unsupported layout, anything else = the NTSTATUS with which Windows refused
+the extended descriptor. In that case the keyboard runs with its own descriptor, without media keys.
+
+A media report that Windows refuses is kept and sent again, with the next key report or by a timer
+(20 ms apart, after 50 tries once a second), so a refused release does not leave a key repeating.
+Before the virtual keyboard is stopped, a held media key is released.
+
 F3, F4 and F7 to F9 stay plain F-keys. Not yet validated on hardware.

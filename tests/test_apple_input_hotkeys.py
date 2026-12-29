@@ -264,7 +264,7 @@ class AppleInputHotkeyTests(unittest.TestCase):
         self.assertIn('L"MediaKeysFirst"', device)
         vhf = (WINDOWS / "src" / "vhf_keyboard.c").read_text()
         start = self.body(vhf, "AiKeyboardVhfStart")
-        self.assertLess(start.index("ai_media_descriptor_build("), start.index("VhfCreate("))
+        self.assertLess(start.index("ai_media_descriptor_build("), start.index("AiKeyboardVhfPublish("))
         self.assertIn("Context->MediaKeys", start)
         media = self.body(vhf, "AiKeyboardFilterMedia")
         self.assertIn("ai_media_process(", media)
@@ -276,6 +276,38 @@ class AppleInputHotkeyTests(unittest.TestCase):
                         transport.index("AiVhfFrontendSubmitKeyboard("))
         # The hardware's own descriptor stays the validation contract.
         self.assertIn("&Context->KeyboardInputContract", self.body(vhf, "AiKeyboardVhfSubmit"))
+
+    def test_media_vhf_front_end_on_the_host(self):
+        """Runs vhf_keyboard.c and vhf_frontend.c against a scripted VHF: a
+        refused descriptor falls back to the hardware one, a refused press or
+        release is sent later, a stop with a key held releases it first."""
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "media_vhf_test"
+            subprocess.run([
+                "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+                "-I", str(WINDOWS / "tests" / "host_wdk"),
+                "-I", str(WINDOWS / "include"),
+                "-I", str(PROTOCOL / "include"),
+                str(WINDOWS / "tests" / "media_vhf_test.c"),
+                str(WINDOWS / "src" / "vhf_keyboard.c"),
+                str(WINDOWS / "src" / "vhf_frontend.c"),
+                *[str(p) for p in sorted((PROTOCOL / "src").glob("*.c"))],
+                "-o", str(output)], check=True, cwd=ROOT)
+            fixture = ROOT / "tests" / "fixtures" / "j313-keyboard-hid-descriptor.bin"
+            result = subprocess.run([str(output), str(fixture)], text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_media_settings_are_defaults_only_and_version_rises(self):
+        for name in ("AppleInput.inf", "AppleInputCapture.inf"):
+            inf = (WINDOWS / name).read_text()
+            self.assertIn("HKR,Parameters,MediaKeys,0x00010003,1\n", inf, name)
+            self.assertIn("HKR,Parameters,MediaKeysFirst,0x00010003,0\n", inf, name)
+        inf = (WINDOWS / "AppleInput.inf").read_text()
+        month, day, year = inf.split("DriverVer=")[1].split(",")[0].split("/")
+        # The package in use (068bbbfa) was stamped 11/17/2026.
+        self.assertGreater((year, month, day), ("2026", "11", "17"))
+        install = (WINDOWS / "scripts" / "install-driver.ps1").read_text()
+        self.assertIn('ContainsKey("MediaKeysFirst")', install)
 
     @staticmethod
     def body(text, name):

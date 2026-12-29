@@ -72,6 +72,24 @@ static BOOLEAN AiReadParameterIsZero(WDFDRIVER Driver, PCWSTR Name)
     return NT_SUCCESS(status) && value == 0;
 }
 
+/* Trace for the bench: Parameters\MediaKeysState = 1 when the media-key
+ * collection is published, 0 when it is off or the layout is not supported,
+ * else the NTSTATUS with which Windows refused it (then the keyboard runs with
+ * its own descriptor).  PASSIVE, once per keyboard start. */
+VOID AiMediaRecordState(PAI_DEVICE_CONTEXT Context, ULONG State)
+{
+    UNICODE_STRING value_name;
+    WDFKEY parameters_key;
+
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+            WdfDeviceGetDriver(Context->Device), KEY_SET_VALUE,
+            WDF_NO_OBJECT_ATTRIBUTES, &parameters_key)))
+        return;
+    RtlInitUnicodeString(&value_name, L"MediaKeysState");
+    (VOID)WdfRegistryAssignULong(parameters_key, &value_name, State);
+    WdfRegistryClose(parameters_key);
+}
+
 /* The keyboard-backlight link lives between these two (PASSIVE; all device
  * children still alive in both). */
 static NTSTATUS AppleInputEvtDeviceSelfManagedIoInit(WDFDEVICE Device)
@@ -171,6 +189,13 @@ NTSTATUS AppleInputCreateDevice(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     timer_attributes.ExecutionLevel = WdfExecutionLevelPassive;
     status = WdfTimerCreate(&timer_config, &timer_attributes,
                             &context->TrackpadInitTimer);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    WDF_TIMER_CONFIG_INIT(&timer_config, AiMediaRetryTimer);
+    timer_config.AutomaticSerialization = FALSE;
+    status = WdfTimerCreate(&timer_config, &timer_attributes,
+                            &context->MediaRetryTimer);
     if (!NT_SUCCESS(status))
         return status;
 

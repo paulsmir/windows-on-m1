@@ -68,21 +68,37 @@ NTSTATUS AiVhfFrontendSubmitKeyboard(PAI_DEVICE_CONTEXT Context,
     return status;
 }
 
-NTSTATUS AiVhfFrontendSubmitMedia(PAI_DEVICE_CONTEXT Context,
-                                  const UCHAR Report[AI_MEDIA_REPORT_SIZE])
+static bool AiMediaSubmitReport(void *Ctx, const uint8_t *Report)
 {
-    NTSTATUS status;
+    PAI_DEVICE_CONTEXT context = (PAI_DEVICE_CONTEXT)Ctx;
 
+    if (NT_SUCCESS(AiKeyboardVhfSubmitMedia(context, Report)))
+        return true;
+    InterlockedIncrement64((volatile LONG64 *)&
+        context->Diagnostics.KeyboardVhfSubmissionFailureCount);
+    return false;
+}
+
+VOID AiVhfFrontendSubmitMedia(PAI_DEVICE_CONTEXT Context, const UCHAR *Report)
+{
     if (!Context || !Context->FrontendLock)
-        return STATUS_INVALID_PARAMETER;
+        return;
     WdfWaitLockAcquire(Context->FrontendLock, NULL);
-    if (!Context->PublishKeyboard ||
-        Context->KeyboardVhfState != AiVhfRunning)
-        status = STATUS_DEVICE_NOT_READY;
-    else
-        status = AiKeyboardVhfSubmitMedia(Context, Report);
+    if (Context->PublishKeyboard &&
+        Context->KeyboardVhfState == AiVhfRunning && Context->MediaMap.valid &&
+        ai_media_deliver(&Context->MediaDelivery, Report,
+                         AiMediaSubmitReport, Context))
+        /* The release may be the last keyboard report: do not wait for one. */
+        WdfTimerStart(Context->MediaRetryTimer, WDF_REL_TIMEOUT_IN_MS(
+            ai_media_retry_ms(&Context->MediaDelivery)));
     WdfWaitLockRelease(Context->FrontendLock);
-    return status;
+}
+
+/* Passive timer.  After a stop nothing is pending and nothing is sent. */
+VOID AiMediaRetryTimer(WDFTIMER Timer)
+{
+    AiVhfFrontendSubmitMedia(AiGetDeviceContext(
+        (WDFDEVICE)WdfTimerGetParentObject(Timer)), NULL);
 }
 
 NTSTATUS AiVhfFrontendSubmitTrackpad(PAI_DEVICE_CONTEXT Context,
@@ -136,6 +152,9 @@ VOID AiVhfFrontendStop(PAI_DEVICE_CONTEXT Context)
     }
     if (Context->KeyboardVhfState != AiVhfAbsent) {
         Context->KeyboardVhfState = AiVhfStopping;
+        WdfTimerStop(Context->MediaRetryTimer, FALSE);
+        ai_media_stop(&Context->MediaDelivery, Context->MediaMap.report_id,
+                      AiMediaSubmitReport, Context);
         AiKeyboardVhfStop(Context);
         Context->KeyboardVhfState = AiVhfAbsent;
     }

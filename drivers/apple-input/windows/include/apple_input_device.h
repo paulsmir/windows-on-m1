@@ -102,6 +102,8 @@ typedef struct _AI_DEVICE_CONTEXT {
     BOOLEAN MediaKeysFirst;         /* media keys without Fn, F-keys with Fn */
     struct ai_media_map MediaMap;   /* valid only while published to VHF */
     struct ai_media_state MediaState;
+    struct ai_media_delivery MediaDelivery; /* under FrontendLock */
+    WDFTIMER MediaRetryTimer;
     UCHAR KeyboardVhfDescriptor[AI_DESCRIPTOR_MAX + AI_MEDIA_COLLECTION_SIZE];
 } AI_DEVICE_CONTEXT, *PAI_DEVICE_CONTEXT;
 
@@ -119,6 +121,7 @@ EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED
 EVT_WDF_INTERRUPT_ISR AiInputInterruptIsr;
 EVT_WDF_INTERRUPT_WORKITEM AiTransportWorker;
 EVT_WDF_TIMER AiTrackpadInitTimer;
+EVT_WDF_TIMER AiMediaRetryTimer;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL AiDiagnosticsEvtIoDeviceControl;
 
 NTSTATUS AppleInputCreateDevice(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit);
@@ -156,7 +159,7 @@ NTSTATUS AiKeyboardVhfStart(PAI_DEVICE_CONTEXT Context);
 NTSTATUS AiKeyboardVhfSubmit(PAI_DEVICE_CONTEXT Context,
                              const UCHAR *Report, SIZE_T Length);
 NTSTATUS AiKeyboardVhfSubmitMedia(PAI_DEVICE_CONTEXT Context,
-                                  const UCHAR Report[AI_MEDIA_REPORT_SIZE]);
+                                  const UCHAR *Report);
 const UCHAR *AiKeyboardFilterMedia(PAI_DEVICE_CONTEXT Context,
                                    const UCHAR *Report, SIZE_T Length,
                                    UCHAR *Filtered);
@@ -170,8 +173,9 @@ VOID AiTrackpadVhfStop(PAI_DEVICE_CONTEXT Context);
 NTSTATUS AiVhfFrontendStart(PAI_DEVICE_CONTEXT Context);
 NTSTATUS AiVhfFrontendSubmitKeyboard(PAI_DEVICE_CONTEXT Context,
                                      const UCHAR *Report, SIZE_T Length);
-NTSTATUS AiVhfFrontendSubmitMedia(PAI_DEVICE_CONTEXT Context,
-                                  const UCHAR Report[AI_MEDIA_REPORT_SIZE]);
+/* Report = NULL: only send a report that was refused before. */
+VOID AiVhfFrontendSubmitMedia(PAI_DEVICE_CONTEXT Context, const UCHAR *Report);
+VOID AiMediaRecordState(PAI_DEVICE_CONTEXT Context, ULONG State);
 NTSTATUS AiVhfFrontendSubmitTrackpad(PAI_DEVICE_CONTEXT Context,
                                      const UCHAR *Report, SIZE_T Length);
 VOID AiVhfFrontendStop(PAI_DEVICE_CONTEXT Context);

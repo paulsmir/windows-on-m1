@@ -1,11 +1,30 @@
 #include "apple_input_device.h"
 
+static NTSTATUS AiKeyboardVhfPublish(PAI_DEVICE_CONTEXT Context,
+                                     PUCHAR Descriptor, USHORT Length)
+{
+    VHF_CONFIG config;
+    VHFHANDLE handle = NULL;
+    NTSTATUS status;
+
+    VHF_CONFIG_INIT(&config,
+        WdfDeviceWdmGetDeviceObject(Context->Device), Length, Descriptor);
+    config.VhfClientContext = Context;
+    status = VhfCreate(&config, &handle);
+    if (!NT_SUCCESS(status))
+        return status;
+    Context->KeyboardVhf = handle;
+    status = VhfStart(handle);
+    if (!NT_SUCCESS(status)) {
+        Context->KeyboardVhf = NULL;
+        VhfDelete(handle, TRUE);
+    }
+    return status;
+}
+
 NTSTATUS AiKeyboardVhfStart(PAI_DEVICE_CONTEXT Context)
 {
     const struct ai_descriptor_slot *descriptor;
-    VHF_CONFIG config;
-    VHFHANDLE handle = NULL;
-    PUCHAR bytes;
     size_t length;
     NTSTATUS status;
 
@@ -22,32 +41,28 @@ NTSTATUS AiKeyboardVhfStart(PAI_DEVICE_CONTEXT Context)
      * or MediaKeys = 0: the hardware descriptor as it is. */
     RtlZeroMemory(&Context->MediaMap, sizeof(Context->MediaMap));
     RtlZeroMemory(&Context->MediaState, sizeof(Context->MediaState));
-    bytes = (PUCHAR)descriptor->bytes;
+    RtlZeroMemory(&Context->MediaDelivery, sizeof(Context->MediaDelivery));
     length = 0;
     if (Context->MediaKeys)
         length = ai_media_descriptor_build(
             descriptor->bytes, descriptor->length,
             Context->KeyboardVhfDescriptor,
             sizeof(Context->KeyboardVhfDescriptor), &Context->MediaMap);
-    if (length != 0)
-        bytes = Context->KeyboardVhfDescriptor;
-    else
-        length = descriptor->length;
-
-    VHF_CONFIG_INIT(&config,
-        WdfDeviceWdmGetDeviceObject(Context->Device),
-        (USHORT)length, bytes);
-    config.VhfClientContext = Context;
-    status = VhfCreate(&config, &handle);
-    if (!NT_SUCCESS(status))
-        return status;
-    Context->KeyboardVhf = handle;
-    status = VhfStart(handle);
-    if (!NT_SUCCESS(status)) {
-        Context->KeyboardVhf = NULL;
-        VhfDelete(handle, TRUE);
+    if (length != 0) {
+        status = AiKeyboardVhfPublish(Context, Context->KeyboardVhfDescriptor,
+                                      (USHORT)length);
+        if (NT_SUCCESS(status)) {
+            AiMediaRecordState(Context, 1);
+            return status;
+        }
+        /* Never lose the keyboard over the media keys. */
+        RtlZeroMemory(&Context->MediaMap, sizeof(Context->MediaMap));
+        AiMediaRecordState(Context, (ULONG)status);
+    } else {
+        AiMediaRecordState(Context, 0);
     }
-    return status;
+    return AiKeyboardVhfPublish(Context, (PUCHAR)descriptor->bytes,
+                                descriptor->length);
 }
 
 NTSTATUS AiKeyboardVhfSubmit(PAI_DEVICE_CONTEXT Context,
@@ -71,7 +86,7 @@ NTSTATUS AiKeyboardVhfSubmit(PAI_DEVICE_CONTEXT Context,
 /* One report of the added Consumer collection (not part of the hardware's
  * input contract, so it has its own path). */
 NTSTATUS AiKeyboardVhfSubmitMedia(PAI_DEVICE_CONTEXT Context,
-                                  const UCHAR Report[AI_MEDIA_REPORT_SIZE])
+                                  const UCHAR *Report)
 {
     HID_XFER_PACKET packet;
 
@@ -99,7 +114,9 @@ const UCHAR *AiKeyboardFilterMedia(PAI_DEVICE_CONTEXT Context,
     if (ai_media_process(&Context->MediaMap, &Context->MediaState,
                          Context->MediaKeysFirst, Report, Length, Filtered,
                          media))
-        (VOID)AiVhfFrontendSubmitMedia(Context, media);
+        AiVhfFrontendSubmitMedia(Context, media);
+    else if (Context->MediaDelivery.pending)
+        AiVhfFrontendSubmitMedia(Context, NULL);
     return Filtered;
 }
 

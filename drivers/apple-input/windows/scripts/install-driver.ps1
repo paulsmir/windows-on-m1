@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory=$true)][string]$InfPath,
     [switch]$PublishKeyboard,
-    [switch]$PublishTrackpad
+    [switch]$PublishTrackpad,
+    [ValidateSet(0, 1)][int]$MediaKeysFirst
 )
 $ErrorActionPreference = "Stop"
 if (!(Test-Path $InfPath)) { throw "INF not found: $InfPath" }
@@ -16,6 +17,11 @@ New-ItemProperty -Path $parameters -Name PublishKeyboard -PropertyType DWord `
     -Value ([int]$PublishKeyboard.IsPresent) -Force | Out-Null
 New-ItemProperty -Path $parameters -Name PublishTrackpad -PropertyType DWord `
     -Value ([int]$PublishTrackpad.IsPresent) -Force | Out-Null
+# Only when asked for: 1 = media keys without Fn, 0 = with Fn.
+if ($PSBoundParameters.ContainsKey("MediaKeysFirst")) {
+    New-ItemProperty -Path $parameters -Name MediaKeysFirst -PropertyType DWord `
+        -Value $MediaKeysFirst -Force | Out-Null
+}
 pnputil /restart-device "ACPI\APPL0001\0"
 Write-Host "TransportOnly=$transportOnly"
 Write-Host "PublishKeyboard=$([int]$PublishKeyboard.IsPresent)"

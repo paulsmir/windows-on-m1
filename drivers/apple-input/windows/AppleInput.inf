@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=HIDClass
 ClassGuid={745A17A0-74D3-11D0-B6FE-00A0C90F57DA}
 Provider=%ProviderName%
-DriverVer=08/24/2026,0.1.5.0
+DriverVer=12/29/2026,0.1.6.0
 CatalogFile=AppleInput.cat
 PnpLockdown=1
 
@@ -45,6 +45,9 @@ AddReg=AppleInput_ServiceParameters
 HKR,Parameters,TransportOnly,0x00010003,1
 HKR,Parameters,PublishKeyboard,0x00010003,0
 HKR,Parameters,PublishTrackpad,0x00010003,0
+; Function row: MediaKeys 1 = media keys on. MediaKeysFirst 0 = with Fn, 1 = without.
+HKR,Parameters,MediaKeys,0x00010003,1
+HKR,Parameters,MediaKeysFirst,0x00010003,0
 
 [AppleInput_Install.NT.Wdf]
 KmdfService=AppleInput,AppleInput_Wdf
