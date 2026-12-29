@@ -363,13 +363,13 @@ static int Register(const TREE *t, size_t node, REGION region, uint64_t *base,
 
 /* ---- output -------------------------------------------------------------- */
 
-typedef struct OUT {
+typedef struct WRITER {
   uint8_t *Data;
   size_t Room;
   size_t At; /* counts on when the room is used up */
-} OUT;
+} WRITER;
 
-static void Set(OUT *o, size_t at, uint64_t value, uint32_t bytes) {
+static void Set(WRITER *o, size_t at, uint64_t value, uint32_t bytes) {
   uint32_t i;
 
   for (i = 0; i < bytes; i++)
@@ -377,18 +377,18 @@ static void Set(OUT *o, size_t at, uint64_t value, uint32_t bytes) {
       o->Data[at + i] = (uint8_t)(value >> 8u * i);
 }
 
-static void Put(OUT *o, uint64_t value, uint32_t bytes) {
+static void Put(WRITER *o, uint64_t value, uint32_t bytes) {
   Set(o, o->At, value, bytes);
   o->At += bytes;
 }
 
-static void PutText(OUT *o, const char *text) {
+static void PutText(WRITER *o, const char *text) {
   for (; *text != 0; text++)
     Put(o, (uint8_t)*text, 1);
 }
 
 /* The first text of a value, zero filled to the size of a name. */
-static int PutName(OUT *o, VALUE value) {
+static int PutName(WRITER *o, VALUE value) {
   size_t length = 0, i;
 
   while (length < value.Size && value.Data[length] != 0)
@@ -400,7 +400,7 @@ static int PutName(OUT *o, VALUE value) {
   return 1;
 }
 
-static int PutBlock(OUT *o, const TREE *t, size_t node, REGION region) {
+static int PutBlock(WRITER *o, const TREE *t, size_t node, REGION region) {
   uint64_t base = 0, size = 0;
 
   if (!Register(t, node, region, &base, &size))
@@ -410,7 +410,7 @@ static int PutBlock(OUT *o, const TREE *t, size_t node, REGION region) {
   return 1;
 }
 
-static void PutHeader(OUT *o, const char *signature, uint32_t revision,
+static void PutHeader(WRITER *o, const char *signature, uint32_t revision,
                       const char *id) {
   PutText(o, signature);
   Put(o, 0, 4); /* length: Finish */
@@ -423,7 +423,7 @@ static void PutHeader(OUT *o, const char *signature, uint32_t revision,
   Put(o, 1, 4);
 }
 
-static EXT_STATUS Finish(OUT *o, size_t *length) {
+static EXT_STATUS Finish(WRITER *o, size_t *length) {
   uint8_t sum = 0;
   size_t i;
 
@@ -446,7 +446,7 @@ static uint32_t Bits(uint32_t mask) {
 }
 
 /* A table header behind the 36 bytes of ACPI. */
-static void PutSizes(OUT *o, uint32_t rows, uint32_t rowSize,
+static void PutSizes(WRITER *o, uint32_t rows, uint32_t rowSize,
                      uint32_t tunables, uint32_t tunableSize) {
   Put(o, 1, 2); /* version */
   Put(o, HEADER, 2);
@@ -458,7 +458,7 @@ static void PutSizes(OUT *o, uint32_t rows, uint32_t rowSize,
   Put(o, tunableSize, 4);
 }
 
-static void PutWindow(OUT *o, const EXT_INPUT *in) {
+static void PutWindow(WRITER *o, const EXT_INPUT *in) {
   Put(o, in->LowGuest, 8);
   Put(o, in->LowPhysical, 8);
   Put(o, in->LowSize, 8);
@@ -529,7 +529,7 @@ static int IsCode(VALUE names, size_t n) {
  * window's bits is reached through the DART, at the address without them.  Any
  * other piece must be at its own physical address: the CPU reaches it directly.
  */
-static uint32_t PutSegments(OUT *o, const TREE *t, const PIPE *p,
+static uint32_t PutSegments(WRITER *o, const TREE *t, const PIPE *p,
                             uint64_t *window) {
   CHILDREN c = Children(t, p->Cpu);
   size_t node = NextChild(t, &c), i;
@@ -563,7 +563,7 @@ static uint32_t PutSegments(OUT *o, const TREE *t, const PIPE *p,
   return count <= 8 ? count : 0;
 }
 
-static EXT_STATUS PutPipe(OUT *o, const TREE *t, uint32_t index) {
+static EXT_STATUS PutPipe(WRITER *o, const TREE *t, uint32_t index) {
   const size_t row = o->At;
   /* 4 numbers, the name, 7 addresses, 3 blocks; 8 segments of 32 bytes */
   const size_t segments = row + 16 + NAME + 7 * 8 + 3 * 16;
@@ -623,7 +623,7 @@ static EXT_STATUS PutPipe(OUT *o, const TREE *t, uint32_t index) {
 
 EXT_STATUS ExtPipeTable(const EXT_INPUT *in, uint8_t *out, size_t room,
                         size_t *length) {
-  OUT o = {out, room, 0};
+  WRITER o = {out, room, 0};
   EXT_STATUS status;
   uint32_t i;
   TREE t;
@@ -739,7 +739,7 @@ static int PortBlock(const TREE *t, const PORT *p, uint32_t block,
 
 #define PORT_SLICES (PORT_ROW - Slots * 8u)
 
-static EXT_STATUS PutPort(OUT *o, const TREE *t, const EXT_INPUT *in,
+static EXT_STATUS PutPort(WRITER *o, const TREE *t, const EXT_INPUT *in,
                           uint32_t index) {
   uint32_t address, pin, pins, i;
   const size_t row = o->At;
@@ -802,7 +802,7 @@ static uint32_t FuseValue(const EXT_INPUT *in, uint64_t fuses,
   return (uint32_t)(value >> f->Bit & ((1ull << f->Length) - 1u));
 }
 
-static void PutTunable(OUT *o, uint32_t *count, uint32_t offset, uint32_t mask,
+static void PutTunable(WRITER *o, uint32_t *count, uint32_t offset, uint32_t mask,
                        uint32_t value) {
   Put(o, offset, 4);
   Put(o, mask, 4);
@@ -812,7 +812,7 @@ static void PutTunable(OUT *o, uint32_t *count, uint32_t offset, uint32_t mask,
 
 /* The tuning values of a port, and where they are.  The fuse trims refine
  * registers of the common group, so they come after it. */
-static EXT_STATUS PutTuning(OUT *o, const TREE *t, const EXT_INPUT *in,
+static EXT_STATUS PutTuning(WRITER *o, const TREE *t, const EXT_INPUT *in,
                             uint32_t index, size_t row, uint32_t *count) {
   EXT_STATUS status;
   uint32_t slot;
@@ -863,7 +863,7 @@ static EXT_STATUS PutTuning(OUT *o, const TREE *t, const EXT_INPUT *in,
 
 EXT_STATUS ExtPortTable(const EXT_INPUT *in, uint8_t *out, size_t room,
                         size_t *length) {
-  OUT o = {out, room, 0};
+  WRITER o = {out, room, 0};
   uint32_t i, n = 0, tunables = 0;
   EXT_STATUS status;
   TREE t;
@@ -894,7 +894,7 @@ EXT_STATUS ExtPortTable(const EXT_INPUT *in, uint8_t *out, size_t room,
 
 /* ---- names for the ASL --------------------------------------------------- */
 
-static void PutMemory(OUT *o, uint64_t base, uint64_t size) {
+static void PutMemory(WRITER *o, uint64_t base, uint64_t size) {
   Put(o, 0x8a, 1); /* QWordMemory */
   Put(o, 43, 2);
   Put(o, 0, 1);    /* memory */
@@ -907,7 +907,7 @@ static void PutMemory(OUT *o, uint64_t base, uint64_t size) {
   Put(o, size, 8);
 }
 
-static void PutLine(OUT *o, uint32_t line, int shared) {
+static void PutLine(WRITER *o, uint32_t line, int shared) {
   Put(o, 0x89, 1); /* Interrupt: consumer, level, active high */
   Put(o, 6, 2);
   Put(o, shared ? 0x09u : 0x01u, 1);
@@ -916,7 +916,7 @@ static void PutLine(OUT *o, uint32_t line, int shared) {
 }
 
 /* Name(<name>, Buffer(){ ... end tag }).  Three-byte package length. */
-static size_t BeginBuffer(OUT *o, const char *name) {
+static size_t BeginBuffer(WRITER *o, const char *name) {
   Put(o, 0x08, 1);
   PutText(o, name);
   Put(o, 0x11, 1);
@@ -926,13 +926,13 @@ static size_t BeginBuffer(OUT *o, const char *name) {
   return o->At;
 }
 
-static void SetPackage(OUT *o, size_t at, size_t length) {
+static void SetPackage(WRITER *o, size_t at, size_t length) {
   Set(o, at, 0x80u | (length & 0xfu), 1);
   Set(o, at + 1, length >> 4, 1);
   Set(o, at + 2, length >> 12, 1);
 }
 
-static void EndBuffer(OUT *o, size_t start) {
+static void EndBuffer(WRITER *o, size_t start) {
   Put(o, 0x79, 2); /* end tag, checksum 0 = none */
   Set(o, start - 2, o->At - start, 2);
   SetPackage(o, start - 6, o->At - (start - 6));
@@ -942,7 +942,7 @@ static void EndBuffer(OUT *o, size_t start) {
  * xHCI registers, xHCI line, shared line of the pins, all other blocks of the
  * port in whole pages.  Windows gives an address to one device only, so the
  * shared bus and pins are only in the table. */
-static EXT_STATUS PutPortNames(OUT *o, const TREE *t, uint32_t index) {
+static EXT_STATUS PutPortNames(WRITER *o, const TREE *t, uint32_t index) {
   static const uint8_t Own[] = {Crossbar, Pipe,  PhyCore, PhyAxi,
                                 PhyUsb2,  PhyDp, Dart0,   Dart1};
   const uint64_t window = 0xc000; /* the page before DWC3's own registers */
@@ -997,7 +997,7 @@ static EXT_STATUS PutPortNames(OUT *o, const TREE *t, uint32_t index) {
 }
 
 /* A pipe's lines directly behind the block of its CPU: dcp_table.h. */
-static EXT_STATUS PutPipeRows(OUT *o, const TREE *t, uint32_t index) {
+static EXT_STATUS PutPipeRows(WRITER *o, const TREE *t, uint32_t index) {
   uint64_t base = 0, size = 0;
   uint32_t line[3], lines, i;
   EXT_STATUS status;
@@ -1051,7 +1051,7 @@ static int PowerWord(const TREE *t, const char *domain, uint64_t *address) {
   return 0;
 }
 
-static EXT_STATUS PutPower(OUT *o, const TREE *t, uint32_t pipes) {
+static EXT_STATUS PutPower(WRITER *o, const TREE *t, uint32_t pipes) {
   uint32_t count = 0, i;
   EXT_STATUS status;
   size_t package;
@@ -1086,7 +1086,7 @@ EXT_STATUS ExtNames(const EXT_INPUT *in, int complete, uint8_t *out,
                     size_t room, size_t *length) {
   const uint32_t ports = EXT_MARK_PORTS(in->Mark);
   const uint32_t pipes = EXT_MARK_PIPES(in->Mark);
-  OUT o = {out, room, 0};
+  WRITER o = {out, room, 0};
   EXT_STATUS status;
   size_t scope, buffer;
   uint32_t i;

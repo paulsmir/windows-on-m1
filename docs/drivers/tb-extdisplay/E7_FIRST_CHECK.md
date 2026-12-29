@@ -1,6 +1,7 @@
 # E7: the first hardware check of the external monitor
 
-Draft, 2026-12-29. Nothing here has been built or run. It is a plan, not a result.
+Draft, 2026-12-29. The Mu and m1n1 images are built offline (E7_FIRMWARE.md section 2), the signed packages are
+not. Nothing here has run. It is a plan, not a result.
 
 **Question:** does a monitor that is plugged in while Windows runs get a picture through
 our own driver, and does the panel come back when it is pulled?

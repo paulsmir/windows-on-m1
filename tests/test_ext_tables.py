@@ -179,6 +179,15 @@ class ExtTables(unittest.TestCase):
         # 11 trims, all within one 32-bit word
         self.assertIn('READS 11\n', self.result.stdout)
 
+    def test_words_of_the_firmware_headers(self):
+        """EDK2 includes MdePkg Base.h before every file, and it defines these words."""
+        words = ('IN=', 'OUT=', 'OPTIONAL=', 'CONST=const', 'STATIC=static', 'VOID=void', 'TRUE=1',
+                 'FALSE=0', 'MAX(a,b)=0', 'MIN(a,b)=0', 'ABS(a)=0', 'EFIAPI=')
+        for name in ('ext_tables.c', 'ext_publish.c'):
+            r = subprocess.run(['cc', '-fsyntax-only', '-Wall', '-Wextra', '-Werror', *(f'-D{w}' for w in words),
+                                str(FIRMWARE / name)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr[:600])
+
     def test_port_table(self):
         t = self.out['appt']
         self.assertEqual(struct.unpack_from('<HHIIIII', t, 36), (1, 64, 1, 464, 1, 24, u32(t, 56)))
