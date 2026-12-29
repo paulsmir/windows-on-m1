@@ -115619,3 +115619,7 @@ EXP3445 HARDWARE NOTE 2026-12-29T21:34:09Z: lost sense data repeated with the ne
 - m1n1: expiries 3 for three runs, violations 0, link faults 0. No reset, no stop code.
 - WAYBACK passed at 21:33:25Z at the first try: 0.1.23.40 the only audio package, device OK on it, running file 1a3cd085, ceilingCdB=-4000, muted; SpeakerProtection 0 afterwards.
 - NEXT: judgement of the audio line, then the word of the architect. Not repeated by me. Everyday use stays closed until L0 to L3 have passed.
+
+EXP3448 HARDWARE NOTE 2026-12-29T22:14:44Z: BEFORE the visit with sound. The owner said yes in the chat to installing the everyday audio package 0.1.24.40 for this visit and to a restart of Windows.
+- SINGLE VARIABLE: the INF of the audio package, 0.1.24.40 (870c9e353c624ccb) in place of 0.1.23.40; the driver 1a3cd085 is byte for byte the same. SpeakerProtection 1, SpeakerStartDb 60, SpeakerReceipts 0 as defaults. No sound in this step.
+- EXPECTED: exactly one audio package in the store, the device OK on 0.1.24.40, muted. STOP: anything else. RECOVERY: daily.sh back puts 0.1.23.40 back. The lost-data repeat waits until after the visit.
