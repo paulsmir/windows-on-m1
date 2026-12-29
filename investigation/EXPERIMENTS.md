@@ -115061,3 +115061,11 @@ EXP3420 HARDWARE BEFORE (2026-12-29T11:37:25Z, AppleAudio 0.1.18.40, part A of S
 - Course: A0, A1 judged by the unchanged judge of the package, A2 20 short sounds and the next start. Limits as in the page at ee8e3b6b9: stop at a doubt, lost grant, fault, no growth of fed within 5 s, timer above 20000 us; timer above 10000, event or regrant above 50000, whole period, receipts lost: report.
 - Command: KIT-SPK32 beatgate.sh, parta.sh; SHA256SUMS of the kit a659a06aca8a38e484495b6c17240d13e813f138ee8dc552361077c93af1abd8. Released by the architect 2026-12-29, GO-SPK32.txt.
 - Recovery: mute, receipts, SpeakerProtection 0, device restart. Evidence: EXP3419-vis/evidence/q20.
+
+EXP3420 NOTE (2026-12-29T11:41:58Z, KIT-SPK32 stopped before A2, by a mistake of the kit, not by the driver):
+- A0 PASS: file properties, ceilingCdB=-4000, stage=4, check RC 0; m1n1 violations, link_faults, expiries 0, page revokes 0.
+- A1 PASS: judge of the package unchanged, rc=0, RECORDING GOOD, SILENT RUN; MUTE CONFIRMED, RUN COUNTS; grants=1 drops=1, ioFailed=0, no doubt, no lost grant; SpkAmpRcpt without FAIL; event 31571 us, read 3992, regrant 0, longest registry value 121 us, receipts lost 0, whole period 0.
+- REPORT, no stop: timer hold 12554 us (note above 10000, stop above 20000), 18.6 s before the reading, during the tone. The receipt places it in the section other with operations 0 us: no transfer, wait or page request was running. The sense DPC shows a longest hold of StreamLock of 12954 us, latest tick 12519 us late.
+- A2 not run. The reading before the first sound wanted ticks above 0; right after a device restart the timer has not ticked (ticks=0), as it must be. The old kit had no restart at this place. Ended muted, SpeakerProtection 0.
+- KIT-SPK33: only A2; that one reading now wants ticks=0. Its checks were run offline on the real receipts of this run, wanted and unwanted cases, all right. SHA256SUMS deb6e510f75e66ef043a72f8a21018ff48b8000c6247015e0d38008bf40c8bd9. Not started; needs the word of the architect.
+- KIT-SPK30 for part B from the page at ee8e3b6b9 is written, not released, not started on the machine: SHA256SUMS 32ca9203b76a94700b4687a981eb671cc525f1a521a85eb57a6ad699391b565a. Its judge gave the wanted answer in 13 made-up cases built on a real v3 receipt.
