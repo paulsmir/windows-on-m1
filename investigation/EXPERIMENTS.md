@@ -115647,3 +115647,9 @@ EXP3450 HARDWARE NOTE 2026-12-29T23:01:20Z: second audible row of the visit, swe
 - Complaints, both left V: a tone nobody played at 1600 Hz, 21 to 24 s, 1.517 LSB; the same at 960 Hz, 48 to 51 s, 1.397 LSB. Cause not known.
 - The rest of the row: counts=1 reason=OK, doubts 0, faults 0, level not known 0 blocks, ioFailed 0. m1n1: violations 0, link faults 0, expiries 0.
 - No curve from both rows, so nothing is said about -30 dB. NEXT: the architect decides whether music at -40 dB goes on without sweepb.
+
+EXP3450 HARDWARE NOTE 2026-12-29T23:04:22Z: the architect releases the music step at -40 dB although sweepb did not pass (GO-VISIT-MUSIC.txt). The verdict NOT PASSED of the judge stays; the row is not repeated.
+- Analysis of the architect (EXP3450-vis/foreign-tones-architect.py): both complaints are in the left V reading alone. A real voltage of 1.52 LSB at 1600 Hz would drive about 1.5 LSB of current; the left current shows 0.060 there, and 0.064 at 960 Hz, which is noise. Reading: a wandering tone of the left V sense itself, known since EXP3407, not a tone on the speaker.
+- Report beside it: row a is 3.63 ohm left and 3.64 ohm right at 60 Hz, below the 3.7 ohm of SPEAKER_BENCH_RUN2.md at 7c561c789; the limit of the driver is 3.43 ohm. A false doubt with a held bass note is possible.
+- Kit: KIT-VISIT2, sums 86afa68a3a875296: only the gate changed, bound to the hash of raw-Vb.txt, plus the step again (SpeakerProtection 1, device restart, one muted stream). Simulated: good case passes; another stop, another recording, no release and no word of the owner refuse.
+- NEXT: step again muted, then music at -40 dB only after an own yes of the owner that names it.
