@@ -115637,3 +115637,8 @@ EXP3450 HARDWARE NOTE 2026-12-29T22:43:39Z: the first start with the everyday au
 - Nobody set mute or level in this start: Windows shows the speakers, level -60.00 dB, muted=1, confirmed=1, amps_down=1; ceilingCdB=-4000, SpeakerProtection 1 from the INF. The hypothesis holds.
 - The receipts of the last stream before the restart were saved before anything played (evidence/raw-first.txt), not yet judged.
 - Receipts switched on, device restarted, muted again, 22:19:35Z: guard report violations 0, link faults 0, expiries 0. Beat check of the sweep player passed. The first audible row waits for the own yes of the owner.
+
+EXP3450 HARDWARE NOTE 2026-12-29T22:53:38Z: first audible row of the visit, sweepa at -50 dB for 60 s, owner at the machine with an own yes. PASS, 22:52:06Z to 22:53:19Z.
+- Judge: RECORDING GOOD, the only complaint is that it needs both rows. Left 3.63 ohm at 60 Hz to 4.38 ohm at 740 Hz, right 3.64 to 4.57 ohm; the RATIO rule allows 3.43 to 14.7 ohm.
+- Driver: fed 1201, doubts 0, faults 0, level not known 0 of 1186 blocks, past the lease 0. m1n1: violations 0, link faults 0, expiries 0. Muted afterwards.
+- What the owner heard: not reported yet. NEXT: sweepb at -50 dB, only after a new own yes.
