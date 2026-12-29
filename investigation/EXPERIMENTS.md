@@ -115675,3 +115675,9 @@ EXP3445 HARDWARE NOTE 2026-12-29T23:35:05Z: BEFORE lost sense data in the boot E
 - SINGLE VARIABLE against the repeat of 21:24:09Z: the player, spk.exe 805cae753fa5177f5427d2a839460cb2ff7dce0226b67be2e7cc9d44156343d9, build 6ed1b67c. Driver AppleAudio 0.1.24.95 63a2a3bb unchanged, ceiling -95.5 dB. Another start of Windows than that run, GPU 3140 as before.
 - WHY THIS HYPOTHESIS: in T3 one read of the amplifier met the moment the lease ran out; the driver called it REVOKED and no fault, the player took it for AMP_FAULT and ended the run. The new player accepts exactly one such read on the silent build.
 - Kit: KIT-SPK46F, sums 052fed2a2287955e, 0 lease expiries of this boot before the run. EXPECTED: L0 and L1 without a doubt, T4 LOST DATA VERDICT: PASS with volumes 0xc8. STOP: any other verdict, a failed read that is not the known case or is not named by the player, a rest after three doubts, more than one lost grant. RECOVERY: test package out first, then 0.1.23.40, read back.
+
+EXP3445 HARDWARE NOTE 2026-12-29T23:41:42Z: ACTUAL lost sense data in the boot EXP3450-vis, MUTED: L0, L1, T4 and the way back all PASS (T4 and LOST 23:40:28Z, way back 23:41:30Z).
+- T4: 40 blocks thrown away after 400 good ones, silent 114705 us after the last good block (limit 250000), volumes 0xc8 on both amplifiers, LOST DATA VERDICT: PASS.
+- WINDOW T4: readFail 0, faults 0, ioFailed 0, localRefusals 0, revokes 0. So the known case of T3 did not occur this time and the exception in the new player was not used.
+- AppleAudio 0.1.24.95 left the driver store, 0.1.23.40 is back, muted.
+- VERDICT: confirmed. The part lost data of run 1 is closed.
