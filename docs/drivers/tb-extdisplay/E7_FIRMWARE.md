@@ -78,8 +78,8 @@ Nothing was started. **None of these images is a candidate for the standing pair
 | m1n1 | `da162d21` | standing and speaker guard | 86cda775… | the speaker bench image, bit for bit |
 | m1n1, start 1 | `da162d21` | and `EXT_DISPLAY_PIPES=1` | 2a0a27e56c68d9185b7287f0ebd4c1a33e60ecd6d8ddd2030e626f198e9f7b85 | mark 0x54580100 |
 | m1n1, start 2 | `da162d21` | and `TYPEC_WINDOWS_PORTS=2` | 19e7de11768243079895792d726e622c447fa62b587e9164dc90f1f2e83482e6 | mark 0x54580102 |
-| Mu | `a2936132` | standing | d911b738… | the standing Wi-Fi image, bit for bit |
-| Mu | `a2936132` | and `J313_EXT_DISPLAY` | bc0105f152a4c91e15869c684496ae53c7ab297db5d0189145aa43bcf93a5638 | only the DSDT and the GPU table differ, and the new driver is in the image |
+| Mu | `84c93312` | standing | d911b738… | the standing Wi-Fi image, bit for bit |
+| Mu | `84c93312` | and `J313_EXT_DISPLAY` | bc0105f152a4c91e15869c684496ae53c7ab297db5d0189145aa43bcf93a5638 | only the DSDT and the GPU table differ, and the new driver is in the image |
 
 So the new code changes nothing while its switches are off. Host suite of m1n1: 160 pass, and the same 3 fail as
 before this work (`asc_tx_gate_test`, `hv_autonomous_manifest_test`, `hv_bootstrap_manifest_test`).
@@ -121,6 +121,9 @@ record again.
 | Mu `.dsc` | `J313_AUDIO_*` lines | own block with one switch |
 | Power words | I2C1, I2C3, SIO ADMA, MCA | `DISPEXT_*`, `ATC1_*`, I2C0. The parents `SIO` and `SIO_BUSIF` are shared; neither side switches them off |
 | DART rows | the audio DART | `dart-usb1`, `dart-dcpext`, `dart-dispext0` |
+
+Test merges without a conflict (2026-12-29, nothing was merged): m1n1 `da162d21` with the speaker mark `a5d2ff89`;
+Mu `84c93312` with `audio/spk-guard-untested` and with `audio/spk-mark-standing`. The merged trees were not built.
 
 ## 5. The reset method
 
