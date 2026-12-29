@@ -509,6 +509,31 @@ int main(int argc, char **argv) {
     puts("two planes PASS");
   }
 
+  /* A dark panel: flips are reported too, no black swap reaches the broker;
+   * a source hidden while dark is black once the panel is lit. */
+  boot(layers); assert(!flip(OLD, 0, 10)); refresh();
+  r.DisplayDark = 1; (void)AppleAgxFixedPanelSetVisible(&r.Panel, 0, 0);
+  assert(!flip(NEW, 1, 80)); refresh(); assert(last_present_id == 80 && b.presents == 1);
+  visibility(1); assert(!r.Panel.Visible);
+  { ULONGLONG t = fakeNow; visibility(0); assert(fakeNow == t && !c.HiddenSource.BlackTimeouts); }
+  refresh(); assert(b.presents == 1);
+  AdmissionScanoutDisplayPowerShow(&c); refresh(); assert(black());
+  visibility(1); refresh(); assert(shows(NEW)); settled();
+  /* A wake without the visibility call while dark: the show waits for the
+   * light, with vertical syncs on or off, and arms no timer until then. */
+  { int off;
+    for (off = 0; off < 2; ++off) {
+      boot(layers); assert(!flip(OLD, 0, 10)); refresh(); visibility(0); mode_commit();
+      r.DisplayDark = 1; (void)AppleAgxFixedPanelSetVisible(&r.Panel, 0, 0);
+      assert(!flip(NEW, 1, 81)); refreshes(300); assert(last_present_id == 81 && !r.Panel.Visible && !c.HiddenSource.ForcedShows);
+      if (off) assert(!AdmissionScanoutControlInterrupt(&c, 0) && !r.TimerArmed);
+      { unsigned n = dpcs; AdmissionScanoutDisplayPowerShow(&c); assert(dpcs > n && !r.Panel.Visible); }
+      fakeIrql = 2; AdmissionScanoutDpc(&c); assert(r.TimerArmed && r.TimerForShow == off);
+      fakeNow = r.TimerDue; AdmissionScanoutTimerDpc(&r.VsyncDpc, &r, 0, 0); fakeIrql = 0; meanwhile(); if (!off) refresh();
+      assert(shows(NEW) && c.HiddenSource.ForcedShows == 1); settled();
+    } }
+  puts("dark panel PASS");
+
   /* Switched off: hidden shows what it showed before, flips still end. */
   boot(layers); r.BlackReady = 0; assert(!flip(OLD, 0, 10)); refresh(); visibility(0);
   assert(b.presents == 1 && !flip(NEW, 1, 90)); refresh(); assert(last_present_id == 90 && shows(OLD));

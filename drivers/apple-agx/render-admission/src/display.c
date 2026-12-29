@@ -822,6 +822,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiSetVidPnSourceVisibility(
    * outstanding swap it goes out at that swap's latch. */
   if (context->SourceVisible)
     (void)AdmissionScanoutQueueDeferred(context);
+  AdmissionDisplayPowerVisibility(context, context->SourceVisible);
   return STATUS_SUCCESS;
 }
 

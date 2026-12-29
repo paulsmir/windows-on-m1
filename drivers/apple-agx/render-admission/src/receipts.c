@@ -54,6 +54,8 @@ C_ASSERT(sizeof(ADMISSION_SOURCE_ADDRESS_RECEIPT) == 128);
 C_ASSERT(sizeof(ADMISSION_QUERY_INTERFACE_RECORD) == 32);
 C_ASSERT(sizeof(ADMISSION_QUERY_INTERFACE_RECEIPT) == 536);
 C_ASSERT(sizeof(ADMISSION_BRIGHTNESS_RECEIPT) == 112);
+C_ASSERT(sizeof(ADMISSION_DISPLAY_POWER_EVENT) == 24);
+C_ASSERT(sizeof(ADMISSION_DISPLAY_POWER_RECEIPT) == 872);
 C_ASSERT(sizeof(ADMISSION_DWM_SOURCE_MAP_RECEIPT) == 136);
 C_ASSERT(sizeof(ADMISSION_PRESENT_TRANSFER_RECEIPT) == 64);
 C_ASSERT(sizeof(ADMISSION_QUEUE_INFO_RECEIPT) == 576);
@@ -4120,4 +4122,22 @@ _Use_decl_annotations_ VOID AdmissionRecordStopReceipt(
     (void)ZwFlushKey(service);
     ZwClose(service);
   }
+}
+
+_Use_decl_annotations_ VOID AdmissionRecordDisplayPower(
+    ADMISSION_CONTEXT *Context) {
+  ADMISSION_DISPLAY_POWER_RECEIPT snapshot;
+  HANDLE key = NULL;
+
+  if (Context == NULL || Context->PhysicalDeviceObject == NULL ||
+      KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return;
+  RtlCopyMemory(&snapshot, (const VOID *)&Context->DisplayPower.Receipt,
+                sizeof(snapshot));
+  if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+                                          PLUGPLAY_REGKEY_DEVICE,
+                                          KEY_SET_VALUE, &key)))
+    return;
+  WriteBinary(key, L"Wom1DisplayPowerReceipt", &snapshot, sizeof(snapshot));
+  ZwClose(key);
 }

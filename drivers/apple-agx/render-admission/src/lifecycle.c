@@ -676,6 +676,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiAddDevice(
   RtlZeroMemory(context, sizeof(*context));
   AdmissionObjectsInitializeAdapter(&context->ObjectAdapter);
   AdmissionBrightnessInitialize(context);
+  AdmissionDisplayPowerInitialize(context);
   context->Win32BootGeneration = (ULONG)KeQueryInterruptTime();
   if (context->Win32BootGeneration == 0u)
     context->Win32BootGeneration = 1u;
@@ -1937,10 +1938,10 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiSetPowerState(
    * pass after CmShutdownSystem closed the registry: every registry call
    * returns STATUS_TOO_LATE and nothing persists (EXP2405). The next start
    * derives the clean exit from Windows' ShutdownTime instead. */
-  UNREFERENCED_PARAMETER(MiniportDeviceContext);
-  UNREFERENCED_PARAMETER(DeviceUid);
-  UNREFERENCED_PARAMETER(DevicePowerState);
-  UNREFERENCED_PARAMETER(ActionType);
+  /* The monitor's D-state; does nothing unless Wom1DisplayPower is set. */
+  if (DeviceUid != DISPLAY_ADAPTER_HW_ID)
+    AdmissionDisplayPowerSetChild((ADMISSION_CONTEXT *)MiniportDeviceContext,
+                                  DeviceUid, DevicePowerState, ActionType);
   return STATUS_SUCCESS;
 }
 

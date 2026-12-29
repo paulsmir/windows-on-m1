@@ -20,6 +20,9 @@ def compile_and_run(scenarios, arguments=(), edit_shim=None, sources=()):
     s=(ROOT/'drivers/apple-agx/render-admission/src/scanout_windows.c').read_text()
     struct=s[s.index('typedef struct _ADMISSION_SCANOUT_RUNTIME'):s.index('} ADMISSION_SCANOUT_RUNTIME;')+len('} ADMISSION_SCANOUT_RUNTIME;')]
     shim=(ROOT/'tests/fixtures/vsync_replay_shim.inc').read_text()
+    header=(ROOT/'drivers/apple-agx/render-admission/include/render_admission.h').read_text()
+    first=header.index('#define ADMISSION_DISPLAY_CHILD_UID');last='} ADMISSION_DISPLAY_POWER;'
+    shim=shim.replace('/*DISPLAY_POWER_TYPES*/',header[first:header.index(last)+len(last)])
     if edit_shim: shim=edit_shim(shim)
     else: scenarios=NO_PLANES+scenarios
     a=shim.index('static ADMISSION_SCANOUT_RUNTIME *AdmissionScanoutGet')
@@ -35,7 +38,7 @@ def compile_and_run(scenarios, arguments=(), edit_shim=None, sources=()):
     code+=scenarios
     with tempfile.TemporaryDirectory() as tmp:
         p=Path(tmp)/'replay.c';p.write_text(code);binary=Path(tmp)/'replay';shared=ROOT/'drivers/apple-agx/shared'
-        subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-Wno-unused-function','-fsanitize=address,undefined','-DAPPLE_AGX_GPUVA_G3_QUALIFICATION','-I',str(shared/'include'),'-I',str(ROOT/'drivers/apple-agx/render-admission/include'),str(p),str(shared/'src/apple_agx_scanout.c'),str(shared/'src/apple_agx_fixed_panel.c'),*map(str,sources),'-o',str(binary)],check=True)
+        subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-Wno-unused-function','-fsanitize=address,undefined','-DAPPLE_AGX_GPUVA_G3_QUALIFICATION','-I',str(shared/'include'),'-I',str(ROOT/'drivers/apple-agx/render-admission/include'),str(p),str(shared/'src/apple_agx_scanout.c'),str(shared/'src/apple_agx_fixed_panel.c'),str(shared/'src/apple_agx_display_power.c'),*map(str,sources),'-o',str(binary)],check=True)
         subprocess.run([str(binary),*arguments],check=True)
 
 class ScanoutVsyncReplayTests(unittest.TestCase):
