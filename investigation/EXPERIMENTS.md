@@ -115331,3 +115331,21 @@ EXP3433 HARDWARE BEFORE 2026-12-29T15:28:09Z: keyboard package AI-MEDIAKEYS-b21e
 - Course: install over SSH, state, then Pavel: typing, arrows, trackpad, brightness keys, F2 on a file, keyboard backlight. The volume keys (checks 2 to 6 and 10) only after Pavel's own yes to a possible Windows sound, with the driver's ceiling of -40 dB; until then SpeakerProtection 0, no speaker endpoint.
 - PASS: MediaKeysState 1, all child devices without a problem code, settings 0/1/1, typing as before. FAIL and way back: anything else.
 - Kit KIT-KBD41, sums fde11e0e7cb474da, dry run passes. RECOVERY: kbd.sh off, then kbd.sh back to 4075dc0f, copied to the guest and hash-checked before the install; over SSH by cable or Wi-Fi, USB keyboard; without both the usual restart of the standing pair 750619fa + 170a91b4 from the Mac. Evidence: EXP3427-vis/evidence/kbd.
+
+EXP3433 HARDWARE ACTUAL 2026-12-29T15:51:39Z: PASS for all keys that were tried; the package AI-MEDIAKEYS-b21eb367b (13.24.28.896, oem13.inf, running sys 72281234) stays installed. Boot EXP3427-vis, Pavel at the machine.
+- Install 15:28:44Z over SSH, no restart asked. MediaKeysState 1, settings 0/1/1, one more HID child than before, all without a problem code, the same at 15:51:18Z.
+- Pavel: typing, trackpad and keyboard backlight as before. Fn+F1 and Fn+F2: Windows shows the change of brightness. The light of the panel does not follow, because this boot has no brightness path (needs the bright m1n1 image and Wom1Brightness, EXP3379); not a fault of this package.
+- Volume keys, speaker endpoint on from 15:37:20Z to 15:50:51Z, started at slider 0 and muted: Pavel says all worked. The log of the level agrees: mute off and on, two steps up and down, holding goes up and down and stops.
+- Check 10: device restarted once at 15:49:02.860Z while Fn+F12 was held, done 15:49:03.495Z. The level stood still from 15:49:03.798Z to 15:49:07.802Z and then rose as after a new press (one step, a pause of 0.56 s, then repeats). Upper end -40.00 dB, the ceiling of the driver. No reading of the keys themselves was taken, only the level.
+- No sound was played: grants 0, drops 0 at the end of the session. End: muted, slider 0, SpeakerProtection 0.
+- Not covered: check 8, F2 alone on a file. My log of the level reads about once a second in the first part, so the release order of checks 5 and 6 rests on Pavel's word there. Typing after the restart of the device: question open.
+- Pavel saw the taskbar flicker and turn transparent while the volume keys were pressed. Cause not known, not examined; reported to the architect as a possible picture fault of the GPU driver 3137.
+- No Windows reset. Evidence: EXP3427-vis/evidence/kbd and kbd-sound.
+
+EXP3435 HARDWARE BEFORE 2026-12-29T15:51:39Z: AppleAudio 0.1.20.40, part A without A7, MUTED, nobody needed. Boot EXP3427-vis (m1n1 3814a7f9 + Mu 6952e63b), GPU 30.0.3137.0, the STANDING package. Release of the architect 2026-12-29; speaker steps without sound are covered by Pavel's standing permission.
+- Hypothesis: with the protection work in its own thread instead of the DPC, the whole DPC stays at or below 100 us and all older steps still pass. SINGLE VARIABLE against EXP3430: the audio driver, sys c1a2c3ce41730268, source b4750d77e. The keyboard package 72281234 is also newer than in EXP3430.
+- WHY THIS HYPOTHESIS: 1. 0.1.19.40 passed the same steps (EXP3430) with the work in the DPC; 2. the source moves only that work; 3. the new receipt v4 measures the DPC directly.
+- Order: A0, A1, A2, A5 (device off and on three times during a sound), A6 (300 closes), A6b, A6c, A3 (10 min idle), A4 (10 min with processor and disk load as in EXP3306). Judge and page: commit 110f400c1.
+- STOP: any value outside the page, a lost grant, a fault, a doubt, FREE status not 0, a device that is not back within 10 s (no second try), a Windows reset. Report only: lateness of a block, share of blocks not known. A DPC above 100 us means A3 or A4 not passed, no stop.
+- Muted twice before every step: endpoint mute and slider 0, both read back. Pavel is asked not to press volume keys.
+- Kit KIT-SPK42, sums 2fa84d4b61a5941b; dry run on recordings passes, 11 fault cases judged as intended. RECOVERY: 0.1.19.40 from its folder on the Mac; end state muted, SpeakerProtection 0. Evidence: EXP3427-vis/evidence/q42.
