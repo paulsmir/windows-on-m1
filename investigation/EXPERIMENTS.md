@@ -115587,3 +115587,8 @@ EXP3448 HARDWARE NOTE 2026-12-29T21:02:48Z: LOST stopped at 20:59:26Z in L0 befo
 - LOST: with AppleAudio 0.1.24.95 the player's prep mute was refused three times, SPK FAIL Exception set level hr=0x80070057. The cause is not known. Lost sense data was not tested.
 - WAYBACK, first try: a mistake of my kit. It installed 0.1.23.40 while the newer 0.1.24.95 was still in the driver store; the device stayed on 0.1.24.95 and the kit stopped. Two audio packages in the store since then, SpeakerProtection 0. No sound, no violation, no expiry.
 - Corrected: the way back alone first removes the test package (by version and by the hash of its INF) and then installs 0.1.23.40. No condition was loosened. The simulation now shows the fault and passes with the correction. First restart of this step, muted.
+
+EXP3448 HARDWARE NOTE 2026-12-29T21:05:00Z: WAYBACK, second try, stopped at 21:03:47Z: a second mistake of my kit, muted, nothing played.
+- The test package 0.1.24.95 left the driver store (21:03:21Z). Then the kit took the folder of the test package for that of 0.1.23.40; its own hash check stopped it before a file was copied.
+- Read after the stop: one audio package in the store, 0.1.23.40 (oem15.inf), device OK, running file 1a3cd085 by hash, SpeakerProtection 0. Not yet read back: the ceiling and the mute, the mute key did not confirm (confirmed=0) in these two tries.
+- Corrected: the folder of the ordinary package is kept apart; a test package that has already left is accepted only if 0.1.23.40 is the only audio package. The simulation checks the file hash now, shows this fault with the old kit and passes with the new one. Second and last restart of this step without a question.
