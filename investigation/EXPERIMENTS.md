@@ -115499,3 +115499,7 @@ WINDOWS CONTRACT / AGX-ASAHI CONTRACT / TRANSLATION: unchanged. WHAT IS STILL UN
 WHY 84fc405e: decision of the architect 2026-12-29, run 1 goes on the firmware that would stay; same guard code as 3814a7f9.
 STOP: GPU problem code, a reset, events of ACPI, WHEA or BugCheck. RECOVERY: standing pair 750619fa + 170a91b4.
 - Launcher launch-kbd3449.sh sha256 edba087ce629daf0 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 84fc405e6f863acc1077ad1656572fa8e55d3e2e16908c258bd10fb847bf7d4e; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 3b023fcf0.
+
+EXP3449 HARDWARE ACTUAL 2026-12-29T18:54:36Z: CONFIRMED for the sound work, one check not passed. Windows is back at 18:52:23Z after the stop by the host: GPU 30.0.3140.0 bound without a latch, dwm up, no events of ACPI, WHEA or BugCheck, contract, guard mark and capability lines good, AppleAudio 0.1.20.40 there, SpeakerProtection 0. No sound.
+- NOT PASSED: SSH over Wi-Fi at 18:52:53Z and twice at 18:54Z, Windows says disconnected; the cable is in and works. In EXP3442 and EXP3446 the same check passed on its first try. The speaker run uses the cable, so it goes on here; the Wi-Fi line gets the note.
+- Next: EXP3445, run 1 of the speakers, when both packages are built and released.
