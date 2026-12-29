@@ -10,7 +10,7 @@ bcdedit /set testsigning on
 pnputil /add-driver $InfPath /install
 $parameters = "HKLM:\SYSTEM\CurrentControlSet\Services\AppleInput\Parameters"
 $transportOnly = if ($PublishKeyboard -or $PublishTrackpad) { 0 } else { 1 }
-New-Item -Path $parameters -Force | Out-Null
+if (!(Test-Path $parameters)) { New-Item -Path $parameters -Force | Out-Null }
 New-ItemProperty -Path $parameters -Name TransportOnly -PropertyType DWord `
     -Value $transportOnly -Force | Out-Null
 New-ItemProperty -Path $parameters -Name PublishKeyboard -PropertyType DWord `

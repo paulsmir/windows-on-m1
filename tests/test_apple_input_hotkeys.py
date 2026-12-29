@@ -308,6 +308,8 @@ class AppleInputHotkeyTests(unittest.TestCase):
         self.assertGreater((year, month, day), ("2026", "11", "17"))
         install = (WINDOWS / "scripts" / "install-driver.ps1").read_text()
         self.assertIn('ContainsKey("MediaKeysFirst")', install)
+        # New-Item -Force empties an existing key and with it the owner's choice.
+        self.assertIn("if (!(Test-Path $parameters)) { New-Item -Path $parameters -Force", install)
 
     @staticmethod
     def body(text, name):
