@@ -115021,3 +115021,5 @@ EXP3418 HARDWARE BEFORE (2026-12-29T11:24:21Z, AppleAudio 0.1.18.40, part A of S
 - Course: A0 file properties, package 0.1.17.40 out, 0.1.18.40 in, first receipts; A1 silent run of 60 s, judged; A2 20 short sounds, next start.
 - STOP: a doubt, a lost grant, a fault, no growth of fed within 5 s, timer hold above 20000 us. REPORT: timer above 10000 us, event or regrant above 50000 us without a lost grant, a tick late by a whole period, receipts lost. The page limit of 5000 us for timer is written beside it.
 - Recovery: mute, receipts, SpeakerProtection 0, device restart; way back is the package 0.1.17.40 (sys 9ef299613964a57c). Evidence: EXP3412-vis/evidence/q18a.
+
+EXP3418 NOTE (2026-12-29T11:25:45Z): first start refused by the own kit before anything touched the machine (AU_STOP pinned hashes): lib.sh still held the sums of 0.1.17.40. Two sums corrected to the released package, nothing else. SHA256SUMS of the kit now 324dd94ac556d27c6733831822181fdcaed92b319f64cdcf2cd0616bc1be0eea. Beat check passed.
