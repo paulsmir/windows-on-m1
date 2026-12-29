@@ -115235,3 +115235,8 @@ EXP3429 HARDWARE BEFORE 2026-12-29T13:15:09Z: quiet soak of the mark firmware in
 - Limit: m1n1 prints guard status lines only when the guard works. Without an audio driver there is none, and the mark is read by Windows only at the start. So a latch shows only if m1n1 prints a new line about it.
 - STOP: bugcheck, reset, GPU problem, loss of the guest or of Wi-Fi: evidence first, then report. RECOVERY: 750619fa + 170a91b4.
 - Not shown by this run and still open: the guard under GPU load with the audio driver loaded (EXP3416 comes back after the audio fix); long deep idle with a stream; the Wi-Fi disconnect 14 s after connecting in EXP3407.
+
+EXP3429 HARDWARE ACTUAL 2026-12-29T13:42:06Z: INCONCLUSIVE for hours, clean as far as it went. Ended by the release of the next step after 53 minutes of Windows uptime (last look 13:41:54Z).
+- GPU without a problem code, mark 0x53445a05, m1n1 log with 0 bugchecks, resets, loads not emulated, Unmapped IPA, IRQ STORM and IRQ PACED, no new kind of line. Wi-Fi connected since 12:49:56Z without a disconnect, SSH over Wi-Fi answers, no standby.
+- The hypothesis speaks of hours, so it is not confirmed by this. The Wi-Fi disconnect of EXP3407 and the guard under GPU load stay open. The boot itself runs on into the next step.
+- Evidence: EXP3427-vis/evidence/soak. Verdict: inconclusive.
