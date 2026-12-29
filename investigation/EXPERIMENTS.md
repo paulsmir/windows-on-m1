@@ -115157,3 +115157,10 @@ WINDOWS CONTRACT: Windows takes the memory ranges of APPL0006 from _CRS at start
 EXPECTED: APPL0006 with 6 memory ranges, no mark line, 61 maps and 15 routes as EXP3410. Boot contract, GPU without a problem code, Wi-Fi, display, keyboard and input as usual. The resource list is read from the present device by the configuration manager.
 STOP: bugcheck, hang, a load that is not emulated, Unmapped IPA, another mark, another number of ranges. RECOVERY: 750619fa + 170a91b4 with LCV2-pc-81c450e2 and no filter.
 - Launcher launch-kbd3424.sh sha256 8629dbb7740d321c (launch-kbd.sh 7a1e552094f7eb2c); m1n1 a41c5572451b7d3885b07cc774b059bf7572e09cf6b87d436046614cf0e2a64c; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD a765bd2d8.
+
+EXP3424 HARDWARE ACTUAL 2026-12-29T12:42:05Z: CONFIRMED, start b passed, all checks of KIT-MARK4 good.
+- Times: kit 12:39:33Z, guest up 12:40:53Z, end of the checks 12:42:05Z.
+- APPL0006: RES boot mem=6 
+RES boot memlar. Mark lines in the m1n1 log: []. Maps and routes: 61/15, contract without another difference.
+- GPU 3137 without a problem code, display output, keyboard, input, cable network and Wi-Fi (SSH over Wi-Fi) alive. No bugcheck, no load that is not emulated, no Unmapped IPA. No sound, no audio package.
+- Evidence: EXP3424-vis/evidence, chain3424.log. Verdict: confirmed.
