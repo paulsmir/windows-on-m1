@@ -115324,3 +115324,10 @@ EXP3434 HARDWARE ACTUAL 2026-12-29T15:22:47Z: CONFIRMED. The power button works 
 - Pavel: the first press made the picture black, the light of the panel stayed on; the second press brought everything back. dwm 1368 before and after, no Windows reset.
 - Limits: one press in the observe step instead of three; a press shorter than the 100 ms of the poll can still be missed. The two cycles were 31 s and 2 s long, a longer sleep by the button is not tested.
 - State: value deleted and read back, device OK, so the button does nothing again until the value becomes a default. Evidence: EXP3427-vis/evidence/pbtn.
+
+EXP3433 HARDWARE BEFORE 2026-12-29T15:28:09Z: keyboard package AI-MEDIAKEYS-b21eb367b, DriverVer 13.24.28.896, sys 72281234fce8d45e, in place of AI-068bbbfa, sys 4075dc0f7fe22881. Boot EXP3427-vis (m1n1 3814a7f9 + Mu 6952e63b), GPU 30.0.3137.0, the STANDING package. Release of the architect 2026-12-29, yes of Pavel, who is at the machine with a USB keyboard in reach.
+- Hypothesis: the package publishes media keys (mute, volume, brightness) and leaves typing and trackpad as before. SINGLE VARIABLE: the AppleInput package.
+- WHY THIS HYPOTHESIS: 1. the installed driver has no media key descriptor and the mute key did nothing on 2026-12-27; 2. the package was built and reviewed for exactly this; 3. it keeps the settings that exist.
+- Course: install over SSH, state, then Pavel: typing, arrows, trackpad, brightness keys, F2 on a file, keyboard backlight. The volume keys (checks 2 to 6 and 10) only after Pavel's own yes to a possible Windows sound, with the driver's ceiling of -40 dB; until then SpeakerProtection 0, no speaker endpoint.
+- PASS: MediaKeysState 1, all child devices without a problem code, settings 0/1/1, typing as before. FAIL and way back: anything else.
+- Kit KIT-KBD41, sums fde11e0e7cb474da, dry run passes. RECOVERY: kbd.sh off, then kbd.sh back to 4075dc0f, copied to the guest and hash-checked before the install; over SSH by cable or Wi-Fi, USB keyboard; without both the usual restart of the standing pair 750619fa + 170a91b4 from the Mac. Evidence: EXP3427-vis/evidence/kbd.
