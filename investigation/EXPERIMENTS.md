@@ -115216,3 +115216,8 @@ EXP3427 HARDWARE ACTUAL 2026-12-29T12:51:00Z: CONFIRMED, start c passed, all che
 RES boot memlar. Mark lines in the m1n1 log: [0x53445a05]. Maps and routes: 64/15, contract without another difference.
 - GPU 3137 without a problem code, display output, keyboard, input, cable network and Wi-Fi (SSH over Wi-Fi) alive. No bugcheck, no load that is not emulated, no Unmapped IPA. No sound, no audio package.
 - Evidence: EXP3427-vis/evidence, chain3427.log. Verdict: confirmed.
+
+EXP3428 HARDWARE BEFORE 2026-12-29T12:51:22Z: one short GravityMark on the mark firmware (m1n1 3814a7f9 + Mu 6952e63b, filter on), in the running boot EXP3427-vis. GPU 30.0.3137.0 (5e3c787c0) as always, no audio package, no sound. Order: release of the architect 2026-12-29.
+- Hypothesis: the firmware with the speaker guard costs no graphics speed. SINGLE VARIABLE against EXP3405 (62.756 fps) and EXP3400 (62.703): the firmware pair.
+- WHY THIS HYPOTHESIS: 1. the GPU package and its settings are the same; 2. the new hooks are touched only by the audio and GPIO accesses, not by graphics; 3. the contract differs from the standing one only in the audio routes and the maps for guard page and filter.
+- Script PAIR3137/gm.sh, sha256 ca7f5e4622a7619b. EXPECTED: about 62.7 fps, no refusal, no reset. A drop of 1 percent or more is reported to the architect. STOP: GPU reset, bugcheck, dead desktop. RECOVERY: 750619fa + 170a91b4. Evidence: EXP3427-vis/evidence/gm.
