@@ -115681,3 +115681,9 @@ EXP3445 HARDWARE NOTE 2026-12-29T23:41:42Z: ACTUAL lost sense data in the boot E
 - WINDOW T4: readFail 0, faults 0, ioFailed 0, localRefusals 0, revokes 0. So the known case of T3 did not occur this time and the exception in the new player was not used.
 - AppleAudio 0.1.24.95 left the driver store, 0.1.23.40 is back, muted.
 - VERDICT: confirmed. The part lost data of run 1 is closed.
+
+EXP3450 HARDWARE NOTE 2026-12-29T23:54:57Z: BEFORE the heat test, SPEAKER_BENCH_HEAT.md at 2d6e47826, released by the architect 2026-12-30 (GO-SPKHEAT.txt). The owner agreed to the install: давай (2026-12-30, in the chat of the implementer)
+- Package AppleAudio 0.1.27.40, commit 912b19579953cb71846bfaba785c65c68c2e95db, sys a9e89accaf10fcf37940ad90d5798edea651d0fa2066c33f44e6d33d99c8391b, ceiling -40 dB. SINGLE VARIABLE: temperature limit 0.01 degC above the surroundings in place of 70. GPU 3140, m1n1 and Mu of this boot as before.
+- HYPOTHESIS: the heat model lowers the volume at -40 dB and raises it again. WHY THIS HYPOTHESIS: the host model of the whole driver gives codes 87 to 90 for the full tone and 80 for the quiet part; the 0.1.24.40 music kept 0x50 because its limit lies 70 degC up.
+- Kit: KIT-SPKHEAT, sums df8828d148863300, 1 lease expiry of this boot before it. Order: muted run, muted run with 2 s of data taken away, then HEAT and GAP at -40 dB, each only with its own yes of the owner.
+- EXPECTED: SPK HEAT ok, seconds 12 to 24 codes 84 to 111, 38 to 44 codes 80 or 81, 55 to 59 codes 84 to 111. STOP: a failed muted step means no sound; HEAT_RULE no second try; a fault, a lost grant outside the taken data. RECOVERY: 0.1.27.40 out of the store tonight, 0.1.23.40 back, read back.
