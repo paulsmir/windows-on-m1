@@ -115034,3 +115034,9 @@ EXP3418 NOTE (2026-12-29T11:30:57Z, second start with KIT-SPK28, stopped at the 
 - Offline, on a copy in which this one word holds the growth instead of the count: RECORDING GOOD, SILENT RUN; with a growth of 1 it refuses as before. The original receipts are unchanged. This is no verdict of the page.
 - Not done: reading after the end of A1, SpkAmpRcpt check, A2. Muted, SpeakerProtection 0. m1n1 violations 0, link_faults 0, expiries 1 as before.
 - KIT-SPK29: A1 again as a whole, the judge gets the copy with the growth of revokes_page (before: 3, checked in A0), then A2. SHA256SUMS 87aa8db327b7a94afc2d7d887cfd2914572474c0e6d074d667e12034bf44198d. Not started.
+
+EXP3418 HARDWARE ACTUAL:
+- Verdict: INCONCLUSIVE. Part A was not finished; both stops came from old m1n1 counters of EXP3417 (expiries 1, revokes_page 3), not from the driver. No fault, no doubt, no lost grant.
+- Seen: A0 PASS; one silent tone of 60 s played through with MUTE CONFIRMED and RUN COUNTS, start 30565 us, timer 1260 us, longest registry value 146 us, receipts lost 0. The judge of the package gave no pass. A2 not run.
+- State: 0.1.18.40 installed, muted, SpeakerProtection 0, display, SSH and storage alive.
+- Ruling of the architect 2026-12-29: fresh boot instead of a copy with the difference; KIT-SPK29 is not used. Next: EXP3419 boot, EXP3420 part A as a whole with KIT-SPK32, SHA256SUMS a659a06aca8a38e484495b6c17240d13e813f138ee8dc552361077c93af1abd8.
