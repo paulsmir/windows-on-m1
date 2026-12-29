@@ -5460,8 +5460,9 @@ static union pipe_color_union clear_color_value(DXGI_FORMAT format, const float 
  * - have Fb's size as its level size.
  * Later clears of an attachment override earlier ones, as in order;
  * Color[n] is colour buffer n's final value (rc76b: each attachment keeps
- * its own, AgxWin32AsahiSetFastClearColor). Stencil without depth keeps
- * its one-layer path. Returns AGX_D3D12_ABSORB_OK or the first reason
+ * its own, AgxWin32AsahiSetFastClearColor). Stencil without depth is
+ * AGX_D3D12_ABSORB_STENCIL with *Buffers and *Stencil valid: the caller
+ * decides (STENCIL-CLEAR-JOIN, agx_win32_pass_join.h). Returns AGX_D3D12_ABSORB_OK or the first reason
  * against. */
 static unsigned clear_absorb_plan(const AGX_D3D12_DRAW *draw, const struct pipe_framebuffer_state *fb,
                                   const AGX_D3D12_DRAW_CLEAR *clears, unsigned count, unsigned *buffers,
@@ -5518,8 +5519,8 @@ static unsigned clear_absorb_plan(const AGX_D3D12_DRAW *draw, const struct pipe_
       *stencil = c.Stencil;
     }
   }
-  if ((zs & PIPE_CLEAR_STENCIL) && !(zs & PIPE_CLEAR_DEPTH)) return AGX_D3D12_ABSORB_STENCIL;
   *buffers = colors | zs;
+  if ((zs & PIPE_CLEAR_STENCIL) && !(zs & PIPE_CLEAR_DEPTH)) return AGX_D3D12_ABSORB_STENCIL;
   return AGX_D3D12_ABSORB_OK;
 }
 
@@ -5556,6 +5557,8 @@ static HRESULT draw_absorb_clears(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRAW *
   double z = 0.0;
   union pipe_color_union color[PIPE_MAX_COLOR_BUFS] = {};
   unsigned reason = clear_absorb_plan(draw, fb, clears, count, &buffers, color, &z, &stencil);
+  const bool stencil_only = reason == AGX_D3D12_ABSORB_STENCIL;
+  if (reason == AGX_D3D12_ABSORB_STENCIL && AgxWin32AsahiStencilClearJoins()) reason = AGX_D3D12_ABSORB_OK;
   if (reason == AGX_D3D12_ABSORB_OK && buffers && !AgxWin32AsahiClearIsFast(pipe, buffers))
     reason = AGX_D3D12_ABSORB_BUSY;
   owner->DrawClearReason = reason;
@@ -5564,6 +5567,7 @@ static HRESULT draw_absorb_clears(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRAW *
     while (first < PIPE_MAX_COLOR_BUFS && !(buffers & (PIPE_CLEAR_COLOR0 << first))) ++first;
     const union pipe_color_union *shared = first < PIPE_MAX_COLOR_BUFS ? &color[first] : &color[0];
     if (buffers) pipe->clear(pipe, buffers, 0xffffffffu, 0xff, NULL, shared, z, stencil);
+    if (stencil_only) AgxWin32AsahiStencilClearNote(pipe);
     for (unsigned rt = first + 1; rt < PIPE_MAX_COLOR_BUFS; ++rt)
       if ((buffers & (PIPE_CLEAR_COLOR0 << rt)) && memcmp(&color[rt], shared, sizeof(*shared)) &&
           !AgxWin32AsahiSetFastClearColor(pipe, rt, &color[rt]))

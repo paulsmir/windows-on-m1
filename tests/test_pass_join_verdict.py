@@ -23,10 +23,10 @@ PROBE = ROOT / 'drivers/apple-agx/windows/icd/agx_d3d12_probe_passjoin.h'
 
 
 
-def row(joins, cause='', size=256, samples=1, depth=0, views=(0x54,)):
+def row(joins, cause='', size=256, samples=1, depth=0, views=(0x54,), clear=0, draws=3):
     """a measure-d3d12-pass-end receipt (agx_win32_pass_end.h)"""
     words = [int.from_bytes(cause.encode().ljust(24, b'\0')[i:i + 4], 'little') for i in range(0, 24, 4)]
-    values = [3, size | size << 16, 0, 4, samples | 1 << 8 | len(views) << 24, *words, *((9, 0x12) if depth else (0, 0))]
+    values = [draws, size | size << 16, clear, 4, samples | 1 << 8 | len(views) << 24, *words, *((9, 0x12) if depth else (0, 0))]
     for view in views:
         values += [10, view]
     return ' '.join(f'{v:08x}' for v in values + [joins])
@@ -45,6 +45,10 @@ JOINED = {
 }
 
 
+# a pass of the case stencil-clears: the stencil clear is its clear value while depth is loaded
+STENCIL = row(0, clear=2, depth=1)
+
+
 def completion(sequence, submit):
     return f'measure-gpu-completion hr=0x00000000 pid=1 tid=2 session=1 qpc=9999 {sequence:08x} 00000000 0 0 0 0 0 {submit:08x} 00000000 0 0 0 0\r\n'
 
@@ -61,7 +65,7 @@ class Verdict(unittest.TestCase):
     def judge(self, change=None):
         files = {}
         joined = [row(5, **kind) for name, kind in JOINED.items() for _ in range(V.READ_CUTS if 'read' in name else 1)]
-        for name, rows in (('on', [row(0), *joined]), ('off', [row(0)])):
+        for name, rows in (('on', [row(0), *joined, STENCIL]), ('off', [row(0), row(0, clear=2, depth=1, draws=0)])):
             files[f'tool-pj-{name}-std.txt'] = ''.join(
                 f'PASSJOIN_CASE {c} hr=0x00000000 wrong=0 filled=9 hash={i:016x}\r\n' for i, c in enumerate(V.CASES)) + 'AGX_D3D12_PASSJOIN: PASS\r\n'
             # sequences 1 and 2 were submitted before the first pass of this run
@@ -108,6 +112,9 @@ class Verdict(unittest.TestCase):
                 code, text = self.judge(lambda files: files.update({log: files[log].replace(row(5, **kind), row(0, **kind))}))
                 self.assertEqual(code, 1)
                 self.assertTrue(any(name in line for line in text), text)
+        # the stencil clear of a pass of its own, or one inside a pass although it is switched off
+        self.assertEqual(self.swap(log, STENCIL, row(0, clear=2, depth=1, draws=0)), 1)
+        self.assertEqual(self.swap('tool-pj-off-umd.log', row(0), STENCIL), 1)
         # one read that did not end its pass
         self.assertEqual(self.swap(log, row(5, **JOINED['ended by a read of its depth']), row(5, depth=1)), 1)
 
@@ -149,13 +156,16 @@ class Verdict(unittest.TestCase):
   for (UINT i = 0; i < sizeof(pj_cases) / sizeof(pj_cases[0]); ++i) {
     const PjCase *c = &pj_cases[i];
     UINT64 state = pj_seed(c);
-    UINT open = 0, view = 0, joins = 0, first = 9, cuts[2] = {0}, cleared = 0;
+    UINT open = 0, view = 0, joins = 0, first = 9, cuts[2] = {0}, cleared = 0, opened = 0, stencil = 0;
     for (UINT n = 0; n < c->steps; ++n) {
       const PjStep s = pj_step_of(c, &state, n);
       const UINT v = s.views & ((1u << c->targets) - 1u);
       if (c->depth_reads && n % 3 == 0) open = 0; /* a barrier of the depth */
       /* a whole clear of the only attachment is asked for on the open pass (AgxD3d12OwnerClearRenderTarget) */
       if (s.kind == PJ_CLEAR) cleared += open == 2 && !(n & 1) && !c->depth;
+      /* after a read the next pass loads depth, so its stencil clear shows in the receipt */
+      if (s.kind == PJ_READ) opened = 1;
+      else stencil += c->stencil && opened && n % PJ_BLOCK == 2;
       if (s.kind == PJ_CLEAR || s.kind == PJ_READ) { open = 0; continue; }
       if (s.kind >= PJ_DEPTH_SLOT) { cuts[s.kind - PJ_DEPTH_SLOT] += open == 2; open = 0; }
       /* two targets swap places in the tile unless both change (agx_win32_join_layout) */
@@ -163,18 +173,19 @@ class Verdict(unittest.TestCase):
       if (!open) open = 1;
       view = v; if (first == 9) first = v;
     }
-    printf("%s %u %u %u %u %u\\n", c->name, first, joins, cuts[0], cuts[1], cleared);
+    printf("%s %u %u %u %u %u %u\\n", c->name, first, joins, cuts[0], cuts[1], cleared, stencil);
   }
 }
 """)
         steps = {line.split()[0]: [int(v) for v in line.split()[1:]] for line in self.run_c(source).splitlines()}
         self.assertEqual(tuple(steps), V.CASES)
-        for name, (first, joins, slot, heap, cleared) in steps.items():
+        for name, (first, joins, slot, heap, cleared, stencil) in steps.items():
             with self.subTest(name):
                 self.assertEqual(first != 0, name.endswith('-srgb'))
                 self.assertGreater(joins, 0)
                 self.assertEqual((slot, heap), (V.READ_CUTS // 2,) * 2 if name == 'depth-reads' else (0, 0))
                 self.assertTrue(cleared or name != 'reads')
+                self.assertEqual(stencil > 0, name == 'stencil-clears')
 
     def test_the_verdict_knows_every_case_of_the_probe(self):
         table = re.search(r'pj_cases\[\] = \{(.*?)\};\n', PROBE.read_text(), re.S)[1]

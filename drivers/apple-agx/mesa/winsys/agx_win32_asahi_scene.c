@@ -753,10 +753,28 @@ int AgxWin32AsahiClearIsFast(struct pipe_context *pctx, unsigned buffers) {
   struct agx_context *ctx=pctx?agx_context(pctx):NULL;
   if(!ctx || ctx->any_faults) return 0;
 #ifdef APPLE_AGX_GPUVA_WINSYS
-  agx_win32_join_clear(ctx); /* as agx_clear: a clear starts a pass where joined views end */
+  agx_win32_join_clear(ctx, buffers); /* as agx_clear: a clear starts a pass where joined views end */
 #endif
   struct agx_batch *batch=agx_get_batch(ctx);
   return !ctx->any_faults && batch && !(buffers & (batch->draw | batch->load));
+}
+/* STENCIL-CLEAR-JOIN (agx_win32_pass_join.h): whether a stencil clear without a depth clear may join the draw's pass, and,
+ * right after that fast pipe->clear, the word to the pass that it holds one. */
+int AgxWin32AsahiStencilClearJoins(void) {
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  return agx_win32_stencil_join_enabled();
+#else
+  return 0;
+#endif
+}
+void AgxWin32AsahiStencilClearNote(struct pipe_context *pctx) {
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  struct agx_context *ctx=agx_context(pctx);
+  struct agx_batch *batch=ctx->any_faults ? NULL : agx_get_batch(ctx);
+  if(batch) batch->windows_stencil_clear=true;
+#else
+  (void)pctx;
+#endif
 }
 /* rc76b: right after a fast pipe->clear of the bound framebuffer, colour
  * buffer Rt's own clear colour: agx_clear uploads one clamped colour per

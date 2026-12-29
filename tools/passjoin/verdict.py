@@ -3,7 +3,8 @@
 
 PASS needs all of: both arms ran every case and the probe itself says PASS (one pass per draw leaves the same bytes);
 every case has the same hash in both arms; the receipt shows a joined pass of every kind in NEEDED with the switch on, all
-READ_CUTS reads of a bound depth ended one, and no pass is joined with the switch off.
+READ_CUTS reads of a bound depth ended one, a stencil clear became the clear value of a pass with draws, and none of it
+happens with the switches off.
 Exit 0 PASS, 1 FAIL (wrong pixels or a switch that does not switch), 2 INVALID (evidence missing).
 """
 from pathlib import Path
@@ -11,7 +12,7 @@ import re
 import sys
 
 CASES = ('rgba', 'bgra-depth', 'msaa4', 'msaa4-depth', 'two-targets', 'float-and-rgba', 'clears', 'reads', 'triangles',
-         'triangles-srgb', 'msaa4-srgb', 'msaa4-depth-srgb', 'depth-reads', 'queries')
+         'triangles-srgb', 'msaa4-srgb', 'msaa4-depth-srgb', 'depth-reads', 'queries', 'stencil-clears')
 LINEAR, SRGB = (0x54, 0x69), (0x15a, 0x15d)  # pipe_format of RGBA8 and BGRA8
 READ_CUTS = 8  # one per block of the case depth-reads, by slot and through a table by turns
 # name: (how many, test of a joined row): row = size, samples, targets, depth, view that opened the pass, cause
@@ -54,7 +55,7 @@ def pass_end(v):
     if len(v) < 5 or len(v) != 14 + 2 * (v[4] >> 24):
         return None
     cause = b''.join(w.to_bytes(4, 'little') for w in v[5:11]).rstrip(b'\0').decode('ascii', 'replace')
-    return {'joins': v[-1], 'width': v[1] & 0xffff, 'samples': v[4] & 0xff, 'targets': v[4] >> 24, 'depth': v[11] != 0,
+    return {'joins': v[-1], 'stencil': v[0] > 0 and v[2] & 3 == 2, 'width': v[1] & 0xffff, 'samples': v[4] & 0xff, 'targets': v[4] >> 24, 'depth': v[11] != 0,
             'view': v[14] & 0xffff if v[4] >> 24 else 0, 'cause': cause}
 
 
@@ -94,6 +95,10 @@ def verdict(folder):
     for name, (least, test) in NEEDED.items():
         if on[1] and (found := sum(map(test, joined))) < least:
             wrong.append(f'on: {found} joined passes with: {name}; needed {least}, so its pixels prove nothing')
+    if on[1] and not any(r['stencil'] for r in on[1]):
+        wrong.append('on: no pass with draws holds a stencil clear')
+    if any(r['stencil'] for r in off[1]):
+        wrong.append('off: a pass with draws holds a stencil clear')
     if any(r['joins'] for r in off[1]):
         wrong.append('off: a pass holds two views')
     if not on[2]:

@@ -86,7 +86,8 @@ struct pipe_scissor_state;
 struct agx_bo_ref {void *bo;void *current;};
 struct agx_batch {struct agx_context *ctx;struct pipe_framebuffer_state key;unsigned seqnum,index;bool initialized,compute;
  struct agx_bo_ref vdm;unsigned draw,load,clear,resolve,draws;double clear_depth;unsigned clear_stencil;uint64_t uploaded_clear_color[8];int pool;
- struct agx_tilebuffer_layout tilebuffer_layout;unsigned windows_joins,windows_join_view;unsigned char tile[4][64];};
+ struct agx_tilebuffer_layout tilebuffer_layout;unsigned windows_joins,windows_join_view;bool windows_stencil_clear;unsigned char tile[4][64];
+ struct {bool test;unsigned ref;unsigned char z;} ops[64];unsigned op;};
 struct agx_sampler_view {struct agx_resource *rsrc;};
 struct pipe_image_view {struct pipe_resource *resource;};
 struct agx_stage {struct agx_sampler_view *textures[4];unsigned texture_count;struct pipe_image_view images[4];uint32_t image_mask;};
@@ -121,11 +122,22 @@ static void put(unsigned char *p,enum pipe_format f,unsigned mask,const double v
   else p[c]=(unsigned char)lrint((F[f].srgb&&c<3?enc(v[c]):fmin(fmax(v[c],0),1))*255);}}
 static void get(const unsigned char *p,enum pipe_format f,double v[4]){v[0]=v[1]=v[2]=0;v[3]=1;
  for(unsigned c=0;c<F[f].comps;++c){double x=p[f==F16||f==F32?c*F[f].size/4:c]/255.0;v[c]=F[f].srgb&&c<3?dec(x):x;}}
+/* the depth and stencil plane of a pass: loaded or cleared ahead of all its draws, stored after them (agx_pack_zls_control) */
+static unsigned stencil_only,stencil_inside;
+static void zs_finish(struct agx_batch *b){
+ struct agx_resource *z=agx_resource(b->key.zsbuf.texture),*s=z?z->separate_stencil:NULL;if(!s)return;
+ const unsigned load=b->load&~b->clear;
+ unsigned char zv=load&PIPE_CLEAR_DEPTH?z->mem[0][0]:(unsigned char)lrint(b->clear_depth*255),sv=load&PIPE_CLEAR_STENCIL?s->mem[0][0]:(unsigned char)b->clear_stencil;
+ for(unsigned i=0;i<b->op;++i){if(b->ops[i].test){if(sv!=b->ops[i].ref)continue;++sv;}zv=b->ops[i].z;}
+ if(b->resolve&PIPE_CLEAR_DEPTH)z->mem[0][0]=zv;
+ if(b->resolve&PIPE_CLEAR_STENCIL)s->mem[0][0]=sv;
+ stencil_only+=b->clear==PIPE_CLEAR_STENCIL&&!b->op;stencil_inside+=(b->clear&PIPE_CLEAR_STENCIL)&&b->op;
+ if(z->writer==b)z->writer=NULL;}
 static void agx_flush_batch(struct agx_context *c,struct agx_batch *b){
  if(!agx_batch_is_active(b))return;
  c->batches.active[0]&=~(1u<<b->index);if(c->batch==b)c->batch=NULL;
  if(!b->initialized)return;
- ++submits;switches+=b->windows_joins;
+ ++submits;switches+=b->windows_joins;zs_finish(b);
  for(unsigned i=0;i<b->key.nr_cbufs;++i){struct agx_resource *r=agx_resource(b->key.cbufs[i].texture);if(!r)continue;
   for(unsigned s=0;s<b->tilebuffer_layout.nr_samples;++s)memcpy(r->mem[s],b->tile[s]+b->tilebuffer_layout._offset_B[i],F[b->key.cbufs[i].format].size);
   if(r->writer==b)r->writer=NULL;}
@@ -142,6 +154,8 @@ static void agx_batch_init_state(struct agx_batch *b){
   if(r->valid)b->load|=PIPE_CLEAR_COLOR0<<i;
   r->valid=true;r->writer=b;assert(!b->tilebuffer_layout.spilled[i]);
   for(unsigned s=0;s<b->tilebuffer_layout.nr_samples;++s)memcpy(b->tile[s]+b->tilebuffer_layout._offset_B[i],r->mem[s],F[f[i]].size);}
+ struct agx_resource *zs=agx_resource(b->key.zsbuf.texture);
+ if(zs&&zs->separate_stencil){if(zs->writer&&zs->writer!=b)agx_flush_batch(b->ctx,zs->writer);zs->writer=b;}
 }
 struct agx_batch *agx_get_batch(struct agx_context *ctx);
 #include "agx_win32_pass_join.h"
@@ -238,7 +252,7 @@ static void named(bool on){
  bind(fb(1,t0,1,0,1));struct agx_batch *s=&ctx.batches.slots[3];agx_batch_init(&ctx,&ctx.framebuffer,s);s->initialized=true;
  assert(agx_get_batch(&ctx)==s&&u!=s);
  /* the question alone opens no pass */
- start();bind(fb(1,t0,0,0,1));agx_win32_join_draw(&ctx);agx_win32_join_clear(&ctx);assert(!ctx.batch&&!ctx.batches.active[0]);
+ start();bind(fb(1,t0,0,0,1));agx_win32_join_draw(&ctx);agx_win32_join_clear(&ctx,PIPE_CLEAR_COLOR0);assert(!ctx.batch&&!ctx.batches.active[0]);
  /* a pass nothing was recorded in has no layout yet; a spilled target is written by the shader with its descriptor's format */
  start();bind(fb(1,t0,0,0,1));draw(&ctx,1,15,15,0,A,NULL);u=ctx.batch;u->initialized=false;bind(fb(1,t0,1,0,1));assert(agx_get_batch(&ctx)!=u); /* the slot keeps the layout of its last pass */
  start();bind(fb(1,t0,0,0,1));draw(&ctx,1,15,15,0,A,NULL);u=ctx.batch;u->tilebuffer_layout.spilled[0]=true;bind(fb(1,t0,1,0,1));assert(agx_get_batch(&ctx)!=u);
@@ -254,11 +268,72 @@ static void named(bool on){
  ctx.stage[0].images[3].resource=&T[0].base;ctx.stage[0].image_mask=10;agx_win32_join_draw(&ctx);assert(cut_read==on);
  assert(!on||agx_win32_join_target(b,&T[4].base));
 }
+@@FAST@@
+@@JOINS@@
+@@NOTE@@
+/* a stencil clear ahead of a draw, as draw_absorb_clears runs it */
+static void sclear(unsigned v){
+ static const union pipe_color_union none;
+ if(AgxWin32AsahiStencilClearJoins()&&AgxWin32AsahiClearIsFast(&ctx.base,PIPE_CLEAR_STENCIL)){
+  agx_clear(&ctx.base,PIPE_CLEAR_STENCIL,~0u,0xff,NULL,&none,0,v);AgxWin32AsahiStencilClearNote(&ctx.base);return;}
+ struct pipe_framebuffer_state drawn=ctx.framebuffer,own=fb(0,NULL,0,true,1);
+ bind(own);agx_clear(&ctx.base,PIPE_CLEAR_STENCIL,15,0xff,NULL,&none,0,v);bind(drawn);}
+/* depth write behind an optional stencil test that counts up; a read-only draw samples a plane */
+static void zdraw(bool test,unsigned want,unsigned char z,struct agx_resource *read,bool heap){
+ memset(ctx.stage,0,sizeof(ctx.stage));
+ if(read&&!heap){view_.rsrc=read;ctx.stage[1].textures[0]=&view_;ctx.stage[1].texture_count=1;}
+ agx_win32_join_draw(&ctx);
+ if(read&&heap){struct agx_batch *j=agx_win32_join_batch(&ctx);if(j&&agx_win32_join_target(j,&read->base))agx_flush_batch_for_reason(&ctx,j,"Joined views: read");}
+ struct agx_batch *b=agx_get_batch(&ctx);agx_batch_init_state(b);
+ if(read){if(T[5].writer&&T[5].writer!=b)agx_flush_batch(&ctx,T[5].writer);sampled[0]=read->mem[0][0];b->load|=PIPE_CLEAR_DEPTH;}
+ else{b->load|=PIPE_CLEAR_DEPTH;b->draw|=PIPE_CLEAR_DEPTH;b->resolve|=PIPE_CLEAR_DEPTH;
+  if(test){b->load|=PIPE_CLEAR_STENCIL;b->draw|=PIPE_CLEAR_STENCIL;b->resolve|=PIPE_CLEAR_STENCIL;}
+  assert(b->op<64);b->ops[b->op].test=test;b->ops[b->op].ref=want;b->ops[b->op++].z=z;}
+ b->draw|=PIPE_CLEAR_COLOR0;++b->draws;}
+static int stencil(bool join,bool on){
+ const unsigned t0[1]={0};
+ assert(agx_win32_stencil_join_enabled()==on&&!!AgxWin32AsahiStencilClearJoins()==on);
+ /* Portal 2: draws without stencil, a stencil clear, the draws that use it */
+ #define BEGIN(srgb) start();stencil_only=stencil_inside=0;T[5].separate_stencil=&T[4];bind(fb(1,t0,srgb,1,1))
+ BEGIN(0);zdraw(0,0,9,NULL,0);sclear(7);zdraw(1,7,11,NULL,0);end();
+ assert(T[4].mem[0][0]==8&&T[5].mem[0][0]==11&&submits==(on?1:3)&&stencil_only==!on);
+ /* through both views: the encoding does not matter to the stencil clear */
+ BEGIN(0);zdraw(0,0,9,NULL,0);bind(fb(1,t0,1,1,1));zdraw(0,0,10,NULL,0);sclear(7);zdraw(1,7,11,NULL,0);end();
+ assert(submits==(on&&join?1:on?2:join?3:4)&&T[4].mem[0][0]==8);
+ /* a draw of the pass used stencil: the clear must not reach back over it */
+ BEGIN(0);sclear(3);zdraw(1,3,9,NULL,0);sclear(7);zdraw(1,7,11,NULL,0);end();assert(T[4].mem[0][0]==8&&T[5].mem[0][0]==11);
+ /* the clear must be in memory for a draw that samples either plane, by slot and by table */
+ for(unsigned heap=0;heap<2;++heap)for(unsigned plane=4;plane<6;++plane){
+  BEGIN(0);zdraw(0,0,9,NULL,0);sclear(7);zdraw(0,0,0,&T[plane],heap);assert(sampled[0]==(plane==4?7:9));
+  sclear(5);zdraw(0,0,0,&T[plane],heap);assert(sampled[0]==(plane==4?5:9));end();}
+ /* depth only, no colour target (switched off the clear's own framebuffer is this one, and the draw reads old memory) */
+ start();T[5].separate_stencil=&T[4];bind(fb(0,NULL,0,1,1));zdraw(0,0,9,NULL,0);sclear(7);zdraw(0,0,0,&T[4],0);assert(!on||sampled[0]==7);end();
+ /* the pass goes on for a fast clear of the stencil alone: not with a colour, whose encoding is the first view's, nor for a slow one */
+ for(unsigned slow=0;slow<2;++slow){
+  BEGIN(0);zdraw(slow,0,9,NULL,0);bind(fb(1,t0,1,1,1));zdraw(0,0,10,NULL,0);
+  if(!slow)ctx.batch->draw=ctx.batch->load=0; /* also when the colour could still be a load-time clear */
+  agx_win32_join_clear(&ctx,slow?PIPE_CLEAR_STENCIL:PIPE_CLEAR_STENCIL|PIPE_CLEAR_COLOR0);assert(cut_clear==join);}
+ /* the question opens no pass for a framebuffer that has none */
+ BEGIN(0);sclear(7);zdraw(1,7,9,NULL,0);bind(fb(0,NULL,0,1,1));agx_win32_join_draw(&ctx);assert(!ctx.batch);
+ unsigned total=0,inside=0,alone=0,read=0;
+ for(unsigned run=0;run<20000;++run){
+  BEGIN(0);seed=run*7919u+3;unsigned char z=0,s=0;bool dirty=false;
+  for(unsigned op=0;op<20;++op)switch(rnd(6)){
+   case 0:bind(fb(1,t0,rnd(2),1,1));break;
+   case 1:s=(unsigned char)rnd(4);sclear(s);dirty=false;break;
+   case 2:if(!dirty){struct agx_resource *p=&T[4+rnd(2)];zdraw(0,0,0,p,rnd(2));++read;assert(sampled[0]==(p==&T[4]?s:z));break;}/* fall through */
+   default:{bool test=rnd(2);unsigned want=rnd(4);unsigned char v=(unsigned char)(1+rnd(200));zdraw(test,want,v,NULL,0);
+    if(!test||s==want){z=v;s=(unsigned char)(s+test);}dirty=true;}}
+  end();assert(T[4].mem[0][0]==s&&T[5].mem[0][0]==z);total+=submits;inside+=stencil_inside;alone+=stencil_only;}
+ assert(read>1000&&(on?inside>1000:alone>1000&&!inside));
+ printf("%u passes, %u hold a stencil clear, %u are one\n",total,inside,alone);
+ return 0;}
 /* the same sequence in immediate mode */
 static unsigned char ref[6][4][16];
 int main(int argc,char **argv){
- assert(argc==2);const bool on=argv[1][0]=='1';
+ assert(argc>=2);const bool on=argv[1][0]=='1';
  for(unsigned i=0;i<FORMATS;++i)ail_pixel_format[i].renderable=F[i].renderable;
+ if(argc==3)return stencil(on,argv[2][0]=='1');
  assert(agx_win32_join_enabled()==on);
  assert(agx_win32_join_parse_off("0")&&!agx_win32_join_parse_off("")&&!agx_win32_join_parse_off("00")&&!agx_win32_join_parse_off("1")&&!agx_win32_join_parse_off(NULL));
  named(on);
@@ -319,6 +394,7 @@ class PassJoin(unittest.TestCase):
         inline = (mesa / 'gallium/auxiliary/util/u_inlines.h').read_text()
         frame = (mesa / 'gallium/auxiliary/util/u_framebuffer.c').read_text()
         limits = '\n'.join(re.findall(r'^#define (?:MAX_BYTES_PER_SAMPLE|MIN_TILE_SIZE_PX) .*$', tile, re.M))
+        scene = (WINSYS / 'agx_win32_asahi_scene.c').read_text()
         parts = {
             'TILE': '\n'.join([limits, mesa_body(tile, 'agx_select_tile_size'), mesa_body(tile, 'format_align_B'),
                                mesa_body(tile, 'agx_build_tilebuffer_layout'), mesa_body(head, 'agx_tilebuffer_spills')]),
@@ -326,6 +402,8 @@ class PassJoin(unittest.TestCase):
             'GET_FOR': body(cls.batch, 'agx_get_batch_for_framebuffer'), 'GET': body(cls.batch, 'agx_get_batch'),
             'SET': body(cls.state, 'agx_set_framebuffer_state'),
             'CLEAR_BODY': body(cls.pipe, 'agx_clear_windows_body'), 'CLEAR': body(cls.pipe, 'agx_clear'),
+            'FAST': body(scene, 'AgxWin32AsahiClearIsFast'), 'JOINS': body(scene, 'AgxWin32AsahiStencilClearJoins'),
+            'NOTE': body(scene, 'AgxWin32AsahiStencilClearNote'),
             'EPILOG': re.search(r'link_key\.epilog\.fs\.rt_formats\[i\] = ([^;]+);', body(cls.state, 'agx_update_fs'))[1]}
         source = MODEL
         for name, text in parts.items():
@@ -350,6 +428,18 @@ class PassJoin(unittest.TestCase):
         on = self.run_model(True, None)
         self.assertLess(on, self.run_model(False, '0'))
 
+    def test_a_stencil_clear_inside_a_pass_leaves_the_planes_of_immediate_mode(self):
+        passes = {}
+        for join in ('1', '0'):
+            for on in ('1', '0'):
+                env = dict(os.environ, APPLE_AGX_PASS_JOIN=join, APPLE_AGX_STENCIL_CLEAR_JOIN=on)
+                run = subprocess.run([str(self.binary), join, on], capture_output=True, text=True, timeout=120, env=env)
+                self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+                passes[join + on] = int(run.stdout.split()[0])
+        self.assertLess(passes['11'], passes['01'])
+        self.assertLess(passes['01'], passes['00'])
+        self.assertLess(passes['11'], passes['10'])
+
     def test_every_format_a_draw_uses_is_the_bound_one(self):
         fs = body(self.state, 'agx_update_fs')
         self.assertNotIn('batch->key.cbufs[i].format', fs)
@@ -364,12 +454,13 @@ class PassJoin(unittest.TestCase):
         self.assertEqual(order, sorted(order))
         init = body(self.batch, 'agx_batch_init')
         self.assertIn('batch->windows_joins = batch->windows_join_view = 0;', init)
+        self.assertIn('batch->windows_stencil_clear = false;', init)
         self.assertLess(self.header.index('struct agx_batch *agx_get_batch('), self.header.index('#include "agx_win32_pass_join.h"'))
 
     def test_the_fast_clear_question_ends_a_joined_pass_first(self):
         scene = (WINSYS / 'agx_win32_asahi_scene.c').read_text()
         fast = body(scene, 'AgxWin32AsahiClearIsFast')
-        self.assertLess(fast.index('agx_win32_join_clear(ctx);'), fast.index('agx_get_batch(ctx)'))
+        self.assertLess(fast.index('agx_win32_join_clear(ctx, buffers);'), fast.index('agx_get_batch(ctx)'))
 
 
 OWNER = r'''

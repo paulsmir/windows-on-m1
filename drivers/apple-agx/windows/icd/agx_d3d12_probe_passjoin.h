@@ -3,7 +3,7 @@
 /* PASSJOIN: draws through the linear and the sRGB view of the same targets by turns. "whole" records them in one list,
  * where the driver may keep them in one render pass; "split" gives every step its own ExecuteCommandLists and waits, so that
  * each has a pass of its own. Both must leave the same bytes in every target and sample. The printed hashes must also be the
- * same with APPLE_AGX_PASS_JOIN=0; how often a pass really held both views, and that a clear and a read of the bound depth
+ * same with APPLE_AGX_PASS_JOIN=0 and APPLE_AGX_STENCIL_CLEAR_JOIN=0; how often a pass really held both views, and that a clear and a read of the bound depth
  * ended one, is in the driver's receipt (measure-d3d12-pass-end). Depth is compared too. An occlusion query spans six steps
  * in "whole"; in "split" each step has its own and the six are added up. Shaders are compiled by the system's d3dcompiler_47.dll. */
 static const char pj_hlsl[] =
@@ -30,7 +30,7 @@ static const char pj_heap_hlsl[] =
     "T ps_heap(float4 p : SV_Position, float4 c : COLOR) { float d = many[pad.x].Load(int3(p.xy, 0)).x; T o;\n"
     "  o.a = c * float4(d, 1, 1 - d, 1); o.b = float4(o.a.bgr, o.a.a); return o; }\n";
 enum { PJ_COLOR, PJ_BLEND, PJ_MASK, PJ_TEST, PJ_SAMPLE, PJ_KINDS, PJ_CLEAR = PJ_KINDS, PJ_READ, PJ_MANY, PJ_DEPTH_SLOT, PJ_DEPTH_HEAP };
-enum { PJ_BLOCK = 6, PJ_OTHER = 2, PJ_DEPTH = 3, PJ_OUTS = 4 }; /* outputs: two targets, what the reads draw to, depth */
+enum { PJ_BLOCK = 6, PJ_OTHER = 2, PJ_DEPTH = 3, PJ_STENCIL = 4, PJ_OUTS = 5 }; /* outputs: two targets, what the reads draw to, depth, stencil */
 typedef struct {
     const char *name;
     DXGI_FORMAT resource[2], view[2][2]; /* view[target][linear, sRGB] */
@@ -39,6 +39,7 @@ typedef struct {
     int first;       /* the view that opens the first pass: 0 linear, 1 sRGB */
     int depth_reads; /* the last three steps of a block have read-only depth: both views by turns, then a draw that samples it */
     int queries;     /* an occlusion query per block */
+    int stencil;     /* a block: two draws without stencil, a stencil clear, four draws that test and count it up */
 } PjCase;
 typedef struct { UINT kind, views; float rect[4], color[4], depth; UINT grid, pad[2]; } PjStep;
 #define PJ_RGBA {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB}
@@ -58,7 +59,8 @@ static const PjCase pj_cases[] = {
     {"msaa4-srgb", {DXGI_FORMAT_R8G8B8A8_TYPELESS}, {PJ_RGBA}, 1, 4, 256, 48, 0, 0, 0, 0, 1},
     {"msaa4-depth-srgb", {DXGI_FORMAT_B8G8R8A8_TYPELESS}, {PJ_BGRA}, 1, 4, 256, 48, 1, 0, 0, 0, 1},
     {"depth-reads", {DXGI_FORMAT_R8G8B8A8_TYPELESS}, {PJ_RGBA}, 1, 1, 256, 48, 1, 0, 0, 0, 0, 1},
-    {"queries", {DXGI_FORMAT_R8G8B8A8_TYPELESS}, {PJ_RGBA}, 1, 1, 256, 48, 1, 0, 0, 0, 0, 0, 1}};
+    {"queries", {DXGI_FORMAT_R8G8B8A8_TYPELESS}, {PJ_RGBA}, 1, 1, 256, 48, 1, 0, 0, 0, 0, 0, 1},
+    {"stencil-clears", {DXGI_FORMAT_R8G8B8A8_TYPELESS}, {PJ_RGBA}, 1, 1, 256, 48, 1, 0, 1, 0, 0, 0, 0, 1}};
 typedef HRESULT(WINAPI *PjCompile)(LPCVOID, SIZE_T, LPCSTR, const void *, void *, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob **, ID3DBlob **);
 static ID3DBlob *pj_shader(N24 *t, const char *entry, const char *target) {
     static PjCompile compile;
@@ -140,11 +142,13 @@ static void pj_render(N24 *t, const PjCase *c, int split, N24Read out[PJ_OUTS], 
     const D3D12_RESOURCE_STATES drawn = D3D12_RESOURCE_STATE_RENDER_TARGET, read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                                 copied = D3D12_RESOURCE_STATE_COPY_SOURCE,
                                 written = D3D12_RESOURCE_STATE_DEPTH_WRITE, shown = D3D12_RESOURCE_STATE_DEPTH_READ | read;
+    const DXGI_FORMAT dsv_format = c->stencil ? DXGI_FORMAT_D32_FLOAT_S8X24_UINT : DXGI_FORMAT_D32_FLOAT,
+                      depth_srv = c->stencil ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS : DXGI_FORMAT_R32_FLOAT;
     const float black[4] = {0, 0, 0, 0};
     N24Texture target[2] = {{0}}, depth = {0}, other = {0}, samples[PJ_OUTS] = {{0}};
     D3D12_CPU_DESCRIPTOR_HANDLE rtv[2][2] = {{{0}}}, dsv = {0}, dsv_read = {0}, other_rtv = {0};
     D3D12_GPU_DESCRIPTOR_HANDLE srv[PJ_OUTS] = {{0}}, only_depth = {0};
-    ID3D12PipelineState *pso[PJ_KINDS][4] = {{NULL}}, *depth_pso[PJ_KINDS + 2][2] = {{NULL}}, *read_pso = NULL, *samples_pso[PJ_OUTS] = {NULL};
+    ID3D12PipelineState *pso[PJ_KINDS][4] = {{NULL}}, *depth_pso[PJ_KINDS + 2][2] = {{NULL}}, *stencil_pso[PJ_KINDS][2] = {{NULL}}, *read_pso = NULL, *samples_pso[PJ_OUTS] = {NULL};
     ID3DBlob *ps[PJ_KINDS] = {NULL};
     ID3D12RootSignature *const root = pj_root(t);
     ID3DBlob *const vs = pj_shader(t, "vs", "vs_5_0");
@@ -164,10 +168,10 @@ static void pj_render(N24 *t, const PjCase *c, int split, N24Read out[PJ_OUTS], 
         srv[i] = pj_srv(t, c, &target[i], c->view[i][0], heap, i);
     }
     if (c->depth) {
-        depth = n24_texture(t, DXGI_FORMAT_R32_TYPELESS, c->size, c->size, 1, 1, c->samples, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        depth = n24_texture(t, c->stencil ? DXGI_FORMAT_R32G8X24_TYPELESS : DXGI_FORMAT_R32_TYPELESS, c->size, c->size, 1, 1, c->samples, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
                             written, NULL);
-        dsv = n24_dsv(t, &depth, DXGI_FORMAT_D32_FLOAT);
-        srv[PJ_DEPTH] = pj_srv(t, c, &depth, DXGI_FORMAT_R32_FLOAT, heap, PJ_DEPTH);
+        dsv = n24_dsv(t, &depth, dsv_format);
+        srv[PJ_DEPTH] = pj_srv(t, c, &depth, depth_srv, heap, PJ_DEPTH);
     }
     if (c->depth_reads && SUCCEEDED(t->hr)) {
         const D3D12_DEPTH_STENCIL_VIEW_DESC view = {DXGI_FORMAT_D32_FLOAT, D3D12_DSV_DIMENSION_TEXTURE2D, D3D12_DSV_FLAG_READ_ONLY_DEPTH};
@@ -197,10 +201,18 @@ static void pj_render(N24 *t, const PjCase *c, int split, N24Read out[PJ_OUTS], 
             desc.NumRenderTargets = c->targets; desc.SampleDesc.Count = c->samples;
             for (UINT i = 0; i < c->targets; ++i) desc.RTVFormats[i] = c->view[i][v >> i & 1];
             if (c->depth) {
-                desc.DSVFormat = DXGI_FORMAT_D32_FLOAT; desc.DepthStencilState.DepthEnable = TRUE;
+                desc.DSVFormat = dsv_format; desc.DepthStencilState.DepthEnable = TRUE;
                 desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
             }
             pso[k][v] = n24_graphics(t, &desc, "create pipeline");
+            if (c->stencil) {
+                desc.DepthStencilState.StencilEnable = TRUE;
+                desc.DepthStencilState.FrontFace.StencilFunc = D3D12_COMPARISON_FUNC_EQUAL;
+                desc.DepthStencilState.FrontFace.StencilPassOp = D3D12_STENCIL_OP_INCR;
+                desc.DepthStencilState.BackFace = desc.DepthStencilState.FrontFace;
+                stencil_pso[k][v] = n24_graphics(t, &desc, "create stencil pipeline");
+                desc.DepthStencilState.StencilEnable = FALSE;
+            }
             if (c->depth_reads) {
                 desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
                 depth_pso[k][v] = n24_graphics(t, &desc, "create read-only depth pipeline");
@@ -233,7 +245,7 @@ static void pj_render(N24 *t, const PjCase *c, int split, N24Read out[PJ_OUTS], 
     if (!n24_begin(t)) return;
     for (UINT i = 0; i < c->targets; ++i) ID3D12GraphicsCommandList_ClearRenderTargetView(t->list, rtv[i][c->first], black, 0, NULL);
     if (c->reads) ID3D12GraphicsCommandList_ClearRenderTargetView(t->list, other_rtv, black, 0, NULL);
-    if (c->depth) ID3D12GraphicsCommandList_ClearDepthStencilView(t->list, dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, NULL);
+    if (c->depth) ID3D12GraphicsCommandList_ClearDepthStencilView(t->list, dsv, c->stencil ? D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL : D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, NULL);
     for (UINT n = 0; n < c->steps; ++n) {
         const PjStep s = pj_step_of(c, &state, n);
         const UINT kind = s.kind == PJ_MANY ? PJ_BLEND : s.kind;
@@ -265,9 +277,14 @@ static void pj_render(N24 *t, const PjCase *c, int split, N24Read out[PJ_OUTS], 
             continue;
         }
         ID3D12GraphicsCommandList_OMSetRenderTargets(t->list, c->targets, bound, FALSE, readable ? &dsv_read : c->depth ? &dsv : NULL);
+        if (c->stencil && at >= 2) {
+            const UINT value = 3 + n / PJ_BLOCK; /* the four draws ask for value, value + 1, value + 1, value + 2 */
+            if (at == 2) ID3D12GraphicsCommandList_ClearDepthStencilView(t->list, dsv, D3D12_CLEAR_FLAG_STENCIL, 0, (UINT8)value, 0, NULL);
+            ID3D12GraphicsCommandList_OMSetStencilRef(t->list, value + (at - 1) / 2);
+        }
         const UINT views = s.views & ((1u << c->targets) - 1u);
         ID3D12GraphicsCommandList_SetPipelineState(t->list, kind == PJ_DEPTH_SLOT ? depth_pso[PJ_KINDS][views] : kind == PJ_DEPTH_HEAP
-                                                                ? depth_pso[PJ_KINDS + 1][views] : readable ? depth_pso[kind][views] : pso[kind][views]);
+                                                                ? depth_pso[PJ_KINDS + 1][views] : readable ? depth_pso[kind][views] : c->stencil && at >= 2 ? stencil_pso[kind][views] : pso[kind][views]);
         if (queries && (split || !at)) ID3D12GraphicsCommandList_BeginQuery(t->list, queries, D3D12_QUERY_TYPE_OCCLUSION, query);
         ID3D12GraphicsCommandList_DrawInstanced(t->list, 6, s.kind == PJ_MANY ? 256 * 256 * 4 : 1, 0, 0);
         if (queries && (split || at == PJ_BLOCK - 1)) ID3D12GraphicsCommandList_EndQuery(t->list, queries, D3D12_QUERY_TYPE_OCCLUSION, query);
@@ -300,6 +317,10 @@ static void pj_render(N24 *t, const PjCase *c, int split, N24Read out[PJ_OUTS], 
         pj_state(t, from->resource, now, copied);
         out[i] = n24_copy_out(t, from, 0);
         if (!is_depth && c->resource[i] == DXGI_FORMAT_R16G16B16A16_FLOAT) width[i] *= 2; /* in words */
+    }
+    if (c->stencil) { /* plane 1, four pixels a word */
+        width[PJ_STENCIL] = c->size / 4; height[PJ_STENCIL] = c->size;
+        out[PJ_STENCIL] = n24_copy_out(t, &depth, 1);
     }
     if (c->reads) {
         width[PJ_OTHER] = height[PJ_OTHER] = c->size;
@@ -349,8 +370,8 @@ static int pass_join(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fenc
                     const UINT got = n24_word(&out[0][r], x, y);
                     const UINT want = n24_word(&out[1][r], x, y) ^ (g_plant && !i && !r && !x && !y ? 1u : 0u);
                     hash = (hash ^ got) * 0x100000001b3ull;
-                    filled += r != PJ_DEPTH && got != 0;
-                    if (got != want) n24_wrong(&all, &wrong, r == PJ_DEPTH ? "depth" : r == PJ_OTHER ? "read target" : r ? "target 1" : "target 0", c->name, 0, x, y, got, want);
+                    filled += r < PJ_DEPTH && got != 0;
+                    if (got != want) n24_wrong(&all, &wrong, r == PJ_STENCIL ? "stencil" : r == PJ_DEPTH ? "depth" : r == PJ_OTHER ? "read target" : r ? "target 1" : "target 0", c->name, 0, x, y, got, want);
                 }
         for (UINT q = 0; SUCCEEDED(all.hr) && c->queries && q < c->steps / PJ_BLOCK; ++q) {
             hash = (hash ^ counts[0][q]) * 0x100000001b3ull;

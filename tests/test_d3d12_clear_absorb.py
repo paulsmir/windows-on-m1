@@ -223,9 +223,10 @@ int main() {
     AGX_D3D12_DRAW_CLEAR c = rtv(&p.buf[0], DXGI_FORMAT_R8G8B8A8_UNORM, 0.0f);
     assert(plan(p, &c, 1, &buffers, &color, &z, &s) == AGX_D3D12_ABSORB_ATTACHMENT);
   }
-  { /* depth-stencil: stencil alone keeps its one-layer path */
+  { /* depth-stencil: stencil alone is a case of its own */
     Pass p; AGX_D3D12_DRAW_CLEAR c = dsv(&p.dbuf, DXGI_FORMAT_D24_UNORM_S8_UINT, 2u, 0.0f, 1u);
-    assert(plan(p, &c, 1, &buffers, &color, &z, &s) == AGX_D3D12_ABSORB_STENCIL);
+    assert(plan(p, &c, 1, &buffers, &color, &z, &s) == AGX_D3D12_ABSORB_STENCIL &&
+           buffers == PIPE_CLEAR_STENCIL && s == 1u); /* what draw_absorb_clears needs when it may join */
     AGX_D3D12_DRAW_CLEAR two[2] = {c, dsv(&p.dbuf, DXGI_FORMAT_D24_UNORM_S8_UINT, 1u, -1.0f, 0u)};
     assert(plan(p, two, 2, &buffers, &color, &z, &s) == AGX_D3D12_ABSORB_OK &&
            buffers == (PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL) && z == 0.0 && s == 1u);
@@ -402,6 +403,11 @@ class ClearAbsorbWiring(unittest.TestCase):
         self.assertIn('owner->DrawClears = NULL;', absorb_fn)
         self.assertLess(absorb_fn.index('AgxWin32AsahiClearIsFast(pipe, buffers)'), absorb_fn.index('pipe->clear(pipe, buffers'))
         self.assertIn('return run_draw_clears(owner, clears, count);', absorb_fn)
+        # a stencil clear without depth: only with the switch, ahead of the question for a fast clear, and the pass is told
+        self.assertLess(absorb_fn.index('if (reason == AGX_D3D12_ABSORB_STENCIL && AgxWin32AsahiStencilClearJoins()) reason = AGX_D3D12_ABSORB_OK;'),
+                        absorb_fn.index('AgxWin32AsahiClearIsFast(pipe, buffers)'))
+        self.assertLess(absorb_fn.index('pipe->clear(pipe, buffers'),
+                        absorb_fn.index('if (stencil_only) AgxWin32AsahiStencilClearNote(pipe);'))
         # rc76b: every colour buffer whose value differs from the shared one gets its own, after the clear
         own = absorb_fn.index('AgxWin32AsahiSetFastClearColor(pipe, rt, &color[rt])')
         self.assertLess(absorb_fn.index('pipe->clear(pipe, buffers'), own)

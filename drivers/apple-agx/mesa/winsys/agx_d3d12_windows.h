@@ -797,6 +797,7 @@ typedef struct {
  * its whole level, is one layer of exactly one attachment of the draw's
  * framebuffer in that view's format, level and layer (rc76b: each colour
  * attachment keeps its own value), a stencil clear goes with a depth clear
+ * (or APPLE_AGX_STENCIL_CLEAR_JOIN is not 0: agx_win32_pass_join.h)
  * and the draw's batch has
  * neither drawn nor loaded those attachments, the clears become that render
  * pass's load-op clears (one pipe->clear on the draw framebuffer): no

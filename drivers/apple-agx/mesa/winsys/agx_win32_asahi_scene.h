@@ -179,6 +179,8 @@ int AgxWin32AsahiMapReservedTextureTile(struct pipe_resource *Reserved, unsigned
  * (load-op) clear of every buffer: its batch has neither drawn nor loaded
  * them. Takes the batch as agx_clear does. */
 int AgxWin32AsahiClearIsFast(struct pipe_context *, unsigned Buffers);
+int AgxWin32AsahiStencilClearJoins(void);
+void AgxWin32AsahiStencilClearNote(struct pipe_context *);
 /* rc76b: after a fast pipe->clear, colour buffer Rt's own clear colour
  * (the batch draws nothing first). 0 on a fault. */
 union pipe_color_union;

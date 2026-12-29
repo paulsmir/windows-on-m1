@@ -1971,6 +1971,7 @@ def project_pass_join(out, save):
    /* PASS-JOIN (agx_win32_pass_join.h): changes of the views inside this pass, and the targets whose view now differs
     * from the key's */
    unsigned windows_joins, windows_join_view;
+   bool windows_stencil_clear; /* STENCIL-CLEAR-JOIN: a stencil clear became this pass's clear value */
 #endif''')
     prototype = 'void agx_decompress_inplace(struct agx_batch *batch, struct pipe_surface *surf,'
     h = replace(h, prototype, '#ifdef APPLE_AGX_GPUVA_WINSYS\n#include "agx_win32_pass_join.h"\n#endif\n\n' + prototype)
@@ -1984,6 +1985,7 @@ def project_pass_join(out, save):
     text = text[:a] + replace(text[a:b], '   batch->draws = 0;\n', '''   batch->draws = 0;
 #ifdef APPLE_AGX_GPUVA_WINSYS
    batch->windows_joins = batch->windows_join_view = 0;
+   batch->windows_stencil_clear = false;
 #endif
 ''') + text[b:]
     a, b = function(text, 'agx_get_batch_for_framebuffer')
@@ -2042,5 +2044,5 @@ def project_pass_join(out, save):
     text = (out/path).read_text()
     a, b = function(text, 'agx_clear')
     text = text[:a] + replace(text[a:b], '   struct agx_batch *batch = agx_get_batch(ctx);\n',
-                              '#ifdef APPLE_AGX_GPUVA_WINSYS\n   agx_win32_join_clear(ctx);\n#endif\n   struct agx_batch *batch = agx_get_batch(ctx);\n') + text[b:]
+                              '#ifdef APPLE_AGX_GPUVA_WINSYS\n   agx_win32_join_clear(ctx, buffers);\n#endif\n   struct agx_batch *batch = agx_get_batch(ctx);\n') + text[b:]
     save(path, text)

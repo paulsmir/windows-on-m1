@@ -18,6 +18,15 @@
  * of a draw that can sample or store one of its targets.
  *
  * APPLE_AGX_PASS_JOIN=0 exactly: a pass never holds two views.
+ *
+ * STENCIL-CLEAR-JOIN: a stencil clear without a depth clear, asked for ahead
+ * of a draw, becomes the clear value of the stencil plane of that draw's pass
+ * while no draw of the pass has used stencil. The clear value applies ahead
+ * of all draws of the pass, which none of the earlier ones can tell. Until
+ * the pass ends the value is not in memory, and the depth the earlier draws
+ * wrote is not either; a clear pass of its own used to put both there. So
+ * such a pass ends ahead of a draw that can read a target, as one with joined
+ * views does. APPLE_AGX_STENCIL_CLEAR_JOIN=0 exactly: a pass of its own.
  * Included by agx_state.h (APPLE_AGX_GPUVA_WINSYS only). */
 #ifndef AGX_WIN32_PASS_JOIN_H
 #define AGX_WIN32_PASS_JOIN_H
@@ -38,6 +47,15 @@ agx_win32_join_enabled(void)
    static int mode = -1;
    if (mode < 0)
       mode = agx_win32_join_parse_off(getenv("APPLE_AGX_PASS_JOIN")) ? 0 : 1;
+   return mode == 1;
+}
+
+static inline bool
+agx_win32_stencil_join_enabled(void)
+{
+   static int mode = -1;
+   if (mode < 0)
+      mode = agx_win32_join_parse_off(getenv("APPLE_AGX_STENCIL_CLEAR_JOIN")) ? 0 : 1;
    return mode == 1;
 }
 
@@ -124,33 +142,41 @@ agx_win32_join_note(struct agx_batch *batch,
 }
 
 /* The bound framebuffer's batch while it holds joined views, or would with
- * the next draw, else NULL. Opens no batch: that stays where it was. */
+ * the next draw, or a stencil clear that joined it, else NULL. Opens no
+ * batch: that stays where it was. */
 static inline struct agx_batch *
 agx_win32_join_batch(struct agx_context *ctx)
 {
-   if (!agx_win32_join_enabled() || ctx->any_faults ||
-       !ctx->framebuffer.nr_cbufs)
+   const bool views = agx_win32_join_enabled() && ctx->framebuffer.nr_cbufs;
+   if ((!views && !agx_win32_stencil_join_enabled()) || ctx->any_faults)
       return NULL;
    if (!ctx->batch || agx_batch_is_compute(ctx->batch)) {
       bool open = false;
       unsigned i;
       BITSET_FOREACH_SET(i, ctx->batches.active, AGX_MAX_BATCHES) {
          struct agx_batch *candidate = &ctx->batches.slots[i];
-         open |= agx_win32_join_views(candidate, &ctx->framebuffer);
+         open |= views ? agx_win32_join_views(candidate, &ctx->framebuffer)
+                       : candidate->windows_stencil_clear &&
+                            util_framebuffer_state_equal(&candidate->key,
+                                                         &ctx->framebuffer);
       }
       if (!open)
          return NULL;
    }
    struct agx_batch *batch = agx_get_batch(ctx);
-   return batch && batch->windows_joins ? batch : NULL;
+   return batch && (batch->windows_joins || batch->windows_stencil_clear)
+             ? batch : NULL;
 }
 
-/* Ahead of a clear, before its batch is taken. */
+/* Ahead of a clear of `buffers`, before its batch is taken. A fast clear of
+ * the stencil alone has no colour to encode: the pass goes on. */
 static inline void
-agx_win32_join_clear(struct agx_context *ctx)
+agx_win32_join_clear(struct agx_context *ctx, unsigned buffers)
 {
    struct agx_batch *batch = agx_win32_join_batch(ctx);
-   if (batch)
+   if (batch && !(buffers == PIPE_CLEAR_STENCIL &&
+                  agx_win32_stencil_join_enabled() &&
+                  !(buffers & (batch->draw | batch->load))))
       agx_flush_batch_for_reason(ctx, batch, "Joined views: clear");
 }
 
