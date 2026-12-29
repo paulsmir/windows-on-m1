@@ -115582,3 +115582,8 @@ EXP3448 HARDWARE NOTE 2026-12-29T20:57:56Z: AFTER passed at 20:41:07Z (first sta
 - Blocks with a level that is not known: 0 at every point. Render chunks not known: 1 per stream, at its start. Stale chunks a third of the completions throughout, lastBitmap=0x0001. Lead of Windows last value 1440 frames at every point; between 20:49:30Z and 20:51:30Z, before the load, min 1287 and max 1600.
 - Doubts 0, grants 2, drops 2, revokes 0, expiries 0, violations 0. Timer latest 27382 us once at the start of the new stream (waited 27161 us for SpkLock), whole periods 0.
 - VERDICT: inconclusive for the cause of the unknown level of the steps CPU and GM in EXP3445: the state did not appear. Different here: a load of about one minute in place of ten, and the tone in place of Alarm01.wav.
+
+EXP3448 HARDWARE NOTE 2026-12-29T21:02:48Z: LOST stopped at 20:59:26Z in L0 before anything was played, void; the first way back stopped at 21:01:26Z.
+- LOST: with AppleAudio 0.1.24.95 the player's prep mute was refused three times, SPK FAIL Exception set level hr=0x80070057. The cause is not known. Lost sense data was not tested.
+- WAYBACK, first try: a mistake of my kit. It installed 0.1.23.40 while the newer 0.1.24.95 was still in the driver store; the device stayed on 0.1.24.95 and the kit stopped. Two audio packages in the store since then, SpeakerProtection 0. No sound, no violation, no expiry.
+- Corrected: the way back alone first removes the test package (by version and by the hash of its INF) and then installs 0.1.23.40. No condition was loosened. The simulation now shows the fault and passes with the correction. First restart of this step, muted.
