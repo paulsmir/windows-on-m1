@@ -115566,3 +115566,11 @@ EXP3448 HARDWARE NOTE 2026-12-29T20:36:30Z: the first try of the start was held 
 - Decision of the architect, for this one start only: the FAIL by the window is accepted if resetrec.py passes (host times, the four fields, end FULLLOG_RESET, GPU 30.0.3140.0 as the only staged package with APPL0002 on it). Tested, all refused: a record older than the launch, one later than the end, one field different (six cases, each with the right file time), another end source, another boot. lastknown_fresh8 stays unchanged.
 - No GPU package was installed, staged or removed after 18:52:19Z: the only package action in the logs of the kits is AppleAudio 0.1.23.40 at 19:28:39Z. After the start the GPU package is read from the running Windows and compared by hash before run 1 goes on; a difference stops.
 - Start: chain3448b.sh from after3448.sh, KIT-MARK8 sums 02bd51ac06c2e2e1.
+
+EXP3448 HARDWARE BEFORE 2026-12-29T20:36:41Z:
+Start after the ordinary Windows restart under a muted sound at the end of run 1 (EXP3445). m1n1 84fc405e + Mu MUWLANAUDSPK002 6952e63b, AP GPIO filter on, GPU 30.0.3140.0, not the standing package (that stays 30.0.3137.0), the three display values absent. AppleAudio 0.1.23.40 installed, SpeakerProtection 1 and muted, no sound that can be heard.
+SINGLE VARIABLE: none new, the same images and packages as the boot before. HYPOTHESIS: Windows comes back without a dump and the next muted start plays.
+WHY THIS HYPOTHESIS: 1. the restart of the device without a stream passed before; 2. host tests cover the end of the thread in every order; 3. Windows itself ends the stream before it goes down.
+WINDOWS CONTRACT / AGX-ASAHI CONTRACT / TRANSLATION: the driver gives the grant back when the stream ends. WHAT IS STILL UNKNOWN: a shutdown with an open stream was never tested on the machine.
+AFTER THE START: run1.sh AFTER LOST. STOP: a new dump, a reset, mute not confirmed. RECOVERY: SpeakerProtection 0; standing pair 750619fa + 170a91b4.
+- Launcher launch-kbd3448.sh sha256 363be4b206a1ca5a (launch-kbd.sh 7a1e552094f7eb2c); m1n1 84fc405e6f863acc1077ad1656572fa8e55d3e2e16908c258bd10fb847bf7d4e; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 14dd422e6.
