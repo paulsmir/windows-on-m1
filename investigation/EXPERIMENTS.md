@@ -115309,3 +115309,10 @@ EXP3432 HARDWARE ACTUAL 2026-12-29T15:03:00Z: CONFIRMED. Part B of the quiet pag
 - B1-1: a tool of mine that waited for the wake did not see it, because the policy blocked its script; the display went off a second time and the reading was taken after the second wake. The first 506 of this round lies before the saved start time. No kit step was changed or restarted.
 - Seen by Pavel: in sleep the picture is black at once but the backlight stays on.
 - State: display timeout back and read back, AC never, battery 180 s; muted, SpeakerProtection 0, boot EXP3427-vis stays up. Evidence: EXP3427-vis/evidence/q21.
+
+EXP3434 HARDWARE BEFORE 2026-12-29T15:11:37Z: power button, section 1 of POWER-BUTTON-AND-BACKLIGHT-2026-12-29, boot EXP3427-vis (m1n1 3814a7f9 + Mu 6952e63b), GPU 30.0.3137.0, the STANDING package, AppleSmc 0.1.0.24. Release of the architect 2026-12-29, yes of Pavel, who is at the machine.
+- Hypothesis: the button does nothing (EXP3432) only because the driver does not read it without ButtonsEnabled. SINGLE VARIABLE: ButtonsEnabled, first 4 (observe), then 2 (report the button).
+- WHY THIS HYPOTHESIS: 1. the value is absent and the driver then neither reads nor reports; 2. the lid went the same way and worked in EXP3383; 3. the action of the power button in Windows is Sleep on AC and battery, read today.
+- Course: observe, one short press (the page says three, Pavel wants one, so a missed short press is tested less), then value 2, one short press to sleep, 30 s, one short press to wake.
+- PASS: PwrPresses +1 without a reaction of Windows; then PwrReported +2, events 506 and 507, no second sleep. FAIL and stop: fewer presses or reports, or no picture 60 s after the second press.
+- No SMC write, no build, no firmware change; no sound, SpeakerProtection 0; no host watchdog that acts. Kit KIT-PBTN, sums 3858fc24e1fc5e88, dry run passes. RECOVERY: key or trackpad, delete the value, restart ACPI/APPL0008; without SSH for 3 min hold the button 10 s, standing pair, delete the value first. Evidence: EXP3427-vis/evidence/pbtn.
