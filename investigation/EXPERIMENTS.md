@@ -115093,3 +115093,10 @@ EXP3421 HARDWARE BEFORE (2026-12-29T12:02:39Z, AppleAudio 0.1.18.40, part B of S
 - A round without a start within 5 s after event 507 is not tested, never a pass. STOP: lost grant, fault, doubt, past the lease, timer above 20000 us, no fed within 5 s, growth of an m1n1 counter, volume code not mute, machine does not come back.
 - Release: architect 2026-12-29, GO-SPK30.txt; the owner said yes to the display timeout of one minute on 2026-12-29, ok-DISPLAY.txt. Old value 0 s on AC; put back at the end and after a stop.
 - Recovery: mute, receipts, SpeakerProtection 0, device restart, display timeout back. Evidence: EXP3419-vis/evidence/q21.
+
+EXP3421 NOTE (2026-12-29T12:09:06Z, STOP: the machine reset by itself in round B1-1):
+- 12:03:59Z display timeout set to 60 s, 12:04:16Z round ready, last watch line 12:04:22Z: PSCI RESET, then the USB link was gone. The machine stands at the proxy (both proxy ports there, SSH gone). The owner saw the display go off. No key was pressed for a wake that is known of; event 507 cannot be read yet.
+- The stack of the reset is not the stack of an ordered restart (EXP3405, 3407, 3409, 3412 are identical to each other; here the first frames lie in a module outside the kernel). So it was a crash or another reset path inside Windows, not a restart that was asked for. The stop code is not known: m1n1 prints the same unknown-kernel line at every reset.
+- Before the round all was as wanted: SHORTS_CHECK starts=7 run=7, volume code 200 only, grants 7 drops 7, m1n1 violations, link_faults, expiries 0, SOCPS and dram as before.
+- The kit could not end: SpeakerProtection stands at 1, the display timeout of Windows at 60 s, the short sounds were muted. The amplifiers are off, m1n1 holds the line low at a boot.
+- No repeat. Evidence: EXP3419-vis/full.log, evidence/watch.log, evidence/q21. Next: read the event log and the dump at the next boot, on the word of the architect.
