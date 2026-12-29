@@ -115255,3 +115255,8 @@ EXP3430 HARDWARE NOTE 2026-12-29T13:51:35Z: A0 passed at 13:50:17Z with KIT-SPK3
 - Mistake: the kit sent spk mute once more between prep and the run. This command also leaves the sign that asks a run to stop, so the run ended itself. The simulation did not know this side effect; it does now, and shows the same stop with the old kit.
 - No sound, no driver value, doubt, lost grant, fault or m1n1 counter was involved. Receipts were saved, SpeakerProtection 0, device restarted.
 - Restart 1 of at most 2 of this step, under the standing rule of the architect for muted steps: KIT-SPK37, sums 2c1a992ca17063fb, starts at A1. Mute and slider are read back after prep as before, only the second mute command is gone. No condition is loosened. Simulated: good run passes, eight planted faults stop.
+
+EXP3430 HARDWARE NOTE 2026-12-29T13:53:55Z, second: restart 1 with KIT-SPK37 stopped at 13:52:17Z, mute before S1, by a second mistake of the kit. Nothing played.
+- Mistake: with the install the kit also lost the step that sets SpeakerProtection to 1 and restarts the device. Without it there is no speaker endpoint, so the mute cannot be confirmed. The simulation confirmed a mute always; now it does so only with SpeakerProtection 1, and shows the same stop with KIT-SPK37.
+- No sound, no driver value, doubt, lost grant, fault or m1n1 counter was involved. Receipts were saved, SpeakerProtection 0, device restarted.
+- Restart 2 of at most 2: KIT-SPK38, sums 56514b8464cf3a89. It takes that step back word for word from KIT-SPK36, where it passed on the machine. No condition is loosened. Another stop goes to the architect.
