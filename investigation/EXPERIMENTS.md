@@ -115147,3 +115147,13 @@ EXP3423 HARDWARE ACTUAL 2026-12-29T12:39:13Z: CONFIRMED, start a passed, all che
 - APPL0006: RES absent cr=1. Mark lines in the m1n1 log: []. Maps and routes: 61/13, contract without another difference.
 - GPU 3137 without a problem code, display output, keyboard, input, cable network and Wi-Fi (SSH over Wi-Fi) alive. No bugcheck, no load that is not emulated, no Unmapped IPA. No sound, no audio package.
 - Evidence: EXP3423-vis/evidence, chain3423.log. Verdict: confirmed.
+
+EXP3424 HARDWARE BEFORE 2026-12-29T12:40:07Z:
+Start b of the silent starts of the firmware that shows Windows the speakers only when the speaker guard of m1n1 works. Order: release of the architect 2026-12-29 after review 36. Page SPEAKER_MU_GUARD.md at e824d88c9. No sound, no stream.
+m1n1 a41c5572, Mu MUWLANAUDSPK002 6952e63b, AP GPIO filter off. GPU package 30.0.3137.0 (5e3c787c0), the STANDING package, stays bound. AppleAudio 0.1.18.40 was taken off the guest before the first start (it is saved on the Mac), so the crash of EXP3421 cannot touch the result. Started from the Mac only, nothing is written to the boot partition.
+SINGLE VARIABLE of the series: the m1n1 side (image); the Mu is the same in all starts.
+WHY THIS HYPOTHESIS: 1. the decision table on the DSDT of this image passes 46 cases; 2. the same sources give the known images bit for bit; 3. every m1n1 answers the UART page where the mark is read.
+WINDOWS CONTRACT: Windows takes the memory ranges of APPL0006 from _CRS at start, and no device from _STA 0. AGX/ASAHI CONTRACT: a release of the speaker line is possible only with guard page, armed guard and filter. TRANSLATION: m1n1 answers a 32-bit read at 0x235200f00 with the mark, the table chooses the ranges. WHAT IS STILL UNKNOWN: whether Windows reads that word without trouble while its debug port uses the second page of the block.
+EXPECTED: APPL0006 with 6 memory ranges, no mark line, 61 maps and 15 routes as EXP3410. Boot contract, GPU without a problem code, Wi-Fi, display, keyboard and input as usual. The resource list is read from the present device by the configuration manager.
+STOP: bugcheck, hang, a load that is not emulated, Unmapped IPA, another mark, another number of ranges. RECOVERY: 750619fa + 170a91b4 with LCV2-pc-81c450e2 and no filter.
+- Launcher launch-kbd3424.sh sha256 8629dbb7740d321c (launch-kbd.sh 7a1e552094f7eb2c); m1n1 a41c5572451b7d3885b07cc774b059bf7572e09cf6b87d436046614cf0e2a64c; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD a765bd2d8.
