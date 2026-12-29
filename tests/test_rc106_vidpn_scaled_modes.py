@@ -314,6 +314,8 @@ NTSTATUS AdmissionScanoutCommit(ADMISSION_CONTEXT *, ULONG, ULONG, ULONG,
  * panel's own state counts. */
 #define ADMISSION_MPO_RETIRE_STAGE_COMMIT 2u
 static void AdmissionScanoutMpoRetireSlot1(ADMISSION_CONTEXT *c, ULONG s) { (void)c; (void)s; }
+static unsigned power_commits, power_flags, power_active;
+static void AdmissionDisplayPowerCommit(ADMISSION_CONTEXT *c, ULONG f, BOOLEAN a) { (void)c; ++power_commits; power_flags = f; power_active = a; }
 static void AdmissionScanoutDropHeld(ADMISSION_SCANOUT_RUNTIME *r) { (void)r; }
 static int64_t InterlockedExchange64(volatile int64_t *p, int64_t v) { int64_t o = *p; *p = v; return o; }
 static NTSTATUS AdmissionScanoutSetVisible(ADMISSION_CONTEXT *c, BOOLEAN v) {
@@ -662,6 +664,7 @@ static void test_fixed_broker_offers_only_native(void) {
   pin_source(v, 1920u, 1080u, 7680u, D3DDDIFMT_A8R8G8B8);
   assert(!supported(v));
   assert(commit(v) == STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE);
+  assert(power_commits == 0u);
   assert(context.CommittedWidth == 2560u);
   done(v);
 
@@ -819,8 +822,23 @@ static void test_scaled_commit_and_pinned_validation(void) {
   v = vidpn(D3DKMDT_VPPS_NOTSPECIFIED);
   pin_source(v, 1920u, 1080u, 7680u, D3DDDIFMT_A8R8G8B8);
   assert(supported(v));
+  power_commits = 0u;
   assert(commit(v) == STATUS_SUCCESS);
   assert(context.DisplayActive);
+  /* The panel's light hears of each commit with the new path state: the
+   * transition flags alone, then no path at all. */
+  assert(power_commits == 1u && power_flags == 0u && power_active == 1u);
+  { DXGKARG_COMMITVIDPN args;
+    memset(&args, 0, sizeof(args));
+    args.hFunctionalVidPn = v; args.Flags.PathPowerTransition = 1u;
+    assert(AdmissionDdiCommitVidPn(&context, &args) == STATUS_SUCCESS);
+    assert(power_commits == 2u && power_flags == 1u && power_active == 1u);
+    args.Flags.PathPoweredOff = 1u;
+    assert(AdmissionDdiCommitVidPn(&context, &args) == STATUS_SUCCESS);
+    assert(power_commits == 3u && power_flags == 3u && power_active == 0u);
+    assert(commit(0) == STATUS_SUCCESS);
+    assert(power_commits == 4u && power_flags == 0u && power_active == 0u);
+    assert(commit(v) == STATUS_SUCCESS); }
   assert(context.CommittedWidth == 1920u && context.CommittedHeight == 1080u &&
          context.CommittedStride == 7680u &&
          context.CommittedScaling == D3DKMDT_VPPS_ASPECTRATIOCENTEREDMAX);

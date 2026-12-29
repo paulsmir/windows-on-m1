@@ -85,12 +85,29 @@ static void TestStoredBlankAndVisibilityReoffer(void) {
   /* Panel already dark at the broker: stored at once. */
   AppleAgxDisplayPowerComplete(&p, A_BLANK, AppleAgxDisplayPowerStored);
   CHECK(p.State == BLANK);
-  /* Visibility while blank (either order on wake) owes nothing. */
-  CHECK(AppleAgxDisplayPowerSetVisible(&p, 1u) == A_NONE && p.State == BLANK);
+  /* A source hidden while blank owes nothing; made visible it owes the light
+   * without any D0, and a late D0 owes nothing more. */
+  CHECK(AppleAgxDisplayPowerSetVisible(&p, 0u) == A_NONE && p.State == BLANK);
   CHECK(AppleAgxDisplayPowerSetMonitor(&p, 1u) == A_NONE);
-  CHECK(AppleAgxDisplayPowerSetMonitor(&p, 0u) == A_ON);
+  CHECK(AppleAgxDisplayPowerSetVisible(&p, 1u) == A_ON && p.MonitorOff == 0u);
+  CHECK(AppleAgxDisplayPowerSetMonitor(&p, 0u) == A_NONE);
   AppleAgxDisplayPowerComplete(&p, A_ON, AppleAgxDisplayPowerStored);
   CHECK(p.State == ON);
+}
+
+static void TestNoPathStaysDark(void) {
+  APPLE_AGX_DISPLAY_POWER p;
+
+  AppleAgxDisplayPowerInit(&p, APPLE_AGX_DISPLAY_POWER_TRUE);
+  CHECK(AppleAgxDisplayPowerSetMonitor(&p, 1u) == A_BLANK);
+  AppleAgxDisplayPowerComplete(&p, A_BLANK, AppleAgxDisplayPowerStored);
+  AppleAgxDisplayPowerSetPath(&p, 0u);
+  CHECK(AppleAgxDisplayPowerSetVisible(&p, 1u) == A_NONE);
+  CHECK(p.State == BLANK && p.MonitorOff == 1u);
+  /* D0 is remembered and honoured once there is a path. */
+  CHECK(AppleAgxDisplayPowerSetMonitor(&p, 0u) == A_NONE && p.State == BLANK);
+  AppleAgxDisplayPowerSetPath(&p, 1u);
+  CHECK(AppleAgxDisplayPowerNextAction(&p) == A_ON);
 }
 
 static void TestRefusals(void) {
@@ -486,6 +503,7 @@ int main(void) {
   TestUnsupportedNeverActs();
   TestOffOnWithLatch();
   TestStoredBlankAndVisibilityReoffer();
+  TestNoPathStaysDark();
   TestRefusals();
   TestClientWithoutCapability();
   TestClientBlankAndOn();

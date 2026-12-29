@@ -16,6 +16,8 @@ def function(source, signature):
 # The callers without planes: no stored plane, so no record of the primary.
 NO_PLANES = 'static BOOLEAN AdmissionScanoutPrimaryRecord(ADMISSION_CONTEXT*c,APPLE_AGX_SCANOUT_LAYER*l){(void)c;(void)l;return FALSE;}\n'
 
+NO_DISPLAY_POWER = 'static VOID AdmissionDisplayPowerRenew(ADMISSION_CONTEXT*c){(void)c;assert(0);}\nstatic VOID AdmissionDisplayPowerWake(ADMISSION_CONTEXT*c){(void)c;assert(0);}\n'
+
 def compile_and_run(scenarios, arguments=(), edit_shim=None, sources=()):
     s=(ROOT/'drivers/apple-agx/render-admission/src/scanout_windows.c').read_text()
     struct=s[s.index('typedef struct _ADMISSION_SCANOUT_RUNTIME'):s.index('} ADMISSION_SCANOUT_RUNTIME;')+len('} ADMISSION_SCANOUT_RUNTIME;')]
@@ -23,6 +25,8 @@ def compile_and_run(scenarios, arguments=(), edit_shim=None, sources=()):
     header=(ROOT/'drivers/apple-agx/render-admission/include/render_admission.h').read_text()
     first=header.index('#define ADMISSION_DISPLAY_CHILD_UID');last='} ADMISSION_DISPLAY_POWER;'
     shim=shim.replace('/*DISPLAY_POWER_TYPES*/',header[first:header.index(last)+len(last)])
+    # The callers without display_power_windows.c never go dark.
+    if 'AdmissionDisplayPowerWake(' not in scenarios: scenarios=NO_DISPLAY_POWER+scenarios
     if edit_shim: shim=edit_shim(shim)
     else: scenarios=NO_PLANES+scenarios
     a=shim.index('static ADMISSION_SCANOUT_RUNTIME *AdmissionScanoutGet')

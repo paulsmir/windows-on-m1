@@ -11,6 +11,25 @@ typedef unsigned long long ULONGLONG;typedef long long LONGLONG;typedef unsigned
 typedef struct{long long QuadPart;}LARGE_INTEGER;
 typedef struct{int Armed;long Period;}KTIMER;
 typedef struct{int Queued;}KDPC;
+/* Work items: queued here, run by run_work() at PASSIVE_LEVEL (a hung Windows never calls it). */
+typedef struct{int Set;}KEVENT;typedef void*PDEVICE_OBJECT;typedef struct{int Allocated;void(*Routine)(PDEVICE_OBJECT,void*);void*Context;}IO_WORKITEM,*PIO_WORKITEM;
+#define NotificationEvent 0
+#define IO_NO_INCREMENT 0
+#define CriticalWorkQueue 0
+#define Executive 0
+#define KeInitializeEvent(e,k,s) ((e)->Set=(s))
+#define KeClearEvent(e) ((e)->Set=0)
+#define KeSetEvent(e,i,w) ((e)->Set=1)
+static IO_WORKITEM fake_work;
+static void run_work(void){void(*f)(PDEVICE_OBJECT,void*)=fake_work.Routine;fake_work.Routine=0;if(f)f(0,fake_work.Context);}
+static PIO_WORKITEM IoAllocateWorkItem(PDEVICE_OBJECT d){(void)d;assert(!fake_work.Allocated);fake_work=(IO_WORKITEM){1,0,0};return &fake_work;}
+static void IoFreeWorkItem(PIO_WORKITEM w){assert(w->Allocated&&!w->Routine);w->Allocated=0;}
+static void IoQueueWorkItem(PIO_WORKITEM w,void(*f)(PDEVICE_OBJECT,void*),int q,void*c){(void)q;assert(w->Allocated&&!w->Routine);w->Routine=f;w->Context=c;}
+/* An event is waited for by running the worker. */
+typedef int KMUTEX;
+static int wait_mutex(KMUTEX*m){assert(!*m);*m=1;return 0;}
+static int wait_event(KEVENT*e){if(!e->Set)run_work();assert(e->Set);return 0;}
+#define KeWaitForSingleObject(o,r,k,a,t) _Generic((o),KMUTEX*:wait_mutex,KEVENT*:wait_event)(o)
 static ULONGLONG fakeNow;static unsigned fakeIrql;static unsigned freed,flushed,timer_sets;
 #define PASSIVE_LEVEL 0
 #define MAXLONGLONG LLONG_MAX
@@ -33,7 +52,6 @@ static int KeCancelTimer(KTIMER*t){t->Armed=0;return 1;}
 /* Display power: the lease timer, PASSIVE waits (delay_hook = what happens meanwhile) and the start switch. */
 #define DISPATCH_LEVEL 2
 #define KernelMode 0
-typedef int KMUTEX;
 static unsigned lease_sets,switch_value;static void(*delay_hook)(void);
 static int KeSetTimerEx(KTIMER*t,LARGE_INTEGER d,long period,KDPC*p){(void)d;(void)p;assert(fakeIrql<=2&&period>0);t->Armed=1;t->Period=period;lease_sets++;return 1;}
 static void KeInitializeTimer(KTIMER*t){t->Armed=0;}
@@ -75,7 +93,7 @@ static ULONGLONG AdmissionScanoutTime100ns(void);
 typedef unsigned long long APPLE_AGX_U64;
 typedef struct { ULONG Count; ULONG LayerIndex[2]; ULONGLONG PresentId[2]; } ADMISSION_MPO_COMPLETION;
 typedef struct { volatile LONG BlackSwaps, BlackLatches, BlackFailures, BlackTimeouts, HiddenFlips, HiddenBusy, HeldShown, HeldFailures, HeldDropped, ShowDelayMs, ShowCalls, ForcedShows, LateShowCalls, LastShowWaitMs; } HIDDEN_COUNTS;
-typedef struct {int SourceVisible;ADMISSION_DISPLAY_POWER DisplayPower;void*ScanoutRuntime;int InterfaceValid;struct{void*DeviceHandle;void(*DxgkCbNotifyInterrupt)(void*,DXGKARGCB_NOTIFY_INTERRUPT_DATA*);int(*DxgkCbQueueDpc)(void*);void(*DxgkCbNotifyDpc)(void*);NTSTATUS(*DxgkCbSynchronizeExecution)(void*,BOOLEAN(*)(void*),void*,ULONG,BOOLEAN*);}Interface;volatile LONG LastInterruptStatus,InterruptCount,InterruptAckCount,SchedulerDpcPending,RenderDpcFence,DpcCount,SchedulerInitialized,SchedulerFaulted;KSPIN_LOCK SchedulerLock;struct{ULONG CompletedFence,LastSubmittedFence,LastAbortedFence;}Scheduler,PagingScheduler;ULONG LiveAdditivePaging;volatile LONG PagingAdapterResetting;struct{int HaltObserve;}GpuReset;struct{volatile LONG Slot1Retires,TwoPlaneLatches,RemovalLatches,HoldDropped,ReportedIds0,ReportedIds1,SwapFailures,SwapRetries,SwapRetryLatched,SwapRetryExhaustedReported,LastSwapFailureResult,ForeignErrors,Busy,NotVisible,S3BusyNotVisible,S3BusyNoRuntime,S3BusyBrokerRejected,S3BusyNotQualified,S3BusyTransport,TransportFailures,LastTransportResult,LastBrokerRefusal,LastRefusalCount,BrokerRefusals;APPLE_AGX_SCANOUT_LAYER LastRefusalRecords[2];}Mpo;struct{ULONG Valid;}MpoHold;volatile LONG MpoHoldLock;struct{volatile LONG EffectiveTransitions,LastEffectiveClearReason;}MpoGate;struct{ULONG Valid,Enabled;HANDLE hAllocation;}MpoPlanes[2];HIDDEN_COUNTS HiddenSource;volatile LONG64 MpoPublishTime100ns;struct{volatile LONG Owed;}Brightness;int DisplayActive;ULONG CommittedWidth,CommittedHeight,CommittedStride;struct{volatile LONG LastSourceAddressFormat,LastSourceAddressWidth,LastSourceAddressHeight,LayoutRefusals,GeometryRefusals,FormatRefusals,DeferredFlips;}DisplayModes;struct{struct{struct{ULONGLONG Base;}Local;}Topology;}Memory;} ADMISSION_CONTEXT;
+typedef struct {int SourceVisible;PDEVICE_OBJECT PhysicalDeviceObject;ADMISSION_DISPLAY_POWER DisplayPower;void*ScanoutRuntime;int InterfaceValid;struct{void*DeviceHandle;void(*DxgkCbNotifyInterrupt)(void*,DXGKARGCB_NOTIFY_INTERRUPT_DATA*);int(*DxgkCbQueueDpc)(void*);void(*DxgkCbNotifyDpc)(void*);NTSTATUS(*DxgkCbSynchronizeExecution)(void*,BOOLEAN(*)(void*),void*,ULONG,BOOLEAN*);}Interface;volatile LONG LastInterruptStatus,InterruptCount,InterruptAckCount,SchedulerDpcPending,RenderDpcFence,DpcCount,SchedulerInitialized,SchedulerFaulted;KSPIN_LOCK SchedulerLock;struct{ULONG CompletedFence,LastSubmittedFence,LastAbortedFence;}Scheduler,PagingScheduler;ULONG LiveAdditivePaging;volatile LONG PagingAdapterResetting;struct{int HaltObserve;}GpuReset;struct{volatile LONG Slot1Retires,TwoPlaneLatches,RemovalLatches,HoldDropped,ReportedIds0,ReportedIds1,SwapFailures,SwapRetries,SwapRetryLatched,SwapRetryExhaustedReported,LastSwapFailureResult,ForeignErrors,Busy,NotVisible,S3BusyNotVisible,S3BusyNoRuntime,S3BusyBrokerRejected,S3BusyNotQualified,S3BusyTransport,TransportFailures,LastTransportResult,LastBrokerRefusal,LastRefusalCount,BrokerRefusals;APPLE_AGX_SCANOUT_LAYER LastRefusalRecords[2];}Mpo;struct{ULONG Valid;}MpoHold;volatile LONG MpoHoldLock;struct{volatile LONG EffectiveTransitions,LastEffectiveClearReason;}MpoGate;struct{ULONG Valid,Enabled;HANDLE hAllocation;}MpoPlanes[2];HIDDEN_COUNTS HiddenSource;volatile LONG64 MpoPublishTime100ns;struct{volatile LONG Owed;}Brightness;int DisplayActive;ULONG CommittedWidth,CommittedHeight,CommittedStride;struct{volatile LONG LastSourceAddressFormat,LastSourceAddressWidth,LastSourceAddressHeight,LayoutRefusals,GeometryRefusals,FormatRefusals,DeferredFlips;}DisplayModes;struct{struct{struct{ULONGLONG Base;}Local;}Topology;}Memory;} ADMISSION_CONTEXT;
 static unsigned notifications,dpcs,notified_dpcs;static LONG64 last_address;static int last_type;static unsigned long long last_present_id;
 /* S2: every VSYNC_INFO2 entry of the last MPO notification. */
 static unsigned last_mpo_count,last_mpo_layer[2];static unsigned long long last_mpo_id[2];
@@ -91,6 +109,8 @@ static NTSTATUS sync_exec(void*d,BOOLEAN(*f)(void*),void*c,ULONG n,BOOLEAN*out){
 
 static void AdmissionBugcheckDisplayMap(ADMISSION_CONTEXT *c) { (void)c; }
 static void AdmissionBugcheckDisplayUnmap(ADMISSION_CONTEXT *c) { (void)c; }
+static VOID AdmissionDisplayPowerRenew(ADMISSION_CONTEXT *Context);
+static VOID AdmissionDisplayPowerWake(ADMISSION_CONTEXT *Context);
 static ADMISSION_SCANOUT_RUNTIME *AdmissionScanoutGet(ADMISSION_CONTEXT*c){return c?c->ScanoutRuntime:0;}
 static void setup(ADMISSION_CONTEXT*c,ADMISSION_SCANOUT_RUNTIME*r){memset(c,0,sizeof(*c));memset(r,0,sizeof(*r));c->ScanoutRuntime=r;c->InterfaceValid=1;c->Interface.DxgkCbSynchronizeExecution=sync_exec;c->Interface.DxgkCbNotifyDpc=notify_dpc;r->Panel.Visible=1;r->Timeline.Running=1;r->Timeline.Enabled=1;r->VsyncNotifyEnabled=1;fakeNow=10000000;fakeIrql=0;freed=flushed=timer_sets=0;c->Interface.DxgkCbNotifyInterrupt=notify;c->Interface.DxgkCbQueueDpc=queue;r->Adapter=c;r->IrqEnabled=1;r->Panel.Started=1;r->Panel.Scanout.Qualified=1;r->Panel.Scanout.AbiVersion=2;r->Panel.Scanout.Capabilities=APPLE_AGX_SCANOUT_V2_PRESENT_CAPABILITIES;r->Panel.Scanout.Io.Read32=read32;r->Panel.Scanout.Io.Read64=read64;r->Panel.Scanout.Io.Write32=write32;notifications=dpcs=0;last_address=0;irq=0;}
 static void pending(ADMISSION_SCANOUT_RUNTIME*r,unsigned seq,LONG64 address){r->PendingValid=1;r->PresentGate=1;r->PendingSequence=seq;r->PendingPhysicalAddress=address;r->Panel.Scanout.PresentPending=1;r->Panel.Scanout.PendingPresentSequence=seq;irq=APPLE_AGX_SCANOUT_IRQ_LATCHED;latch=seq;}

@@ -341,6 +341,8 @@ typedef struct _APPLE_AGX_SCANOUT_CLIENT {
   APPLE_AGX_SCANOUT_U64 PoolBytes;
   APPLE_AGX_SCANOUT_BOOL Qualified;
   APPLE_AGX_SCANOUT_BOOL PresentPending;
+  /* A BLANK was sent since Initialize: a present may be refused at once. */
+  APPLE_AGX_SCANOUT_BOOL BlankSent;
   /* D3D-FS1: format each present carries (the committed mode's) */
   APPLE_AGX_SCANOUT_U32 PresentFormat;
   /* rc106: geometry each present carries (the committed mode's); native

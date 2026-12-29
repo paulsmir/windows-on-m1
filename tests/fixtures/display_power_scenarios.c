@@ -5,11 +5,7 @@ typedef int DEVICE_POWER_STATE, POWER_ACTION;
 #define PowerDeviceD0 1
 #define PowerDeviceD1 2
 #define PowerDeviceD3 4
-#define Executive 0
 static void KeInitializeMutex(KMUTEX *m, ULONG l) { (void)l; *m = 0; }
-static int KeWaitForSingleObject(KMUTEX *m, int r, int k, int a, void *t) {
-  (void)r; (void)k; (void)a; (void)t; assert(*m == 0); *m = 1; return 0;
-}
 static int KeReleaseMutex(KMUTEX *m, int w) { (void)w; assert(*m == 1); *m = 0; return 0; }
 static unsigned records;
 static void AdmissionRecordDisplayPower(ADMISSION_CONTEXT *c) { (void)c; ++records; }
@@ -20,14 +16,16 @@ static void AdmissionScanoutMpoRetireSlot1(ADMISSION_CONTEXT *c, ULONG s) { (voi
 
 typedef struct {
   unsigned caps, state, power, dark, staged, result, commands, accesses, refuse;
-  unsigned blanks, ons, renews, auto_lights, presents;
-  APPLE_AGX_SCANOUT_U64 request, receipt, lease_ms;
+  unsigned blanks, ons, renews, auto_lights, presents, refused;
+  APPLE_AGX_SCANOUT_U64 request, receipt, lease_ms, offset;
   int never_latch;
 } BROKER;
 static BROKER b;
 static ADMISSION_CONTEXT c;
 static ADMISSION_SCANOUT_RUNTIME r;
 
+static int latch_inside;
+static void late_latch(void);
 /* m1n1's own clock: runs whether or not the guest does. */
 static void broker_tick(void) {
   if (b.power == APPLE_AGX_SCANOUT_DISPLAY_BLANK &&
@@ -64,6 +62,9 @@ static void broker_command(void) {
   } else {
     ++b.blanks;
     b.state = APPLE_AGX_SCANOUT_STATE_PENDING;
+    /* The latch on another processor: at once when nothing holds it back. */
+    if (latch_inside && fakeIrql < 3)
+      late_latch();
   }
 }
 static APPLE_AGX_SCANOUT_BOOL bread32(void *x, unsigned o, unsigned *v) {
@@ -96,6 +97,13 @@ static APPLE_AGX_SCANOUT_BOOL bwrite32(void *x, unsigned o, unsigned v) {
   case APPLE_AGX_SCANOUT_REG_DISPLAY_POWER: b.staged = v; return 1;
   case APPLE_AGX_SCANOUT_REG_COMMAND:
     if (v == APPLE_AGX_SCANOUT_CMD_PRESENT) {
+      b.result = APPLE_AGX_SCANOUT_BROKER_OK;
+      if (b.power == APPLE_AGX_SCANOUT_DISPLAY_BLANK) {
+        b.result = APPLE_AGX_SCANOUT_BROKER_DISPLAY_BLANK;
+        b.receipt = b.request;
+        ++b.refused;
+        return 1;
+      }
       ++b.presents;
       return 1;
     }
@@ -110,6 +118,8 @@ static APPLE_AGX_SCANOUT_BOOL bwrite64(void *x, unsigned o, APPLE_AGX_SCANOUT_U6
   ++b.accesses;
   if (o == APPLE_AGX_SCANOUT_MMIO_OFFSET + APPLE_AGX_SCANOUT_REG_REQUEST_SEQUENCE)
     b.request = v;
+  if (o == APPLE_AGX_SCANOUT_MMIO_OFFSET + APPLE_AGX_SCANOUT_REG_SURFACE_OFFSET)
+    b.offset = v;
   return 1;
 }
 static void isr(void) {
@@ -136,11 +146,13 @@ static void swap_ends(int latched) {
   }
   isr();
 }
+static void late_latch(void) { swap_ends(1); }
 static void swap_latches_meanwhile(void) {
   if (b.state == APPLE_AGX_SCANOUT_STATE_PENDING && !b.never_latch)
     swap_ends(1);
 }
-/* Guest time passes; the lease timer fires only while the guest runs. */
+/* Guest time passes: 0 the guest is dead, 1 it runs, 2 it takes interrupts
+ * and DPCs but runs no thread. */
 static void seconds(unsigned s, int guest_runs) {
   unsigned k;
   for (k = 1; k <= s; ++k) {
@@ -150,22 +162,28 @@ static void seconds(unsigned s, int guest_runs) {
       fakeIrql = 2;
       AdmissionScanoutDisplayLeaseDpc(&r.DisplayLeaseDpc, &r, 0, 0);
       fakeIrql = 0;
+      if (guest_runs == 1)
+        run_work();
     }
   }
 }
 static void boot(unsigned value, int capability) {
   setup(&c, &r);
   memset(&b, 0, sizeof(b));
+  fake_work = (IO_WORKITEM){0, 0, 0};
   delay_hook = 0;
   lease_sets = records = 0;
   b.state = APPLE_AGX_SCANOUT_STATE_ACTIVE;
   c.SourceVisible = 1;
+  c.DisplayActive = 1;
+  r.BlackReady = 1; r.BlackOffset = 0x200000;
   AdmissionDisplayPowerInitialize(&c);
   r.Panel.Visible = 1;
-  r.Panel.PoolBytes = r.Panel.Scanout.PoolBytes = APPLE_AGX_SCANOUT_J313_SURFACE_SIZE;
+  r.Panel.PoolBytes = r.Panel.Scanout.PoolBytes = 2 * APPLE_AGX_SCANOUT_J313_SURFACE_SIZE;
   assert(AppleAgxFixedPanelCommit(&r.Panel, 0, 0, 2560, 1600, 10240, APPLE_AGX_SCANOUT_FORMAT_BGRA8888) == AppleAgxFixedPanelOk);
   r.DeferredFormat = APPLE_AGX_SCANOUT_FORMAT_BGRA8888;
   r.Panel.Scanout.NextSequence = 100;
+  r.Panel.Scanout.Capabilities |= APPLE_AGX_SCANOUT_CAP_SCALED_SOURCE; /* black */
   if (capability)
     r.Panel.Scanout.Capabilities |= APPLE_AGX_SCANOUT_CAP_DISPLAY_POWER;
   r.Panel.Scanout.Io.Read32 = bread32;
@@ -179,16 +197,35 @@ static void boot(unsigned value, int capability) {
 #define MONITOR(d) AdmissionDisplayPowerSetChild(&c, 0u, d, 0)
 #define RECEIPT c.DisplayPower.Receipt
 static void lit(void) {
+  if (r.BlackSwap && b.power != APPLE_AGX_SCANOUT_DISPLAY_BLANK) { /* lit with black: nothing was held */
+    latch = b.request; irq = APPLE_AGX_SCANOUT_IRQ_LATCHED; isr();
+  }
   assert(!r.DisplayDark && r.Panel.Visible && !r.PresentGate && !r.Faulted &&
          !r.DisplayLeaseTimer.Armed && c.DisplayPower.Machine.State == AppleAgxDisplayPowerOn);
 }
-static void dark_state(int armed) {
-  MONITOR(PowerDeviceD3);
+static unsigned waits;
+static void checked_latch(void) {
   assert(r.DisplayDark && !r.Panel.Visible && r.PresentGate == 1 && b.blanks == 1);
-  swap_ends(1);
+  ++waits;
+  swap_latches_meanwhile();
+}
+static void dark_state(int armed) {
+  waits = 0;
+  delay_hook = checked_latch;
+  MONITOR(PowerDeviceD3);
+  delay_hook = 0;
+  assert(waits == 1 && c.DisplayPower.Machine.State == AppleAgxDisplayPowerBlank && RECEIPT.SwapLatches == 1);
   assert(!r.PresentGate && b.power == APPLE_AGX_SCANOUT_DISPLAY_BLANK && r.DisplayLeaseTimer.Armed == armed);
 }
 static void dark(void) { dark_state(1); }
+
+#define PICTURE ((HANDLE)&c)
+#define OLD_OFFSET 0x110000ULL
+/* A picture is on the panel, sent by an ordinary flip. */
+static void shown_before(void) {
+  r.LastAllocation = PICTURE; r.LastPrimaryAddress = 0x1500110000LL; r.BlackShown = 0;
+  AdmissionScanoutRetryRecordV2(&r, APPLE_AGX_FIXED_PANEL_SEGMENT_ID, OLD_OFFSET, APPLE_AGX_SCANOUT_FORMAT_BGRA8888, 1);
+}
 
 int main(void) {
   ULONG before[sizeof(RECEIPT) / 4];
@@ -197,7 +234,8 @@ int main(void) {
   boot(0, 1);
   memcpy(before, (void *)&RECEIPT, sizeof(before));
   MONITOR(PowerDeviceD3); AdmissionDisplayPowerVisibility(&c, 0); AdmissionDisplayPowerVisibility(&c, 1); MONITOR(PowerDeviceD0);
-  assert(!b.accesses && !records && !memcmp(before, (void *)&RECEIPT, sizeof(before))); lit();
+  AdmissionDisplayPowerCommit(&c, 1, 1); AdmissionDisplayPowerCommit(&c, 0, 1);
+  assert(!b.accesses && !records && !fake_work.Allocated && !memcmp(before, (void *)&RECEIPT, sizeof(before))); lit();
   puts("value off changes nothing PASS");
 
   /* Value on, broker without the capability: recorded, broker untouched. */
@@ -220,7 +258,6 @@ int main(void) {
   assert(RECEIPT.SwapLatches == 1 && c.DisplayPower.Machine.State == AppleAgxDisplayPowerBlank && b.commands == 1);
   seconds(60, 1);
   assert(b.power == APPLE_AGX_SCANOUT_DISPLAY_BLANK && b.dark && !b.auto_lights && RECEIPT.Renewals == 12);
-  assert(AdmissionScanoutSetVisible(&c, 1) == 0 && !r.Panel.Visible);
   r.Panel.DeferredValid = 1; r.DeferredPrimaryAddress = 0x1500110000LL;
   MONITOR(PowerDeviceD0);
   assert(b.ons == 1 && b.power == APPLE_AGX_SCANOUT_DISPLAY_ON && b.presents == 1 && r.PendingValid);
@@ -235,9 +272,19 @@ int main(void) {
   dark();
   seconds(19, 0); assert(b.dark);
   seconds(2, 0); assert(!b.dark && b.auto_lights == 1);
-  seconds(5, 1); assert(RECEIPT.LeasesLost == 1 && !r.DisplayLeaseTimer.Armed && !r.PresentGate);
+  { int n = RECEIPT.Events, w = (int)records; seconds(5, 1);
+    assert(RECEIPT.Events == n + 1 && (int)records == w + 1 && RECEIPT.Ring[n].Kind == ADMISSION_DISPLAY_POWER_EVENT_LEASE_LOST); }
+  seconds(30, 1); assert(b.blanks == 1);
+  assert(RECEIPT.LeasesLost == 1 && !r.DisplayLeaseTimer.Armed && !r.PresentGate);
   MONITOR(PowerDeviceD0); assert(b.ons == 1); lit();
   puts("guest hang: panel lit after the lease PASS");
+
+  /* Windows takes interrupts and DPCs but runs no thread: no renewal. */
+  boot(1, 1);
+  dark(); seconds(10, 1); assert(RECEIPT.Renewals == 2);
+  seconds(21, 2); assert(RECEIPT.Renewals == 2 && RECEIPT.RenewSkips == 3 && !b.dark && b.auto_lights == 1);
+  run_work(); assert(RECEIPT.LeasesLost == 1); AdmissionDisplayPowerVisibility(&c, 1); lit();
+  puts("no thread runs: panel lit after the lease PASS");
 
   /* Value 2: same, with the guest running and no renewals.  3 is off. */
   boot(2, 1);
@@ -250,7 +297,7 @@ int main(void) {
 
   /* The blank swap fails: the gate is free, nothing is retried as a flip. */
   boot(1, 1);
-  MONITOR(PowerDeviceD3); swap_ends(0);
+  MONITOR(PowerDeviceD3); swap_ends(0); /* the wait ended without it */
   assert(!r.PresentGate && !r.Faulted && !r.RetryArmed && !r.Panel.Scanout.PresentPending);
   MONITOR(PowerDeviceD0); assert(RECEIPT.SwapFailures == 1 && !b.ons); lit();
   puts("failed blank swap PASS");
@@ -268,8 +315,11 @@ int main(void) {
   /* ON refused: tried three times, then flips are shown anyway. */
   boot(1, 1);
   dark(); b.refuse = APPLE_AGX_SCANOUT_BROKER_BUSY;
-  MONITOR(PowerDeviceD0); assert(b.commands == 4 && RECEIPT.ForcedOns == 1); lit();
+  MONITOR(PowerDeviceD0); assert(b.commands == 4 && RECEIPT.ForcedOns == 1 && b.refused == 1); lit();
+  /* The refused picture holds nothing up and is not given up. */
+  AdmissionScanoutQueueDeferred(&c); assert(b.refused == 2 && !r.PresentGate && !b.presents);
   seconds(21, 1); assert(b.auto_lights == 1);
+  AdmissionScanoutQueueDeferred(&c); assert(b.presents == 1 && b.offset == r.BlackOffset);
   puts("refused on PASS");
 
   /* A flip that never ends keeps the gate: the panel stays lit; offered
@@ -281,10 +331,77 @@ int main(void) {
   AdmissionDisplayPowerVisibility(&c, 0); assert(b.blanks == 1);
   puts("busy blank leaves the panel lit PASS");
 
+  /* Without D0: a visible source, a plain commit and a commit with a flip
+   * bring the light; what Windows sends at the display-off does not. */
+  boot(1, 1); dark();
+  assert(AdmissionScanoutSetVisible(&c, 1) == 0 && !r.Panel.Visible);
+  AdmissionDisplayPowerVisibility(&c, 1); assert(b.ons == 1); lit();
+  seconds(60, 1); assert(!RECEIPT.Renewals && !b.auto_lights);
+  boot(1, 1); dark();
+  AdmissionDisplayPowerCommit(&c, 0, 0); AdmissionDisplayPowerCommit(&c, 1, 0); AdmissionDisplayPowerCommit(&c, 2, 0);
+  AdmissionDisplayPowerCommit(&c, 3, 0); AdmissionDisplayPowerVisibility(&c, 0);
+  assert(!b.ons && r.DisplayDark);
+  AdmissionDisplayPowerCommit(&c, 0, 1); assert(b.ons == 1); lit();
+  puts("light without D0 PASS");
+
+  /* Another screen became the only one while dark: off, path removed, visible.
+   * The panel stays dark whatever is sent, until it has a path again; then the
+   * old picture, whose memory is gone, is not shown. */
+  { int visible, back;
+    for (visible = 0; visible < 2; ++visible)
+      for (back = 0; back < 2; ++back) {
+        boot(1, 1); shown_before(); dark(); assert(r.Panel.DeferredValid && r.HeldRestored);
+        c.DisplayActive = 0;
+        if (visible) assert(AdmissionScanoutSetVisible(&c, 0) == 0);
+        AdmissionDisplayPowerCommit(&c, 0, 0);
+        AdmissionScanoutForget(&c, PICTURE, TRUE); assert(!r.Panel.DeferredValid);
+        assert(AdmissionScanoutSetVisible(&c, 1) == 0); AdmissionDisplayPowerVisibility(&c, 1);
+        AdmissionDisplayPowerCommit(&c, 0, 0);
+        if (back) MONITOR(PowerDeviceD0);
+        seconds(60, 1); assert(!b.ons && !b.presents && !b.auto_lights && r.DisplayDark && !r.Panel.Visible && b.dark);
+        c.DisplayActive = 1; AdmissionDisplayPowerCommit(&c, back ? 1 : 0, 1);
+        assert(b.ons == 1 && b.presents == 1 && b.offset == r.BlackOffset && r.BlackSwap && !r.DisplayDark);
+        latch = b.request; irq = APPLE_AGX_SCANOUT_IRQ_LATCHED; isr(); lit();
+        AdmissionScanoutQueueDeferred(&c); assert(b.presents == 1);
+      } }
+  puts("no path stays dark PASS");
+
+  /* With its memory still there, the picture itself comes back. */
+  boot(1, 1); shown_before(); dark(); AdmissionDisplayPowerVisibility(&c, 1);
+  assert(b.ons == 1 && b.presents == 1 && b.offset == OLD_OFFSET && !r.BlackSwap);
+  puts("the held picture lights PASS");
+
+  /* The transition commit is the same for off and on: a flip decides.  One
+   * that was committed before the monitor went off counts for nothing. */
+  boot(1, 1); r.Panel.Visible = 0; r.HiddenCommit = 1; r.HiddenFlipTime = 5; dark();
+  assert(!r.HiddenCommit && !r.HiddenFlipTime);
+  AdmissionScanoutNoteHiddenFlip(&c, &r); fakeIrql = 2; AdmissionScanoutDpc(&c); fakeIrql = 0; assert(!fake_work.Routine);
+  r.HiddenCommit = 1; AdmissionDisplayPowerCommit(&c, 1, 1); assert(!b.ons);
+  fakeIrql = 2; AdmissionScanoutDpc(&c); fakeIrql = 0; assert(!fake_work.Routine);
+  AdmissionScanoutNoteHiddenFlip(&c, &r); fakeIrql = 2; AdmissionScanoutDpc(&c); AdmissionScanoutDpc(&c); fakeIrql = 0;
+  run_work(); assert(b.ons == 1 && !r.DisplayDark && !r.Panel.Visible && !r.DisplayLeaseTimer.Armed);
+  puts("commit then flip lights PASS");
+
+  /* The latch comes while the command is still being issued: it is not lost
+   * (the interrupt waits for the synchronized routine). */
+  boot(1, 1); latch_inside = 1; delay_hook = swap_latches_meanwhile; MONITOR(PowerDeviceD3); latch_inside = 0; delay_hook = 0;
+  assert(RECEIPT.SwapLatches == 1 && !r.PresentGate && c.DisplayPower.Machine.State == AppleAgxDisplayPowerBlank);
+  puts("latch during the command PASS");
+
+  /* A new scan-out is lit: the off told to the old one is over. */
+  boot(1, 1); dark(); InterlockedIncrement(&c.DisplayPower.ScanoutGeneration); r.DisplayDark = 0; r.Panel.Visible = 1; b.power = b.dark = 0;
+  AdmissionDisplayPowerVisibility(&c, 0); assert(b.blanks == 1 && !RECEIPT.MonitorOff && !r.DisplayDark);
+  puts("new scan-out PASS");
+
   /* Teardown waits for the swap, then ends the renewals. */
   boot(1, 1);
+  dark(); r.Panel.Ownership = AppleAgxFixedPanelUnregistered;
+  fakeIrql = 2; AdmissionScanoutDisplayLeaseDpc(&r.DisplayLeaseDpc, &r, 0, 0); fakeIrql = 0; assert(fake_work.Routine);
+  assert(AdmissionScanoutStop(&c) == 0 && freed && !r.DisplayLeaseTimer.Armed && !fake_work.Allocated);
+  /* Only a swap the broker never ends still refuses the stop. */
+  boot(1, 1);
   MONITOR(PowerDeviceD3); r.Panel.Ownership = AppleAgxFixedPanelUnregistered;
-  assert(AdmissionScanoutStop(&c) == STATUS_DEVICE_BUSY && !freed && !r.DisplayLeaseTimer.Armed);
+  assert(AdmissionScanoutStop(&c) == STATUS_DEVICE_BUSY && !freed);
   swap_ends(1); assert(AdmissionScanoutStop(&c) == 0 && freed);
   puts("teardown PASS");
 

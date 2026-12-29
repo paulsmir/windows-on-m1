@@ -466,7 +466,12 @@ typedef int KTIMER, KDPC;
 #define KeCancelTimer(p) ((void)(p),1)
 #define KeRemoveQueueDpc(p) ((void)(p),1)
 #define KeFlushQueuedDpcs() ((void)0)
+typedef void *PIO_WORKITEM; typedef int KEVENT; /* Wom1DisplayPower is off here */
+#define NotificationEvent 0
+#define KeInitializeEvent(e,k,s) (*(e)=(s))
+#define IoAllocateWorkItem(d) ((void)(d),(PIO_WORKITEM)0)
 /* PRODUCTION_SCANOUT_RUNTIME */
+static void AdmissionScanoutDisplayWorkDrain(ADMISSION_SCANOUT_RUNTIME *r) {assert(r->DisplayWork == NULL);}
 static void AdmissionScanoutTimerDpc(void) {}
 static void AdmissionScanoutDisplayLeaseDpc(void) {}
 static void AdmissionScanoutVsyncRecord(ADMISSION_SCANOUT_RUNTIME *r, ULONG k, NTSTATUS s) {(void)r;(void)k;(void)s;}

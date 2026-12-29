@@ -469,6 +469,9 @@ int main(int argc, char **argv) {
     visibility(0); visibility(1); refresh(); assert(shows(NEW)); settled();
     /* The primary is LayerIndex 0, the top plane.  The call shows it alone,
      * and a later flip of it does not bring the other plane back. */
+    /* A dark panel takes no two-plane commit even if it counts as visible. */
+    boot(1); assert(!set3(OLD, 60, THIRD, 61)); refresh(); r.DisplayDark = 1;
+    { unsigned n = b.presents; assert(!set3(NEW, 62, THIRD, 63)); refresh(); assert(b.presents == n && last_mpo_count == 2 && last_mpo_id[0] == 62 && last_mpo_id[1] == 63); }
     boot(1); assert(!set3(OLD, 60, THIRD, 61)); refresh(); assert(b.shown.count == 2 && b.shown.offset[0] == THIRD - BASE && b.shown.offset[1] == OLD - BASE);
     visibility(0); assert(black()); visibility(1); refresh(); assert(shows(OLD)); settled();
     visibility(0); mode_commit(); assert(!set3(NEW, 62, THIRD, 63)); refresh(); assert(last_mpo_count == 2 && last_mpo_id[0] == 62 && last_mpo_id[1] == 63);
@@ -514,6 +517,8 @@ int main(int argc, char **argv) {
   boot(layers); assert(!flip(OLD, 0, 10)); refresh();
   r.DisplayDark = 1; (void)AppleAgxFixedPanelSetVisible(&r.Panel, 0, 0);
   assert(!flip(NEW, 1, 80)); refresh(); assert(last_present_id == 80 && b.presents == 1);
+  /* Dark counts by itself, whatever the panel's visibility says. */
+  r.Panel.Visible = 1; assert(!flip(NEW, 1, 79)); refresh(); assert(last_present_id == 79 && b.presents == 1); r.Panel.Visible = 0;
   visibility(1); assert(!r.Panel.Visible);
   { ULONGLONG t = fakeNow; visibility(0); assert(fakeNow == t && !c.HiddenSource.BlackTimeouts); }
   refresh(); assert(b.presents == 1);

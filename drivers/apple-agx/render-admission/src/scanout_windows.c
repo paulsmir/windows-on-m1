@@ -12,6 +12,9 @@
 static KDEFERRED_ROUTINE AdmissionScanoutTimerDpc;
 static KSYNCHRONIZE_ROUTINE AdmissionScanoutVsyncControl;
 static KDEFERRED_ROUTINE AdmissionScanoutDisplayLeaseDpc;
+static IO_WORKITEM_ROUTINE AdmissionScanoutDisplayWorker;
+static KSYNCHRONIZE_ROUTINE AdmissionScanoutDisplaySync;
+static KSYNCHRONIZE_ROUTINE AdmissionScanoutDisplayShowSync;
 static KSYNCHRONIZE_ROUTINE AdmissionScanoutSettleSync;
 static KSYNCHRONIZE_ROUTINE AdmissionScanoutHideSync;
 static ULONGLONG AdmissionScanoutTime100ns(void);
@@ -109,8 +112,21 @@ typedef struct _ADMISSION_SCANOUT_RUNTIME {
   volatile LONG DisplaySwap;
   volatile LONG64 DisplaySwapSequence;
   volatile LONG DisplayDark;
+  /* While dark: what Panel.Visible becomes with the light (device IRQL). */
+  BOOLEAN DisplayShown;
+  /* The panel was lit with no picture held: black is owed, or the broker
+   * would show its last picture, whose memory may be another's by now.  Any
+   * picture that goes out settles it. */
+  volatile LONG DisplayOwesBlack;
+  BOOLEAN DisplayBlankAsked; /* this dark time got as far as the broker */
   KTIMER DisplayLeaseTimer;
   KDPC DisplayLeaseDpc;
+  /* Renewals and a wake asked for by a flip run here.  DisplayWorkQueued and
+   * the event change under TimerLock.  NULL while the value is off. */
+  PIO_WORKITEM DisplayWork;
+  BOOLEAN DisplayWorkQueued;
+  KEVENT DisplayWorkIdle;
+  volatile LONG DisplayRenewDue;
   /* Show without a visibility call (REG_DWORD Wom1ShowAfterFlipMs, 0 = off).
    * EXP3273: at a wake dxgkrnl commits, programs and flips a hidden source
    * and sent no SetVidPnSourceVisibility(TRUE) for 2.1 s.  HiddenCommit: a
@@ -737,6 +753,10 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStart(
   KeInitializeSpinLock(&runtime->TimerLock);
   KeInitializeTimer(&runtime->VsyncTimer);
   KeInitializeDpc(&runtime->VsyncDpc, AdmissionScanoutTimerDpc, runtime);
+  /* Here, because Stop also ends a start that got no further than REGISTER. */
+  KeInitializeTimer(&runtime->DisplayLeaseTimer);
+  KeInitializeDpc(&runtime->DisplayLeaseDpc, AdmissionScanoutDisplayLeaseDpc,
+                  runtime);
   runtime->Timeline.Running = APPLE_AGX_SCANOUT_TRUE;
   runtime->Timeline.Enabled = APPLE_AGX_SCANOUT_TRUE;
   runtime->VsyncNotifyEnabled = 1;
@@ -903,10 +923,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStart(
     ULONG value = AdmissionScanoutSwitchValue(Context, L"Wom1DisplayPower", 0u);
     runtime->DisplayPowerEnabled = value == 1u || value == 2u ? TRUE : FALSE;
     runtime->DisplayLeaseRenew = value == 1u ? TRUE : FALSE;
+    /* Without the item no renewal is made: the light is back after a lease. */
+    if (runtime->DisplayPowerEnabled) {
+      KeInitializeEvent(&runtime->DisplayWorkIdle, NotificationEvent, TRUE);
+      runtime->DisplayWork = IoAllocateWorkItem(Context->PhysicalDeviceObject);
+    }
   }
-  KeInitializeTimer(&runtime->DisplayLeaseTimer);
-  KeInitializeDpc(&runtime->DisplayLeaseDpc, AdmissionScanoutDisplayLeaseDpc,
-                  runtime);
   InterlockedIncrement(&Context->DisplayPower.ScanoutGeneration);
   /* Physical latch retirement is an internal runtime requirement, including
    * initial modeset before Windows subscribes to VSync notifications. */
@@ -926,6 +948,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStart(
 #endif
   return STATUS_SUCCESS;
 }
+
+static VOID AdmissionScanoutDisplayWorkDrain(ADMISSION_SCANOUT_RUNTIME *Runtime);
 
 /* RQ-1 (EXP3181): RemoveDevice runs this before any refusal. The same
  * steps as the head of AdmissionScanoutStop, without its BUSY returns:
@@ -955,6 +979,7 @@ _Use_decl_annotations_ VOID AdmissionScanoutQuiesce(ADMISSION_CONTEXT *Context) 
     (void)KeCancelTimer(&runtime->DisplayLeaseTimer);
     KeReleaseSpinLock(&runtime->TimerLock, oldIrql);
     KeFlushQueuedDpcs();
+    AdmissionScanoutDisplayWorkDrain(runtime);
     InterlockedExchange(&runtime->RetryArmed, 0);
   }
   AdmissionMpoPublishStop(Context);
@@ -1003,6 +1028,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStop(
     KeReleaseSpinLock(&runtime->TimerLock, oldIrql);
     /* No rearm is possible once Stopping is published under TimerLock. */
     KeFlushQueuedDpcs();
+    AdmissionScanoutDisplayWorkDrain(runtime);
     if (!NT_SUCCESS(status) || !done)
       return STATUS_DEVICE_BUSY;
   }
@@ -1450,6 +1476,7 @@ _Use_decl_annotations_ static BOOLEAN AdmissionScanoutVisibleSync(PVOID Opaque) 
     return FALSE;
   runtime = args->Runtime;
   context = runtime->Adapter;
+  runtime->DisplayShown = args->Visible;
   if (AppleAgxFixedPanelSetVisible(
           &runtime->Panel, 0u,
           args->Visible && InterlockedCompareExchange(&runtime->DisplayDark, 0,
@@ -1715,8 +1742,10 @@ static NTSTATUS AdmissionScanoutMpoQueueHeld(
   InterlockedExchange64(&Runtime->PendingQueuedTime100ns,
                         (LONG64)AdmissionScanoutTime100ns());
   /* AppleAgxFixedPanelQueueCommitLayers's state checks; visibility only
-   * for a flip (the slot-1 retirement runs while the source is hidden). */
+   * for a flip (the slot-1 retirement runs while the source is hidden).
+   * Nothing is committed to a dark panel. */
   if (!Runtime->Panel.Started || !Runtime->Panel.Committed ||
+      InterlockedCompareExchange(&Runtime->DisplayDark, 0, 0) != 0 ||
       (RequireVisible && !Runtime->Panel.Visible))
     result = AppleAgxScanoutNotQualified;
   else
@@ -1795,9 +1824,10 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutMpoCommit(
     InterlockedIncrement(&Context->Mpo.S3BusyNoRuntime);
     return STATUS_DEVICE_BUSY;
   }
-  /* A hidden source (EXP3273): kept for the show and reported at the next
-   * vsync.  Refused until then, dxgkrnl waits for it and times out. */
-  if (!Context->SourceVisible || !runtime->Panel.Visible) {
+  /* A hidden source (EXP3273) or a dark panel: kept for the show and reported
+   * at the next vsync.  Refused until then, dxgkrnl waits and times out. */
+  if (!Context->SourceVisible || !runtime->Panel.Visible ||
+      InterlockedCompareExchange(&runtime->DisplayDark, 0, 0) != 0) {
     ULONG index;
     InterlockedIncrement(&Context->Mpo.NotVisible);
     if (!AdmissionScanoutCompleteHidden(Context, runtime, Completion,
@@ -1818,6 +1848,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutMpoCommit(
     InterlockedIncrement(&Context->Mpo.Busy);
     return STATUS_DEVICE_BUSY;
   }
+  InterlockedExchange(&runtime->DisplayOwesBlack, 0);
   return AdmissionScanoutMpoQueueHeld(Context, runtime, Records, Count,
                                       Completion, PrimaryAddress, TRUE,
                                       &Context->Mpo.BrokerRefusals);
@@ -2072,6 +2103,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutQueuePresent(
 #endif
     return STATUS_DEVICE_BUSY;
   }
+  InterlockedExchange(&runtime->DisplayOwesBlack, 0);
   InterlockedExchange64(
       &runtime->PendingPhysicalAddress,
       Args->PrimaryAddress.QuadPart);
@@ -2347,6 +2379,10 @@ _Use_decl_annotations_ BOOLEAN AdmissionScanoutPresentGateFree(
 /* All timeline and receipt writes are serialized at the adapter's DIRQL.
  * TimerLock only serializes PASSIVE/DPC timer scheduling and teardown;
  * the ISR never acquires it. First32 receipts are immutable, last32 roll. */
+static BOOLEAN AdmissionScanoutDisplayWakeAsked(
+    ADMISSION_SCANOUT_RUNTIME *Runtime);
+static BOOLEAN AdmissionScanoutDisplayWorkQueue(
+    ADMISSION_SCANOUT_RUNTIME *Runtime);
 
 /* ---- RQ-1: a swap that fails after acceptance is retried, not fatal ----
  * (investigation/analysis/RQ-1-scanout-failed-swap-retry.md).  The broker
@@ -2510,6 +2546,8 @@ static VOID AdmissionScanoutQueueHeld(ADMISSION_CONTEXT *Context,
     queued = result == AppleAgxFixedPanelOk ? TRUE : FALSE;
     busy = result == AppleAgxFixedPanelPresentPending ? TRUE : FALSE;
   }
+  if (queued)
+    InterlockedExchange(&Runtime->DisplayOwesBlack, 0);
   if (!queued) {
     InterlockedExchange64(&Runtime->PendingPhysicalAddress, 0);
     if (busy && count == 0) {
@@ -2616,6 +2654,7 @@ static VOID AdmissionScanoutSettle(ADMISSION_CONTEXT *Context,
                                    ADMISSION_SCANOUT_RUNTIME *Runtime) {
   const BOOLEAN visible = Runtime->Panel.Visible ? TRUE : FALSE;
   BOOLEAN removal = FALSE;
+  BOOLEAN black = FALSE;
   if (InterlockedCompareExchange(&Runtime->IrqEnabled, 0, 0) == 0 ||
       InterlockedCompareExchange(&Runtime->Stopping, 0, 0) != 0 ||
       InterlockedCompareExchange(&Runtime->DisplayDark, 0, 0) != 0 ||
@@ -2623,8 +2662,14 @@ static VOID AdmissionScanoutSettle(ADMISSION_CONTEXT *Context,
     return;
   if (visible) {
     if (InterlockedCompareExchange(&Runtime->HeldCount, 0, 0) == 0 &&
-        !Runtime->Panel.DeferredValid)
-      return;
+        !Runtime->Panel.DeferredValid) {
+      if (InterlockedCompareExchange(&Runtime->DisplayOwesBlack, 0, 0) == 0 ||
+          InterlockedCompareExchange(&Runtime->BlackShown, 0, 0) != 0 ||
+          InterlockedCompareExchange(&Runtime->BlackTries, 0, 0) >=
+              ADMISSION_SCANOUT_BLACK_TRIES)
+        return;
+      black = TRUE;
+    }
   } else if (!Runtime->BlackReady ||
              InterlockedCompareExchange(&Runtime->BlackShown, 0, 0) != 0) {
     return;
@@ -2638,7 +2683,7 @@ static VOID AdmissionScanoutSettle(ADMISSION_CONTEXT *Context,
   }
   if (InterlockedCompareExchange(&Runtime->PresentGate, 1, 0) != 0)
     return;
-  if (visible || removal)
+  if (removal || (visible && !black))
     AdmissionScanoutQueueHeld(Context, Runtime);
   else
     AdmissionScanoutQueueBlack(Context, Runtime);
@@ -2652,20 +2697,15 @@ _Use_decl_annotations_ static BOOLEAN AdmissionScanoutSettleSync(PVOID Opaque) {
   return TRUE;
 }
 
-/* The hide, serialized with the ISR.  Unless a newer picture is held already,
- * the one leaving the panel is kept: dxgkrnl may show the source again
- * without programming it.  Of two planes the primary is kept. */
-_Use_decl_annotations_ static BOOLEAN AdmissionScanoutHideSync(PVOID Opaque) {
-  ADMISSION_SCANOUT_RUNTIME *runtime = Opaque;
-  ADMISSION_CONTEXT *context;
-  LONG64 address;
-  LONG kind;
-  if (runtime == NULL)
-    return FALSE;
-  context = runtime->Adapter;
-  kind = InterlockedCompareExchange(&runtime->RetryKind, 0, 0);
-  InterlockedExchange(&runtime->BlackTries, 0);
-  address = InterlockedCompareExchange64(&runtime->LastPrimaryAddress, 0, 0);
+/* Unless a newer picture is held already, the one leaving the panel is kept:
+ * dxgkrnl may show the source again without programming it.  Of two planes the
+ * primary is kept.  AdmissionScanoutForget drops it when its memory goes.
+ * Device IRQL. */
+static VOID AdmissionScanoutKeepShown(ADMISSION_CONTEXT *context,
+                                      ADMISSION_SCANOUT_RUNTIME *runtime) {
+  const LONG kind = InterlockedCompareExchange(&runtime->RetryKind, 0, 0);
+  const LONG64 address =
+      InterlockedCompareExchange64(&runtime->LastPrimaryAddress, 0, 0);
   if (InterlockedCompareExchange(&runtime->BlackShown, 0, 0) == 0 &&
       InterlockedCompareExchange(&runtime->HeldCount, 0, 0) == 0 &&
       !runtime->Panel.DeferredValid && kind != ADMISSION_SCANOUT_RETRY_NONE &&
@@ -2687,6 +2727,19 @@ _Use_decl_annotations_ static BOOLEAN AdmissionScanoutHideSync(PVOID Opaque) {
     }
     InterlockedExchange(&runtime->HeldRestored, 1);
   }
+}
+
+/* The hide, serialized with the ISR.  A dark panel shows no picture; the last
+ * one was kept when it went dark. */
+_Use_decl_annotations_ static BOOLEAN AdmissionScanoutHideSync(PVOID Opaque) {
+  ADMISSION_SCANOUT_RUNTIME *runtime = Opaque;
+  ADMISSION_CONTEXT *context;
+  if (runtime == NULL)
+    return FALSE;
+  context = runtime->Adapter;
+  InterlockedExchange(&runtime->BlackTries, 0);
+  if (InterlockedCompareExchange(&runtime->DisplayDark, 0, 0) == 0)
+    AdmissionScanoutKeepShown(context, runtime);
   AdmissionScanoutSettle(context, runtime);
   return TRUE;
 }
@@ -3386,6 +3439,9 @@ _Use_decl_annotations_ VOID AdmissionScanoutDpc(ADMISSION_CONTEXT *Context) {
           Context->Interface.DeviceHandle, AdmissionScanoutVsyncDpcReceipt,
           runtime, 0u, &done)) && done)
     AdmissionScanoutScheduleTimer(runtime);
+  /* A flip after a commit on a dark panel: the light needs PASSIVE_LEVEL. */
+  if (AdmissionScanoutDisplayWakeAsked(runtime))
+    (void)AdmissionScanoutDisplayWorkQueue(runtime);
   KeReleaseSpinLock(&runtime->TimerLock, oldIrql);
 }
 
@@ -3529,49 +3585,209 @@ _Use_decl_annotations_ BOOLEAN AdmissionScanoutDisplayPowerAdvertised(
   return runtime != NULL && runtime->DisplayPowerEnabled &&
                  runtime->Panel.Started &&
                  InterlockedCompareExchange(&runtime->Stopping, 0, 0) == 0 &&
+                 runtime->BlackReady && /* what to light it with */
                  AppleAgxScanoutDisplayPowerAdvertised(&runtime->Panel.Scanout)
              ? TRUE
              : FALSE;
 }
 
-/* While dark: renew the broker's lease under the present gate.  A guest that
- * stops running stops renewing, and the broker lights the panel.  A busy gate
- * skips one renewal.  A lost lease (the broker lit the panel) ends the
- * renewals; flips stay deferred until the monitor is switched on. */
-_Use_decl_annotations_ static VOID AdmissionScanoutDisplayLeaseDpc(
-    KDPC *Dpc, PVOID Opaque, PVOID Arg1, PVOID Arg2) {
-  ADMISSION_SCANOUT_RUNTIME *runtime = Opaque;
-  ADMISSION_DISPLAY_POWER_RECEIPT *receipt;
+typedef struct _ADMISSION_SCANOUT_DISPLAY_ARGS {
+  ADMISSION_SCANOUT_RUNTIME *Runtime;
+  ULONG Argument;
+  BOOLEAN Asked; /* FALSE: the gate was busy, the broker was not asked */
+  APPLE_AGX_SCANOUT_BOOL Pending;
+  APPLE_AGX_SCANOUT_RESULT Result;
+} ADMISSION_SCANOUT_DISPLAY_ARGS;
+
+/* One display-power command under the present gate, serialized with the
+ * interrupt: the latch cannot come before the blank swap is recorded, and no
+ * tick shows the source while the panel goes dark.  A blank swap keeps the
+ * gate until its latch or failure. */
+_Use_decl_annotations_ static BOOLEAN AdmissionScanoutDisplaySync(
+    PVOID Opaque) {
+  ADMISSION_SCANOUT_DISPLAY_ARGS *args = Opaque;
+  ADMISSION_SCANOUT_RUNTIME *runtime = args->Runtime;
   APPLE_AGX_SCANOUT_U64 sequence = 0ULL;
+
+  args->Asked = FALSE;
+  args->Pending = APPLE_AGX_SCANOUT_FALSE;
+  args->Result = AppleAgxScanoutBusy;
+  /* From the first try on flips are held, so the gate comes free.  What asked
+   * for a picture before the monitor went off asks for none now. */
+  if (args->Argument == APPLE_AGX_SCANOUT_DISPLAY_BLANK &&
+      InterlockedExchange(&runtime->DisplayDark, 1) == 0) {
+    runtime->DisplayShown = runtime->Panel.Visible ? TRUE : FALSE;
+    AdmissionScanoutKeepShown(runtime->Adapter, runtime);
+    InterlockedExchange(&runtime->DisplayOwesBlack, 0);
+    runtime->DisplayBlankAsked = FALSE;
+    (void)AppleAgxFixedPanelSetVisible(&runtime->Panel, 0u,
+                                       APPLE_AGX_SCANOUT_FALSE);
+    InterlockedExchange(&runtime->HiddenCommit, 0);
+    InterlockedExchange64(&runtime->HiddenFlipTime, 0);
+  }
+  /* Without interrupts a blank swap's latch would never free the gate. */
+  if (InterlockedCompareExchange(&runtime->Stopping, 0, 0) != 0 ||
+      InterlockedCompareExchange(&runtime->IrqEnabled, 0, 0) == 0 ||
+      InterlockedCompareExchange(&runtime->PresentGate, 1, 0) != 0)
+    return TRUE;
+  args->Asked = TRUE;
+  if (args->Argument == APPLE_AGX_SCANOUT_DISPLAY_BLANK)
+    runtime->DisplayBlankAsked = TRUE;
+  args->Result = AppleAgxScanoutQueueDisplayPower(
+      &runtime->Panel.Scanout, (APPLE_AGX_SCANOUT_U32)args->Argument,
+      &sequence, &args->Pending);
+  if (args->Result == AppleAgxScanoutOk && args->Pending) {
+    InterlockedExchange64(&runtime->DisplaySwapSequence, (LONG64)sequence);
+    InterlockedExchange(&runtime->DisplaySwap,
+                        (LONG)ADMISSION_DISPLAY_POWER_SWAP_PENDING);
+  } else {
+    InterlockedExchange(&runtime->PresentGate, 0);
+  }
+  return TRUE;
+}
+
+static APPLE_AGX_SCANOUT_RESULT AdmissionScanoutDisplayCommand(
+    ADMISSION_SCANOUT_RUNTIME *Runtime, ULONG Argument, BOOLEAN *Asked,
+    APPLE_AGX_SCANOUT_BOOL *Pending) {
+  ADMISSION_SCANOUT_DISPLAY_ARGS args;
+  BOOLEAN done = FALSE;
+
+  args.Runtime = Runtime;
+  args.Argument = Argument;
+  args.Asked = FALSE;
+  args.Pending = APPLE_AGX_SCANOUT_FALSE;
+  args.Result = AppleAgxScanoutTransportFailed;
+  if (!NT_SUCCESS(Runtime->Adapter->Interface.DxgkCbSynchronizeExecution(
+          Runtime->Adapter->Interface.DeviceHandle,
+          AdmissionScanoutDisplaySync, &args, 0u, &done)) ||
+      !done)
+    return AppleAgxScanoutTransportFailed;
+  *Asked = args.Asked;
+  *Pending = args.Pending;
+  return args.Result;
+}
+
+/* Windows asked for a picture while the panel is dark: a source mode was
+ * committed after the monitor went off and a flip followed it. */
+static BOOLEAN AdmissionScanoutDisplayWakeAsked(
+    ADMISSION_SCANOUT_RUNTIME *Runtime) {
+  return InterlockedCompareExchange(&Runtime->DisplayDark, 0, 0) != 0 &&
+                 InterlockedCompareExchange(&Runtime->HiddenCommit, 0, 0) !=
+                     0 &&
+                 InterlockedCompareExchange64(&Runtime->HiddenFlipTime, 0,
+                                              0) != 0
+             ? TRUE
+             : FALSE;
+}
+
+_Use_decl_annotations_ BOOLEAN AdmissionScanoutDisplayWakeDue(
+    ADMISSION_CONTEXT *Context) {
+  ADMISSION_SCANOUT_RUNTIME *runtime = AdmissionScanoutGet(Context);
+  return runtime != NULL && AdmissionScanoutDisplayWakeAsked(runtime) ? TRUE
+                                                                      : FALSE;
+}
+
+/* The renewal is made by a system worker at PASSIVE_LEVEL, never by the timer
+ * DPC itself: a Windows that still takes interrupts but runs no threads must
+ * lose the lease.  A busy gate skips one renewal.  Returns TRUE when the
+ * lease was lost (the broker lit the panel): renewals end, flips stay held
+ * until Windows asks for the picture. */
+_Use_decl_annotations_ BOOLEAN AdmissionScanoutDisplayPowerRenew(
+    ADMISSION_CONTEXT *Context) {
+  ADMISSION_SCANOUT_RUNTIME *runtime = AdmissionScanoutGet(Context);
+  ADMISSION_DISPLAY_POWER_RECEIPT *receipt = &Context->DisplayPower.Receipt;
   APPLE_AGX_SCANOUT_BOOL pending = APPLE_AGX_SCANOUT_FALSE;
   APPLE_AGX_SCANOUT_RESULT result;
+  BOOLEAN asked = FALSE;
 
-  UNREFERENCED_PARAMETER(Dpc);
-  UNREFERENCED_PARAMETER(Arg1);
-  UNREFERENCED_PARAMETER(Arg2);
-  if (runtime == NULL || runtime->Adapter == NULL ||
-      InterlockedCompareExchange(&runtime->Stopping, 0, 0) != 0 ||
+  if (runtime == NULL ||
       InterlockedCompareExchange(&runtime->DisplayDark, 0, 0) == 0)
-    return;
-  receipt = &runtime->Adapter->DisplayPower.Receipt;
-  if (InterlockedCompareExchange(&runtime->PresentGate, 1, 0) != 0) {
-    InterlockedIncrement(&receipt->RenewSkips);
-    return;
-  }
-  result = AppleAgxScanoutQueueDisplayPower(&runtime->Panel.Scanout,
-                                            APPLE_AGX_SCANOUT_DISPLAY_RENEW,
-                                            &sequence, &pending);
-  InterlockedExchange(&runtime->PresentGate, 0);
+    return FALSE;
+  result = AdmissionScanoutDisplayCommand(
+      runtime, APPLE_AGX_SCANOUT_DISPLAY_RENEW, &asked, &pending);
   if (result == AppleAgxScanoutOk) {
     InterlockedIncrement(&receipt->Renewals);
+  } else if (result == AppleAgxScanoutBusy) {
+    InterlockedIncrement(&receipt->RenewSkips);
   } else if (result == AppleAgxScanoutBrokerRejected &&
              runtime->Panel.Scanout.LastBrokerResult ==
                  APPLE_AGX_SCANOUT_BROKER_DISPLAY_LEASE_LOST) {
     InterlockedIncrement(&receipt->LeasesLost);
     (void)KeCancelTimer(&runtime->DisplayLeaseTimer);
+    return TRUE;
   } else {
     InterlockedIncrement(&receipt->RenewFailures);
   }
+  return FALSE;
+}
+
+_Use_decl_annotations_ static VOID AdmissionScanoutDisplayWorker(
+    PDEVICE_OBJECT DeviceObject, PVOID Opaque) {
+  ADMISSION_SCANOUT_RUNTIME *runtime = Opaque;
+  KIRQL oldIrql;
+
+  UNREFERENCED_PARAMETER(DeviceObject);
+  if (runtime == NULL)
+    return;
+  if (InterlockedExchange(&runtime->DisplayRenewDue, 0) != 0)
+    AdmissionDisplayPowerRenew(runtime->Adapter);
+  if (AdmissionScanoutDisplayWakeAsked(runtime))
+    AdmissionDisplayPowerWake(runtime->Adapter);
+  /* The last access to the runtime: the drain waits for the event and then
+   * takes this lock. */
+  KeAcquireSpinLock(&runtime->TimerLock, &oldIrql);
+  runtime->DisplayWorkQueued = FALSE;
+  KeSetEvent(&runtime->DisplayWorkIdle, IO_NO_INCREMENT, FALSE);
+  KeReleaseSpinLock(&runtime->TimerLock, oldIrql);
+}
+
+/* TimerLock held.  Nothing is queued once Stopping is published. */
+static BOOLEAN AdmissionScanoutDisplayWorkQueue(
+    ADMISSION_SCANOUT_RUNTIME *Runtime) {
+  if (Runtime->DisplayWork == NULL || Runtime->DisplayWorkQueued ||
+      InterlockedCompareExchange(&Runtime->Stopping, 0, 0) != 0)
+    return FALSE;
+  Runtime->DisplayWorkQueued = TRUE;
+  KeClearEvent(&Runtime->DisplayWorkIdle);
+  IoQueueWorkItem(Runtime->DisplayWork, AdmissionScanoutDisplayWorker,
+                  CriticalWorkQueue, Runtime);
+  return TRUE;
+}
+
+/* PASSIVE_LEVEL, after Stopping was published and the DPCs were flushed. */
+static VOID AdmissionScanoutDisplayWorkDrain(
+    ADMISSION_SCANOUT_RUNTIME *Runtime) {
+  PIO_WORKITEM work = Runtime->DisplayWork;
+  KIRQL oldIrql;
+
+  if (work == NULL)
+    return;
+  (void)KeWaitForSingleObject(&Runtime->DisplayWorkIdle, Executive, KernelMode,
+                              FALSE, NULL);
+  KeAcquireSpinLock(&Runtime->TimerLock, &oldIrql);
+  Runtime->DisplayWork = NULL;
+  KeReleaseSpinLock(&Runtime->TimerLock, oldIrql);
+  IoFreeWorkItem(work);
+}
+
+/* While dark: asks the worker for one renewal.  A worker still queued since
+ * the last period did not run: no renewal. */
+_Use_decl_annotations_ static VOID AdmissionScanoutDisplayLeaseDpc(
+    KDPC *Dpc, PVOID Opaque, PVOID Arg1, PVOID Arg2) {
+  ADMISSION_SCANOUT_RUNTIME *runtime = Opaque;
+  KIRQL oldIrql;
+
+  UNREFERENCED_PARAMETER(Dpc);
+  UNREFERENCED_PARAMETER(Arg1);
+  UNREFERENCED_PARAMETER(Arg2);
+  if (runtime == NULL || runtime->Adapter == NULL ||
+      InterlockedCompareExchange(&runtime->DisplayDark, 0, 0) == 0)
+    return;
+  KeAcquireSpinLock(&runtime->TimerLock, &oldIrql);
+  InterlockedExchange(&runtime->DisplayRenewDue, 1);
+  if (!AdmissionScanoutDisplayWorkQueue(runtime))
+    InterlockedIncrement(&runtime->Adapter->DisplayPower.Receipt.RenewSkips);
+  KeReleaseSpinLock(&runtime->TimerLock, oldIrql);
 }
 
 /* Under TimerLock, so a stopping scan-out is never armed (Quiesce and Stop
@@ -3597,10 +3813,9 @@ _Use_decl_annotations_ ULONG AdmissionScanoutDisplayPowerSubmit(
     ADMISSION_CONTEXT *Context, ULONG Argument) {
   ADMISSION_SCANOUT_RUNTIME *runtime = AdmissionScanoutGet(Context);
   APPLE_AGX_SCANOUT_RESULT result;
-  APPLE_AGX_SCANOUT_U64 sequence = 0ULL;
   APPLE_AGX_SCANOUT_BOOL pending = APPLE_AGX_SCANOUT_FALSE;
+  BOOLEAN asked = FALSE;
   LARGE_INTEGER interval;
-  KIRQL oldIrql;
   ULONG waited;
 
   if (!AdmissionScanoutDisplayPowerAdvertised(Context) ||
@@ -3609,38 +3824,21 @@ _Use_decl_annotations_ ULONG AdmissionScanoutDisplayPowerSubmit(
        Argument != APPLE_AGX_SCANOUT_DISPLAY_BLANK) ||
       InterlockedCompareExchange(&runtime->Faulted, 0, 0) != 0)
     return ADMISSION_DISPLAY_POWER_SUBMIT_FAILED;
-  /* Without interrupts a blank swap's latch would never free the gate. */
   if (InterlockedCompareExchange(&runtime->IrqEnabled, 0, 0) == 0)
     return ADMISSION_DISPLAY_POWER_SUBMIT_BUSY;
-  if (Argument == APPLE_AGX_SCANOUT_DISPLAY_BLANK) {
-    InterlockedExchange(&runtime->DisplayDark, 1);
-    (void)AppleAgxFixedPanelSetVisible(&runtime->Panel, 0u,
-                                       APPLE_AGX_SCANOUT_FALSE);
-  } else {
+  if (Argument == APPLE_AGX_SCANOUT_DISPLAY_ON)
     AdmissionScanoutDisplayLeaseArm(runtime, FALSE);
-  }
   interval.QuadPart = -10000LL;
-  for (waited = 0u;
-       InterlockedCompareExchange(&runtime->PresentGate, 1, 0) != 0;
-       ++waited) {
+  for (waited = 0u;; ++waited) {
+    result =
+        AdmissionScanoutDisplayCommand(runtime, Argument, &asked, &pending);
+    if (asked || result != AppleAgxScanoutBusy)
+      break;
     if (waited >= ADMISSION_DISPLAY_POWER_GATE_WAIT_MS ||
         InterlockedCompareExchange(&runtime->Stopping, 0, 0) != 0)
       return ADMISSION_DISPLAY_POWER_SUBMIT_BUSY;
     (void)KeDelayExecutionThread(KernelMode, FALSE, &interval);
   }
-  /* DISPATCH_LEVEL: the swap is recorded before its latch can arrive. */
-  KeRaiseIrql(DISPATCH_LEVEL, &oldIrql);
-  result = AppleAgxScanoutQueueDisplayPower(&runtime->Panel.Scanout,
-                                            (APPLE_AGX_SCANOUT_U32)Argument,
-                                            &sequence, &pending);
-  if (result == AppleAgxScanoutOk && pending) {
-    InterlockedExchange64(&runtime->DisplaySwapSequence, (LONG64)sequence);
-    InterlockedExchange(&runtime->DisplaySwap,
-                        (LONG)ADMISSION_DISPLAY_POWER_SWAP_PENDING);
-  } else {
-    InterlockedExchange(&runtime->PresentGate, 0);
-  }
-  KeLowerIrql(oldIrql);
   if (result == AppleAgxScanoutBusy)
     return ADMISSION_DISPLAY_POWER_SUBMIT_BUSY;
   if (result != AppleAgxScanoutOk)
@@ -3672,21 +3870,39 @@ _Use_decl_annotations_ ULONG AdmissionScanoutDisplayPowerTakeSwap(
                                     (LONG)ADMISSION_DISPLAY_POWER_SWAP_NONE);
 }
 
+/* The light is on: the source as Windows last said, or as it was before.
+ * Shown: the picture held for it, else black; hidden: black.  Never the
+ * broker's last picture. */
+_Use_decl_annotations_ static BOOLEAN AdmissionScanoutDisplayShowSync(
+    PVOID Opaque) {
+  ADMISSION_SCANOUT_RUNTIME *runtime = Opaque;
+  if (InterlockedExchange(&runtime->DisplayDark, 0) == 0)
+    return TRUE;
+  if (runtime->DisplayShown)
+    (void)AppleAgxFixedPanelSetVisible(&runtime->Panel, 0u,
+                                       APPLE_AGX_SCANOUT_TRUE);
+  /* BlackShown stays: then the broker's last picture is black already. */
+  InterlockedExchange(&runtime->BlackTries, 0);
+  InterlockedExchange(&runtime->DisplayOwesBlack,
+                      runtime->DisplayBlankAsked ? 1 : 0);
+  return TRUE;
+}
+
 _Use_decl_annotations_ VOID AdmissionScanoutDisplayPowerShow(
     ADMISSION_CONTEXT *Context) {
   ADMISSION_SCANOUT_RUNTIME *runtime = AdmissionScanoutGet(Context);
+  BOOLEAN done = FALSE;
 
   if (runtime == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
     return;
   AdmissionScanoutDisplayLeaseArm(runtime, FALSE);
-  if (InterlockedExchange(&runtime->DisplayDark, 0) == 0)
+  if (InterlockedCompareExchange(&runtime->DisplayDark, 0, 0) == 0)
     return;
-  /* A source hidden while dark: black, not the broker's last picture. */
-  if (Context->SourceVisible)
-    (void)AppleAgxFixedPanelSetVisible(&runtime->Panel, 0u,
-                                       APPLE_AGX_SCANOUT_TRUE);
-  /* The deferred flip or the next one lights the panel; if none comes, the
-   * broker shows the last picture by itself (HV_AGX_SCANOUT_ON_LIGHT_MS). */
+  (void)Context->Interface.DxgkCbSynchronizeExecution(
+      Context->Interface.DeviceHandle, AdmissionScanoutDisplayShowSync,
+      runtime, 0u, &done);
+  /* This picture or black lights the panel.  Only if neither goes out, the
+   * broker shows its last one by itself (HV_AGX_SCANOUT_ON_LIGHT_MS). */
   (void)AdmissionScanoutQueueDeferred(Context);
   /* A show that waited for the light may need its timer. */
   (void)Context->Interface.DxgkCbQueueDpc(Context->Interface.DeviceHandle);

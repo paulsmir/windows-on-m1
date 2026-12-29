@@ -5,7 +5,9 @@ state change while REG_DWORD Wom1DisplayPower is off or the broker lacks the
 capability; a panel that stays dark after Windows hangs, after a refused ON,
 or after a blank swap that failed or never ended; a renewal that keeps a dead
 guest's panel dark; a blank latch reported to dxgkrnl as a flip or retried as
-one; a flip sent to a blanked broker; teardown racing the blank swap.
+one; a flip sent to a blanked broker; teardown racing the blank swap; a panel
+that waits for a D0 Windows need not send; a panel lit without a path or with a
+picture whose memory is gone; a renewal by a Windows that runs no threads.
 """
 import os
 import re
@@ -65,6 +67,17 @@ class DisplayPowerTests(unittest.TestCase):
         present = function(scanout, "_Use_decl_annotations_ NTSTATUS AdmissionScanoutQueuePresent(")
         self.assertLess(present.index("&runtime->DisplayDark, 0, 0) != 0) {"),
                         present.index("InterlockedCompareExchange(&runtime->PresentGate, 1, 0)"))
+        # Stop cancels the lease timer also after a start that ended with the
+        # panel's ownership unknown.
+        start = function(scanout, "_Use_decl_annotations_ NTSTATUS AdmissionScanoutStart(")
+        self.assertLess(start.index("KeInitializeTimer(&runtime->DisplayLeaseTimer)"),
+                        start.index("AppleAgxFixedPanelStart("))
+        # After the panel's state for this commit is known, and on success only.
+        commit = function(display, "_Use_decl_annotations_ NTSTATUS AdmissionDdiCommitVidPn(")
+        self.assertRegex(commit, r"if \(NT_SUCCESS\(status\) && context != NULL && CommitVidPn != NULL\)\s+"
+                                 r"AdmissionDisplayPowerCommit\(\s+context,")
+        self.assertLess(commit.index("context->DisplayActive = TRUE;"),
+                        commit.index("AdmissionDisplayPowerCommit("))
         self.assertIn('L"Wom1DisplayPowerReceipt"', (RENDER / "src" / "receipts.c").read_text())
         project = (RENDER / "AppleAgxRenderAdmission.vcxproj").read_text()
         for name in (r"src\display_power_windows.c",

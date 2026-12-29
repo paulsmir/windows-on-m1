@@ -1078,13 +1078,17 @@ C_ASSERT(sizeof(ADMISSION_PAGING_DISCARD_RECEIPT) == 48);
  * dxgkrnl enumerates (display.c QueryChildRelations). */
 #define ADMISSION_DISPLAY_CHILD_UID 0u
 /* Wom1DisplayPowerReceipt, written only while REG_DWORD Wom1DisplayPower is
- * 1 or 2: after every child SetPowerState and source visibility change. */
-#define ADMISSION_DISPLAY_POWER_RECEIPT_VERSION 2u
+ * 1 or 2: after every child SetPowerState, source visibility change and
+ * commit, a wake by a flip and a lost lease.  Version 3: kinds 5 to 7. */
+#define ADMISSION_DISPLAY_POWER_RECEIPT_VERSION 3u
 #define ADMISSION_DISPLAY_POWER_EVENTS 32u
 #define ADMISSION_DISPLAY_POWER_EVENT_CHILD_POWER 1u /* Argument D-state, Detail POWER_ACTION */
-#define ADMISSION_DISPLAY_POWER_EVENT_VISIBILITY 2u  /* Argument visible */
+#define ADMISSION_DISPLAY_POWER_EVENT_VISIBILITY 2u  /* Argument visible, Detail path active */
 #define ADMISSION_DISPLAY_POWER_EVENT_TRANSITION 3u  /* Argument submit outcome, Detail action */
 #define ADMISSION_DISPLAY_POWER_EVENT_SWAP 4u        /* Argument blank swap outcome (SWAP_*) */
+#define ADMISSION_DISPLAY_POWER_EVENT_COMMIT 5u      /* Argument bit 0 PathPowerTransition, bit 1 PathPoweredOff; Detail path active */
+#define ADMISSION_DISPLAY_POWER_EVENT_WAKE 6u        /* a flip after a commit lit the panel */
+#define ADMISSION_DISPLAY_POWER_EVENT_LEASE_LOST 7u  /* the broker lit the panel by itself */
 typedef struct _ADMISSION_DISPLAY_POWER_EVENT {
   ULONG Ordinal;
   ULONG Kind;
@@ -1118,7 +1122,7 @@ typedef struct _ADMISSION_DISPLAY_POWER_RECEIPT {
 #define ADMISSION_DISPLAY_POWER_SWAP_FAILED 2u
 #define ADMISSION_DISPLAY_POWER_SWAP_PENDING 3u
 /* Lock (KMUTEX, PASSIVE_LEVEL) serializes the DDI inputs and guards Machine
- * and Receipt (the lease counters are interlocked, written by a DPC).
+ * and Receipt (the lease counters are interlocked, written without it).
  * ScanoutGeneration counts scan-out starts: a new scan-out starts lit. */
 typedef struct _ADMISSION_DISPLAY_POWER {
   KMUTEX Lock;
@@ -3168,7 +3172,7 @@ NTSTATUS AdmissionScanoutSetVisible(
  * for a hidden source is no longer shown from it. */
 VOID AdmissionScanoutForget(_Inout_opt_ ADMISSION_CONTEXT *Context,
                             _In_opt_ HANDLE Allocation, _In_ BOOLEAN Destroyed);
-/* Display power.  All four are no-ops (the child DDI answers SUCCESS as
+/* Display power.  All of these are no-ops (the child DDI answers SUCCESS as
  * before) unless REG_DWORD Wom1DisplayPower is 1 or 2. */
 VOID AdmissionDisplayPowerInitialize(_Inout_ ADMISSION_CONTEXT *Context);
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -3180,11 +3184,26 @@ VOID AdmissionDisplayPowerSetChild(_In_opt_ ADMISSION_CONTEXT *Context,
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionDisplayPowerVisibility(_Inout_ ADMISSION_CONTEXT *Context,
                                      _In_ BOOLEAN Visible);
+/* After a successful DxgkDdiCommitVidPn; Active: the source has a path that
+ * is not powered off. */
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionDisplayPowerCommit(_Inout_ ADMISSION_CONTEXT *Context,
+                                 _In_ ULONG Flags, _In_ BOOLEAN Active);
+/* Both from the scan-out's worker only. */
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionDisplayPowerWake(_Inout_ ADMISSION_CONTEXT *Context);
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionDisplayPowerRenew(_Inout_ ADMISSION_CONTEXT *Context);
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionRecordDisplayPower(_In_ ADMISSION_CONTEXT *Context);
 /* Scan-out side (scanout_windows.c). */
 BOOLEAN AdmissionScanoutDisplayPowerEnabled(_In_ ADMISSION_CONTEXT *Context);
 BOOLEAN AdmissionScanoutDisplayPowerAdvertised(_In_ ADMISSION_CONTEXT *Context);
+/* One lease renewal while dark; TRUE: the lease was already lost. */
+_IRQL_requires_(PASSIVE_LEVEL)
+BOOLEAN AdmissionScanoutDisplayPowerRenew(_Inout_ ADMISSION_CONTEXT *Context);
+/* A source mode was committed on the dark panel and a flip followed. */
+BOOLEAN AdmissionScanoutDisplayWakeDue(_In_ ADMISSION_CONTEXT *Context);
 /* One BLANK or ON under the present gate; BLANK first defers new flips. */
 _IRQL_requires_(PASSIVE_LEVEL)
 ULONG AdmissionScanoutDisplayPowerSubmit(_Inout_ ADMISSION_CONTEXT *Context,

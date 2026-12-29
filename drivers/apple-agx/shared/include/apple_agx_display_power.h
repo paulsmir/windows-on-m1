@@ -6,8 +6,8 @@
  *
  * Windows side: DxgkDdiSetPowerState for the video-output child (the
  * monitor D-state) says whether the panel should be dark; the source
- * visibility (DxgkDdiSetVidPnSourceVisibility) is recorded and re-offers an
- * owed transition.  Broker side (apple_agx_scanout.h CAP_DISPLAY_POWER):
+ * visibility (DxgkDdiSetVidPnSourceVisibility) re-offers an owed transition,
+ * and a source made visible also means monitor on.  Broker side (apple_agx_scanout.h CAP_DISPLAY_POWER):
  * BLANK is a clear swap completed by its latch (or stored at once on a
  * panel that is already dark), ON is always stored at once and the next
  * present lights the panel.  This module decides which broker command is
@@ -19,7 +19,8 @@
  *   Blanking    BLANK stored / latched        Blank       -
  *   Blanking    BLANK swap pending            Blanking    - (wait latch)
  *   Blanking    BLANK busy / failed           On          - (panel lit)
- *   Blank       monitor on (D0)               Unblanking  ON
+ *   Blank       monitor on (D0) or visible,   Unblanking  ON
+ *               and the panel has a path
  *   Unblanking  ON stored                     On          -
  *   Unblanking  ON busy / failed / swap       On          - (forced)
  *   any         input that owes nothing       same        -
@@ -64,6 +65,9 @@ typedef struct _APPLE_AGX_DISPLAY_POWER {
   APPLE_AGX_DISPLAY_POWER_BOOL Supported;
   APPLE_AGX_DISPLAY_POWER_BOOL MonitorOff;
   APPLE_AGX_DISPLAY_POWER_BOOL SourceVisible;
+  /* The panel has a committed path.  Without one there is nothing to show:
+   * a dark panel stays dark, and a D0 is remembered until there is. */
+  APPLE_AGX_DISPLAY_POWER_BOOL PathActive;
   APPLE_AGX_DISPLAY_POWER_STATE State;
   /* Receipt counters. */
   APPLE_AGX_DISPLAY_POWER_U32 Transitions;
@@ -82,11 +86,15 @@ typedef struct _APPLE_AGX_DISPLAY_POWER {
 /* State On, monitor on, source visible; Supported as given. */
 void AppleAgxDisplayPowerInit(APPLE_AGX_DISPLAY_POWER *Power,
                               APPLE_AGX_DISPLAY_POWER_BOOL Supported);
+/* The panel gained or lost its path; no action by itself. */
+void AppleAgxDisplayPowerSetPath(APPLE_AGX_DISPLAY_POWER *Power,
+                                 APPLE_AGX_DISPLAY_POWER_BOOL Active);
 /* Monitor D-state input (Off: D1..D3).  Returns the owed action and, when
  * it is not None, moves to Blanking / Unblanking. */
 APPLE_AGX_DISPLAY_POWER_ACTION AppleAgxDisplayPowerSetMonitor(
     APPLE_AGX_DISPLAY_POWER *Power, APPLE_AGX_DISPLAY_POWER_BOOL Off);
-/* Source visibility input; recorded, and re-offers an owed action. */
+/* Source visibility input; re-offers an owed action.  Visible with a path
+ * also sets the monitor on: Windows need not send D0 (DXGKARG_COMMITVIDPN_FLAGS). */
 APPLE_AGX_DISPLAY_POWER_ACTION AppleAgxDisplayPowerSetVisible(
     APPLE_AGX_DISPLAY_POWER *Power, APPLE_AGX_DISPLAY_POWER_BOOL Visible);
 /* The owed action without a new input (moves state like the inputs). */

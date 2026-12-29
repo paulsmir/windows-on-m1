@@ -44,6 +44,7 @@ typedef unsigned long long APPLE_AGX_U64;
 typedef struct { long long QuadPart; } LARGE_INTEGER;
 typedef struct { int Armed; } KTIMER;
 typedef struct { int Queued; } KDPC;
+typedef void *PIO_WORKITEM; typedef struct { int Signaled; } KEVENT;
 #define TRUE 1
 #define FALSE 0
 #define PASSIVE_LEVEL 0

@@ -188,6 +188,7 @@ APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutInitialize(
   Client->PoolBytes = 0ULL;
   Client->Qualified = APPLE_AGX_SCANOUT_FALSE;
   Client->PresentPending = APPLE_AGX_SCANOUT_FALSE;
+  Client->BlankSent = APPLE_AGX_SCANOUT_FALSE;
   Client->PresentFormat = APPLE_AGX_SCANOUT_FORMAT_BGRA8888;
   Client->PresentWidth = APPLE_AGX_SCANOUT_J313_WIDTH;
   Client->PresentHeight = APPLE_AGX_SCANOUT_J313_HEIGHT;
@@ -331,6 +332,17 @@ APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutQueuePresent(
       !AppleAgxScanoutWrite32(Client, APPLE_AGX_SCANOUT_REG_COMMAND,
                               APPLE_AGX_SCANOUT_CMD_PRESENT))
     return AppleAgxScanoutTransportFailed;
+  /* A broker that is still blank (its ON was refused) refuses at once and
+   * raises no interrupt: nothing is pending, the caller offers it again. */
+  if (Client->BlankSent) {
+    APPLE_AGX_SCANOUT_U32 broker_result = 0u;
+    if (!AppleAgxScanoutRead32(Client, APPLE_AGX_SCANOUT_REG_RESULT,
+                               &broker_result))
+      return AppleAgxScanoutTransportFailed;
+    Client->LastBrokerResult = broker_result;
+    if (broker_result == APPLE_AGX_SCANOUT_BROKER_DISPLAY_BLANK)
+      return AppleAgxScanoutBusy;
+  }
 
   Client->PendingPresentSequence = sequence;
   Client->PresentPending = APPLE_AGX_SCANOUT_TRUE;
@@ -562,6 +574,9 @@ APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutQueueCommitLayers(
                              &receipt))
     return AppleAgxScanoutTransportFailed;
   Client->LastBrokerResult = broker_result;
+  /* Still blank: as busy, the same records are valid once it is lit. */
+  if (broker_result == APPLE_AGX_SCANOUT_BROKER_DISPLAY_BLANK)
+    return AppleAgxScanoutBusy;
   if (broker_result != APPLE_AGX_SCANOUT_BROKER_OK) {
     if (receipt == sequence)
       return AppleAgxScanoutBrokerRejected;
@@ -886,6 +901,8 @@ APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutQueueDisplayPower(
   result = AppleAgxScanoutTakeSequence(Client, &sequence);
   if (result != AppleAgxScanoutOk)
     return result;
+  if (blank)
+    Client->BlankSent = APPLE_AGX_SCANOUT_TRUE;
   if (!AppleAgxScanoutWrite32(Client, APPLE_AGX_SCANOUT_REG_DISPLAY_POWER,
                               Argument) ||
       !AppleAgxScanoutWrite64(Client, APPLE_AGX_SCANOUT_REG_REQUEST_SEQUENCE,

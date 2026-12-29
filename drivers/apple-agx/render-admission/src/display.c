@@ -1016,6 +1016,12 @@ Exit:
       CommitVidPn->hFunctionalVidPn != 0)
     vidPnInterface->pfnReleaseSourceModeSet(
         CommitVidPn->hFunctionalVidPn, sourceSet);
+  if (NT_SUCCESS(status) && context != NULL && CommitVidPn != NULL)
+    AdmissionDisplayPowerCommit(
+        context,
+        (ULONG)(CommitVidPn->Flags.PathPowerTransition |
+                (CommitVidPn->Flags.PathPoweredOff << 1)),
+        context->DisplayActive ? TRUE : FALSE);
   return status;
 }
 
