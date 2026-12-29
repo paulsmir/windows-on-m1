@@ -56,7 +56,8 @@ static unsigned lease_sets,switch_value;static void(*delay_hook)(void);
 static int KeSetTimerEx(KTIMER*t,LARGE_INTEGER d,long period,KDPC*p){(void)d;(void)p;assert(fakeIrql<=2&&period>0);t->Armed=1;t->Period=period;lease_sets++;return 1;}
 static void KeInitializeTimer(KTIMER*t){t->Armed=0;}
 #define KeInitializeDpc(d,r,c) ((void)(r),(void)(c),(d)->Queued=0)
-static int KeDelayExecutionThread(int m,int a,LARGE_INTEGER*i){(void)m;(void)a;assert(fakeIrql==0&&i->QuadPart<0);fakeNow+=(ULONGLONG)-i->QuadPart;if(delay_hook)delay_hook();return 0;}
+static ULONGLONG clock_tick; /* nonzero: a sleep ends on the next clock tick */
+static int KeDelayExecutionThread(int m,int a,LARGE_INTEGER*i){(void)m;(void)a;assert(fakeIrql==0&&i->QuadPart<0);fakeNow+=(ULONGLONG)-i->QuadPart;if(clock_tick)fakeNow=(fakeNow+clock_tick-1)/clock_tick*clock_tick;if(delay_hook)delay_hook();return 0;}
 static void KeRaiseIrql(KIRQL n,KIRQL*o){*o=fakeIrql;assert(n>=fakeIrql);fakeIrql=n;}
 static void KeLowerIrql(KIRQL o){fakeIrql=o;}
 #define AdmissionScanoutSwitchValue(c,n,d) ((void)(c),(void)sizeof(n),(void)(d),switch_value)

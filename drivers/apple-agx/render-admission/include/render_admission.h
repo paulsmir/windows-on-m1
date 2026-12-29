@@ -1087,7 +1087,7 @@ C_ASSERT(sizeof(ADMISSION_PAGING_DISCARD_RECEIPT) == 48);
 #define ADMISSION_DISPLAY_POWER_EVENT_TRANSITION 3u  /* Argument submit outcome, Detail action */
 #define ADMISSION_DISPLAY_POWER_EVENT_SWAP 4u        /* Argument blank swap outcome (SWAP_*) */
 #define ADMISSION_DISPLAY_POWER_EVENT_COMMIT 5u      /* Argument bit 0 PathPowerTransition, bit 1 PathPoweredOff; Detail path active */
-#define ADMISSION_DISPLAY_POWER_EVENT_WAKE 6u        /* a flip after a commit lit the panel */
+#define ADMISSION_DISPLAY_POWER_EVENT_WAKE 6u        /* a primary or a flip after a commit lit the panel */
 #define ADMISSION_DISPLAY_POWER_EVENT_LEASE_LOST 7u  /* the broker lit the panel by itself */
 typedef struct _ADMISSION_DISPLAY_POWER_EVENT {
   ULONG Ordinal;
@@ -1126,6 +1126,7 @@ typedef struct _ADMISSION_DISPLAY_POWER_RECEIPT {
  * ScanoutGeneration counts scan-out starts: a new scan-out starts lit. */
 typedef struct _ADMISSION_DISPLAY_POWER {
   KMUTEX Lock;
+  ULONGLONG Deadline100ns; /* the end of this call's waits; under Lock */
   APPLE_AGX_DISPLAY_POWER Machine;
   volatile LONG ScanoutGeneration;
   LONG SeenGeneration;
@@ -3202,16 +3203,20 @@ BOOLEAN AdmissionScanoutDisplayPowerAdvertised(_In_ ADMISSION_CONTEXT *Context);
 /* One lease renewal while dark; TRUE: the lease was already lost. */
 _IRQL_requires_(PASSIVE_LEVEL)
 BOOLEAN AdmissionScanoutDisplayPowerRenew(_Inout_ ADMISSION_CONTEXT *Context);
-/* A source mode was committed on the dark panel and a flip followed. */
+/* A source mode was committed on the dark panel and its primary or a flip
+ * followed. */
 BOOLEAN AdmissionScanoutDisplayWakeDue(_In_ ADMISSION_CONTEXT *Context);
-/* One BLANK or ON under the present gate; BLANK first defers new flips. */
+/* One BLANK or ON under the present gate; BLANK first defers new flips.  Waits
+ * for the gate at most until Deadline100ns (KeQueryInterruptTime). */
 _IRQL_requires_(PASSIVE_LEVEL)
 ULONG AdmissionScanoutDisplayPowerSubmit(_Inout_ ADMISSION_CONTEXT *Context,
-                                         _In_ ULONG Argument);
-/* The blank swap's outcome, once; waits up to WaitMs for a pending one. */
+                                         _In_ ULONG Argument,
+                                         _In_ ULONGLONG Deadline100ns);
+/* The blank swap's outcome, once; waits until Deadline100ns for a pending
+ * one. */
 _IRQL_requires_(PASSIVE_LEVEL)
 ULONG AdmissionScanoutDisplayPowerTakeSwap(_Inout_ ADMISSION_CONTEXT *Context,
-                                           _In_ ULONG WaitMs);
+                                           _In_ ULONGLONG Deadline100ns);
 /* Flips reach the broker again; a deferred primary is queued. */
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionScanoutDisplayPowerShow(_Inout_ ADMISSION_CONTEXT *Context);

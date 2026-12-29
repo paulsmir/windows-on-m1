@@ -18,10 +18,11 @@
  *   - the source made visible;
  *   - a commit with an active path and neither flag set (a mode change with
  *     the monitor on);
- *   - a commit with an active path followed by a flip.  PathPowerTransition
+ *   - a commit with an active path followed by the mode set's primary or a
+ *     flip.  PathPowerTransition
  *     is set for off and for on alike: at EXP3273's display-off Windows
  *     committed with it, PathPoweredOff clear, 5 ms before the standby event,
- *     and sent no flip; at the wake the flip came at once.
+ *     and sent neither; at the wake both came at once.
  * None of them does while the panel has no path (another screen is the only
  * one): it stays dark until a commit gives it one.  The light comes with the
  * picture held for the source while its memory is still its own, else black.
@@ -29,8 +30,10 @@
  * out; if Windows runs no more worker threads, the renewals stop and the
  * lease runs out. */
 
-/* The broker fails a swap that did not latch within 100 ms. */
-#define ADMISSION_DISPLAY_POWER_SWAP_WAIT_MS 300u
+/* All waits of one call from Windows together, by the clock: a 1 ms sleep
+ * lasts up to a clock tick (15.6 ms).  The broker fails a swap that did not
+ * latch within 100 ms. */
+#define ADMISSION_DISPLAY_POWER_BUDGET_MS 300u
 #define ADMISSION_DISPLAY_POWER_ON_TRIES 3u
 
 static VOID AdmissionDisplayPowerEvent(ADMISSION_DISPLAY_POWER *Power,
@@ -83,17 +86,24 @@ static VOID AdmissionDisplayPowerSync(ADMISSION_CONTEXT *Context) {
   power->SeenGeneration = generation;
 }
 
+static VOID AdmissionDisplayPowerStartBudget(ADMISSION_DISPLAY_POWER *Power) {
+  Power->Deadline100ns =
+      KeQueryInterruptTime() + ADMISSION_DISPLAY_POWER_BUDGET_MS * 10000ULL;
+}
+
 /* Blanking -> Blank when the blank swap latched, -> On when it failed.  Not
- * over within WaitMs: -> On with GiveUp, else it stays pending. */
+ * over at once, or with Wait within the budget: -> On with GiveUp, else it
+ * stays pending. */
 static VOID AdmissionDisplayPowerTakeSwap(ADMISSION_CONTEXT *Context,
-                                          ULONG WaitMs, BOOLEAN GiveUp) {
+                                          BOOLEAN Wait, BOOLEAN GiveUp) {
   ADMISSION_DISPLAY_POWER *power = &Context->DisplayPower;
   ULONG from = (ULONG)power->Machine.State;
   ULONG swap;
 
   if (power->Machine.State != AppleAgxDisplayPowerBlanking)
     return;
-  swap = AdmissionScanoutDisplayPowerTakeSwap(Context, WaitMs);
+  swap = AdmissionScanoutDisplayPowerTakeSwap(
+      Context, Wait ? power->Deadline100ns : 0ULL);
   if (swap == ADMISSION_DISPLAY_POWER_SWAP_PENDING && !GiveUp)
     return;
   if (swap == ADMISSION_DISPLAY_POWER_SWAP_LATCHED)
@@ -128,13 +138,15 @@ static VOID AdmissionDisplayPowerRun(ADMISSION_CONTEXT *Context,
   if (Action == AppleAgxDisplayPowerActionBlank) {
     InterlockedIncrement(&power->Receipt.Blanks);
     submit = AdmissionScanoutDisplayPowerSubmit(
-        Context, APPLE_AGX_SCANOUT_DISPLAY_BLANK);
+        Context, APPLE_AGX_SCANOUT_DISPLAY_BLANK, power->Deadline100ns);
   } else {
     InterlockedIncrement(&power->Receipt.Ons);
     while ((submit = AdmissionScanoutDisplayPowerSubmit(
-                Context, APPLE_AGX_SCANOUT_DISPLAY_ON)) !=
+                Context, APPLE_AGX_SCANOUT_DISPLAY_ON,
+                power->Deadline100ns)) !=
                ADMISSION_DISPLAY_POWER_SUBMIT_STORED &&
-           tries < ADMISSION_DISPLAY_POWER_ON_TRIES) {
+           tries < ADMISSION_DISPLAY_POWER_ON_TRIES &&
+           KeQueryInterruptTime() < power->Deadline100ns) {
       LARGE_INTEGER interval;
       interval.QuadPart = -200000LL; /* 20 ms: more than one refresh */
       (void)KeDelayExecutionThread(KernelMode, FALSE, &interval);
@@ -168,8 +180,7 @@ static VOID AdmissionDisplayPowerRun(ADMISSION_CONTEXT *Context,
 
 /* The monitor is on.  A blank swap still outstanding must be over first. */
 static VOID AdmissionDisplayPowerOn(ADMISSION_CONTEXT *Context) {
-  AdmissionDisplayPowerTakeSwap(Context, ADMISSION_DISPLAY_POWER_SWAP_WAIT_MS,
-                                TRUE);
+  AdmissionDisplayPowerTakeSwap(Context, TRUE, TRUE);
   AdmissionDisplayPowerRun(
       Context,
       AppleAgxDisplayPowerSetMonitor(&Context->DisplayPower.Machine,
@@ -179,13 +190,12 @@ static VOID AdmissionDisplayPowerOn(ADMISSION_CONTEXT *Context) {
 /* The monitor is off.  Returns with the swap over: Windows may stop the
  * adapter next, and a scan-out with a swap outstanding does not stop. */
 static VOID AdmissionDisplayPowerOff(ADMISSION_CONTEXT *Context) {
-  AdmissionDisplayPowerTakeSwap(Context, 0u, FALSE);
+  AdmissionDisplayPowerTakeSwap(Context, FALSE, FALSE);
   AdmissionDisplayPowerRun(
       Context,
       AppleAgxDisplayPowerSetMonitor(&Context->DisplayPower.Machine,
                                      APPLE_AGX_DISPLAY_POWER_TRUE));
-  AdmissionDisplayPowerTakeSwap(Context, ADMISSION_DISPLAY_POWER_SWAP_WAIT_MS,
-                                FALSE);
+  AdmissionDisplayPowerTakeSwap(Context, TRUE, FALSE);
 }
 
 static VOID AdmissionDisplayPowerPublish(ADMISSION_CONTEXT *Context) {
@@ -228,6 +238,7 @@ _Use_decl_annotations_ VOID AdmissionDisplayPowerSetChild(
   off = DevicePowerState != PowerDeviceD0 ? TRUE : FALSE;
   (void)KeWaitForSingleObject(&power->Lock, Executive, KernelMode, FALSE, NULL);
   AdmissionDisplayPowerSync(Context);
+  AdmissionDisplayPowerStartBudget(power);
   InterlockedIncrement(&power->Receipt.ChildCalls);
   AdmissionDisplayPowerEvent(power, ADMISSION_DISPLAY_POWER_EVENT_CHILD_POWER,
                              (ULONG)DevicePowerState, (ULONG)ActionType,
@@ -255,19 +266,18 @@ _Use_decl_annotations_ VOID AdmissionDisplayPowerVisibility(
   power = &Context->DisplayPower;
   (void)KeWaitForSingleObject(&power->Lock, Executive, KernelMode, FALSE, NULL);
   AdmissionDisplayPowerSync(Context);
+  AdmissionDisplayPowerStartBudget(power);
   InterlockedIncrement(&power->Receipt.VisibilityCalls);
   AdmissionDisplayPowerEvent(power, ADMISSION_DISPLAY_POWER_EVENT_VISIBILITY,
                              Visible ? 1u : 0u,
                              Context->DisplayActive ? 1u : 0u,
                              (ULONG)power->Machine.State);
-  AdmissionDisplayPowerTakeSwap(
-      Context, Visible ? ADMISSION_DISPLAY_POWER_SWAP_WAIT_MS : 0u, Visible);
+  AdmissionDisplayPowerTakeSwap(Context, Visible, Visible);
   AdmissionDisplayPowerRun(
       Context, AppleAgxDisplayPowerSetVisible(
                    &power->Machine, Visible ? APPLE_AGX_DISPLAY_POWER_TRUE
                                             : APPLE_AGX_DISPLAY_POWER_FALSE));
-  AdmissionDisplayPowerTakeSwap(Context, ADMISSION_DISPLAY_POWER_SWAP_WAIT_MS,
-                                FALSE);
+  AdmissionDisplayPowerTakeSwap(Context, TRUE, FALSE);
   AdmissionDisplayPowerPublish(Context);
   (void)KeReleaseMutex(&power->Lock, FALSE);
 }
@@ -282,6 +292,7 @@ _Use_decl_annotations_ VOID AdmissionDisplayPowerCommit(
   power = &Context->DisplayPower;
   (void)KeWaitForSingleObject(&power->Lock, Executive, KernelMode, FALSE, NULL);
   AdmissionDisplayPowerSync(Context);
+  AdmissionDisplayPowerStartBudget(power);
   AdmissionDisplayPowerEvent(power, ADMISSION_DISPLAY_POWER_EVENT_COMMIT, Flags,
                              Active ? 1u : 0u, (ULONG)power->Machine.State);
   /* A D0 that came while there was no path is honoured by any of them. */
@@ -291,7 +302,7 @@ _Use_decl_annotations_ VOID AdmissionDisplayPowerCommit(
   (void)KeReleaseMutex(&power->Lock, FALSE);
 }
 
-/* From the worker: a flip followed a commit on the dark panel.  Asked again
+/* From the worker: a picture followed a commit on the dark panel.  Asked again
  * under the lock, because the monitor may have gone off anew. */
 _Use_decl_annotations_ VOID AdmissionDisplayPowerWake(
     ADMISSION_CONTEXT *Context) {
@@ -300,6 +311,7 @@ _Use_decl_annotations_ VOID AdmissionDisplayPowerWake(
   (void)KeWaitForSingleObject(&power->Lock, Executive, KernelMode, FALSE, NULL);
   if (AdmissionScanoutDisplayWakeDue(Context)) {
     AdmissionDisplayPowerSync(Context);
+    AdmissionDisplayPowerStartBudget(power);
     AdmissionDisplayPowerEvent(power, ADMISSION_DISPLAY_POWER_EVENT_WAKE, 0u,
                                0u, (ULONG)power->Machine.State);
     AdmissionDisplayPowerOn(Context);

@@ -275,6 +275,7 @@ typedef struct {
   APPLE_AGX_FIXED_PANEL Panel;
   BOOLEAN GameModes;
   volatile int32_t HiddenCommit;
+  volatile int32_t DisplayPrimary;
   volatile int64_t HiddenFlipTime;
 } ADMISSION_SCANOUT_RUNTIME;
 typedef int32_t LONG;

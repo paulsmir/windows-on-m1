@@ -118,6 +118,10 @@ typedef struct _ADMISSION_SCANOUT_RUNTIME {
    * would show its last picture, whose memory may be another's by now.  Any
    * picture that goes out settles it. */
   volatile LONG DisplayOwesBlack;
+  /* While dark, after HiddenCommit: the mode set's primary was programmed.  It
+   * lights the panel as a flip does (EXP3273: 0.2 ms after the commit at the
+   * wake, never at the off), but starts no wait for the visibility call. */
+  volatile LONG DisplayPrimary;
   BOOLEAN DisplayBlankAsked; /* this dark time got as far as the broker */
   KTIMER DisplayLeaseTimer;
   KDPC DisplayLeaseDpc;
@@ -1441,6 +1445,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutCommit(
   AdmissionScanoutDropHeld(runtime);
   InterlockedExchange(&runtime->HiddenCommit, 0);
   InterlockedExchange64(&runtime->HiddenFlipTime, 0);
+  InterlockedExchange(&runtime->DisplayPrimary, 0);
 #if !ADMISSION_DISPLAY_SCALED_MODES
   if (Width != APPLE_AGX_SCANOUT_J313_WIDTH ||
       Height != APPLE_AGX_SCANOUT_J313_HEIGHT)
@@ -1625,8 +1630,10 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutMpoPlaneOffSet(
 _Use_decl_annotations_ VOID AdmissionScanoutMpoAllPlanesOff(
     ADMISSION_CONTEXT *Context) {
   ADMISSION_SCANOUT_RUNTIME *runtime = AdmissionScanoutGet(Context);
-  if (runtime != NULL)
+  if (runtime != NULL) {
     InterlockedExchange64(&runtime->HiddenFlipTime, 0);
+    InterlockedExchange(&runtime->DisplayPrimary, 0);
+  }
 }
 
 _Use_decl_annotations_ NTSTATUS AdmissionScanoutMpoPlaneOff(
@@ -1951,8 +1958,12 @@ static NTSTATUS AdmissionScanoutDeferPresent(
   Runtime->Panel.DeferredValid = APPLE_AGX_SCANOUT_TRUE;
   InterlockedIncrement(&Context->DisplayModes.DeferredFlips);
   /* The primary of a mode set is programmed, not flipped. */
-  if (!Args->Flags.ModeChange)
+  if (!Args->Flags.ModeChange) {
     AdmissionScanoutNoteHiddenFlip(Context, Runtime);
+  } else if (InterlockedCompareExchange(&Runtime->DisplayDark, 0, 0) != 0) {
+    InterlockedExchange(&Runtime->DisplayPrimary, 1);
+    (void)Context->Interface.DxgkCbQueueDpc(Context->Interface.DeviceHandle);
+  }
   return STATUS_SUCCESS;
 }
 
@@ -3439,7 +3450,7 @@ _Use_decl_annotations_ VOID AdmissionScanoutDpc(ADMISSION_CONTEXT *Context) {
           Context->Interface.DeviceHandle, AdmissionScanoutVsyncDpcReceipt,
           runtime, 0u, &done)) && done)
     AdmissionScanoutScheduleTimer(runtime);
-  /* A flip after a commit on a dark panel: the light needs PASSIVE_LEVEL. */
+  /* A picture after a commit on a dark panel: the light needs PASSIVE_LEVEL. */
   if (AdmissionScanoutDisplayWakeAsked(runtime))
     (void)AdmissionScanoutDisplayWorkQueue(runtime);
   KeReleaseSpinLock(&runtime->TimerLock, oldIrql);
@@ -3624,6 +3635,7 @@ _Use_decl_annotations_ static BOOLEAN AdmissionScanoutDisplaySync(
                                        APPLE_AGX_SCANOUT_FALSE);
     InterlockedExchange(&runtime->HiddenCommit, 0);
     InterlockedExchange64(&runtime->HiddenFlipTime, 0);
+    InterlockedExchange(&runtime->DisplayPrimary, 0);
   }
   /* Without interrupts a blank swap's latch would never free the gate. */
   if (InterlockedCompareExchange(&runtime->Stopping, 0, 0) != 0 ||
@@ -3668,14 +3680,16 @@ static APPLE_AGX_SCANOUT_RESULT AdmissionScanoutDisplayCommand(
 }
 
 /* Windows asked for a picture while the panel is dark: a source mode was
- * committed after the monitor went off and a flip followed it. */
+ * committed after the monitor went off and its primary or a flip followed. */
 static BOOLEAN AdmissionScanoutDisplayWakeAsked(
     ADMISSION_SCANOUT_RUNTIME *Runtime) {
   return InterlockedCompareExchange(&Runtime->DisplayDark, 0, 0) != 0 &&
                  InterlockedCompareExchange(&Runtime->HiddenCommit, 0, 0) !=
                      0 &&
-                 InterlockedCompareExchange64(&Runtime->HiddenFlipTime, 0,
-                                              0) != 0
+                 (InterlockedCompareExchange64(&Runtime->HiddenFlipTime, 0,
+                                               0) != 0 ||
+                  InterlockedCompareExchange(&Runtime->DisplayPrimary, 0, 0) !=
+                      0)
              ? TRUE
              : FALSE;
 }
@@ -3810,13 +3824,13 @@ static VOID AdmissionScanoutDisplayLeaseArm(ADMISSION_SCANOUT_RUNTIME *Runtime,
 }
 
 _Use_decl_annotations_ ULONG AdmissionScanoutDisplayPowerSubmit(
-    ADMISSION_CONTEXT *Context, ULONG Argument) {
+    ADMISSION_CONTEXT *Context, ULONG Argument, ULONGLONG Deadline100ns) {
   ADMISSION_SCANOUT_RUNTIME *runtime = AdmissionScanoutGet(Context);
   APPLE_AGX_SCANOUT_RESULT result;
   APPLE_AGX_SCANOUT_BOOL pending = APPLE_AGX_SCANOUT_FALSE;
   BOOLEAN asked = FALSE;
   LARGE_INTEGER interval;
-  ULONG waited;
+  ULONGLONG gate_deadline;
 
   if (!AdmissionScanoutDisplayPowerAdvertised(Context) ||
       KeGetCurrentIrql() != PASSIVE_LEVEL ||
@@ -3829,12 +3843,17 @@ _Use_decl_annotations_ ULONG AdmissionScanoutDisplayPowerSubmit(
   if (Argument == APPLE_AGX_SCANOUT_DISPLAY_ON)
     AdmissionScanoutDisplayLeaseArm(runtime, FALSE);
   interval.QuadPart = -10000LL;
-  for (waited = 0u;; ++waited) {
+  /* The rest of the caller's budget is for the blank swap's latch. */
+  gate_deadline = KeQueryInterruptTime() +
+                  ADMISSION_DISPLAY_POWER_GATE_WAIT_MS * 10000ULL;
+  if (gate_deadline > Deadline100ns)
+    gate_deadline = Deadline100ns;
+  for (;;) {
     result =
         AdmissionScanoutDisplayCommand(runtime, Argument, &asked, &pending);
     if (asked || result != AppleAgxScanoutBusy)
       break;
-    if (waited >= ADMISSION_DISPLAY_POWER_GATE_WAIT_MS ||
+    if (KeQueryInterruptTime() >= gate_deadline ||
         InterlockedCompareExchange(&runtime->Stopping, 0, 0) != 0)
       return ADMISSION_DISPLAY_POWER_SUBMIT_BUSY;
     (void)KeDelayExecutionThread(KernelMode, FALSE, &interval);
@@ -3850,19 +3869,16 @@ _Use_decl_annotations_ ULONG AdmissionScanoutDisplayPowerSubmit(
 }
 
 _Use_decl_annotations_ ULONG AdmissionScanoutDisplayPowerTakeSwap(
-    ADMISSION_CONTEXT *Context, ULONG WaitMs) {
+    ADMISSION_CONTEXT *Context, ULONGLONG Deadline100ns) {
   ADMISSION_SCANOUT_RUNTIME *runtime = AdmissionScanoutGet(Context);
   LARGE_INTEGER interval;
-  ULONG waited;
 
   if (runtime == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
     return ADMISSION_DISPLAY_POWER_SWAP_NONE;
   interval.QuadPart = -10000LL;
-  for (waited = 0u;
-       InterlockedCompareExchange(&runtime->DisplaySwap, 0, 0) ==
-           (LONG)ADMISSION_DISPLAY_POWER_SWAP_PENDING;
-       ++waited) {
-    if (waited >= WaitMs)
+  while (InterlockedCompareExchange(&runtime->DisplaySwap, 0, 0) ==
+         (LONG)ADMISSION_DISPLAY_POWER_SWAP_PENDING) {
+    if (KeQueryInterruptTime() >= Deadline100ns)
       return ADMISSION_DISPLAY_POWER_SWAP_PENDING;
     (void)KeDelayExecutionThread(KernelMode, FALSE, &interval);
   }

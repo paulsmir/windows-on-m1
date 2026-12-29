@@ -2,7 +2,7 @@
 
 WHAT REAL BUG OR INVARIANT THESE TESTS CATCH: any broker access, receipt or
 state change while REG_DWORD Wom1DisplayPower is off or the broker lacks the
-capability; a panel that stays dark after Windows hangs, after a refused ON,
+capability; a power call whose sleeps add up past its budget; a panel that stays dark after Windows hangs, after a refused ON,
 or after a blank swap that failed or never ended; a renewal that keeps a dead
 guest's panel dark; a blank latch reported to dxgkrnl as a flip or retried as
 one; a flip sent to a blanked broker; teardown racing the blank swap; a panel
@@ -45,7 +45,9 @@ class DisplayPowerTests(unittest.TestCase):
         scenario = scenario.replace("/*SET_VISIBLE*/", "\n".join([
             typedef(scanout, "ADMISSION_SCANOUT_VISIBLE_ARGS"),
             function(scanout, "_Use_decl_annotations_ static BOOLEAN AdmissionScanoutVisibleSync("),
-            function(scanout, "_Use_decl_annotations_ NTSTATUS AdmissionScanoutSetVisible(")]))
+            function(scanout, "_Use_decl_annotations_ NTSTATUS AdmissionScanoutSetVisible("),
+            function(scanout, "_Use_decl_annotations_ NTSTATUS AdmissionScanoutCommit("),
+            function(scanout, "static NTSTATUS AdmissionScanoutDeferPresent(")]))
         scenario = scenario.replace(
             "/*GLUE*/", glue.replace('#include "render_admission.h"', ""))
         compile_and_run(scenario)

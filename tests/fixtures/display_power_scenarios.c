@@ -11,6 +11,13 @@ static unsigned records;
 static void AdmissionRecordDisplayPower(ADMISSION_CONTEXT *c) { (void)c; ++records; }
 #define ADMISSION_MPO_RETIRE_STAGE_HIDE 1u
 static void AdmissionScanoutMpoRetireSlot1(ADMISSION_CONTEXT *c, ULONG s) { (void)c; (void)s; }
+typedef int D3DDDIFORMAT, D3DKMDT_VIDPN_PRESENT_PATH_SCALING;
+typedef struct { ULONG VidPnSourceId, PrimarySegment; struct { LONG64 QuadPart; } PrimaryAddress; HANDLE hAllocation; struct { ULONG ModeChange : 1; } Flags; } DXGKARG_SETVIDPNSOURCEADDRESS;
+#define D3DDDIFMT_A8R8G8B8 21
+#define D3DDDIFMT_A8B8G8R8 32
+#define ADMISSION_DISPLAY_SCALED_MODES 1
+#define ADMISSION_MPO_RETIRE_STAGE_COMMIT 2u
+#define STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE -22
 /*SET_VISIBLE*/
 /*GLUE*/
 
@@ -172,6 +179,7 @@ static void boot(unsigned value, int capability) {
   memset(&b, 0, sizeof(b));
   fake_work = (IO_WORKITEM){0, 0, 0};
   delay_hook = 0;
+  clock_tick = 0;
   lease_sets = records = 0;
   b.state = APPLE_AGX_SCANOUT_STATE_ACTIVE;
   c.SourceVisible = 1;
@@ -312,6 +320,22 @@ int main(void) {
   assert(RECEIPT.SwapTimeouts == 1 && !r.DisplayDark && r.Panel.Visible && !r.DisplayLeaseTimer.Armed);
   puts("on during the blank swap PASS");
 
+  /* One budget by the clock for all waits of one call, on a clock whose 1 ms
+   * sleeps last 15.6 ms: a swap that never ends, a gate that never comes
+   * free, an ON that is always refused. */
+#define BUDGET(call) do { ULONGLONG t = fakeNow; call; \
+    assert(fakeNow - t <= ADMISSION_DISPLAY_POWER_BUDGET_MS * 10000ULL + 2 * 156250); } while (0)
+  boot(1, 1); clock_tick = 156250;
+  BUDGET(MONITOR(PowerDeviceD3)); assert(b.blanks == 1 && r.PresentGate == 1);
+  BUDGET(MONITOR(PowerDeviceD0)); assert(RECEIPT.SwapTimeouts == 1 && !r.DisplayDark);
+  boot(1, 1); clock_tick = 156250; r.PresentGate = 1; BUDGET(MONITOR(PowerDeviceD3)); assert(!b.commands);
+  boot(1, 1); dark(); clock_tick = 156250; r.PresentGate = 1;
+  BUDGET(MONITOR(PowerDeviceD0)); assert(RECEIPT.ForcedOns == 1 && !b.ons && !r.DisplayDark);
+  boot(1, 1); dark(); clock_tick = 156250; b.refuse = APPLE_AGX_SCANOUT_BROKER_BUSY;
+  BUDGET(MONITOR(PowerDeviceD0)); assert(b.commands == 4 && RECEIPT.ForcedOns == 1);
+  boot(1, 1); dark(); clock_tick = 156250; r.PresentGate = 1; BUDGET(AdmissionDisplayPowerVisibility(&c, 1));
+  puts("ADMISSION_DISPLAY_POWER_BUDGET_MS bounds each call PASS");
+
   /* ON refused: tried three times, then flips are shown anyway. */
   boot(1, 1);
   dark(); b.refuse = APPLE_AGX_SCANOUT_BROKER_BUSY;
@@ -381,6 +405,27 @@ int main(void) {
   AdmissionScanoutNoteHiddenFlip(&c, &r); fakeIrql = 2; AdmissionScanoutDpc(&c); AdmissionScanoutDpc(&c); fakeIrql = 0;
   run_work(); assert(b.ons == 1 && !r.DisplayDark && !r.Panel.Visible && !r.DisplayLeaseTimer.Armed);
   puts("commit then flip lights PASS");
+
+  /* So does the mode set's primary, by the real deferral; without a commit
+   * since the off, without a path or on a lit panel it does nothing, and it
+   * never starts the wait for the visibility call. */
+  { int commit, path;
+    for (commit = 0; commit < 2; ++commit)
+      for (path = 0; path < 2; ++path) {
+        DXGKARG_SETVIDPNSOURCEADDRESS p;
+        memset(&p, 0, sizeof(p));
+        p.PrimarySegment = APPLE_AGX_FIXED_PANEL_SEGMENT_ID; p.PrimaryAddress.QuadPart = 0x1500110000LL; p.hAllocation = PICTURE; p.Flags.ModeChange = 1;
+        boot(1, 1); dark();
+        if (commit) { assert(AdmissionScanoutCommit(&c, 2560, 1600, 10240, D3DDDIFMT_A8R8G8B8, AppleAgxFixedPanelScalingIdentity) == 0); AdmissionDisplayPowerCommit(&c, 1, 1); }
+        assert(!b.ons);
+        assert(AdmissionScanoutDeferPresent(&c, &r, &p, OLD_OFFSET, APPLE_AGX_SCANOUT_FORMAT_BGRA8888) == 0 && !r.HiddenFlipTime);
+        c.DisplayActive = path;
+        fakeIrql = 2; AdmissionScanoutDpc(&c); fakeIrql = 0; run_work();
+        assert(b.ons == (unsigned)(commit && path) && r.DisplayDark == !(commit && path) && !r.HiddenFlipTime);
+        /* The source was visible: its programmed picture, not black. */
+        if (commit && path) assert(b.presents == 1 && b.offset == OLD_OFFSET && !r.BlackSwap);
+      } }
+  puts("commit then primary lights PASS");
 
   /* The latch comes while the command is still being issued: it is not lost
    * (the interrupt waits for the synchronized routine). */
