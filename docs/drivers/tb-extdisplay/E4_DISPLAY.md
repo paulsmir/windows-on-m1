@@ -15,14 +15,16 @@ E4 is a layer **in front of** the present display code, not a change of it.
   `AdmissionDisplayExtRegister(RegistryPath, &initialization)`.
 * **Switch off (default) and no display table in the firmware:** the function
   returns at once. The callback table is byte for byte the same, so every call
-  from and to Windows is the same.
+  from and to Windows is the same. **With the new Mu this is no longer so**, because there is a table: the next
+  but one point applies. "All off is as 3137" holds for the callback table only without the table.
 * **Switch on:** it saves the callbacks it needs and puts its own in their
   place. Each one serves the monitor itself and passes on what belongs to the
   panel to the saved callback, in the form that callback knows today:
   source 0, target 0, one path.
 * **Display table present, switch off:** only `StartDevice` is taken, to hide
   the pipe's resources (section 5). Without this, a new firmware with an old
-  setting would stop the GPU driver. The start receipt says so in one line.
+  setting would stop the GPU driver. The start receipt says so in one line. A table that the driver refuses is
+  treated the same way: the rows are hidden by their place, not by the table (point 5), so the panel starts.
 
 Why not extend `display.c`: the checks for source 0 and target 0 are spread over
 `display.c`, `scanout_windows.c`, `mpo_windows.c`, `mpo_contract.c` and
@@ -50,7 +52,7 @@ Switch: `ExtDisplay` (DWORD 1) in the service's `Parameters` key, read once in
 | Shared primary | panel sizes, source 0 | also the sizes of the committed or offered monitor modes |
 | Active path update, link info, gamma, scan line | answer for target 0 | target 1: identity only, no optional link features, no gamma, scan line "not supported" as on the panel today |
 | Pointer | refused, Windows draws it | the same (E6 adds a plane) |
-| Child power, adapter power, stop, remove, unload | | monitor: `DcpCorePowerOff`. Adapter: pipe stops before the panel code, starts after it |
+| Child power, adapter power, stop, remove, unload | | monitor: dark and `DcpCorePowerOff`, its flips go on (point 26). Adapter: pipe stops before the panel code, starts after it |
 | GPU reset (TDR) | | passed on; the pipe keeps the last frame |
 
 No capability bit changes in E4. Rotation, more modes, 10 bit, virtual modes: E5.
@@ -150,10 +152,10 @@ inside the callback). No port driver, no table, wrong table: panel only.
 **Resources.** Mu adds the pipe's registers and lines 469 and 481 to `APPL0002` in
 E7. Today's parsers refuse unknown memory and a second level line [SRC]. Our
 `StartDevice` therefore passes on a copy of `DxgkCbGetDeviceInformation` that
-removes the rows of the pipe: memory that lies in a block the table names, and lines by position (section 9).
-If such a row does not match the table exactly, it is hidden all the same, the pipe
-stays off and the panel starts. A row that belongs to neither is left for the
-present parsers, as today. The parsers stay as they are.
+removes the rows of the pipe: everything behind the panel's own part (section 9, point 5).
+If such a row does not match the table exactly, or there is no table that explains it, it is hidden all the
+same, the pipe stays off and the panel starts. A foreign row **among** the panel's own ones is left for the present
+parsers, as today. The parsers stay as they are.
 All lines arrive as message 0 (EXP2272): our interrupt routine asks its own two status
 registers first, then always calls the panel's routine.
 
@@ -227,9 +229,17 @@ touched.
    `APPL0002` the pipe rows come after the GPU's. A pipe's lines come directly after the
    memory row of its coprocessor: lines are matched by **position**, because Windows
    gives the driver its own vectors and not the numbers of the firmware.
+   The panel's part ends at the first memory row behind an interrupt. All behind it is hidden from the
+   panel's code, whatever the table says or if it was refused. The order is safe to rely on: Microsoft says
+   of the raw and the translated list "Both versions represent the same set of hardware resources, in the
+   same order", and the raw one is the firmware's. Matching by the raw numbers was considered and left out: it
+   would need the same promise to join the two lists. If the order were ever different, the panel's
+   driver would refuse its rows; start 1 shows that with everything switched off.
 6. The coprocessor's reset pulse is the ACPI method `DRST(pipe)`, answer 1.
-7. The line must be low when Windows starts. A coprocessor that is still talking
-   from the firmware would raise it before the driver can silence it.
+7. The lines must be low when Windows starts. A coprocessor that is still talking
+   from the firmware would raise one before the driver can silence it, and with the switch off nobody would
+   ever serve it. m1n1 checks it before the guest starts: processor stopped, mailbox empty, no error in the two DARTs,
+   both lines low. Only then the pipe enters the owner mark and Windows sees its rows.
 
 **Duplicate and flips**
 
@@ -315,7 +325,8 @@ touched.
     Windows sends it: `DxgkDestroyAllocation` switches the planes off because the
     picture's memory goes away. The panel keeps its last picture there, because its
     broker cannot take a plane off. To be seen in the first hardware run: does this
-    flip ever come in another situation (D8)?
+    flip ever come in another situation (D8)? The flip is reported as the panel's code does it, layer 0
+    with identifier 0, but only when no screen of the source shows the picture any more. The receipt counts them.
 23. A second start without a removal frees the old pipes before the panel's code
     starts, and only when no processor is in the interrupt routine any more.
 24. When the adapter leaves D0, and at a shutdown, all pipes stop: hidden, coprocessor
@@ -326,6 +337,38 @@ touched.
     is left behind: then the pipe may still be reading when the machine goes down.
 25. One processor at a time reads a pipe's messages. The two lines need not share one
     interrupt lock; the second processor leaves, and the level line calls again.
+
+**After the reviews of 2026-12-29**
+
+26. A monitor sleeps by its own power state (`DxgkDdiSetPowerState` of the child), at once and without a failure,
+    also if it was pulled. The pipe goes dark and its power goes off, the mode is kept, and flips go on: "DxgkDdiPresent
+    operations must still be honored by the driver while monitors are turned off". It wakes by the same four signs as
+    the panel: its D0; its source made visible; a commit with its path and no flag; a commit with
+    `PathPowerTransition` followed by a picture. `PathPoweredOff` never lights it. After waking it waits for a new
+    picture: the last one's memory may be another program's.
+27. When the panel loses its path and a monitor has one, the panel's code is told "not visible". Without that
+    it believed its source was still seen, and the next power-on showed the last picture it had.
+28. A commit with the same paths is carried out again if the pipe has meanwhile given up the mode by itself (sleep of
+    the adapter, a mode that failed). Before, the monitor stayed black.
+29. A path that is switched off needs no timing: it may be gone with the monitor.
+30. A picture is judged by the allocation, and only one that can be scanned out is taken.
+31. A flip may list a second plane that it switches off. Windows gets both identifiers back. If only the second plane is
+    listed, the picture stays. An enabled second plane is refused; the check never offered it.
+    [HYP] Microsoft's page does not say what a listed, disabled plane means. The panel's code reports each listed plane,
+    and this one does the same.
+32. `DxgkDdiPresent` for a flip without the GPU: "the driver's DxgkDdiPresent function must validate the source
+    surface". The panel's code accepts only its own size, so a picture of a monitor's size is judged here. All
+    others go to the panel's code unchanged.
+33. The first act of a pipe is a reset, also without a port. So a pipe that cannot be stopped is known, and off,
+    before a monitor depends on it.
+34. At removal the pipes end first, then the panel's code, and only then the memory is freed that its last
+    vertical sync may still read.
+35. Old receipts are deleted at the start of the driver, so that none is taken for new. Only without a table they
+    stay: after a start that hung, the standing firmware is started, and there they are read.
+36. The end of a unit waits for its thread without a limit, at stop and at unload. That is on purpose: a thread that
+    runs on would use a stopped device or freed code, which is worse than waiting. Every wait inside the thread has its
+    own limit. Two calls end when somebody else does: the ACPI method and the port driver's functions. Where Windows
+    must not be held, at power-off, the limit is 2 s (point 24).
 
 **Model**
 
@@ -359,6 +402,36 @@ after a test was added for it: the sync reports are off after a new start.
 
 Besides the written stories, 1000 random stories of each of two kinds passed; the last
 state was run with 300 of each.
+
+## 10. Receipts
+
+Values of the service key. All are deleted at the start of the driver when the firmware has a table.
+
+| Value | Meaning |
+|---|---|
+| `Wom1DisplayExtHidden` | rows kept from the panel's code |
+| `Wom1DisplayExtTable` | why the table was refused; absent if it was not |
+| `Wom1DisplayExtStart`, `...Pipes` | status, 0xC0000018 = an area that the table gives to the pipe is memory that Windows uses; number of pipes made, **also those that could not be stopped** |
+| `Wom1DisplayExtPort`, `...PortKept` | status of the last port that was opened |
+| `Wom1DisplayExtCommitMs`, `...CommitStatus` | the last commit |
+| `Wom1DisplayExtDead`, `...Expired`, `...Unload` | sections 4 and 9; absent if all is well |
+| `Wom1DisplayExtPipe<target>` | the state of one pipe, below; written by its thread when a word changes |
+
+`Wom1DisplayExtPipe1` holds 18 little-endian 32-bit words:
+
+| # | Word | |
+|---|---|---|
+| 0 | Version | 1 |
+| 1 | Pipe | number in the firmware's table |
+| 2, 3 | Stage, Highest | now, and the highest since the start: 0 nothing, 1 port offered, 2 processor started, 3 it answers, 4 port held, 5 link, 6 mode list and EDID, 7 Windows knows the monitor, 8 mode set, 9 pictures |
+| 4 | ResetStep | 1 the pulse was not confirmed, 2 the processor still runs, 3 tables or mailbox not in order, **4 all confirmed** |
+| 5 | ResetAnswer | what `DRST` returned, 1 = seen; or the error of the call |
+| 6 | Dead | given up for this load |
+| 7, 8 | Failures, LastFailure | of the processor (`DCP_FAILURE`) |
+| 9 to 13 | Restarts, Losses, Aborted, Floods, Pulses | |
+| 14, 15 | Modes, EdidBytes | modes and 0 bytes: the EDID was not read |
+| 16 | ReadOnly | the mapping has the no-write bit (D6) |
+| 17 | NoPlanes | flips without a plane (D8) |
 
 ## PORTABILITY
 

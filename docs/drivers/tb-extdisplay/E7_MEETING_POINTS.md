@@ -7,8 +7,8 @@ tried on the machine, and no branch was merged.
 |---|---|
 | external monitor, GPU driver | `claude/driver-extdisplay-e4` `d4312ab4` |
 | external monitor, m1n1 | `tbx/e7-extdisplay` `da162d21` |
-| panel light, GPU driver (contains 3138) | `power/display-power-3138` `d084b528` |
-| panel light, m1n1 | `power/display-power-mark` `362cd61d` |
+| panel light, GPU driver (contains 3138) | `power/display-power-3138` `d084b528`; final code read again at `power/display-bright-3140` `59937bd09` |
+| panel light, m1n1 | `power/display-power-mark` `362cd61d`; final `display/bright-power-mark` `4c6fd17a` merges with `c7d25c8f` without a conflict |
 | package 3138 | `arch/next-3138` `77fae758` |
 
 ## 1. Result
@@ -36,21 +36,23 @@ displays on.
    No flip comes, because the panel has no path. After 2 s m1n1 lights the panel with the last
    picture. Windows may have given that memory to something else.
 
-Smallest fix, on this side: `CommitPanel` also says "hidden" when the panel loses its path. The way
-back needs nothing new; it already compares and says "visible". The file is under review, so the
-fix comes on top afterwards, with a test of exactly this order.
+**Fixed on this side on 2026-12-29.** `CommitPanel` now also says "hidden" when the panel loses its path and a monitor
+has one. The way back needed nothing new; it already compares and says "visible".
 
-**B. The monitor's own power state is ignored.** `DexSetPowerState` answers "done" for an external
-monitor and does nothing. The monitor goes off only if Windows also sends a commit with
-`PathPoweredOff`. If Windows sends only the power state, the panel goes dark and the monitor shows
-black with its light on. E4_DISPLAY.md section 2 promises `DcpCorePowerOff` here, so the code is
-behind its own page. Which of the two Windows sends for this monitor is not known.
+The final light code (`59937bd09`) closes the same hole on its side: without a panel path neither the monitor's power
+state nor a visible source nor a flip lights the panel, and a new mode drops the picture that was held.
+
+**B. The monitor's own power state was ignored; fixed on 2026-12-29** (E4_DISPLAY.md, point 26: it wakes by the same
+four signs as the panel). Before, `DexSetPowerState` answered "done" for an external
+monitor and did nothing. The monitor went off only if Windows also sends a commit with
+`PathPoweredOff`. If Windows sent only the power state, the panel went dark and the monitor showed
+black with its light on. Which of the two Windows sends for this monitor is not known.
 
 **C. Waiting inside a commit.** When the panel changes its source, my commit hides and shows it
-through the panel's code. That code now takes a lock, and may first send a blank that is still owed
-(up to 100 ms). If Windows sets the panel's power state at the same moment, that holds the lock for
-up to 640 ms (300 ms for the last blank, 3 tries of 100 ms, 2 pauses of 20 ms). The time comes on
-top of my own limit for the monitors. `Wom1DisplayExtCommitMs` records the longest commit.
+through the panel's code. That code takes a lock, and each call may wait up to 300 ms (its one time budget in
+`59937bd09`; it was up to 640 ms before). If Windows sets the panel's power state at the same moment, my commit waits
+for that call as well. The time comes on top of my own limit for the monitors. `Wom1DisplayExtCommitMs` records the
+longest commit.
 
 **D. Duplicate mode does not stall.** Checked because a picture is only finished when every screen
 has reported it. A dark panel still accepts each flip and reports it at the next vertical sync, so
