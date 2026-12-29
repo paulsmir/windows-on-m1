@@ -97,6 +97,12 @@ typedef struct _AI_DEVICE_CONTEXT {
     WCHAR BacklightLinkBuffer[AI_BACKLIGHT_LINK_CHARS];
     LONGLONG BacklightLastActivity;
     volatile LONG BacklightSendFailures;
+    /* Media keys on the function row (vhf_keyboard.c) */
+    BOOLEAN MediaKeys;              /* add the Consumer collection, map keys */
+    BOOLEAN MediaKeysFirst;         /* media keys without Fn, F-keys with Fn */
+    struct ai_media_map MediaMap;   /* valid only while published to VHF */
+    struct ai_media_state MediaState;
+    UCHAR KeyboardVhfDescriptor[AI_DESCRIPTOR_MAX + AI_MEDIA_COLLECTION_SIZE];
 } AI_DEVICE_CONTEXT, *PAI_DEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(AI_DEVICE_CONTEXT, AiGetDeviceContext)
@@ -149,6 +155,11 @@ VOID AiDiagnosticsPublish(PAI_DEVICE_CONTEXT Context);
 NTSTATUS AiKeyboardVhfStart(PAI_DEVICE_CONTEXT Context);
 NTSTATUS AiKeyboardVhfSubmit(PAI_DEVICE_CONTEXT Context,
                              const UCHAR *Report, SIZE_T Length);
+NTSTATUS AiKeyboardVhfSubmitMedia(PAI_DEVICE_CONTEXT Context,
+                                  const UCHAR Report[AI_MEDIA_REPORT_SIZE]);
+const UCHAR *AiKeyboardFilterMedia(PAI_DEVICE_CONTEXT Context,
+                                   const UCHAR *Report, SIZE_T Length,
+                                   UCHAR *Filtered);
 VOID AiKeyboardVhfStop(PAI_DEVICE_CONTEXT Context);
 EVT_VHF_ASYNC_OPERATION AiTrackpadVhfGetFeature;
 EVT_VHF_ASYNC_OPERATION AiTrackpadVhfSetFeature;
@@ -159,6 +170,8 @@ VOID AiTrackpadVhfStop(PAI_DEVICE_CONTEXT Context);
 NTSTATUS AiVhfFrontendStart(PAI_DEVICE_CONTEXT Context);
 NTSTATUS AiVhfFrontendSubmitKeyboard(PAI_DEVICE_CONTEXT Context,
                                      const UCHAR *Report, SIZE_T Length);
+NTSTATUS AiVhfFrontendSubmitMedia(PAI_DEVICE_CONTEXT Context,
+                                  const UCHAR Report[AI_MEDIA_REPORT_SIZE]);
 NTSTATUS AiVhfFrontendSubmitTrackpad(PAI_DEVICE_CONTEXT Context,
                                      const UCHAR *Report, SIZE_T Length);
 VOID AiVhfFrontendStop(PAI_DEVICE_CONTEXT Context);

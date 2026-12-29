@@ -372,9 +372,12 @@ static NTSTATUS AiTransportProcessPacket(PAI_DEVICE_CONTEXT Context)
                 &Context->Diagnostics.KeyboardReportAcceptedCount);
             if (!Context->TransportOnly && Context->PublishKeyboard) {
                 UCHAR filtered[AI_HOTKEY_MAX_REPORT];
+                UCHAR media[AI_HOTKEY_MAX_REPORT];
                 const UCHAR *report = AiBacklightFilterKeyboard(
                     Context, message.payload, message.payload_length,
                     filtered);
+                report = AiKeyboardFilterMedia(
+                    Context, report, message.payload_length, media);
                 status = AiVhfFrontendSubmitKeyboard(
                     Context, report, message.payload_length);
                 Context->Diagnostics.KeyboardVhfLastStatus = status;

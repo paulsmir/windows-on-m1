@@ -5,6 +5,8 @@ NTSTATUS AiKeyboardVhfStart(PAI_DEVICE_CONTEXT Context)
     const struct ai_descriptor_slot *descriptor;
     VHF_CONFIG config;
     VHFHANDLE handle = NULL;
+    PUCHAR bytes;
+    size_t length;
     NTSTATUS status;
 
     if (!Context || !Context->Device)
@@ -15,9 +17,26 @@ NTSTATUS AiKeyboardVhfStart(PAI_DEVICE_CONTEXT Context)
     if (Context->KeyboardVhf)
         return STATUS_SUCCESS;
 
+    /* The hardware descriptor has no volume, mute or brightness usages: give
+     * Windows a copy with one Consumer collection added.  Unsupported layout
+     * or MediaKeys = 0: the hardware descriptor as it is. */
+    RtlZeroMemory(&Context->MediaMap, sizeof(Context->MediaMap));
+    RtlZeroMemory(&Context->MediaState, sizeof(Context->MediaState));
+    bytes = (PUCHAR)descriptor->bytes;
+    length = 0;
+    if (Context->MediaKeys)
+        length = ai_media_descriptor_build(
+            descriptor->bytes, descriptor->length,
+            Context->KeyboardVhfDescriptor,
+            sizeof(Context->KeyboardVhfDescriptor), &Context->MediaMap);
+    if (length != 0)
+        bytes = Context->KeyboardVhfDescriptor;
+    else
+        length = descriptor->length;
+
     VHF_CONFIG_INIT(&config,
         WdfDeviceWdmGetDeviceObject(Context->Device),
-        descriptor->length, (PUCHAR)descriptor->bytes);
+        (USHORT)length, bytes);
     config.VhfClientContext = Context;
     status = VhfCreate(&config, &handle);
     if (!NT_SUCCESS(status))
@@ -47,6 +66,41 @@ NTSTATUS AiKeyboardVhfSubmit(PAI_DEVICE_CONTEXT Context,
     packet.reportBufferLen = (ULONG)Length;
     packet.reportId = report_id;
     return VhfReadReportSubmit(Context->KeyboardVhf, &packet);
+}
+
+/* One report of the added Consumer collection (not part of the hardware's
+ * input contract, so it has its own path). */
+NTSTATUS AiKeyboardVhfSubmitMedia(PAI_DEVICE_CONTEXT Context,
+                                  const UCHAR Report[AI_MEDIA_REPORT_SIZE])
+{
+    HID_XFER_PACKET packet;
+
+    if (!Context || !Context->KeyboardVhf || !Context->MediaMap.valid)
+        return STATUS_DEVICE_NOT_READY;
+    RtlZeroMemory(&packet, sizeof(packet));
+    packet.reportBuffer = (PUCHAR)Report;
+    packet.reportBufferLen = AI_MEDIA_REPORT_SIZE;
+    packet.reportId = Report[0];
+    return VhfReadReportSubmit(Context->KeyboardVhf, &packet);
+}
+
+/* Called from the passive transport worker for every accepted keyboard
+ * report.  Sends a media key change and returns the report to submit
+ * (Filtered or the original). */
+const UCHAR *AiKeyboardFilterMedia(PAI_DEVICE_CONTEXT Context,
+                                   const UCHAR *Report, SIZE_T Length,
+                                   UCHAR *Filtered)
+{
+    UCHAR media[AI_MEDIA_REPORT_SIZE];
+
+    if (!Context->MediaMap.valid || !Report || Length == 0 ||
+        Length > AI_HOTKEY_MAX_REPORT)
+        return Report;
+    if (ai_media_process(&Context->MediaMap, &Context->MediaState,
+                         Context->MediaKeysFirst, Report, Length, Filtered,
+                         media))
+        (VOID)AiVhfFrontendSubmitMedia(Context, media);
+    return Filtered;
 }
 
 VOID AiKeyboardVhfStop(PAI_DEVICE_CONTEXT Context)

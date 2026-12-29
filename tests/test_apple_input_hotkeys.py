@@ -255,6 +255,28 @@ class AppleInputHotkeyTests(unittest.TestCase):
         self.assertGreaterEqual(work.count("BacklightLinkStopped"), 2)
         self.assertIn("BacklightLinkStopped", self.body(link, "AiBacklightInterfaceChange"))
 
+    def test_media_keys_reach_windows_through_the_keyboard_vhf(self):
+        """F1/F2/F10/F11/F12: the keyboard has no Consumer usages for these, so
+        the descriptor given to VHF is the extended one, a key is only taken
+        when that descriptor was published, and both switches are read."""
+        device = (WINDOWS / "src" / "device.c").read_text()
+        self.assertIn('L"MediaKeys"', device)
+        self.assertIn('L"MediaKeysFirst"', device)
+        vhf = (WINDOWS / "src" / "vhf_keyboard.c").read_text()
+        start = self.body(vhf, "AiKeyboardVhfStart")
+        self.assertLess(start.index("ai_media_descriptor_build("), start.index("VhfCreate("))
+        self.assertIn("Context->MediaKeys", start)
+        media = self.body(vhf, "AiKeyboardFilterMedia")
+        self.assertIn("ai_media_process(", media)
+        self.assertIn("AiVhfFrontendSubmitMedia(", media)
+        transport = (WINDOWS / "src" / "transport.c").read_text()
+        self.assertLess(transport.index("AiBacklightFilterKeyboard("),
+                        transport.index("AiKeyboardFilterMedia("))
+        self.assertLess(transport.index("AiKeyboardFilterMedia("),
+                        transport.index("AiVhfFrontendSubmitKeyboard("))
+        # The hardware's own descriptor stays the validation contract.
+        self.assertIn("&Context->KeyboardInputContract", self.body(vhf, "AiKeyboardVhfSubmit"))
+
     @staticmethod
     def body(text, name):
         import re

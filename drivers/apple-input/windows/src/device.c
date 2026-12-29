@@ -156,6 +156,10 @@ NTSTATUS AppleInputCreateDevice(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     /* Independent of the hotkeys: the backlight's idle-off needs keyboard
      * activity even when Fn+F5/F6 are disabled. */
     context->BacklightActivity = !AiReadParameterIsZero(Driver, L"BacklightActivity");
+    /* F1/F2/F10/F11/F12 as media keys: on unless disabled, with Fn unless
+     * MediaKeysFirst is set. */
+    context->MediaKeys = !AiReadParameterIsZero(Driver, L"MediaKeys");
+    context->MediaKeysFirst = AiReadPublishParameter(Driver, L"MediaKeysFirst");
     status = AiBacklightLinkCreate(context);
     if (!NT_SUCCESS(status))
         return status;

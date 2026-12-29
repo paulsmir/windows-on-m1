@@ -68,6 +68,23 @@ NTSTATUS AiVhfFrontendSubmitKeyboard(PAI_DEVICE_CONTEXT Context,
     return status;
 }
 
+NTSTATUS AiVhfFrontendSubmitMedia(PAI_DEVICE_CONTEXT Context,
+                                  const UCHAR Report[AI_MEDIA_REPORT_SIZE])
+{
+    NTSTATUS status;
+
+    if (!Context || !Context->FrontendLock)
+        return STATUS_INVALID_PARAMETER;
+    WdfWaitLockAcquire(Context->FrontendLock, NULL);
+    if (!Context->PublishKeyboard ||
+        Context->KeyboardVhfState != AiVhfRunning)
+        status = STATUS_DEVICE_NOT_READY;
+    else
+        status = AiKeyboardVhfSubmitMedia(Context, Report);
+    WdfWaitLockRelease(Context->FrontendLock);
+    return status;
+}
+
 NTSTATUS AiVhfFrontendSubmitTrackpad(PAI_DEVICE_CONTEXT Context,
                                      const UCHAR *Report, SIZE_T Length)
 {
