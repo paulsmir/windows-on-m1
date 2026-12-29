@@ -115455,3 +115455,12 @@ EXP3444 HARDWARE ACTUAL 2026-12-29T17:53:27Z: INCONCLUSIVE, the flicker was not 
 - Limits: a capture is taken by Windows before the panel, so a fault in the last step to the panel or of an overlay plane is not seen; volume down at 0, muted, not volume up with a held key as in the report of the person.
 - Kit mistake, no harm: the script stopped at its last check, because volume down moved the slider from -95.50 to -96.00, the lower end; mute stayed confirmed. Corrected: -95.50 to -96.00 is the lower end. The difference is now measured on the taskbar only.
 - End: muted, SpeakerProtection 0, m1n1 counters 0, no reset.
+
+EXP3442 HARDWARE BEFORE 2026-12-29T18:01:39Z:
+First run of GPU 30.0.3140.0 (59937bd09) = 3138 (passed as first run in EXP3436) + panel light off with the display + brightness fixes. Both new parts act only with their values Wom1DisplayPower and Wom1Brightness; both are absent here. Staged over 30.0.3137.0, the STANDING package. m1n1 3814a7f9 (mark) + Mu MUWLANAUDSPK002 6952e63b, AP GPIO filter on, as EXP3439. AppleAudio 0.1.20.40 stays installed, SpeakerProtection 0, no sound. Order of the architect 2026-12-29.
+SINGLE VARIABLE: the GPU package. HYPOTHESIS: without the two values 3140 behaves as 3138: smoke equal to the reference, short GravityMark within 1 percent of 62.68 to 62.89.
+WHY THIS HYPOTHESIS: 1. the difference to 3138 is in the kernel driver only, in the display and brightness files; 2. each new path is behind its value; 3. host tests and the build check passed.
+WINDOWS CONTRACT: child power state, visibility and commit callbacks answer as before. AGX/ASAHI CONTRACT: no new command without the value; this firmware does not offer display power. TRANSLATION: none active. WHAT IS STILL UNKNOWN: whether the changed scan-out file disturbs ordinary flips.
+AFTER THE START: smoke (after), one short GravityMark (gm), volume display with captures (flick), then Wom1DisplayPower 1 for the next start (EXP3443).
+STOP: bugcheck, GPU reset, refusal, smoke differs, picture fault, GravityMark more than 1 percent below 62.68. No display off, no sleep: nobody is at the machine. RECOVERY: RESTAGE=1 of KIT-VIS3140 stages 3137; standing pair 750619fa + 170a91b4.
+- Launcher launch-kbd3442.sh sha256 e7751c0e717e5a7e (launch-kbd.sh 7a1e552094f7eb2c); m1n1 3814a7f98cbc5d5816674175f928ce091a00b4254593809a015480d9da8e6442; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD cfe84c1d4.
