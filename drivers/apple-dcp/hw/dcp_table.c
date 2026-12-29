@@ -47,6 +47,11 @@ static bool AreaOk(uint64_t base, uint64_t size, uint64_t minimum,
          size >= minimum && size != 0 && size <= 0x10000000u && size % 4u == 0;
 }
 
+static bool Inside(const DCP_TABLE_AREA *outer, const DCP_TABLE_AREA *inner) {
+  return inner->Base >= outer->Base &&
+         inner->Base + inner->Size <= outer->Base + outer->Size;
+}
+
 static bool HitsMemory(const DCP_TABLE *table, uint64_t base, uint64_t size) {
   uint32_t i;
 
@@ -75,7 +80,8 @@ static DCP_TABLE_STATUS CheckAreas(const DCP_TABLE *table, uint32_t index) {
           return DcpTableArea;
   }
   /* The firmware is given these; it must never get at memory of Windows, nor
-   * at the DARTs that hold it back. */
+   * at the DARTs that hold it back.  A range may hold the firmware's own
+   * processor (T8103 dispext0 reg[3]), but only all of it. */
   for (i = 0; i < pipe->RegisterCount; i++) {
     if (!AreaOk(pipe->Registers[i].Base, pipe->Registers[i].Size, 4u,
                 DCP_DART_PAGE))
@@ -83,11 +89,15 @@ static DCP_TABLE_STATUS CheckAreas(const DCP_TABLE *table, uint32_t index) {
     if (HitsMemory(table, pipe->Registers[i].Base, pipe->Registers[i].Size))
       return DcpTableMemory;
     for (k = 0; k < table->Header->PipeCount; k++)
-      for (j = 0; j < DcpBlockCount; j++)
+      for (j = 0; j < DcpBlockCount; j++) {
+        const DCP_TABLE_AREA *block = &table->Pipes[k].Block[j];
+
         if (Overlap(pipe->Registers[i].Base, pipe->Registers[i].Size,
-                    table->Pipes[k].Block[j].Base,
-                    table->Pipes[k].Block[j].Size))
+                    block->Base, block->Size) &&
+            (k != index || j != DcpBlockCpu ||
+             !Inside(&pipe->Registers[i], block)))
           return DcpTableArea;
+      }
   }
   return DcpTableOk;
 }

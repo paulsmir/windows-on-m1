@@ -155,6 +155,23 @@ int main(void) {
     BAD(T.P[1].Registers[3].Base = T.P[0].Block[i].Base & ~0x3fffull,
         DcpTableArea);
   }
+  /* A register range of the firmware may hold the pipe's own processor, as a
+   * whole: J313 dispext0 reg[3] 0x271800000+0x800000 with the block of dcpext
+   * at 0x271c00000.  Not a DART inside it, and not a part of the block. */
+  T = Good;
+  T.P[0].Block[DcpBlockCpu] = (DCP_TABLE_AREA){0x271c00000ull, 0x6c000};
+  T.P[0].Registers[3] = (DCP_TABLE_AREA){0x271800000ull, 0x800000};
+  CHECK(Open() == DcpTableOk);
+  T.P[0].Block[DcpBlockDisplayDart].Base = 0x271804000ull;
+  CHECK(Open() == DcpTableArea);
+  T = Good;
+  T.P[0].Block[DcpBlockCpu] = (DCP_TABLE_AREA){0x271c00000ull, 0x6c000};
+  T.P[0].Registers[3] = (DCP_TABLE_AREA){0x271800000ull, 0x404000};
+  CHECK(Open() == DcpTableArea);
+  T = Good;
+  T.P[0].Block[DcpBlockCpu] = (DCP_TABLE_AREA){0x271c00000ull, 0x6c000};
+  T.P[1].Registers[3] = (DCP_TABLE_AREA){0x271800000ull, 0x800000};
+  CHECK(Open() == DcpTableArea);
   BAD(T.P[0].Registers[6].Size = 0, DcpTableArea);
   BAD(T.P[0].Registers[6].Base += 0x1000, DcpTableArea);
   BAD(T.P[0].Registers[6].Base = T.R[0].Physical, DcpTableMemory);
