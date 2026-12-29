@@ -115269,3 +115269,17 @@ EXP3430 HARDWARE ACTUAL 2026-12-29T14:14:08Z: CONFIRMED. AppleAudio 0.1.19.40 pa
 - Protection: no fault, doubt, strike or lost grant; past the lease 0, whole period 0, receipts lost 0; timer at most 8934 us, event 33645 us. No time over a limit.
 - m1n1: violations, link faults and expiries 0. Not on the page, noted: covered_long grew from 1 to 14 and covered_max from 43523 to 59006 us during the 389 starts; in EXP3420 they were 1 and 41979 us.
 - End: muted, SpeakerProtection 0, no stream, package 0.1.19.40 stays installed, boot EXP3427 up. GPU, Wi-Fi and the mark good. Evidence: EXP3427-vis/evidence/q41. Verdict: confirmed for the speaker path; headphones, microphone, special pool and display off are not tested by it.
+
+EXP3430 HARDWARE NOTE 2026-12-29T14:16:26Z, rulings of the architect after the ACTUAL:
+- Correction of the discriminator on the page: equal counts of FREE= and CLEANUP= do not separate the versions. The evidence is the status of the comparison, 0x00000000 at all 300 closes: ACX hands back our own live array. No crash in 300 closes alone would prove little; A4 with the Verifier stays the stronger test.
+- A3b: at least 20 of the first 20 pairs, halves not counted. Accepted without a repeat.
+- covered_long: the architect read all 14 entries, each cover=1 with 2 to 4 us uncovered, that is a host session of the Mac of 43 to 59 ms. Accepted.
+- The one uncovered gap of 117899 us (long gap 0, cover=-1, on CPU 0): it is in the first guard report of this boot, 13:50:12Z, which has gen=0, so no grant had existed when it happened. The log gives no time for it, so the moment of the start is not known, only that it lies before that report.
+
+EXP3431 HARDWARE BEFORE 2026-12-29T14:16:26Z: protection of the speakers under full graphics load, muted, AppleAudio 0.1.19.40. This is the run of EXP3416, which was never started, under a new number. Release of the architect 2026-12-29: one run, no repeat. In the running boot EXP3427-vis (m1n1 3814a7f9 + Mu 6952e63b), GPU 30.0.3137.0, the STANDING package.
+- Hypothesis: the protection keeps its grant and its times while GravityMark loads the GPU. SINGLE VARIABLE against EXP3430: the graphics load beside one muted stream.
+- WHY THIS HYPOTHESIS: 1. EXP3414 A6 held with all cores busy; 2. EXP3430 kept every limit over 389 starts with the same driver and firmware; 3. graphics load was never tested.
+- Course: mute and slider at 0, both read back; muted loop about 1 minute before, during and 1 minute after one short GravityMark; readings at these points over SSH. No m1n1 reading and no other host session while it runs.
+- PASS: doubts, lost grants, faults, hards, retries, revokes, shortGrants, ioFailed 0; past the lease 0; grants equal to drops at the end; m1n1 violations, link faults, expiries 0; FREE status 0; mark still 0x53445a05 as the only answer in the m1n1 log. REPORT: a tick late by a whole period, timer above 10000 us. FAIL and stop: anything else, timer above 20000 us. The short value against 62.89 is a note only.
+- Limit: the mark is answered only when Windows asks at the start, so it cannot be read again later; the guard counters stand for it. FREE status is that of the last close.
+- Kit KIT-SPK39, sums af490ffba766a585, gpuload.sh 42739a1a690902e7. Simulated with recordings: good run passes, five planted faults stop. RECOVERY: mute, receipts, SpeakerProtection 0, device restart; 750619fa + 170a91b4. Evidence: EXP3427-vis/evidence/gpuload and gm-spk.
