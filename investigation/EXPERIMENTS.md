@@ -115464,3 +115464,7 @@ WINDOWS CONTRACT: child power state, visibility and commit callbacks answer as b
 AFTER THE START: smoke (after), one short GravityMark (gm), volume display with captures (flick), then Wom1DisplayPower 1 for the next start (EXP3443).
 STOP: bugcheck, GPU reset, refusal, smoke differs, picture fault, GravityMark more than 1 percent below 62.68. No display off, no sleep: nobody is at the machine. RECOVERY: RESTAGE=1 of KIT-VIS3140 stages 3137; standing pair 750619fa + 170a91b4.
 - Launcher launch-kbd3442.sh sha256 e7751c0e717e5a7e (launch-kbd.sh 7a1e552094f7eb2c); m1n1 3814a7f98cbc5d5816674175f928ce091a00b4254593809a015480d9da8e6442; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD cfe84c1d4.
+
+EXP3447 HARDWARE BEFORE 2026-12-29T18:20:19Z: volume display on GPU 30.0.3140.0, boot EXP3442-vis (3140 under test, base 30.0.3137.0 STANDING), AppleAudio 0.1.20.40, muted at 0, nothing plays.
+- SINGLE VARIABLE against EXP3444: the GPU package. Question: does a capture show a changed taskbar while volume down is pressed. WHY THIS HYPOTHESIS: 1. a person saw flicker on 3137; 2. EXP3444 did not show it in captures; 3. the same reading on 3140 tells whether captures still agree. It can not prove the flicker gone.
+- STOP: mute not confirmed, a reset. End: SpeakerProtection 0. Evidence: EXP3442-vis/evidence/flick.
