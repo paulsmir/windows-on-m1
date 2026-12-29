@@ -202,7 +202,7 @@ touched.
 | D6 | Is the no-write bit accepted by this DART? | E7: read the entries back and check the bit. A refused write is provoked only if a way without a hang is known |
 | D7 | Does Windows always flip again to a source whose screens a commit has changed? The driver counts on it (point 11) | E7: a move between panel and monitor on a desktop that stands still |
 | D8 | Does a flip without planes ever come when no picture is being destroyed? Then black would be wrong (point 22) | first hardware run: count these flips and note what came just before |
-| D9 | Should `Unload` have a backstop for an adapter that Windows never removed, as the panel's code has (EXP3181)? Our removal ends everything before the panel's code can refuse, so it matters only if Windows leaves the removal out; never seen. It would need an ending that uses no callback of Windows | decision of the architect |
+| D9 | Backstop at `Unload` for an adapter that Windows never removed (EXP3181) | **Decided and built** on 2026-12-29 (architect). `DexUnload` runs before the panel's code: it marks the adapter as gone, ends timers, DPCs and threads and waits for them. From the mark on no register, no ACPI method, no port call and no function of Windows' display code is used, and what a coprocessor may still read stays allocated. The value `Wom1DisplayExtUnload` = number of pipes that needed it; it is absent if the removal had done its work. Never seen on hardware |
 | D5 | Order of commit, visible and first flip on a new path: not in the pages read | every order in the model; hold the last picture or black |
 
 ## 9. As built

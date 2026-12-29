@@ -278,7 +278,9 @@ static VOID StandThere(VOID) {
   usleep(100000);
   Second = 3;
 }
+static BOOLEAN Unloading; /* the driver goes: no device and no Windows */
 #define NOT_IN_PULSE()                                                         \
+  CHECK(!Unloading);                                                           \
   CHECK(K.Irql != DEVICE_LEVEL || Pulsing != Mapped[i].Pipe + 1)
 static ULONG RegisterReads[PIPES];
 unsigned int NtRead32(const volatile VOID *Register) {
@@ -487,6 +489,7 @@ static NTSTATUS PortAcquire(PVOID Context, ULONG Epoch, ULONG Pipe) {
   PORT *p = Context;
 
   Preempt();
+  CHECK(!Unloading);
   CHECK(K.Irql == 0 && p->Inside != Self + 1 && p->References != 0 && p->Exists);
   CHECK(Pipe >= 1 && Pipe <= PIPES);
   if (Epoch != p->Epoch || !p->Cable || p->RefuseAcquire) {
@@ -506,6 +509,7 @@ static NTSTATUS PortLink(PVOID Context, ULONG Epoch, ULONG Kind, ULONG Value,
                          ULONG Value2) {
   PORT *p = Context;
 
+  CHECK(!Unloading);
   CHECK(K.Irql == 0 && p->Inside != Self + 1 && p->References != 0);
   if (Epoch != p->Epoch || p->Held != Epoch || p->RefuseLink)
     return STATUS_REQUEST_NOT_ACCEPTED;
@@ -515,6 +519,7 @@ static NTSTATUS PortLink(PVOID Context, ULONG Epoch, ULONG Kind, ULONG Value,
 static NTSTATUS PortRelease(PVOID Context, ULONG Epoch) {
   PORT *p = Context;
 
+  CHECK(!Unloading);
   CHECK(K.Irql == 0 && p->Inside != Self + 1 && p->References != 0);
   if (p->Held != Epoch)
     return STATUS_REQUEST_NOT_ACCEPTED;
@@ -1086,6 +1091,12 @@ NTSTATUS AdmissionDdiStopDevice(PVOID Context) {
   ((ADMISSION_CONTEXT *)Context)->Started = FALSE;
   return STATUS_SUCCESS;
 }
+static ULONG PanelUnloads;
+VOID AdmissionDdiUnload(VOID) {
+  /* Whatever this layer had is quiet before the panel's code ends. */
+  CHECK(K.Threads == PortsRace && Arrivals.Routine == NULL && K.Files == 0);
+  PanelUnloads++;
+}
 NTSTATUS AdmissionDdiRemoveDevice(PVOID Context) {
   free(Context);
   return STATUS_SUCCESS;
@@ -1537,6 +1548,7 @@ static struct {
 
 static NTSTATUS APIENTRY WIndicate(HANDLE Device, PDXGK_CHILD_STATUS Status) {
   CHECK(Device == DEVICE && K.Irql <= DISPATCH_LEVEL && K.Spins == 0);
+  CHECK(!Unloading);
   CHECK(Status->Type == StatusConnection && Status->ChildUid >= 1 &&
         Status->ChildUid < TARGETS && Child.Known[Status->ChildUid]);
   CHECK(Child.Asked[Status->ChildUid]);
@@ -1548,6 +1560,7 @@ static NTSTATUS APIENTRY WIndicate(HANDLE Device, PDXGK_CHILD_STATUS Status) {
 static NTSTATUS APIENTRY WAcpi(HANDLE Device, ULONG Uid,
                                PACPI_EVAL_INPUT_BUFFER_COMPLEX In, ULONG InSize,
                                PACPI_EVAL_OUTPUT_BUFFER Out, ULONG OutSize) {
+  CHECK(!Unloading);
   CHECK(K.Irql == 0 && Device == DEVICE && Uid == 0xffffffffu);
   CHECK(In->Signature == ACPI_EVAL_INPUT_BUFFER_COMPLEX_SIGNATURE &&
         In->MethodName[0] == 'D' && In->MethodName[1] == 'R' &&
@@ -1572,6 +1585,7 @@ static NTSTATUS APIENTRY WAcpi(HANDLE Device, ULONG Uid,
 }
 static BOOLEAN NeedDpc; /* after a report Windows wants its own DPC */
 static BOOLEAN APIENTRY WQueueDpc(HANDLE Device) {
+  CHECK(!Unloading);
   Child.Dpcs++;
   NeedDpc = FALSE;
   return TRUE;
@@ -1582,6 +1596,7 @@ static NTSTATUS APIENTRY WSynchronize(HANDLE Device,
                                       PBOOLEAN Value) {
   const KIRQL old = K.Irql;
 
+  CHECK(!Unloading);
   CHECK(old <= DISPATCH_LEVEL && Message == 0 && K.Spins == 0);
   CHECK(Interrupts && "the adapter has stopped");
   K.Irql = DEVICE_LEVEL;
@@ -4365,6 +4380,89 @@ static VOID Apart(VOID (*story)(VOID)) {
 
 #define SEEDS (getenv("DEX_SEEDS") != NULL ? (ULONG)atoi(getenv("DEX_SEEDS")) : 6u)
 
+/* Windows has unloaded the panel's code without a finished removal (EXP3181).
+ * Nothing of this layer may run after that, and nothing may be asked of the
+ * hardware or of Windows' display code while it ends. */
+static VOID Unload(ULONG running) {
+  const LONG memory = Contiguous;
+
+  Interrupts = Flipping = FALSE;
+  S.Started = S.Visible = FALSE; /* the panel's code answers for its own */
+  Unloading = TRUE;
+  Ddi.DxgkDdiUnload();
+  CHECK(PanelUnloads == 1);
+  CHECK(Receipt(L"Wom1DisplayExtUnload") == running);
+  CHECK(K.Threads == 0 && K.Timers == 0);
+  for (ULONG i = 0; i < 32; i++)
+    CHECK(Dpcs[i] == NULL);
+  for (ULONG i = 0; i < 16; i++)
+    CHECK(KTimers[i].Timer == NULL);
+  for (ULONG i = 0; i < 2; i++)
+    CHECK(Port[i].References == 0 && Port[i].Callback == NULL &&
+          Port[i].Leaves == NULL);
+  /* A call that was on its way: it finds nothing, and does no harm. */
+  for (ULONG p = 0; p < PIPES && running != 0xffffffffu; p++) {
+    DEX_UNIT *u = (DEX_UNIT *)Attached[p];
+    const DCP_BACKEND_CONFIG *c = &u->Backend.Config;
+
+    CHECK(c->Io->Read32(c->Io->Context, DcpBlockCpu, 0) == ~0u);
+    CHECK(c->Io->Read64(c->Io->Context, DcpBlockCpu, 0) == ~0ull);
+    c->Io->Write32(c->Io->Context, DcpBlockCpu, 0, 0);
+    c->Io->Write64(c->Io->Context, DcpBlockCpu, 0, 0);
+    c->Os->Free(c->OsContext, &u->Backend.Roots[0][0]);
+    DexFlipsShown(u, 0);
+  }
+  CHECK(Contiguous == memory); /* a coprocessor may still read it */
+}
+static VOID UnloadRunning(VOID) {
+  Begin(40, 12);
+  Settle();
+  Describe("unloaded while two monitors show pictures");
+  CHECK(K.Threads == PIPES);
+  Unload(PIPES);
+}
+static VOID UnloadHeld(VOID) {
+  ULONG n;
+
+  Begin(41, 0);
+  Settle();
+  Describe("unloaded while a worker is inside the port's driver");
+  n = Port[0].Pipe == 1 ? 0 : 1;
+  Port[n].Blocked = K.Clock + 3000 * MS;
+  Cable(n, FALSE);
+  Play(400 * MS);
+  CHECK(Port[n].Held != 0);
+  Unload(PIPES);
+}
+static ULONG Moment;
+static VOID UnloadBetween(VOID) {
+  Begin(42 + Moment, 12);
+  if (Moment % 2 != 0) { /* else its first start */
+    Settle();
+    Cable(0, FALSE);
+    Play(1500 * MS);
+  }
+  Describe("unloaded %u ms after a new cable", Moment * 7);
+  Cable(0, TRUE);
+  Plug(0, TRUE);
+  Play(Moment * 7 * MS);
+  Unload(PIPES);
+}
+static VOID UnloadStopped(VOID) {
+  Begin(91, 12);
+  Settle();
+  Describe("unloaded after the stop, without the removal");
+  StopAdapter();
+  Unload(0xffffffffu);
+}
+static VOID UnloadRemoved(VOID) {
+  Begin(92, 12);
+  Settle();
+  Describe("unloaded after the removal, as always");
+  End();
+  Unload(0xffffffffu);
+}
+
 int main(int argc, char **argv) {
   pthread_mutex_init(&Baton, NULL);
   for (ULONG i = 0; i < THREADS; i++)
@@ -4377,6 +4475,12 @@ int main(int argc, char **argv) {
   PanelAlone();
   Apart(Dead);
   Apart(DeadAtPower);
+  Apart(UnloadRunning);
+  Apart(UnloadHeld);
+  for (Moment = 0; Moment < 40; Moment++)
+    Apart(UnloadBetween);
+  Apart(UnloadStopped);
+  Apart(UnloadRemoved);
   NoMonitor();
   Moves();
   Commits();

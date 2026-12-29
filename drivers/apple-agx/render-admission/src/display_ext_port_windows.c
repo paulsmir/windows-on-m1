@@ -132,6 +132,8 @@ static DEX_PORT *Enter(DEX_UNIT *unit) {
   DEX_PORT *port;
   KIRQL irql;
 
+  if (DexGone(a))
+    return NULL;
   KeAcquireSpinLock(&a->PortLock, &irql);
   port = unit->Port;
   if (port != NULL && !ExAcquireRundownProtection(&port->Calls))

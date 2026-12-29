@@ -130,6 +130,8 @@ static BOOLEAN APIENTRY ReportAll(PVOID context) {
 static VOID ReportSoon(DEX_ADAPTER *a, ULONG targets) {
   BOOLEAN done;
 
+  if (DexGone(a))
+    return;
   InterlockedOr(&a->Due, (LONG)targets);
   if (!NT_SUCCESS(a->Windows.DxgkCbSynchronizeExecution(a->Device, ReportAll, a,
                                                         0u, &done)))

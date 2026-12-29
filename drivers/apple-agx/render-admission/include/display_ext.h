@@ -208,6 +208,7 @@ struct DEX_ADAPTER {
   ADMISSION_CONTEXT *Panel; /* NULL: the slot is free */
   HANDLE Device;
   DXGKRNL_INTERFACE Windows;
+  volatile LONG Gone; /* the driver is unloaded: no device, no Windows */
   ULONG Units;
   DEX_UNIT *Unit[DCP_TABLE_MAX_PIPES];
   volatile LONG InInterrupt; /* processors that may use a unit there */
@@ -232,6 +233,10 @@ struct DEX_ADAPTER {
   ULONG PanelVisible;  /* what it was told last, 2 = nothing */
   ULONG LongestCommit; /* ms */
 };
+
+static __forceinline BOOLEAN DexGone(_In_ const DEX_ADAPTER *Adapter) {
+  return ReadAcquire(&Adapter->Gone) != 0;
+}
 
 KIRQL DexFlipLock(_Inout_ DEX_ADAPTER *Adapter);
 VOID DexFlipUnlock(_Inout_ DEX_ADAPTER *Adapter, KIRQL Irql);

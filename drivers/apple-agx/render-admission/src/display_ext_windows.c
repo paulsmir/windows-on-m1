@@ -418,6 +418,32 @@ static NTSTATUS APIENTRY DexRemoveDevice(PVOID Context) {
 }
 
 /*
+ * Windows may unload the image without a removal, or without the stop before it
+ * (EXP3181, AdmissionRemoveQuiesce).  Then this ends what would run on into
+ * freed code, without the device and without Windows' display code; what a
+ * coprocessor may still read stays allocated.  The value says how many pipes
+ * needed it; without one nothing is written.
+ */
+static VOID APIENTRY DexUnload(VOID) {
+  ULONG i, n, running = 0u;
+
+  for (i = 0u; i < DEX_MAX_STARTS; ++i) {
+    DEX_ADAPTER *a = G.Adapter[i];
+
+    if (a == NULL)
+      continue;
+    InterlockedExchange(&a->Gone, 1);
+    for (n = 0u; n < a->Units; ++n)
+      if (a->Unit[n]->Thread != NULL || a->Unit[n]->Tick != NULL)
+        ++running;
+    EndPipes(a);
+  }
+  if (running != 0u)
+    AdmissionRecordService(&G.Service, L"Wom1DisplayExtUnload", running);
+  DexPanel->DxgkDdiUnload();
+}
+
+/*
  * Before the adapter loses its power, also at a shutdown: nothing may go on
  * reading memory that the next system owns.  Whatever holds a worker cannot hold
  * the machine: after a time it goes on without it.  Flips still complete, and
@@ -559,6 +585,7 @@ _Use_decl_annotations_ VOID AdmissionDisplayExtRegister(
   Initialization->DxgkDdiStopDeviceAndReleasePostDisplayOwnership =
       DexStopDeviceAndReleasePostDisplayOwnership;
   Initialization->DxgkDdiRemoveDevice = DexRemoveDevice;
+  Initialization->DxgkDdiUnload = DexUnload;
   Initialization->DxgkDdiSetPowerState = DexSetPowerState;
   Initialization->DxgkDdiInterruptRoutine = DexInterruptRoutine;
   DexVidPnRegister(Initialization);

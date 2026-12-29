@@ -25,21 +25,28 @@ typedef struct DEX_BLOCK {
 
 /* ---- registers ----------------------------------------------------------- */
 
+/* Without the device all bits are one, as for one that was pulled out. */
 static uint32_t Read32(void *context, DCP_BLOCK_KIND block, uint32_t offset) {
   const DEX_UNIT *unit = context;
 
+  if (DexGone(unit->Adapter))
+    return ~0u;
   return READ_REGISTER_ULONG((volatile ULONG *)(unit->Block[block] + offset));
 }
 static void Write32(void *context, DCP_BLOCK_KIND block, uint32_t offset,
                     uint32_t value) {
   const DEX_UNIT *unit = context;
 
+  if (DexGone(unit->Adapter))
+    return;
   __dsb(_ARM64_BARRIER_SY); /* page tables and messages are in memory */
   WRITE_REGISTER_ULONG((volatile ULONG *)(unit->Block[block] + offset), value);
 }
 static uint64_t Read64(void *context, DCP_BLOCK_KIND block, uint32_t offset) {
   const DEX_UNIT *unit = context;
 
+  if (DexGone(unit->Adapter))
+    return ~0ull;
   return READ_REGISTER_ULONG64(
       (volatile ULONG64 *)(unit->Block[block] + offset));
 }
@@ -47,6 +54,8 @@ static void Write64(void *context, DCP_BLOCK_KIND block, uint32_t offset,
                     uint64_t value) {
   const DEX_UNIT *unit = context;
 
+  if (DexGone(unit->Adapter))
+    return;
   __dsb(_ARM64_BARRIER_SY);
   WRITE_REGISTER_ULONG64((volatile ULONG64 *)(unit->Block[block] + offset),
                          value);
@@ -123,6 +132,8 @@ static void OsFree(void *context, const DCP_MEMORY *memory) {
   DEX_UNIT *unit = context;
   PLIST_ENTRY e;
 
+  if (DexGone(unit->Adapter))
+    return; /* nobody can tell any more whether it is read */
   for (e = unit->Memory.Flink; e != &unit->Memory; e = e->Flink) {
     DEX_BLOCK *block = CONTAINING_RECORD(e, DEX_BLOCK, Link);
 
@@ -176,6 +187,8 @@ static bool OsPulseReset(void *context) {
   NTSTATUS status;
   KIRQL irql;
 
+  if (DexGone(unit->Adapter))
+    return false;
   RtlZeroMemory(&in, sizeof(in));
   RtlZeroMemory(&out, sizeof(out));
   in.Signature = ACPI_EVAL_INPUT_BUFFER_COMPLEX_SIGNATURE;
@@ -232,7 +245,8 @@ static VOID Indicate(DEX_UNIT *unit, BOOLEAN connected) {
   DXGK_CHILD_STATUS status;
 
   /* Before that Windows does not know the child, and it will ask. */
-  if (InterlockedCompareExchange(&unit->Asked, 0, 0) == 0)
+  if (InterlockedCompareExchange(&unit->Asked, 0, 0) == 0 ||
+      DexGone(unit->Adapter))
     return;
   RtlZeroMemory(&status, sizeof(status));
   status.Type = StatusConnection;
@@ -512,7 +526,8 @@ _Use_decl_annotations_ static VOID UnitWorker(PVOID Context) {
   }
   Own(unit);
   WindowsWishes(unit); /* whoever waits gets an answer */
-  (VOID)DexPipeStop(&unit->Pipe);
+  if (!DexGone(unit->Adapter))
+    (VOID)DexPipeStop(&unit->Pipe);
   InterlockedExchange(&unit->Ended, 1);
   Disown(unit, 0u);
   PsTerminateSystemThread(STATUS_SUCCESS);

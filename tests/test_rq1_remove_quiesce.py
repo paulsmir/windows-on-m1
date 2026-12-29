@@ -198,6 +198,17 @@ class RemoveQuiesce(unittest.TestCase):
         self.assertIn("KeWaitForSingleObject(Unit->Thread", wait)
         self.assertIn("Until == 0 ? NULL", wait)  # 0: no limit
 
+    def test_external_display_unload_backstop(self):
+        """Without a removal: marked as gone first, ended, then the panel's code."""
+        windows = (SRC / "display_ext_windows.c").read_text()
+        self.assertIn("Initialization->DxgkDdiUnload = DexUnload;", windows)
+        unload = function_body(windows, "DexUnload")
+        order = [unload.index(t) for t in ("InterlockedExchange(&a->Gone, 1)", "EndPipes(a)",
+                                           "DexPanel->DxgkDdiUnload()")]
+        self.assertEqual(order, sorted(order))
+        self.assertNotIn("return", unload)
+        self.assertNotIn("FreePipes", unload)  # a coprocessor may still read it
+
     def test_timeout_pins_the_image(self):
         quiesce = function_body((ROOT / LIFECYCLE).read_text(), "AdmissionRemoveQuiesce")
         self.assertIn("ObReferenceObject(AdmissionDriverObject)", quiesce)
