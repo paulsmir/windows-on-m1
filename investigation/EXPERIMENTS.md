@@ -115221,3 +115221,8 @@ EXP3428 HARDWARE BEFORE 2026-12-29T12:51:22Z: one short GravityMark on the mark 
 - Hypothesis: the firmware with the speaker guard costs no graphics speed. SINGLE VARIABLE against EXP3405 (62.756 fps) and EXP3400 (62.703): the firmware pair.
 - WHY THIS HYPOTHESIS: 1. the GPU package and its settings are the same; 2. the new hooks are touched only by the audio and GPIO accesses, not by graphics; 3. the contract differs from the standing one only in the audio routes and the maps for guard page and filter.
 - Script PAIR3137/gm.sh, sha256 ca7f5e4622a7619b. EXPECTED: about 62.7 fps, no refusal, no reset. A drop of 1 percent or more is reported to the architect. STOP: GPU reset, bugcheck, dead desktop. RECOVERY: 750619fa + 170a91b4. Evidence: EXP3427-vis/evidence/gm.
+
+EXP3428 HARDWARE ACTUAL 2026-12-29T13:13:57Z: CONFIRMED. GravityMark short run 62.89 fps on the mark firmware (point 13:13:20Z), against 62.756 (EXP3405) and 62.703 (EXP3400): no loss. One run, compared with runs of earlier days, not a same-evening pair.
+- No refusal, no GPU reset, no bugcheck, dwm the same process before and after. The settle before the run took 1016 s because of activity on the guest.
+- After the run: guard mark 0x53445a05 as the only answer, APPL0006 still with 8 memory ranges, no load that is not emulated, no Unmapped IPA, SSH over Wi-Fi answers. No sound, no audio package.
+- Boot EXP3427-vis is left running. Evidence: EXP3427-vis/evidence/gm. Verdict: confirmed.
