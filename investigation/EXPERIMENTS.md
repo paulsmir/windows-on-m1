@@ -115049,3 +115049,15 @@ WINDOWS CONTRACT, AGX/ASAHI CONTRACT, TRANSLATION: as EXP3412. WHAT IS STILL UNK
 EXPECTED: contract maps 64 and routes 15, failed_mask=0x0, SDZ low, guard page layout 5 release armed, APPL0006 OK with 0.1.18.40, SpeakerProtection 0, one audio package, STEP_B PASS.
 STOP: bugcheck, reset, hang, any read not as expected. RECOVERY: SpeakerProtection 0 is already set; the standing pair 750619fa + 170a91b4 with 3137.
 - Launcher launch-kbd3419.sh sha256 381aad58488a2e64 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 86cda77560ebac7d8ca86479f9b1ed2a1ba11558514ab14c5d23fefad77ce654; Mu 03d706a5cc35cec9a15b09e851ff945e8880baab6ec56153ef55da2abcf030d9; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD bdeb059db.
+
+EXP3419 HARDWARE ACTUAL:
+- Verdict: CONFIRMED. The speaker pair boots as in EXP3412 with AppleAudio 0.1.18.40 there; the driver started at the boot, APPL0006 OK, SpeakerProtection 0, one audio package.
+- LAUNCH_WIFI_3419_UP 11:35:32Z, STEP_B PASS 11:37:04Z, CHAIN3419_END rc=0. Contract maps=64/64 routes=15/15, difference list identical to EXP3412.
+- Guard: failed_mask=0x0, refused=0, SDZ boot word 0x00076a02 (low), guard page layout 5 release, armed=1, amp_getter=1, ret=0. HV PACED=0 STORM=0 BUGCHECK=0 DART=0.
+- Alive: wired SSH, SSH over Wi-Fi, GPU 3137. EVENTS 0. Nothing audible. Evidence: EXP3419-vis/evidence, chain3419.log.
+
+EXP3420 HARDWARE BEFORE (2026-12-29T11:37:25Z, AppleAudio 0.1.18.40, part A of SPEAKER_BENCH_QUIET40.md as a whole, all muted, on the fresh boot EXP3419):
+- Hypothesis, single variable and package as in the BEFORE of EXP3418. WHY THIS HYPOTHESIS: in EXP3418 the first silent tone ran with a start of 30565 us and the longest registry value of 146 us; the stops there came from old counters, which are 0 after this boot.
+- Course: A0, A1 judged by the unchanged judge of the package, A2 20 short sounds and the next start. Limits as in the page at ee8e3b6b9: stop at a doubt, lost grant, fault, no growth of fed within 5 s, timer above 20000 us; timer above 10000, event or regrant above 50000, whole period, receipts lost: report.
+- Command: KIT-SPK32 beatgate.sh, parta.sh; SHA256SUMS of the kit a659a06aca8a38e484495b6c17240d13e813f138ee8dc552361077c93af1abd8. Released by the architect 2026-12-29, GO-SPK32.txt.
+- Recovery: mute, receipts, SpeakerProtection 0, device restart. Evidence: EXP3419-vis/evidence/q20.
