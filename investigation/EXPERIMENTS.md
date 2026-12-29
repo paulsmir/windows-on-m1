@@ -115530,3 +115530,7 @@ EXP3445 HARDWARE NOTE 2026-12-29T19:50:14Z: the stop of PAUSES is a fault of the
 - After CPU and GM have passed: PAUSES once more with the hard end, SWEEP, DEVICE, WINDOWS. Muted.
 
 EXP3445 HARDWARE CORRECTION 2026-12-29T19:50:49Z: the kit sums of KIT-SPK46B in the note before (7ba6e430648e180f) left out the two files of its judge folder. Sealed again with all 27 files before any use, no file changed: 1b21741bbdfc094c.
+
+EXP3445 HARDWARE NOTE 2026-12-29T20:01:00Z: CPU load step MEASURED, NOT PASSED. Aim of the architect: the sent level not known in at most 5 percent of the blocks. Measured over 638 s with five load threads: 7092 blocks not known (49.1 percent), 7342 held against the level; render chunks not known 6118 of 27083 (22.6 percent). In step 0 and after the 300 closes it was 0 blocks.
+- Everything else within the limits: doubts 0, grants 1, drops 1, lost grants 0, past the lease 0, whole period late 0, latest 13998 us, block judged at most 5425 us after its end, DPC 32 us, 20.027 blocks per s, boundaries lost 0, receipts lost 0, HV violations 0 and expiries 0.
+- Cause not known. Whether it blocks the audible visit is with the architect and the sound reviewer; no sound is asked for before that. The run goes on, by the page this is a report and no stop.
