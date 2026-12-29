@@ -115592,3 +115592,15 @@ EXP3448 HARDWARE NOTE 2026-12-29T21:05:00Z: WAYBACK, second try, stopped at 21:0
 - The test package 0.1.24.95 left the driver store (21:03:21Z). Then the kit took the folder of the test package for that of 0.1.23.40; its own hash check stopped it before a file was copied.
 - Read after the stop: one audio package in the store, 0.1.23.40 (oem15.inf), device OK, running file 1a3cd085 by hash, SpeakerProtection 0. Not yet read back: the ceiling and the mute, the mute key did not confirm (confirmed=0) in these two tries.
 - Corrected: the folder of the ordinary package is kept apart; a test package that has already left is accepted only if 0.1.23.40 is the only audio package. The simulation checks the file hash now, shows this fault with the old kit and passes with the new one. Second and last restart of this step without a question.
+
+EXP3445 HARDWARE ACTUAL 2026-12-29T21:07:00Z: run 1 of the speakers, AppleAudio 0.1.23.40, muted, in the boots EXP3449-vis and EXP3448-vis. Nothing audible was played.
+- PASSED: P0, CLOSES (300), GM, PAUSES, HARD_END, DEVICE, SWEEP, WINDOWS (second try), AFTER.
+- MEASURED: CPU, level not known in 49.1 percent of the blocks, aim of 5 percent missed, no stop condition. DRIFT, 0 blocks not known at 30 points. Cause of the difference open.
+- NOT TESTED: lost sense data (0.1.24.95), void in L0: the player's prep mute was refused, hr=0x80070057, cause not known. A doubt during the shutdown of Windows was not read.
+- Doubts: one, in the void first try of WINDOWS, caused by the kit (see the note of 20:22:56Z).
+- VERDICT: passed for the steps named, incomplete because of the lost data.
+
+EXP3448 HARDWARE ACTUAL 2026-12-29T21:07:00Z: the start is good (Windows reachable 20:37:23Z, CHAIN3448_END rc=0, GPU 30.0.3140.0 by hash) and still runs. AFTER and DRIFT done, LOST void.
+- WAYBACK passed at 21:06:16Z in the third try: 0.1.23.40 is the only audio package, running file 1a3cd085, ceilingCdB=-4000, muted. The session ended 21:06:43Z with SpeakerProtection 0.
+- m1n1 at the end: violations 0, expiries 0, link faults 0; no reset of Windows, BUGCHECK=0, SERR=1.
+- NEXT: by the word of the architect, the visit of the owner or the muted run of the next version; the cause of the refused prep mute from the audio line.
