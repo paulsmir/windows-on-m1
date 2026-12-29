@@ -115411,3 +115411,11 @@ EXP3436 HARDWARE ACTUAL 2026-12-29T16:59:30Z: PASSED as a first run, not standin
 - NOTE on the quiet of the Mac: another session compiled small tests from 16:15Z to 16:21Z; only replay 1 lay there. My own dry runs of a kit ran from 16:23:42Z to 16:24:01Z, before the measured window of replay 2.
 - NOT DONE: the look for the flicker of the taskbar. Without the audio package the volume display does not open; it stays open for 3137 and 3138.
 - Evidence: EXP3436-vis/evidence (p2, cs36, gm, after). Guest logs compressed after a byte compare.
+
+EXP3439 HARDWARE BEFORE 2026-12-29T17:02:59Z:
+Boot for the rest of the muted part A of AppleAudio 0.1.20.40 (EXP3435, EXP3437). Order of the architect 2026-12-29: GPU 30.0.3137.0 (5e3c787c0), the STANDING package, staged again over 30.0.3138.0 before the restart; m1n1 3814a7f9 (mark) + Mu MUWLANAUDSPK002 6952e63b, AP GPIO filter on, as EXP3427. No audio package during the start and its checks; 0.1.20.40 is installed after them, by its own record. No sound in this start.
+DIFFERENCE FROM EXP3427, whose checks are used again: AppleSmc 0.1.0.25 and the AppleInput package with media keys are installed. Both ran without a fault in EXP3427-vis and EXP3436-vis.
+HYPOTHESIS: the start is as EXP3427: mark 0x53445a05, APPL0006 with 8 memory ranges, 64 maps and 15 routes. WHY THIS HYPOTHESIS: 1. the same two images passed in EXP3423 to EXP3427; 2. the two other packages do not touch APPL0006; 3. 3137 ran on this pair for 3 hours today.
+WINDOWS CONTRACT / AGX-ASAHI CONTRACT / TRANSLATION: as EXP3427, no change. WHAT IS STILL UNKNOWN: nothing new in the start; it only carries the steps after it.
+STOP: bugcheck, hang, a load that is not emulated, Unmapped IPA, another mark, another number of ranges. RECOVERY: 750619fa + 170a91b4 with LCV2-pc-81c450e2 and no filter, GPU 3137.
+- Launcher launch-kbd3439.sh sha256 bbd724bb719c822e (launch-kbd.sh 7a1e552094f7eb2c); m1n1 3814a7f98cbc5d5816674175f928ce091a00b4254593809a015480d9da8e6442; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 34cf22d34.
