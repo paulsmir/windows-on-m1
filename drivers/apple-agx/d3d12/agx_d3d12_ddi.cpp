@@ -23,6 +23,9 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
 #include "agx_d3d12_view_mapping.h"
 #include "agx_d3d12_shared_open.h"
 #include "agx_d3d12_queue_sync.h"
+#if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS)
+#include "agx_d3d12_worker.h" /* the ingress bridge only */
+#endif
 #include "agx_d3d12_ingress_gate.h"
 #include "agx_d3d12_r1_blend_projection.h"
 #include "agx_d3d12_r1_shader_span.h"
@@ -777,6 +780,9 @@ struct AgxD3d12Device {
     AGX_D3D12_LIVE_HEAPS live;
     volatile LONG live_epoch;
     volatile LONG worker_error; /* C84: SetDeviceError on a queue's worker */
+    volatile LONG blt_presented; /* GDI-2: presents by blt with Wom1GdiAccel=1 (IngressSettle); never goes back to 0 */
+    SRWLOCK queues_lock; /* the list only */
+    struct AgxD3d12CommandQueue *queues;
     /* EXP1868: the kernel callbacks the owner uses, with the allocation
      * entries an R2+ runtime leaves empty bridged to its core-layer
      * pfnAllocateCb/pfnDeallocateCb (KernelAllocationBridge) */
@@ -2492,6 +2498,8 @@ static void ReleaseHeap(AgxD3d12Device *device, AgxD3d12Heap *heap) {
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
     HeapDies(device, heap);
     if (heap->native && heap->presentation) {
+        /* GDI-2: the kernel may still copy out of or into it for a blt present */
+        AgxD3d12OwnerPresentsEnd(static_cast<AGX_D3D12_OWNER *>(device->owner), heap->presentation, nullptr);
         AgxD3d12OwnerDestroyPresentationTexture(static_cast<AGX_D3D12_OWNER *>(device->owner), heap->presentation);
         memset(heap, 0, sizeof(*heap));
         return;
@@ -3221,7 +3229,14 @@ static HRESULT APIENTRY MapHeap(D3D12DDI_HDEVICE handle, D3D12DDI_HHEAP heap_han
         HRESULT hr;
         {
             AgxUmdKernelScope scope(AgxUmdKernelHeapLock);
+#ifdef APPLE_AGX_GPUVA_WINSYS
+            AgxUmdLockRecord record;
+            AdmissionUmdLockBegin(&record, nullptr, nullptr, AgxUmdKernelHeapLock, lock.hAllocation, lock.Flags.Value);
+#endif
             hr = device->kernel->pfnLockCb(device->runtime.handle, &lock);
+#ifdef APPLE_AGX_GPUVA_WINSYS
+            AdmissionUmdLockEnd(&record, nullptr, hr);
+#endif
         }
         if (FAILED(hr) || !lock.pData) return FAILED(hr) ? hr : E_FAIL;
         heap->cpu = lock.pData;
@@ -4245,7 +4260,24 @@ struct AgxD3d12CommandQueue {
     struct AgxD3d12Ingress *ingress;
     SRWLOCK ingress_admission; /* zeroed = initialised */
     bool ingress_tried;
+    volatile LONG blt_thread; /* GDI-2: the thread whose blt present is under way (IngressGate) */
+    AgxD3d12CommandQueue *next; /* of the device */
 };
+static void QueueListed(AgxD3d12CommandQueue *queue, bool listed) {
+    AgxD3d12Device *device = queue->device;
+    AcquireSRWLockExclusive(&device->queues_lock);
+    if (listed) {
+        queue->next = device->queues;
+        device->queues = queue;
+    } else {
+        for (AgxD3d12CommandQueue **at = &device->queues; *at; at = &(*at)->next)
+            if (*at == queue) {
+                *at = queue->next;
+                break;
+            }
+    }
+    ReleaseSRWLockExclusive(&device->queues_lock);
+}
 #if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS)
 static bool IngressWanted(const AgxD3d12CommandQueue *queue);
 static HRESULT IngressGate(AgxD3d12CommandQueue *queue, UINT kind, UINT count, const D3D12DDI_HCOMMANDLIST *lists,
@@ -4526,6 +4558,7 @@ static HRESULT APIENTRY CreateCommandQueue(D3D12DDI_HDEVICE handle, const D3D12D
     const UINT context_us[] = {hz.QuadPart ? static_cast<UINT>((made.QuadPart - entered.QuadPart) * 1000000 / hz.QuadPart) : 0u};
     AdmissionUmdDiagnostic("measure-d3d12-queue-context", hr, context_us, 1);
     queue->context = SUCCEEDED(hr) ? context.hContext : nullptr;
+    if (queue->context) QueueListed(queue, true);
 #if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS)
     if (SUCCEEDED(hr)) {
         char option[2] = {};
@@ -4547,7 +4580,10 @@ static VOID APIENTRY DestroyCommandQueue(D3D12DDI_HDEVICE handle, D3D12DDI_HCOMM
     AgxD3d12Device *device = DeviceOf(handle);
     auto *queue = static_cast<AgxD3d12CommandQueue *>(queue_handle.pDrvPrivate);
     if (!device || !queue || !queue->context || !device->callbacks || !device->callbacks->pfnDestroyContextCb) return;
+    QueueListed(queue, false);
 #if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS)
+    /* GDI-2: the kernel's copies of blt presents end with their queue; the bridge still lets it come to them */
+    if (device->owner) AgxD3d12OwnerPresentsEnd(static_cast<AGX_D3D12_OWNER *>(device->owner), nullptr, queue->context);
     IngressStop(queue); /* C84 */
 #endif
     D3DDDICB_DESTROYCONTEXT destroy = {};
@@ -5488,14 +5524,16 @@ static VOID APIENTRY Present(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMANDQUEU
     UINT reason = !list || !list->device || !queue || !queue->context || !arg || !out ? 1u
                 : !source || !source->heap || !source->heap->presentation ? 2u
                 : arg->phSurfacesToPresent[0].SubResourceIndex != 0 ? 3u : 0u;
-    UINT allocation = 0;
+    UINT allocation = 0, destination = 0;
     HRESULT hr = reason ? E_INVALIDARG : E_NOTIMPL;
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
     if (!reason) {
         if (AsyncPsoEnabled()) InterlockedExchange(&list->device->present_thread, static_cast<LONG>(GetCurrentThreadId()));
         AGX_D3D12_OWNER *owner = static_cast<AGX_D3D12_OWNER *>(list->device->owner);
         HRESULT gate = S_FALSE;
+        const bool blt = owner && (arg->Flags.Value & 1u) && AgxD3d12OwnerGdiAccel(owner);
 #ifdef APPLE_AGX_GPUVA_WINSYS
+        if (blt) InterlockedExchange(&queue->device->blt_presented, 1); /* before the gate: this call is the first */
         /* C84: behind the queue's deferred work; the runtime's present waits for it on the queue context */
         if (owner && IngressWanted(queue)) gate = IngressGate(queue, AGX_C2_KIND_PRESENT, 0, nullptr, source->heap->presentation);
 #endif
@@ -5505,6 +5543,22 @@ static VOID APIENTRY Present(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMANDQUEU
             hr = gate;
             allocation = source->heap->allocation; /* what PreparePresent answers */
         }
+        if (SUCCEEDED(hr) && blt) {
+            /* GDI-2: a blt names the window's shared surface and dxgkrnl copies into it. The kernel's present comes after
+             * the runtime's next Execute, from this thread, and may wait for the queue: IngressGate. */
+            const auto *target = static_cast<const AgxD3d12Resource *>(arg->hDstResource.pDrvPrivate);
+            const bool usable = target && target != source && target->heap && target->heap != source->heap &&
+                                target->heap->presentation && !arg->DstSubResourceIndex;
+            const HRESULT named = usable ? AgxD3d12OwnerPresentDestination(owner, source->heap->presentation, target->heap->presentation,
+                                                                           queue->context, &destination)
+                                         : S_FALSE;
+#ifdef APPLE_AGX_GPUVA_WINSYS
+            if (IngressWanted(queue)) InterlockedExchange(&queue->blt_thread, static_cast<LONG>(GetCurrentThreadId()));
+#endif
+            /* {named by the runtime, usable, allocation, 1: deferred by the bridge} */
+            const UINT values[] = {target ? 1u : 0u, usable ? 1u : 0u, destination, gate == S_OK ? 1u : 0u};
+            AdmissionUmdDiagnostic("measure-present-destination", named, values, 4);
+        }
         if (FAILED(hr)) reason = 4u;
     }
 #else
@@ -5512,6 +5566,7 @@ static VOID APIENTRY Present(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMANDQUEU
 #endif
     if (!reason) {
         out->hSrcAllocation = allocation;
+        out->hDstAllocation = destination;
         out->hContext = queue->context;
         out->AddedGpuWork = FALSE;
         out->BackBufferMultiplicity = 1;
@@ -6745,20 +6800,41 @@ static UINT DiskProcessRefusal() {
 }
 /* EXP3286: finished shaders across process runs (agx_win32_disk_cache.h), in
  * the runtime's cache: D3D12DDI_FEATURE_0021_SHADERCACHING. Read once per
- * process: APPLE_AGX_D3D12_DISK_CACHE=1 offers the feature where
- * DiskProcessRefusal allows it, anything else offers none and changes nothing.
+ * process: the feature is offered where DiskProcessRefusal allows it;
+ * APPLE_AGX_D3D12_DISK_CACHE=0 offers none and changes nothing.
  * Receipts: measure-d3d12-disk-feature {1 asked | 2 versions asked | 3 enabled
- * | 4 callbacks, detail | 5 refused, DiskProcessRefusal's reason};
+ * | 4 callbacks, detail | 5 refused, DiskProcessRefusal's reason, or 7: no
+ * kind of entry is chosen};
  * measure-d3d12-disk-cache {AGX_WIN32_DISK_WORDS words, last HRESULT of a get
  * that failed, of a store that failed, us in the callbacks} every 32 calls and
- * at the first; measure-d3d12-disk-identity. */
+ * at the first, and with it for each chosen kind measure-d3d12-disk-kind
+ * {kind, chosen kinds, gets, hits, bad, bytes read, us in gets, us of the
+ * longest get, stores, refused, bytes written, us in stores}, where a get with
+ * a hit is two calls; measure-d3d12-disk-identity.
+ * APPLE_AGX_D3D12_DISK_CACHE_KINDS=<sum>, read once: 1 translated NIR, 2 pass
+ * records, 4 native code; unset: 6, no kind that Mesa's NIR reader would read
+ * (AGX_WIN32_DISK_WITHOUT_NIR); the translations saved a game 0.24 s in a whole
+ * run (EXP3357). Any other value chooses none and refuses the cache. */
+static uint32_t DiskCacheKinds() {
+    static volatile LONG state; /* 0 unread, 1 + the kinds */
+    LONG value = state;
+    if (!value) {
+        char digit[2] = {};
+        const DWORD length = GetEnvironmentVariableA("APPLE_AGX_D3D12_DISK_CACHE_KINDS", digit, sizeof(digit));
+        value = 1 + (!length ? static_cast<LONG>(AGX_WIN32_DISK_WITHOUT_NIR)
+                             : length == 1 && digit[0] >= '1' && digit[0] <= '7' ? digit[0] - '0' : 0);
+        InterlockedExchange(&state, value);
+    }
+    return static_cast<uint32_t>(value - 1);
+}
 static bool DiskCacheEnabled() {
     static volatile LONG state; /* 0 unread, 1 on, 2 off */
     LONG value = state;
     if (!value) {
         char flag[2] = {};
-        value = GetEnvironmentVariableA("APPLE_AGX_D3D12_DISK_CACHE", flag, sizeof(flag)) == 1 && flag[0] == '1' ? 1 : 2;
-        const UINT refused[2] = {5u, value == 1 ? DiskProcessRefusal() : 0u};
+        value = GetEnvironmentVariableA("APPLE_AGX_D3D12_DISK_CACHE", flag, sizeof(flag)) == 1 && flag[0] == '0' ? 2 : 1;
+        UINT refused[2] = {5u, value == 1 ? DiskProcessRefusal() : 0u};
+        if (value == 1 && !refused[1] && !DiskCacheKinds()) refused[1] = 7u;
         if (refused[1]) {
             value = 2;
             AdmissionUmdDiagnostic("measure-d3d12-disk-feature", S_OK, refused, 2);
@@ -6767,7 +6843,9 @@ static bool DiskCacheEnabled() {
     }
     return value == 1;
 }
-static volatile LONG disk_get_error, disk_store_error, disk_us, disk_calls;
+static volatile LONG disk_get_error, disk_store_error, disk_calls;
+/* us by kind: in gets, of the longest get, in stores */
+static volatile LONG disk_us[AGX_WIN32_DISK_KINDS][3];
 /* While it lives, this thread's compile of `pso` may use the runtime's cache.
  * No driver lock may be held where it ends: the stores happen there. */
 struct AgxD3d12DiskScope {
@@ -6777,7 +6855,7 @@ struct AgxD3d12DiskScope {
     agx_win32_disk_scope scope;
     bool on;
     AgxD3d12DiskScope(AgxD3d12Device *device_, AgxD3d12PipelineState *pso_)
-        : device(device_), pso(pso_), runtime{Get, Store, this}, scope{},
+        : device(device_), pso(pso_), runtime{Get, Store, this, device_->disk_get ? DiskCacheKinds() : 0u}, scope{},
           on(device->disk_get && pso->runtime && AgxD3d12OwnerDiskIdentity(static_cast<AGX_D3D12_OWNER *>(device->owner))) {
         if (on) agx_win32_disk_scope_begin(&scope, &runtime);
     }
@@ -6786,24 +6864,45 @@ struct AgxD3d12DiskScope {
     }
     AgxD3d12DiskScope(const AgxD3d12DiskScope &) = delete;
     AgxD3d12DiskScope &operator=(const AgxD3d12DiskScope &) = delete;
-    static void Done(HRESULT hr, volatile LONG *error, const LARGE_INTEGER &start) {
+    static void Done(agx_win32_disk_kind kind, bool store, HRESULT hr, const LARGE_INTEGER &start) {
         LARGE_INTEGER end = {}, frequency = {};
         QueryPerformanceCounter(&end);
         QueryPerformanceFrequency(&frequency);
-        if (frequency.QuadPart)
-            InterlockedExchangeAdd(&disk_us, static_cast<LONG>((end.QuadPart - start.QuadPart) * 1000000 / frequency.QuadPart));
-        if (FAILED(hr)) InterlockedExchange(error, static_cast<LONG>(hr));
+        const LONG us = frequency.QuadPart
+                            ? static_cast<LONG>((end.QuadPart - start.QuadPart) * 1000000 / frequency.QuadPart) : 0;
+        volatile LONG *const times = disk_us[kind - 1];
+        InterlockedExchangeAdd(&times[store ? 2 : 0], us);
+        for (LONG longest = times[1]; !store && us > longest;) {
+            const LONG seen = InterlockedCompareExchange(&times[1], us, longest);
+            if (seen == longest) break;
+            longest = seen;
+        }
+        if (FAILED(hr)) InterlockedExchange(store ? &disk_store_error : &disk_get_error, static_cast<LONG>(hr));
         if (InterlockedIncrement(&disk_calls) % 32 != 1) return;
-        uint32_t words[AGX_WIN32_DISK_WORDS] = {};
-        agx_win32_disk_stats(words);
         UINT receipt[AGX_WIN32_DISK_WORDS + 3] = {};
-        for (UINT i = 0; i < AGX_WIN32_DISK_WORDS; ++i) receipt[i] = words[i];
+        for (UINT k = 0; k < AGX_WIN32_DISK_KINDS; ++k) {
+            const auto each = static_cast<agx_win32_disk_kind>(k + 1);
+            if (!(DiskCacheKinds() & AGX_WIN32_DISK_BIT(each))) continue;
+            uint32_t words[AGX_WIN32_DISK_WORDS] = {};
+            agx_win32_disk_stats(each, words);
+            for (UINT i = 0; i < AGX_WIN32_DISK_WORDS; ++i) receipt[i] += words[i];
+            const UINT get_us = static_cast<UINT>(disk_us[k][0]), store_us = static_cast<UINT>(disk_us[k][2]);
+            receipt[AGX_WIN32_DISK_WORDS + 2] += get_us + store_us;
+            const UINT row[] = {k + 1u, DiskCacheKinds(), words[AGX_WIN32_DISK_GETS], words[AGX_WIN32_DISK_HITS],
+                                words[AGX_WIN32_DISK_BAD], words[AGX_WIN32_DISK_READ_BYTES], get_us,
+                                static_cast<UINT>(disk_us[k][1]), words[AGX_WIN32_DISK_STORES],
+                                words[AGX_WIN32_DISK_REFUSED], words[AGX_WIN32_DISK_WRITTEN_BYTES], store_us};
+            AdmissionUmdDiagnostic("measure-d3d12-disk-kind", S_OK, row, ARRAYSIZE(row));
+        }
+        /* KB in this row */
+        receipt[AGX_WIN32_DISK_READ_BYTES] = (receipt[AGX_WIN32_DISK_READ_BYTES] + 1023u) / 1024u;
+        receipt[AGX_WIN32_DISK_WRITTEN_BYTES] = (receipt[AGX_WIN32_DISK_WRITTEN_BYTES] + 1023u) / 1024u;
         receipt[AGX_WIN32_DISK_WORDS] = static_cast<UINT>(disk_get_error);
         receipt[AGX_WIN32_DISK_WORDS + 1] = static_cast<UINT>(disk_store_error);
-        receipt[AGX_WIN32_DISK_WORDS + 2] = static_cast<UINT>(disk_us);
         AdmissionUmdDiagnostic("measure-d3d12-disk-cache", S_OK, receipt, ARRAYSIZE(receipt));
     }
-    static int Get(void *user, const uint8_t hash[16], const void *key, size_t key_size, void *value, size_t *value_size) {
+    static int Get(void *user, agx_win32_disk_kind kind, const uint8_t hash[16], const void *key, size_t key_size, void *value,
+                   size_t *value_size) {
         const auto *self = static_cast<const AgxD3d12DiskScope *>(user);
         D3D12DDI_SHADERCACHE_HASH precomputed;
         static_assert(sizeof(precomputed) == 16);
@@ -6814,11 +6913,12 @@ struct AgxD3d12DiskScope {
         const HRESULT hr = self->device->disk_get(self->device->runtime, D3D12DDI_HRTPIPELINESTATE{self->pso->runtime},
                                                   &precomputed, key, key_size, value, &size);
         /* a size, and not the error beside it, answers a call without a buffer */
-        Done(!value && size ? S_OK : hr, &disk_get_error, start);
+        Done(kind, false, !value && size ? S_OK : hr, start);
         *value_size = size;
         return SUCCEEDED(hr) ? 0 : 1;
     }
-    static int Store(void *user, const uint8_t hash[16], const void *key, size_t key_size, const void *value, size_t value_size) {
+    static int Store(void *user, agx_win32_disk_kind kind, const uint8_t hash[16], const void *key, size_t key_size,
+                     const void *value, size_t value_size) {
         const auto *self = static_cast<const AgxD3d12DiskScope *>(user);
         D3D12DDI_SHADERCACHE_HASH precomputed;
         memcpy(&precomputed, hash, sizeof(precomputed));
@@ -6826,7 +6926,7 @@ struct AgxD3d12DiskScope {
         QueryPerformanceCounter(&start);
         const HRESULT hr = self->device->disk_store(self->device->runtime, D3D12DDI_HRTPIPELINESTATE{self->pso->runtime},
                                                     &precomputed, key, key_size, value, value_size);
-        Done(hr, &disk_store_error, start);
+        Done(kind, true, hr, start);
         return SUCCEEDED(hr) ? 0 : 1;
     }
 };
@@ -9588,7 +9688,9 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
 struct AgxD3d12Ingress {
     SRWLOCK lock; /* the gate only; never held across a wait, a replay or a runtime callback */
     AgxC2Gate gate;
-    HANDLE wake, stop, worker;
+    CONDITION_VARIABLE left; /* an entry left the gate */
+    HANDLE wake, stop;
+    AgxD3d12Worker *worker;
     HANDLE egress_context;
     D3DKMT_HANDLE ingress_fence, egress_fence;
     const volatile UINT64 *ingress_value; /* the OS's mapping of the completed value */
@@ -9754,6 +9856,7 @@ static bool IngressDrop(AgxD3d12CommandQueue *queue, UINT reason) {
     if (!taken) return false;
     IngressFail(reason, e, state, reason == kIngressRemovedDrop
                                       ? IngressSignalCpu(queue->device, in->egress_fence, e.egress) : S_FALSE);
+    WakeAllConditionVariable(&in->left);
     IngressRelease(e);
     return true;
 }
@@ -9797,7 +9900,7 @@ static HRESULT IngressReplay(AgxD3d12CommandQueue *queue, const AgxC2Entry &e) {
     if (wait_profile) AdmissionUmdWaitExecuteEnd(hr);
     return hr;
 }
-static DWORD WINAPI IngressWorker(void *context) {
+static void IngressWorker(void *context) {
     auto *queue = static_cast<AgxD3d12CommandQueue *>(context);
     AgxD3d12Ingress *in = queue->ingress;
     t_ingress_worker = true; /* SetDeviceError */
@@ -9837,10 +9940,12 @@ static DWORD WINAPI IngressWorker(void *context) {
         HRESULT egress = removed ? hr : IngressSignalGpu(queue->device, in->egress_context, in->egress_fence, head.egress);
         if (FAILED(hr) && FAILED(egress)) egress = IngressSignalCpu(queue->device, in->egress_fence, head.egress);
         AcquireSRWLockExclusive(&in->lock);
-        (void)agx_c2_replayed(&in->gate, removed ? 1 : 0, &ended);
+        /* 0: another thread saw the device removed meanwhile. The entry is still the head, and the drop step frees it. */
+        const bool left = agx_c2_replayed(&in->gate, removed ? 1 : 0, &ended) == 1;
         const UINT pending = in->gate.count;
         const int state = in->gate.state;
         ReleaseSRWLockExclusive(&in->lock);
+        WakeAllConditionVariable(&in->left);
         /* {call, kind, us from the call to its replay, us of the replay, still pending} */
         const LONGLONG ticks = hz.QuadPart ? hz.QuadPart : 1;
         const UINT values[] = {static_cast<UINT>(head.sequence), head.kind,
@@ -9853,10 +9958,9 @@ static DWORD WINAPI IngressWorker(void *context) {
             IngressFail(kIngressEgressSignal, head, state, egress);
             ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE{queue}, egress);
         }
-        IngressRelease(head);
+        if (left) IngressRelease(head);
     }
     while (IngressDrop(queue, kIngressShutdownDrop)) {} /* their waits have not passed */
-    return 0;
 }
 static HRESULT IngressCreateFence(AgxD3d12Device *device, D3DKMT_HANDLE *fence, const volatile UINT64 **value) {
     D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 create = {};
@@ -9870,7 +9974,6 @@ static HRESULT IngressCreateFence(AgxD3d12Device *device, D3DKMT_HANDLE *fence, 
 }
 static void IngressFree(AgxD3d12Device *device, AgxD3d12Ingress *in) {
     if (!in) return;
-    if (in->worker) CloseHandle(in->worker);
     if (in->wake) CloseHandle(in->wake);
     if (in->stop) CloseHandle(in->stop);
     const D3DKMT_HANDLE fences[] = {in->ingress_fence, in->egress_fence};
@@ -9920,10 +10023,11 @@ static void IngressStart(AgxD3d12CommandQueue *queue) {
     if (SUCCEEDED(hr)) hr = IngressCreateFence(device, &in->egress_fence, nullptr);
     if (SUCCEEDED(hr)) {
         InitializeSRWLock(&in->lock);
+        InitializeConditionVariable(&in->left);
         in->wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         in->stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         queue->ingress = in; /* the worker reads it */
-        if (in->wake && in->stop) in->worker = CreateThread(nullptr, 0, IngressWorker, queue, 0, nullptr);
+        if (in->wake && in->stop) in->worker = AgxD3d12WorkerStart(IngressWorker, queue);
         if (!in->worker) hr = E_OUTOFMEMORY;
     }
     if (FAILED(hr) && in) {
@@ -9946,7 +10050,9 @@ static void IngressStop(AgxD3d12CommandQueue *queue) {
     AgxD3d12Ingress *in = queue->ingress;
     if (!in) return;
     SetEvent(in->stop);
-    WaitForSingleObject(in->worker, INFINITE);
+    const bool never_began = AgxD3d12WorkerStop(in->worker);
+    in->worker = nullptr;
+    if (never_began) while (IngressDrop(queue, kIngressShutdownDrop)) {} /* else the worker's: its lock may have died with it */
     /* {calls, run at once, deferred, replayed, dropped, refused, most pending} */
     const AgxC2Gate &g = in->gate;
     const UINT values[] = {static_cast<UINT>(in->sequence), static_cast<UINT>(g.immediate), static_cast<UINT>(g.deferred),
@@ -9975,12 +10081,80 @@ static void IngressArm(AgxD3d12Device *device, const AgxD3d12Ingress *in, AgxC2E
     if (event) CloseHandle(event);
     e->flags |= AGX_C2_ENTRY_ARM_FAILED;
 }
+/* GDI-2: what is pending now has been replayed and its egress signalled, or was dropped after a removal. The worker may
+ * sleep on an event that a removed device never signals, and no other call of the application comes to wake it while this
+ * one waits: so it is woken here after each look, and a fence that says "removed" ends the wait. False: still pending. */
+constexpr DWORD kIngressLook = 1000;
+static bool IngressDrained(AgxD3d12CommandQueue *queue, DWORD look) {
+    AgxD3d12Ingress *in = queue->ingress;
+    bool drained = true;
+    AcquireSRWLockExclusive(&in->lock);
+    const unsigned long long until = in->gate.replayed + in->gate.dropped + in->gate.count;
+    while (in->gate.replayed + in->gate.dropped < until) {
+        if (SleepConditionVariableSRW(&in->left, &in->lock, look, 0)) continue;
+        SetEvent(in->wake);
+        drained = in->gate.replayed + in->gate.dropped >= until || *in->ingress_value == AGX_C2_COMPLETED_REMOVED;
+        break;
+    }
+    ReleaseSRWLockExclusive(&in->lock);
+    return drained;
+}
+/* GDI-2: on a device that presents by blt nothing is deferred. dxgkrnl's present flushes the device, with the device
+ * lock held, when any of its queues has a wait whose signal nobody has submitted ("unordered"); the bridge's egress wait
+ * is such a one until the worker has signalled, and the worker needs that lock. So the calling thread waits here for the
+ * ingress and then runs the work itself, whose wait has its signal submitted already. Not longer than a look: the
+ * application may signal, from this thread and after this call, the fence that the queue waits for. Then the work is
+ * deferred as on any other device (receipt {us, 0}). */
+static void IngressSettle(AgxD3d12CommandQueue *queue, UINT64 value) {
+    AgxD3d12Ingress *in = queue->ingress;
+    LARGE_INTEGER start = {}, end = {}, hz = {};
+    QueryPerformanceFrequency(&hz);
+    QueryPerformanceCounter(&start);
+    AcquireSRWLockExclusive(&in->lock);
+    const bool pending = in->gate.count != 0;
+    ReleaseSRWLockExclusive(&in->lock);
+    if (!pending && agx_c2_passed(*in->ingress_value, value)) return;
+    bool settled = !pending || IngressDrained(queue, kIngressLook);
+    if (settled && !agx_c2_passed(*in->ingress_value, value)) {
+        AgxC2Entry e = {};
+        e.ingress = value;
+        IngressArm(queue->device, in, &e);
+        if (e.event) {
+            (void)WaitForSingleObject(static_cast<HANDLE>(e.event), kIngressLook);
+            CloseHandle(static_cast<HANDLE>(e.event));
+        }
+        settled = agx_c2_passed(*in->ingress_value, value) != 0;
+    }
+    QueryPerformanceCounter(&end);
+    /* {us waited, 1: the caller goes on itself} */
+    const UINT values[] = {static_cast<UINT>((end.QuadPart - start.QuadPart) * 1000000 / (hz.QuadPart ? hz.QuadPart : 1)),
+                           settled ? 1u : 0u};
+    AdmissionUmdDiagnostic("measure-present-bridge-wait", settled ? S_OK : S_FALSE, values, 2);
+}
+/* Before the kernel's present of a blt: no queue of the device has deferred work any more, be it from before the first
+ * blt or from a wait that was cut short. A call that is on its way into a queue ends first (ingress_admission). The
+ * list is let go after each look, so that other threads may make and destroy queues meanwhile. Not bounded: the kernel
+ * would wait for the same work, with the device lock held; here the process can still be ended. */
+static void IngressSettleDevice(AgxD3d12Device *device) {
+    for (bool pending = true; pending;) {
+        pending = false;
+        AcquireSRWLockShared(&device->queues_lock);
+        for (AgxD3d12CommandQueue *queue = device->queues; queue; queue = queue->next) {
+            AcquireSRWLockExclusive(&queue->ingress_admission);
+            const bool bridged = queue->ingress != nullptr;
+            ReleaseSRWLockExclusive(&queue->ingress_admission);
+            if (bridged && !IngressDrained(queue, kIngressLook)) pending = true;
+        }
+        ReleaseSRWLockShared(&device->queues_lock);
+    }
+}
 /* S_FALSE: the caller runs the work now. S_OK: deferred. Otherwise the error.
  * payload: a Present's presentation record, or an AgxTileWork, which is the bridge's unless the answer is S_FALSE. */
 static HRESULT IngressAdmit(AgxD3d12CommandQueue *queue, UINT kind, UINT count, const D3D12DDI_HCOMMANDLIST *lists,
                             void *payload) {
     AgxD3d12Device *device = queue->device;
     AgxD3d12Ingress *in = queue->ingress;
+    AgxD3d12OwnerDeferredWork(static_cast<AGX_D3D12_OWNER *>(device->owner));
     LARGE_INTEGER now = {};
     QueryPerformanceCounter(&now);
     AgxC2Entry e = {};
@@ -9996,6 +10170,7 @@ static HRESULT IngressAdmit(AgxD3d12CommandQueue *queue, UINT kind, UINT count, 
         e.ingress = in->ingress;
         e.flags |= AGX_C2_ENTRY_NO_INGRESS;
     }
+    if (device->blt_presented) IngressSettle(queue, in->ingress);
     const UINT64 completed = *in->ingress_value;
     AcquireSRWLockExclusive(&in->lock);
     /* a refused signal tells nothing: at once when nothing is pending, else behind it */
@@ -10071,6 +10246,12 @@ static HRESULT IngressGate(AgxD3d12CommandQueue *queue, UINT kind, UINT count, c
     hr = queue->ingress ? IngressAdmit(queue, kind, count, lists, payload) : S_FALSE;
     ReleaseSRWLockExclusive(&queue->ingress_admission);
     if (FAILED(hr)) ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE{queue}, hr);
+    /* GDI-2: the runtime executes the list of a present after the Present call, on the same thread, and then enters the
+     * kernel's present. */
+    if (kind == AGX_C2_KIND_EXECUTE && queue->blt_thread) {
+        const LONG thread = static_cast<LONG>(GetCurrentThreadId());
+        if (InterlockedCompareExchange(&queue->blt_thread, 0, thread) == thread && SUCCEEDED(hr)) IngressSettleDevice(queue->device);
+    }
     return hr;
 }
 #endif
@@ -11584,8 +11765,8 @@ static void FillD3D12DDI_DEVICE_FUNCS_CORE_0088(D3D12DDI_DEVICE_FUNCS_CORE_0088 
  * D3D12DDI_TABLE_TYPE_0020_EXTENDED_FEATURES (0x20 bytes, the _0021 table)
  * although GetOptionalDDITables lists nothing, and failed device creation
  * when it was refused. No extended feature (video, content protection, render
- * passes, downlevel support) is offered, except shader caching with
- * APPLE_AGX_D3D12_DISK_CACHE=1 (AgxD3d12DiskScope). */
+ * passes, downlevel support) is offered, except shader caching
+ * (DiskCacheEnabled, AgxD3d12DiskScope). */
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
 static void DiskFeatureReceipt(UINT step, UINT detail) {
     const UINT receipt[] = {step, detail};

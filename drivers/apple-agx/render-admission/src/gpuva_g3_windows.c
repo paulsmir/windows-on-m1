@@ -244,7 +244,10 @@ static void AdmissionG4RecordRefusal(ADMISSION_CONTEXT *adapter,
     struct _ADMISSION_G4_REFUSAL_SLOT *slot, ULONG refusal, ULONG fence,
     ULONG pid, ULONG envelope, ULONG parse,
     const APPLE_AGX_G4_FAILURE *failure) {
-  if (InterlockedCompareExchange(&slot->Claim, 1, 0) == 0) {
+  const BOOLEAN claimed =
+      InterlockedCompareExchange(&slot->Claim, 1, 0) == 0 ? TRUE : FALSE;
+  ULONG count;
+  if (claimed) {
     ADMISSION_G4_REFUSAL *first = &slot->First;
     RtlZeroMemory(first, sizeof(*first));
     first->Version = ADMISSION_G4_REFUSAL_VERSION;
@@ -263,10 +266,12 @@ static void AdmissionG4RecordRefusal(ADMISSION_CONTEXT *adapter,
     KeMemoryBarrier();
     InterlockedExchange(&slot->Claim, 2);
   }
-  /* After the claim: a writer that sees the count finds the record, or is
-   * started again by the call below. */
-  (void)InterlockedIncrement(&slot->Count);
-  AdmissionRenderCorrelationSubmitFailureWindows(adapter);
+  /* A program can ask again and again, and each write flushes the registry:
+   * write at 1, 2, 4, 8, ... The one that filled the record always writes; it
+   * may count after others whose write found the record not ready. */
+  count = (ULONG)InterlockedIncrement(&slot->Count);
+  if (claimed || (count & (count - 1u)) == 0u)
+    AdmissionRenderCorrelationSubmitFailureWindows(adapter);
 }
 
 /* EXP1901N receipt-only: the first prepared job whose backend-image bind
@@ -773,6 +778,10 @@ NTSTATUS AdmissionGpuvaG3BrokerTable(
   RtlZeroMemory(entry->Memory.CpuAddress, 0x4000u);
   KeMemoryBarrier();
   entry->OriginalIpa = original_ipa;
+  entry->CopiedEpoch = 0;
+  InterlockedOr((volatile LONG *)&process->State->LeafWork.TablePages[
+                    APPLE_AGX_GPUVA_G3_TABLE_PAGE_WORD(original_ipa >> 14)],
+                (LONG)(1u << ((original_ipa >> 14) & 31u)));
   entry->Next = process->TableShadows;
   process->TableShadows = entry;
   {
@@ -789,17 +798,35 @@ Invalid:
   return STATUS_INVALID_ADDRESS;
 }
 
+/* Copies the broker's table back to VidMm's page: its entries [first, first +
+ * count) if that is all that can differ, else the whole page. The source is
+ * not cached, so every byte counts (EXP3334: 64 us for a whole page), and
+ * device memory: whole aligned blocks of 64 bytes, for no unaligned access. */
 NTSTATUS AdmissionGpuvaG3MirrorTable(
     ADMISSION_G3_PROCESS *process, ULONGLONG original_ipa,
-    PVOID original_cpu_address) {
+    PVOID original_cpu_address, UINT first, UINT count) {
   ADMISSION_G3_TABLE_SHADOW *entry;
-  if (process == NULL || original_cpu_address == NULL)
+  LONGLONG epoch;
+  if (process == NULL || original_cpu_address == NULL || first > 2048u ||
+      count > 2048u - first)
     return STATUS_INVALID_PARAMETER;
   for (entry = process->TableShadows; entry != NULL; entry = entry->Next)
     if (entry->OriginalIpa == original_ipa &&
         entry->Memory.CpuAddress != NULL) {
-      RtlCopyMemory(original_cpu_address, entry->Memory.CpuAddress, 0x4000u);
+      epoch = InterlockedCompareExchange64(
+          &process->State->LeafWork.CopyEpoch, 0, 0) + 1;
+      if (entry->CopiedEpoch != epoch) {
+        first = 0u;
+        count = 2048u;
+      }
+      count = ((first + count + 7u) & ~7u) - (first & ~7u);
+      first &= ~7u;
+      ++process->State->LeafWork.Copies[count == 2048u ? 0u : 1u];
+      RtlCopyMemory((PUCHAR)original_cpu_address + first * sizeof(ULONGLONG),
+                    (PUCHAR)entry->Memory.CpuAddress + first * sizeof(ULONGLONG),
+                    count * sizeof(ULONGLONG));
       KeMemoryBarrier();
+      entry->CopiedEpoch = epoch;
       return STATUS_SUCCESS;
     }
   return STATUS_INVALID_ADDRESS;
@@ -1065,9 +1092,12 @@ static BOOLEAN AdmissionG3PrivateSceneInRun(const ADMISSION_G3_PRIVATE_SCENE *s,
  * the way of one run, and the oldest others where the reserve needs more
  * units. The caller allocates again after each scene; the rest of the set is
  * then the answer to its next call. `failed` can include extents of the same
- * request that were rolled back since: the run must hold them as well. */
+ * request that were rolled back since: the run must hold them as well. A split
+ * request takes free units wherever they lie: only their number counts.
+ * retry: a request that waits for the pool asks again each few ms; it may be
+ * below the base, where the reserve does not count, and is one refusal. */
 static ADMISSION_G3_PRIVATE_SCENE *AdmissionG3PrivateGrownVictim(
-    ADMISSION_G3_PROCESS *p, UINT units,
+    ADMISSION_G3_PROCESS *p, UINT units, BOOLEAN split, BOOLEAN retry, UINT reserve,
     const APPLE_AGX_G3_PRIVATE_POOL_STATS *failed, ADMISSION_G3_PROCESS **victimOwner) {
   const APPLE_AGX_G3_PRIVATE_BLOCK *blocks=p->State->PrivatePool.Blocks;
   UCHAR idle[APPLE_AGX_G3_PRIVATE_UNITS/8u]={0};
@@ -1100,9 +1130,10 @@ static ADMISSION_G3_PRIVATE_SCENE *AdmissionG3PrivateGrownVictim(
   }
   for (i=0u;i<APPLE_AGX_G3_PRIVATE_UNITS;++i) if (blocks[i].Owner) ++global;
   /* the reserve: units to release before the quota rule answers GREW */
-  short_by=failed->GlobalUnits+units+APPLE_AGX_G3_PROCESS_RESERVE_UNITS;
+  short_by=failed->GlobalUnits+units+reserve;
   short_by=short_by>APPLE_AGX_G3_PRIVATE_UNITS ? short_by-APPLE_AGX_G3_PRIVATE_UNITS : 0u;
-  if (failed->GlobalUnits>global) units+=failed->GlobalUnits-global;
+  if (split) units=1u;
+  else if (failed->GlobalUnits>global) units+=failed->GlobalUnits-global;
   for (i=0u;i<APPLE_AGX_G3_PRIVATE_UNITS;++i) {
     run=blocks[i].Owner && !(idle[i/8u]&(1u<<(i%8u))) ? 0u : run+1u;
     if (run<units) continue;
@@ -1156,7 +1187,7 @@ static ADMISSION_G3_PRIVATE_SCENE *AdmissionG3PrivateGrownVictim(
   ++p->State->SceneFit.GrownEvicted;
   return best[0];
 Refused:
-  ++p->State->SceneFit.GrownRefused;
+  if (!retry) ++p->State->SceneFit.GrownRefused;
   return NULL;
 }
 
@@ -1167,9 +1198,11 @@ Refused:
  * process's own limit (246 units, raised by its largest render); above 246 the
  * pool reserve can refuse although a free run is long enough. `failed` is the
  * exact allocation-failure snapshot, before Prepare rolls back temporary
- * extents. */
+ * extents. split: heap storage, which needs units but no run of them. retry:
+ * see GrownVictim; it takes nothing from others that does not cure, so that a
+ * wait does not empty the caches of dwm again and again. */
 static BOOLEAN AdmissionG3PrivateEvictPressure(ADMISSION_G3_PROCESS *p,
-    ADMISSION_BACKEND_MEMORY_VIEW *view, UINT failedBytes,
+    ADMISSION_BACKEND_MEMORY_VIEW *view, UINT failedBytes, BOOLEAN split, BOOLEAN retry,
     const APPLE_AGX_G3_PRIVATE_POOL_STATS *failed) {
   LIST_ENTRY *link;
   ADMISSION_G3_PROCESS *grownOwner=NULL;
@@ -1184,8 +1217,10 @@ static BOOLEAN AdmissionG3PrivateEvictPressure(ADMISSION_G3_PROCESS *p,
   if (decision==APPLE_AGX_G3_POOL_DECISION_LIMIT ||
       (decision!=APPLE_AGX_G3_POOL_DECISION_RESERVE &&
        failed->LargestFreeUnits>=units) ||
-      (decision!=APPLE_AGX_G3_POOL_DECISION_BASE &&
-       (grown=AdmissionG3PrivateGrownVictim(p,units,failed,&grownOwner))==NULL))
+      ((retry || decision!=APPLE_AGX_G3_POOL_DECISION_BASE) &&
+       (grown=AdmissionG3PrivateGrownVictim(p,units,split,retry,
+           decision==APPLE_AGX_G3_POOL_DECISION_BASE ? 0u : APPLE_AGX_G3_PROCESS_RESERVE_UNITS,
+           failed,&grownOwner))==NULL))
     return FALSE;
   for (link=p->State->Processes.Flink;link!=&p->State->Processes;link=link->Flink) {
     ADMISSION_G3_PROCESS *owner=CONTAINING_RECORD(link,ADMISSION_G3_PROCESS,Link);
@@ -1444,6 +1479,20 @@ BOOLEAN AdmissionGpuvaG3PrivateRetireContext(ADMISSION_RENDER_CONTEXT *context) 
 Done:
   ExReleaseFastMutex(&p->State->Lock);
   return ok;
+}
+
+static VOID AdmissionGdiBounceFree(ADMISSION_GDI_BOUNCE_MEMORY *memory) {
+  if (memory->Window != NULL)
+    MmFreeMappingAddress(memory->Window, ADMISSION_POOL_TAG);
+  if (memory->View != NULL)
+    ExFreePoolWithTag(memory->View, ADMISSION_POOL_TAG);
+  if (memory->Part != NULL) IoFreeMdl(memory->Part);
+  if (memory->Cpu != NULL) MmUnmapLockedPages(memory->Cpu, memory->Pages);
+  if (memory->Pages != NULL) {
+    MmFreePagesFromMdl(memory->Pages);
+    ExFreePool(memory->Pages);
+  }
+  ExFreePoolWithTag(memory, ADMISSION_POOL_TAG);
 }
 
 static BOOLEAN AdmissionG3PrivateDestroyStorage(ADMISSION_G3_PROCESS *p) {
@@ -2999,7 +3048,7 @@ static BOOLEAN AdmissionG3CapturePrivateFailure(ADMISSION_CONTEXT *adapter,
     return FALSE;
   r=&adapter->G3PrivateFailure;
   RtlZeroMemory(r,sizeof(*r));
-  r->Version=3u;r->Bytes=sizeof(*r);r->Branch=branch;r->Status=(UINT)status;
+  r->Version=4u;r->Bytes=sizeof(*r);r->Branch=branch;r->Status=(UINT)status;
   r->Pid=HandleToULong(PsGetCurrentProcessId());r->Operation=q->Operation;
   r->ProcessHandle=(ULONGLONG)(ULONG_PTR)args->hKmdProcessHandle;
   r->ContextHandle=(ULONGLONG)(ULONG_PTR)args->hContext;
@@ -3038,6 +3087,19 @@ static BOOLEAN AdmissionG3CapturePrivateFailure(ADMISSION_CONTEXT *adapter,
   }
   r->GlobalUnits=stats.GlobalUnits;r->OwnerUnits=stats.OwnerUnits;
   r->LargestFreeUnits=stats.LargestFreeUnits;
+  /* What was refused: a table, a range of the scene, or heap blocks. */
+  if (branch==9u && tablePredicate<=2u) r->AskedUnits=1u;
+  else if ((branch==11u && r->PreparePredicate==3u && r->FailedRange==2u) || branch==14u) {
+    const UINT need=AppleAgxG4MinTvbBlocks(q->Width,q->Height);
+    const UINT backed=p ? p->PrivateManager.Blocks : 0u;
+    if (need>backed)
+      r->AskedUnits=(need-backed)*(APPLE_AGX_G3_PRIVATE_HEAP_BLOCK/APPLE_AGX_G3_PRIVATE_UNIT);
+  } else if (branch==11u && r->PreparePredicate==3u && r->FailedRange<9u)
+    r->AskedUnits=(required[r->FailedRange]+APPLE_AGX_G3_PRIVATE_UNIT-1u)/
+        APPLE_AGX_G3_PRIVATE_UNIT;
+  for (UINT i=0u;i<APPLE_AGX_G3_PRIVATE_UNITS;++i)
+    if (!state->PrivatePool.Blocks[i].Owner &&
+        (i==0u || state->PrivatePool.Blocks[i-1u].Owner)) ++r->FreeRuns;
   if (p) {
     r->ProcessId=p->Graph.ProcessId;r->PrivateVa=p->PrivateVa;
     r->RootIpa=p->Graph.RootIpa;r->LeaseToken=p->Graph.LeaseToken;
@@ -3061,6 +3123,20 @@ static BOOLEAN AdmissionG3CapturePrivateFailure(ADMISSION_CONTEXT *adapter,
   return TRUE;
 }
 
+/* Receipt: a heap got its first blocks, or more, in `added` runs. */
+static VOID AdmissionG3NotePrivateHeap(ADMISSION_G3_PROCESS *p, BOOLEAN first,
+    UINT added) {
+  const UINT runs=1u+p->PrivateManager.GrownCount;
+  if (first) {
+    ++p->State->PrivateHeaps.First;
+    if (added>1u) ++p->State->PrivateHeaps.FirstSplit;
+  } else {
+    ++p->State->PrivateHeaps.Grown;
+    if (added>1u) ++p->State->PrivateHeaps.GrownSplit;
+  }
+  if (runs>p->State->PrivateHeaps.MaxRuns) p->State->PrivateHeaps.MaxRuns=runs;
+}
+
 /* Asahi buffer.rs ensure_blocks while the manager is idle (no job of this
  * process in flight, the ACQUIRE/PREPARE precondition): back and map heap
  * blocks up to `blocks`. A failed map is revoked and the extent returned. */
@@ -3068,24 +3144,30 @@ static NTSTATUS AdmissionG3GrowPrivateHeap(ADMISSION_G3_PROCESS *p,
     ADMISSION_BACKEND_MEMORY_VIEW *view, UINT blocks, UINT *failedOffset) {
   APPLE_AGX_G3_PRIVATE_MANAGER *m=&p->PrivateManager;
   APPLE_AGX_G3_PRIVATE_EXTENT *grown;
-  UINT previous=m->Blocks;
+  const UINT previous=m->Blocks, runs=m->GrownCount;
+  UINT i;
   if (p->Graph.JobInFlight) return STATUS_DEVICE_BUSY;
   if (!AppleAgxG3PrivateGrowHeap(&p->State->PrivatePool,p->Graph.ProcessId,
           (unsigned char *)view->CpuAddress,m,blocks,&grown))
     return STATUS_INSUFFICIENT_RESOURCES;
   if (!grown) return STATUS_SUCCESS;
   KeMemoryBarrier();
-  if (AdmissionG3PrivateMapExtentObserved(p,view,grown,TRUE,failedOffset)) {
+  for (i=runs;i<m->GrownCount &&
+       AdmissionG3PrivateMapExtentObserved(p,view,&m->Grown[i],TRUE,failedOffset);++i) { }
+  if (i==m->GrownCount) {
     ++p->State->PrivateStats[ADMISSION_G3_PRIVATE_STAT_HEAP_GROW];
+    AdmissionG3NotePrivateHeap(p,FALSE,m->GrownCount-runs);
     return STATUS_SUCCESS;
   }
-  if (!AdmissionG3PrivateMapExtent(p,view,grown,FALSE)) {
-    ADMISSION_G3_POISON(p,1u);return STATUS_DEVICE_HARDWARE_ERROR;
-  }
-  if (!AdmissionG3PrivateFreeExtent(p,view,grown)) {
-    ADMISSION_G3_POISON(p,1u);return STATUS_DEVICE_HARDWARE_ERROR;
-  }
-  --m->GrownCount;m->Blocks=previous;
+  for (i=runs;i<m->GrownCount;++i)
+    if (!AdmissionG3PrivateMapExtent(p,view,&m->Grown[i],FALSE)) {
+      ADMISSION_G3_POISON(p,1u);return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+  for (i=runs;i<m->GrownCount;++i)
+    if (!AdmissionG3PrivateFreeExtent(p,view,&m->Grown[i])) {
+      ADMISSION_G3_POISON(p,1u);return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+  m->GrownCount=runs;m->Blocks=previous;
   return STATUS_INSUFFICIENT_RESOURCES;
 }
 
@@ -3459,6 +3541,47 @@ static BOOLEAN AdmissionG3SnapshotProcesses(ADMISSION_G3_STATE *state,
   return TRUE;
 }
 
+/* The pool refused `units` (split: heap storage, in any runs) and no idle
+ * scene of others was left to evict: may this ACQUIRE wait for the pool? Only
+ * a process without a scene waits. One that has scenes can return its own, and
+ * its UMD does that when it is refused (agx_win32_lease_reclaim.h). A request
+ * over the process's own limit or over the allocator's is refused at once. */
+static BOOLEAN AdmissionG3PrivateMayWait(const ADMISSION_G3_PROCESS *p,
+    const APPLE_AGX_G3_PRIVATE_REQUEST *q, UINT units, BOOLEAN split,
+    const APPLE_AGX_G3_PRIVATE_POOL_STATS *failed) {
+  UINT decision;
+  if (q->Operation!=APPLE_AGX_G3_PRIVATE_ACQUIRE || p->PrivateScenes ||
+      p->Poisoned || p->Graph.Uncertain || !units ||
+      units>(8u<<20)/APPLE_AGX_G3_PRIVATE_UNIT) return FALSE;
+  decision=AppleAgxG3PrivateQuotaDecision(failed->OwnerUnits,failed->GlobalUnits,
+      units,AppleAgxG3PrivateOwnerLimit(&p->State->PrivatePool,p->Graph.ProcessId));
+  if (decision==APPLE_AGX_G3_POOL_DECISION_LIMIT) return FALSE;
+  return decision==APPLE_AGX_G3_POOL_DECISION_RESERVE ||
+      units>(split ? APPLE_AGX_G3_PRIVATE_UNITS-failed->GlobalUnits :
+                     failed->LargestFreeUnits);
+}
+
+/* ntifs.h; this file takes ntddk.h. */
+NTKERNELAPI BOOLEAN PsIsThreadTerminating(_In_ PETHREAD Thread);
+
+#define ADMISSION_G3_PRIVATE_POOL_WAIT_MS 1000u
+#define ADMISSION_G3_PRIVATE_POOL_STEP_MS 10u
+/* One step between two attempts, with no lock held. It does not use JobEvent:
+ * units come free without a job's end, and a timer bounds the attempts to 100.
+ * FALSE: the attempt is over, because the process dies or the adapter resets.
+ * Stop, removal and unload cannot run beside a DDI call (WDDM threading level
+ * three) and give no sign: for them the bound of the wait is the end. */
+static BOOLEAN AdmissionG3PrivatePoolStep(ADMISSION_CONTEXT *adapter,
+    const ADMISSION_G3_STATE *state) {
+  LARGE_INTEGER delay;
+  delay.QuadPart=-10000LL*(LONGLONG)ADMISSION_G3_PRIVATE_POOL_STEP_MS;
+  (void)KeDelayExecutionThread(KernelMode,FALSE,&delay);
+  return !PsIsThreadTerminating(PsGetCurrentThread()) && adapter->Started &&
+      adapter->GpuvaG3State==state &&
+      InterlockedCompareExchange(&adapter->SchedulerFaulted,0,0)==0 &&
+      InterlockedCompareExchange(&adapter->PagingAdapterResetting,0,0)==0;
+}
+
 NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
     const DXGKARG_ESCAPE *args) {
   APPLE_AGX_G3_PRIVATE_REQUEST q;
@@ -3480,7 +3603,18 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
   BOOLEAN captured=FALSE, snapshot=FALSE, growWaited=FALSE;
   ULONGLONG growDeadline;
   ULONG receipt[ADMISSION_G3_PROCESS_RECEIPT_WORDS], pressure[12];
-  ULONG pressureBefore;
+  ULONG pressureBefore=0u;
+  ULONGLONG began, poolBegan=0ULL, poolDeadline=0ULL;
+  BOOLEAN poolEnded=FALSE;
+  ADMISSION_G3_PRIVATE_HEAPS heaps, heapsBefore={0};
+/* With the lock held: wait for the pool and start again, unless the request
+ * cannot wait (a HardwareAccess escape excludes other threads) or the time is
+ * up. A step of the timer can take two of its periods. */
+#define PRIVATE_POOL_WAIT(units,split,stats) do { \
+  if (!(args->Flags.Value&1u) && (!poolDeadline || KeQueryInterruptTime()+ \
+          4ULL*ADMISSION_G3_PRIVATE_POOL_STEP_MS*10000ULL<poolDeadline) && \
+      AdmissionG3PrivateMayWait(p,&q,units,split,stats)) goto PoolWait; \
+} while (0)
 #define PRIVATE_CAPTURE(b,t,o) do { \
   if (AdmissionG3CapturePrivateFailure(adapter,state,p,args,&q,required,b, \
       status,tablePredicate,mapOffset,t,&prepare,o)) captured=TRUE; \
@@ -3503,9 +3637,11 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
    * DWM ~1 s per 15.9 s (1236 waits); wake on the job's end instead, with
    * the same 1 ms backstop and a 3 s wall-clock bound. */
   deadline=KeQueryInterruptTime()+3000ULL*10000ULL;
+Again: /* also after a step of waiting for the pool */
+  began=KeQueryInterruptTime();
   /* rc80: a cached scene returns at once unless a TVB growth step is due;
    * then wait (at most 50 ms) for the idle point growth needs. */
-  growDeadline=KeQueryInterruptTime()+50ULL*10000ULL;
+  growDeadline=began+50ULL*10000ULL;
   for (wait_ms=0u;;++wait_ms) {
     KeClearEvent(&state->JobEvent);
     ExAcquireFastMutex(&state->Lock);
@@ -3526,9 +3662,12 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
   if (wait_ms) { /* Wom1PrivateSceneFitReceipt: what the acquire waited for. */
     ++state->SceneFit.Waits[growWaited ? 1u : 0u];
     state->SceneFit.WaitTicks[growWaited ? 1u : 0u]+=
-        KeQueryInterruptTime()-(deadline-3000ULL*10000ULL);
+        KeQueryInterruptTime()-began;
   }
-  pressureBefore=state->PrivatePressure[1];
+  if (!poolDeadline) {
+    pressureBefore=state->PrivatePressure[1];
+    heapsBefore=state->PrivateHeaps;
+  }
   /* Only of a chip whose topology is accepted (AppleAgxG13CoreTopology);
    * otherwise 0, the sizes for an unknown count. */
   state->PrivatePool.Clusters=adapter->GpuCoreMask ?
@@ -3630,6 +3769,7 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
   if (q.Operation==APPLE_AGX_G3_PRIVATE_ACQUIRE) {
     ADMISSION_G3_PRIVATE_SCENE *s;
     UINT cached=0u,same_context=0u;
+    if (poolDeadline) goto Counted; /* one miss, however often it asks */
     for (s=p->PrivateScenes;s;s=s->Next)
       if (s->Cached) { ++cached; if (s->Context==context) ++same_context; }
     ++state->PrivateStats[ADMISSION_G3_PRIVATE_STAT_MISS];
@@ -3643,15 +3783,20 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
     state->PrivateStats[ADMISSION_G3_PRIVATE_STAT_MISS_SHAPE+1]=
         (ULONGLONG)(q.UtileWidth|(q.UtileHeight<<8)|(cached<<16));
     if (state->SceneFit.On) ++state->SceneFit.Misses;
+Counted:
     if (!AdmissionG3PrivateTrimCache(p,&view)) {status=STATUS_DEVICE_HARDWARE_ERROR;goto Done;}
   }
   status=AdmissionG3PrivateTables(p,&view,&tablePredicate,&observed);
   while (status==STATUS_INSUFFICIENT_RESOURCES && tablePredicate<=2u &&
-      AdmissionG3PrivateEvictPressure(p,&view,0x10000u,&observed)) {
+      AdmissionG3PrivateEvictPressure(p,&view,0x10000u,FALSE,poolDeadline!=0ULL,&observed)) {
     tablePredicate=0u;
     status=AdmissionG3PrivateTables(p,&view,&tablePredicate,&observed);
   }
-  if (!NT_SUCCESS(status)) {PRIVATE_CAPTURE(9u,~0u,&observed);goto Done;}
+  if (!NT_SUCCESS(status)) {
+    if (status==STATUS_INSUFFICIENT_RESOURCES && tablePredicate<=2u)
+      PRIVATE_POOL_WAIT(1u,FALSE,&observed);
+    PRIVATE_CAPTURE(9u,~0u,&observed);goto Done;
+  }
   scene=ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(*scene),ADMISSION_POOL_TAG);
   if (!scene) {status=STATUS_INSUFFICIENT_RESOURCES;PRIVATE_CAPTURE(10u,~0u,NULL);goto Done;}
   RtlZeroMemory(scene,sizeof(*scene));scene->Context=context;scene->Geometry=render;
@@ -3663,11 +3808,15 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
     while (status==STATUS_INSUFFICIENT_RESOURCES) {
       UINT bytes=(need-p->PrivateManager.Blocks)*APPLE_AGX_G3_PRIVATE_HEAP_BLOCK;
       AppleAgxG3PrivatePoolStats(&state->PrivatePool,p->Graph.ProcessId,&observed);
-      if (!AdmissionG3PrivateEvictPressure(p,&view,bytes,&observed)) break;
+      if (!AdmissionG3PrivateEvictPressure(p,&view,bytes,TRUE,poolDeadline!=0ULL,&observed)) break;
       status=AdmissionG3GrowPrivateHeap(p,&view,need,&mapOffset);
     }
     if (!NT_SUCCESS(status)) {
-      PRIVATE_CAPTURE(14u,2u,NULL);ExFreePoolWithTag(scene,ADMISSION_POOL_TAG);goto Done;
+      ExFreePoolWithTag(scene,ADMISSION_POOL_TAG);
+      if (status==STATUS_INSUFFICIENT_RESOURCES)
+        PRIVATE_POOL_WAIT((need-p->PrivateManager.Blocks)*
+            (APPLE_AGX_G3_PRIVATE_HEAP_BLOCK/APPLE_AGX_G3_PRIVATE_UNIT),TRUE,&observed);
+      PRIVATE_CAPTURE(14u,2u,NULL);goto Done;
     }
   }
   status=AdmissionG3PreparePrivateStorageObserved(p,&render,&p->PrivateManager,&scene->Storage,&prepare);
@@ -3675,23 +3824,34 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
       prepare.FailedRange<9u && AdmissionG3PrivateEvictPressure(p,&view,
           fresh && prepare.FailedRange==2u ?
               AppleAgxG4MinTvbBlocks(render.WidthPx,render.HeightPx)*APPLE_AGX_G3_PRIVATE_HEAP_BLOCK :
-              required[prepare.FailedRange],&prepare.Stats)) {
+              required[prepare.FailedRange],
+          prepare.FailedRange==2u,poolDeadline!=0ULL,&prepare.Stats)) {
     RtlZeroMemory(&prepare,sizeof(prepare));
     status=AdmissionG3PreparePrivateStorageObserved(p,&render,&p->PrivateManager,&scene->Storage,&prepare);
   }
-  if (!NT_SUCCESS(status)) {PRIVATE_CAPTURE(11u,~0u,NULL);ExFreePoolWithTag(scene,ADMISSION_POOL_TAG);goto Done;}
+  if (!NT_SUCCESS(status)) {
+    ExFreePoolWithTag(scene,ADMISSION_POOL_TAG);
+    if (status==STATUS_INSUFFICIENT_RESOURCES && prepare.Predicate==3u && prepare.FailedRange<9u)
+      PRIVATE_POOL_WAIT((((fresh && prepare.FailedRange==2u) ?
+          AppleAgxG4MinTvbBlocks(render.WidthPx,render.HeightPx)*APPLE_AGX_G3_PRIVATE_HEAP_BLOCK :
+          required[prepare.FailedRange])+APPLE_AGX_G3_PRIVATE_UNIT-1u)/APPLE_AGX_G3_PRIVATE_UNIT,
+          prepare.FailedRange==2u,&prepare.Stats);
+    PRIVATE_CAPTURE(11u,~0u,NULL);goto Done;
+  }
   scene->Next=p->PrivateScenes;p->PrivateScenes=scene;
   if (fresh)
-    for (i=0;i<3;++i)
-      if (!AdmissionG3PrivateMapExtentObserved(p,&view,&p->PrivateManager.Extents[i],TRUE,&mapOffset)) {
-        status=STATUS_INSUFFICIENT_RESOURCES;PRIVATE_CAPTURE(12u,i,NULL);break;
+    for (i=0;i<AppleAgxG3PrivateManagerExtentCount(&p->PrivateManager);++i)
+      if (!AdmissionG3PrivateMapExtentObserved(p,&view,
+              AppleAgxG3PrivateManagerExtent(&p->PrivateManager,i),TRUE,&mapOffset)) {
+        status=STATUS_INSUFFICIENT_RESOURCES;PRIVATE_CAPTURE(12u,i<2u ? i : 2u,NULL);break;
       }
-  if (!fresh || i==3u) {
+  if (!fresh || i==AppleAgxG3PrivateManagerExtentCount(&p->PrivateManager)) {
     for (i=0;i<6;++i)
       if (!AdmissionG3PrivateMapExtentObserved(p,&view,&scene->Storage.Extents[i],TRUE,&mapOffset)) {
         status=STATUS_INSUFFICIENT_RESOURCES;PRIVATE_CAPTURE(13u,i+3u,NULL);break;
       }
     if (i==6u) {
+      if (fresh) AdmissionG3NotePrivateHeap(p,TRUE,1u+p->PrivateManager.GrownCount);
       q.ManagerId=p->Graph.ProcessId;q.ManagerGeneration=p->PrivateManager.Generation;
       q.SceneId=q.SceneGeneration=scene->Storage.Generation;
       RtlCopyMemory(q.Ranges,scene->Storage.Ranges,sizeof(q.Ranges));
@@ -3716,14 +3876,45 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
   }
 Done:
   if (p && p->Graph.Uncertain) ADMISSION_G3_POISON(p,1u);
+  if (poolDeadline) {
+    const ULONG ms=(ULONG)((KeQueryInterruptTime()-poolBegan)/10000ULL);
+    if (poolEnded) ++state->PrivateHeaps.WaitEnded;
+    else if (NT_SUCCESS(status)) ++state->PrivateHeaps.WaitGranted;
+    else ++state->PrivateHeaps.WaitRefused;
+    if (ms>state->PrivateHeaps.WaitMsMax) state->PrivateHeaps.WaitMsMax=ms;
+  }
+  heaps=state->PrivateHeaps;
   snapshot=AdmissionG3SnapshotProcesses(state,receipt);
   RtlCopyMemory(pressure,state->PrivatePressure,sizeof(pressure));
   ExReleaseFastMutex(&state->Lock);
+  if (RtlCompareMemory(&heaps,&heapsBefore,sizeof(heaps))!=sizeof(heaps)) {
+    heaps.Version=1u;heaps.Bytes=sizeof(heaps);
+    AdmissionRecordG3PrivateHeaps(adapter,&heaps,sizeof(heaps));
+  }
   if (pressure[1]!=pressureBefore) AdmissionRecordG3PrivatePressure(adapter,pressure,sizeof(pressure));
   if (captured) AdmissionRecordG3PrivateFailure(adapter);
   if (snapshot) AdmissionRecordG3PrivateProcesses(adapter,receipt,sizeof(receipt));
-#undef PRIVATE_CAPTURE
   return status;
+PoolWait:
+  /* Nothing of this attempt is left: pool and manager are as before it. The
+   * next one looks up process and context anew. */
+  if (!poolDeadline) {
+    poolBegan=KeQueryInterruptTime();
+    poolDeadline=poolBegan+ADMISSION_G3_PRIVATE_POOL_WAIT_MS*10000ULL;
+    if (deadline>poolDeadline) deadline=poolDeadline;
+    ++state->PrivateHeaps.Waits;
+  }
+  ExReleaseFastMutex(&state->Lock);
+  if (!AdmissionG3PrivatePoolStep(adapter,state)) {
+    if (adapter->GpuvaG3State!=state) return STATUS_INVALID_DEVICE_STATE;
+    ExAcquireFastMutex(&state->Lock);
+    p=NULL;poolEnded=TRUE;status=STATUS_INSUFFICIENT_RESOURCES;goto Done;
+  }
+  RtlZeroMemory(&observed,sizeof(observed));RtlZeroMemory(&prepare,sizeof(prepare));
+  tablePredicate=mapOffset=0u;growWaited=FALSE;status=STATUS_INVALID_PARAMETER;
+  goto Again;
+#undef PRIVATE_POOL_WAIT
+#undef PRIVATE_CAPTURE
 }
 
 /* The private pool's per-process VA window is the reserved span. */
@@ -3732,6 +3923,11 @@ C_ASSERT(APPLE_AGX_G4_PRIVATE_VA_BYTES == APPLE_AGX_G3_PRIVATE_VA_BYTES);
 C_ASSERT((APPLE_AGX_G4_PRIVATE_VA_BASE >> 36) ==
          ((APPLE_AGX_G4_PRIVATE_VA_BASE + APPLE_AGX_G4_PRIVATE_VA_BYTES +
            APPLE_AGX_G3_TVB_VA_BYTES - 1ULL) >> 36));
+/* So does the GDI bounce window behind it. */
+C_ASSERT((APPLE_AGX_G4_PRIVATE_VA_BASE >> 36) ==
+         ((APPLE_AGX_G4_PRIVATE_VA_BASE + APPLE_AGX_G4_PRIVATE_VA_BYTES +
+           APPLE_AGX_G3_TVB_VA_BYTES + APPLE_AGX_G3_TVB_LEAF_BYTES - 1ULL) >> 36));
+C_ASSERT(APPLE_AGX_GDI_BOUNCE_BYTES <= APPLE_AGX_G3_TVB_LEAF_BYTES);
 
 _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateProcess(
     PVOID MiniportDeviceContext, DXGKARG_CREATEPROCESS *Args) {
@@ -3819,6 +4015,22 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateProcess(
         reserve.StartVirtualAddress == base &&
         reserve.SizeInBytes >= APPLE_AGX_G3_TVB_VA_BYTES)
       process->TvbVa = base;
+  }
+  if (adapter->GdiAccel != 0u && !process->CpuOnlyMappings) {
+    /* The GDI bounce arena's leaf window, in the same root slot. Without it
+     * the CPU draws what the GPU cannot reach. */
+    DXGKARGCB_RESERVEGPUVIRTUALADDRESSRANGE reserve = {0};
+    ULONGLONG base = process->PrivateVa + APPLE_AGX_G3_PRIVATE_VA_BYTES +
+        APPLE_AGX_G3_TVB_VA_BYTES;
+    reserve.hDxgkProcess = Args->hDxgkProcess;
+    reserve.SizeInBytes = APPLE_AGX_G3_TVB_LEAF_BYTES;
+    reserve.Alignment = (UINT)APPLE_AGX_G3_TVB_LEAF_BYTES;
+    reserve.BaseAddress = base;
+    if (NT_SUCCESS(adapter->Interface.DxgkCbReserveGpuVirtualAddressRange(
+            adapter->Interface.DeviceHandle, &reserve)) &&
+        reserve.StartVirtualAddress == base &&
+        reserve.SizeInBytes >= APPLE_AGX_G3_TVB_LEAF_BYTES)
+      process->BounceVa = base;
   }
   status = AdmissionG3BootstrapRoot(process);
   if (!NT_SUCCESS(status)) goto Fail;
@@ -4019,6 +4231,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiDestroyProcess(
     ExReleaseFastMutex(&state->Lock);
     return STATUS_DEVICE_BUSY;
   }
+  /* The graph is gone, and with it every mapping of these pages. */
+  if (process->BounceMemory != NULL) {
+    AdmissionGdiBounceFree(process->BounceMemory);
+    process->BounceMemory = NULL;
+    InterlockedDecrement(&adapter->GdiBounce[AdmissionGdiBounceArenas]);
+  }
   while (process->TableShadows != NULL) {
     ADMISSION_G3_TABLE_SHADOW *entry = process->TableShadows;
     if (AppleAgxMemoryRelease(&process->Io, &entry->Memory) !=
@@ -4036,6 +4254,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiDestroyProcess(
       if (*link == entry) *link = entry->NextBroker;
     }
     if (entry->ResidentPtes != NULL) {
+      AdmissionG3PoolUserRefs(process, entry->ResidentPtes, 0u, 8192u, NULL, -1);
       for (UINT i = 0u; i < 8192u; ++i)
         if (entry->ResidentPtes[i].Flags &&
             ADMISSION_G3_FRAME_SEGMENT(entry->ResidentPtes[i].SegmentId))
@@ -4203,6 +4422,141 @@ static NTSTATUS AdmissionG3GdiArenaEnsureLocked(ADMISSION_G3_PROCESS *process) {
   return status;
 }
 
+/* PASSIVE_LEVEL, no lock: finding the pages may take Windows a while. */
+static ADMISSION_GDI_BOUNCE_MEMORY *AdmissionGdiBounceAllocate(VOID) {
+  ADMISSION_GDI_BOUNCE_MEMORY *memory;
+  PHYSICAL_ADDRESS low, high, skip;
+  const PFN_NUMBER *frames;
+  ULONG i;
+  memory = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*memory),
+                           ADMISSION_POOL_TAG);
+  if (memory == NULL) return NULL;
+  RtlZeroMemory(memory, sizeof(*memory));
+  low.QuadPart = 0;
+  high.QuadPart = (LONGLONG)(ADMISSION_HVC_PHYSICAL_LIMIT - 1ULL);
+  skip.QuadPart = 0x10000;
+  /* Zeroed by Windows: a process sees no bytes of another one. */
+  memory->Pages = MmAllocatePagesForMdlEx(low, high, skip,
+      APPLE_AGX_GDI_BOUNCE_BYTES, MmCached,
+      MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS | MM_ALLOCATE_FULLY_REQUIRED);
+  if (memory->Pages == NULL ||
+      MmGetMdlByteCount(memory->Pages) != APPLE_AGX_GDI_BOUNCE_BYTES)
+    goto Fail;
+  frames = MmGetMdlPfnArray(memory->Pages);
+  for (i = 0u; i < APPLE_AGX_GDI_BOUNCE_BYTES / PAGE_SIZE; ++i)
+    if ((frames[i & ~15u] & 15u) != 0u ||
+        frames[i] != frames[i & ~15u] + (i & 15u))
+      goto Fail;
+  memory->Cpu = MmMapLockedPagesSpecifyCache(memory->Pages, KernelMode,
+      MmCached, NULL, FALSE, NormalPagePriority | MdlMappingNoExecute);
+  if (memory->Cpu == NULL) goto Fail;
+  memory->Part = IoAllocateMdl(MmGetMdlVirtualAddress(memory->Pages),
+      APPLE_AGX_GDI_BOUNCE_BYTES, FALSE, FALSE, NULL);
+  memory->View = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+      MmSizeOfMdl(NULL, ADMISSION_GDI_BOUNCE_WINDOW_BYTES), ADMISSION_POOL_TAG);
+  memory->Window = MmAllocateMappingAddress(ADMISSION_GDI_BOUNCE_WINDOW_BYTES,
+                                            ADMISSION_POOL_TAG);
+  if (memory->Part != NULL && memory->View != NULL && memory->Window != NULL)
+    return memory;
+Fail:
+  AdmissionGdiBounceFree(memory);
+  return NULL;
+}
+
+/* Caller holds the state lock. Once for a process; a refusal is final, so no
+ * job pays for a second try. */
+static BOOLEAN AdmissionG3GdiBounceMapLocked(ADMISSION_G3_PROCESS *p) {
+  ADMISSION_CONTEXT *adapter = p->State->Adapter;
+  const UINT count = APPLE_AGX_GDI_BOUNCE_BYTES / 0x4000u;
+  const PFN_NUMBER *frames;
+  ADMISSION_BACKEND_MEMORY_VIEW view;
+  UINT i, done;
+  LONG why = 3;
+  if (p->BounceMapped) return TRUE;
+  if (p->BounceMemory == NULL || p->BounceRefused || p->Poisoned ||
+      p->Graph.Uncertain || p->Graph.JobInFlight || !p->PrivateMiddleIpa)
+    return FALSE;
+  if (!NT_SUCCESS(AdmissionMemoryRuntimePrivateView(adapter, &view)) ||
+      view.CpuAddress == NULL)
+    return FALSE;
+  if (!p->BounceLeafIpa) {
+    APPLE_AGX_G3_PRIVATE_EXTENT *e = &p->BounceLeafTable;
+    if (!AppleAgxG3PrivateAllocate(&p->State->PrivatePool, p->Graph.ProcessId,
+            0x10000u, e))
+      goto Refused;
+    RtlZeroMemory((PUCHAR)view.CpuAddress + e->Offset, e->Bytes);
+    KeMemoryBarrier();
+    if (!AppleAgxGpuvaG3GraphRegisterTable(&p->Graph,
+            view.GuestIpaAddress + e->Offset, 2u)) {
+      if (!p->Graph.Uncertain) (void)AdmissionG3PrivateFreeExtent(p, &view, e);
+      goto Refused;
+    }
+    p->BounceLeafIpa = view.GuestIpaAddress + e->Offset;
+  }
+  if (!AppleAgxGpuvaG3GraphAttachPrivate(&p->Graph, p->BounceVa,
+          p->PrivateMiddleIpa, p->BounceLeafIpa))
+    goto Refused;
+  why = 4;
+  frames = MmGetMdlPfnArray(p->BounceMemory->Pages);
+  for (done = 0u; p->State->Client.RunPages && done < count;) {
+    unsigned long long pages[AGX_GPUVA_V5_RUN_PAGES];
+    UINT n = count - done, mapped;
+    if (n > AGX_GPUVA_V5_RUN_PAGES) n = AGX_GPUVA_V5_RUN_PAGES;
+    if (n > p->State->Client.RunPages) n = (UINT)p->State->Client.RunPages;
+    for (i = 0u; i < n; ++i)
+      pages[i] = (ULONGLONG)frames[(done + i) * 4u] << PAGE_SHIFT;
+    mapped = AppleAgxGpuvaG3GraphMapRun(&p->Graph, p->BounceLeafIpa, done,
+        pages, n, TRUE, AppleAgxGpuvaG3PrivateBacking, false, NULL);
+    done += mapped;
+    if (mapped != n) break;
+  }
+  /* Finds the pages of the runs already mapped. */
+  for (i = 0u; i < count; ++i)
+    if (!AppleAgxGpuvaG3GraphUpdateLeafBacking(&p->Graph, p->BounceLeafIpa, i,
+            (ULONGLONG)frames[i * 4u] << PAGE_SHIFT, TRUE,
+            AppleAgxGpuvaG3PrivateBacking)) {
+      if (p->Graph.Uncertain ||
+          !AdmissionG3TvbUnmapPages(p, p->BounceLeafIpa, 0u, count))
+        ADMISSION_G3_POISON(p, 1u);
+      goto Refused;
+    }
+  p->BounceMapped = TRUE;
+  return TRUE;
+Refused:
+  p->BounceRefused = TRUE;
+  InterlockedExchange(&adapter->GdiBounce[AdmissionGdiBounceArenaWhy], why);
+  return FALSE;
+}
+
+/* The memory of a process's bounce arena, or none: PASSIVE_LEVEL, no lock. */
+static VOID AdmissionG3GdiBounceEnsure(ADMISSION_G3_PROCESS *process) {
+  ADMISSION_CONTEXT *adapter = process->State->Adapter;
+  ADMISSION_GDI_BOUNCE_MEMORY *memory;
+  volatile LONG *arenas = &adapter->GdiBounce[AdmissionGdiBounceArenas];
+  if (process->BounceVa == 0ULL || process->BounceMemory != NULL) return;
+  if (InterlockedIncrement(arenas) > (LONG)ADMISSION_GDI_BOUNCE_ARENAS) {
+    InterlockedDecrement(arenas);
+    InterlockedExchange(&adapter->GdiBounce[AdmissionGdiBounceArenaWhy], 1);
+    return;
+  }
+  memory = AdmissionGdiBounceAllocate();
+  ExAcquireFastMutex(&process->State->Lock);
+  if (memory != NULL && process->BounceMemory == NULL) {
+    process->BounceMemory = memory;
+    memory = NULL;
+    (void)AdmissionG3GdiBounceMapLocked(process);
+    ExReleaseFastMutex(&process->State->Lock);
+    return;
+  }
+  ExReleaseFastMutex(&process->State->Lock);
+  /* None, or another context of the process was first. */
+  InterlockedDecrement(arenas);
+  if (memory != NULL)
+    AdmissionGdiBounceFree(memory);
+  else
+    InterlockedExchange(&adapter->GdiBounce[AdmissionGdiBounceArenaWhy], 2);
+}
+
 NTSTATUS AdmissionGpuvaG3EnsureGdiArena(ADMISSION_RENDER_CONTEXT *context) {
   ADMISSION_G3_PROCESS *process;
   NTSTATUS status;
@@ -4211,6 +4565,7 @@ NTSTATUS AdmissionGpuvaG3EnsureGdiArena(ADMISSION_RENDER_CONTEXT *context) {
   ExAcquireFastMutex(&process->State->Lock);
   status = AdmissionG3GdiArenaEnsureLocked(process);
   ExReleaseFastMutex(&process->State->Lock);
+  AdmissionG3GdiBounceEnsure(process);
   return status;
 }
 
@@ -4617,13 +4972,12 @@ static ULONG AdmissionG3PresentSurfaceBytes(const APPLE_AGX_PRESENT_SURFACE *s) 
   return bytes > 0xffffffffULL ? 0u : (ULONG)bytes;
 }
 
-static BOOLEAN AdmissionG3GdiSurfaceAccessible(ADMISSION_G3_PROCESS *process,
-    const APPLE_AGX_GDI_SURFACE_VIEW *surface, int write) {
-  const ULONGLONG bytes = (ULONGLONG)(surface->Height - 1u) * surface->Pitch +
-      (ULONGLONG)surface->Width * surface->BytesPerPixel;
+/* APPLE_AGX_GDI_REACH */
+static int AdmissionG3GdiReach(void *opaque, unsigned long long va,
+                               unsigned long long bytes, int write) {
   return bytes <= 0xffffffffULL &&
-      AdmissionG4GraphAccessTyped(process, surface->Va, (ULONG)bytes, write,
-          AppleAgxG4AccessProcess, 0u) ? TRUE : FALSE;
+      AdmissionG4GraphAccessTyped((ADMISSION_G3_PROCESS *)opaque, va,
+          (ULONG)bytes, write, AppleAgxG4AccessProcess, 0u);
 }
 
 static BOOLEAN AdmissionG3GdiArenaProven(const ADMISSION_G3_PROCESS *process,
@@ -4634,27 +4988,89 @@ static BOOLEAN AdmissionG3GdiArenaProven(const ADMISSION_G3_PROCESS *process,
 }
 
 /* All or nothing: the operations build on each other's pixels, so one the
- * GPU cannot reach sends the whole job to the CPU. */
+ * GPU cannot reach sends the whole job through the bounce arena or to the
+ * CPU. What a job in the arena names there is reached. */
 static BOOLEAN AdmissionG3GdiProve(ADMISSION_G3_PROCESS *process,
     const ADMISSION_PRESENT_COMPUTE *present) {
-  const APPLE_AGX_GDI_JOB *job = present->Gdi;
-  ULONG i;
+  const ADMISSION_G3_GDI_BOUNCE *bounce = &process->State->GdiBounce;
+  const BOOLEAN bounced =
+      bounce->Fence != 0u && bounce->Process == process ? TRUE : FALSE;
   if (!AdmissionG3GdiArenaProven(process, present)) return FALSE;
-  for (i = 0u; i < job->OpCount; ++i) {
-    const APPLE_AGX_GDI_JOB_OP *op = &job->Ops[i];
-    if (op->Skip) continue; /* drawn by the CPU */
-    if (AdmissionG3GdiSurfaceAccessible(process, &op->Destination, 1) &&
-        (op->Mapping == APPLE_AGX_GDI_MAP_NONE ||
-         AdmissionG3GdiSurfaceAccessible(process, &op->Source, 0)) &&
-        (op->Table == 0ULL ||
-         AdmissionG4GraphAccessTyped(process, op->Table,
-             APPLE_AGX_GDI_GAMMA_ROW_BYTES, 0, AppleAgxG4AccessProcess, 0u)))
-      continue;
-    InterlockedIncrement(
-        &process->State->Adapter->GdiJobs[AdmissionGdiJobSkipped]);
+  if (AppleAgxGdiJobReached(present->Gdi, AdmissionG3GdiReach, process,
+          bounced ? process->BounceVa : 0ULL,
+          bounced ? bounce->Plan.Bytes : 0ULL))
+    return TRUE;
+  InterlockedIncrement(
+      &process->State->Adapter->GdiJobs[AdmissionGdiJobSkipped]);
+  return FALSE;
+}
+
+/* Can the job go through the bounce arena? Lock held. */
+static BOOLEAN AdmissionG3GdiBouncePlan(ADMISSION_G3_PROCESS *process,
+    const APPLE_AGX_GDI_JOB *job, APPLE_AGX_GDI_BOUNCE *plan) {
+  volatile LONG *counters = process->State->Adapter->GdiBounce;
+  if (!AdmissionG3GdiBounceMapLocked(process)) {
+    InterlockedIncrement(&counters[AdmissionGdiBounceNoArena]);
     return FALSE;
   }
+  if (AppleAgxGdiBouncePlan(job, AdmissionG3GdiReach, process, plan))
+    return TRUE;
+  InterlockedIncrement(&counters[AdmissionGdiBounceNoRoom]);
+  return FALSE;
+}
+
+/* Right before the job starts, with no other job running: copy in, and let
+ * the bound job name the arena. FALSE: nothing changed, the CPU may draw. */
+static BOOLEAN AdmissionG3GdiBounceBegin(ADMISSION_G3_STATE *state,
+    ADMISSION_RENDER_CONTEXT *context, ULONG fence, APPLE_AGX_GDI_JOB *job) {
+  ADMISSION_G3_GDI_BOUNCE *bounce = &state->GdiBounce;
+  ADMISSION_G3_PROCESS *process =
+      (ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
+  if (!AdmissionG3GdiBouncePlan(process, job, &bounce->Plan)) return FALSE;
+  if (!AdmissionG3GdiBounceCopyLocked(state, context, job, &bounce->Plan,
+                                      FALSE)) {
+    InterlockedIncrement(&state->Adapter->GdiBounce[AdmissionGdiBounceNoCopy]);
+    return FALSE;
+  }
+  AppleAgxGdiBounceMove(job, &bounce->Plan, process->BounceVa, 0);
+  bounce->Process = process;
+  bounce->Context = context;
+  bounce->Fence = fence;
   return TRUE;
+}
+
+/* The job does not start after all: it names its surfaces again. */
+static VOID AdmissionG3GdiBounceUndo(ADMISSION_G3_STATE *state, ULONG fence) {
+  ADMISSION_G3_GDI_BOUNCE *bounce = &state->GdiBounce;
+  ADMISSION_BACKEND_IMAGE *image;
+  if (bounce->Fence != fence) return;
+  image = &state->Adapter->BackendImage;
+  bounce->Fence = 0u;
+  if (image->BoundFence == fence && image->PresentCompute &&
+      image->Present.Gdi != NULL)
+    AppleAgxGdiBounceMove(image->Present.Gdi, &bounce->Plan,
+                          bounce->Process->BounceVa, 1);
+}
+
+/* The job has ended: its results go to the surfaces before Windows hears of
+ * the fence, and before any other job starts (Fence stays until then). */
+static VOID AdmissionG3GdiBounceEnd(ADMISSION_G3_STATE *state, ULONG fence) {
+  ADMISSION_G3_GDI_BOUNCE *bounce = &state->GdiBounce;
+  volatile LONG *counters;
+  if (bounce->Fence != fence || state->ActiveFence != fence) return;
+  counters = state->Adapter->GdiBounce;
+  InterlockedIncrement(&counters[AdmissionGdiBounceJobs]);
+  if (bounce->Plan.Out) {
+    InterlockedIncrement(&counters[AdmissionGdiBounceJobsOut]);
+    /* After a reset the arena may hold half a picture. */
+    if (bounce->Context->GpuvaG3Poisoned ||
+        !AdmissionG3GdiBounceCopyLocked(state, bounce->Context, NULL,
+                                        &bounce->Plan, TRUE)) {
+      InterlockedIncrement(&counters[AdmissionGdiBounceLost]);
+      InterlockedIncrement(&state->Adapter->GdiJobs[AdmissionGdiJobLost]);
+    }
+  }
+  bounce->Fence = 0u;
 }
 
 static BOOLEAN AdmissionG3PresentAccessible(ADMISSION_G3_PROCESS *process,
@@ -4839,6 +5255,8 @@ static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
       process->CpuOnlyMappings)
     return STATUS_INVALID_DEVICE_STATE;
   ExAcquireFastMutex(&state->Lock);
+  /* Left by a job that a reset took away. */
+  if (state->ActiveProcess == NULL) state->GdiBounce.Fence = 0u;
 #ifdef ADMISSION_G3_BEGIN_SPLIT_RECEIPT
   if (state->LockProfile.Enabled) {
     split.Acquired = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
@@ -4905,13 +5323,15 @@ static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
       g4_valid = FALSE;
     } else if (!AdmissionG3PresentAccessible(process, present)) {
       /* A surface left the GPU's reach since the submit. A GDI job cannot
-       * fail: alone, the CPU draws it here and the GPU job runs empty; behind
-       * a running job it is refused, and comes back when that has ended. */
+       * fail: alone, it goes through the bounce arena, or the CPU draws it
+       * here and the GPU job runs empty; behind a running job it is refused,
+       * and comes back when that has ended. */
       if (present->Gdi == NULL || successor || state->ActiveProcess != NULL ||
           state->PrivateCompletionFence != 0u ||
           !AdmissionG3GdiArenaProven(process, present) ||
-          !AdmissionG3DrawGdiLocked(state, context, present->Gdi) ||
-          /* It gave the lock up now and then; the rest is read below. */
+          (!AdmissionG3GdiBounceBegin(state, context, fence, present->Gdi) &&
+           !AdmissionG3DrawGdiLocked(state, context, present->Gdi)) ||
+          /* Both gave the lock up now and then; the rest is read below. */
           !AdmissionG3PresentAccessible(process, present))
         g4_valid = FALSE;
     }
@@ -4948,7 +5368,10 @@ static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
       ? TRUE : FALSE;
   if (!(successor ? (cross || state->ActiveProcess == process) &&
                         state->ActiveFence != 0u &&
-                        state->ActiveFence != fence && state->SuccessorFence == 0u
+                        state->ActiveFence != fence && state->SuccessorFence == 0u &&
+                        /* It would read a surface before the copy out. */
+                        !(state->GdiBounce.Fence != 0u &&
+                          state->GdiBounce.Plan.Out != 0u)
                   : state->ActiveProcess == NULL))
     refusal = 1u;
   else if (state->PrivateCompletionFence)
@@ -4996,6 +5419,9 @@ static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
                        : AppleAgxGpuvaG3GraphBeginJob(&process->Graph,
                              ADMISSION_GPUVA_G3_JOB_VM_SLOT)))
     refusal = 8u;
+  /* Not for a second start of the running job: that one still needs it. */
+  if (refusal != 0u && state->ActiveProcess == NULL)
+    AdmissionG3GdiBounceUndo(state, fence);
   if (Refusal != NULL) *Refusal = refusal;
   /* A refused successor runs again at depth one: only that is final. */
   if (refusal != 0u && !successor)
@@ -5008,6 +5434,9 @@ static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
         adapter->BackendImage.G4Compute ?
             APPLE_AGX_G4_PRIVATE_VERSION_COMPUTE : 0u,
         parse_result, &parse_failure);
+  if (refusal >= 3u && refusal <= 7u && !successor &&
+      adapter->BackendImage.BoundFence == fence)
+    status = STATUS_INVALID_ADDRESS; /* gpuva_g3_private.h: ends alone */
   if (refusal == 0u) {
     if (private_scene) {
       ADMISSION_BACKEND_IMAGE *image=&adapter->BackendImage;
@@ -5189,6 +5618,26 @@ NTSTATUS AdmissionGpuvaG3BeginJob(ADMISSION_CONTEXT *adapter,
   if (adapter == NULL) return STATUS_INVALID_PARAMETER;
   return AdmissionGpuvaG3BeginJobAs(adapter, context, fence, FALSE,
                                     &adapter->RenderPacket.Description, NULL);
+}
+
+VOID AdmissionGpuvaG3RefuseJob(ADMISSION_CONTEXT *adapter,
+    ADMISSION_RENDER_CONTEXT *context, ULONG fence) {
+  ADMISSION_G3_PROCESS *process;
+  ADMISSION_G3_PRIVATE_SCENE *s;
+  if (adapter == NULL || context == NULL || fence == 0u ||
+      context->GpuvaG3Process == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return;
+  process = (ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
+  ExAcquireFastMutex(&process->State->Lock);
+  /* First, so that later submissions are refused. One that has passed that
+   * check already ends here too, by refusal 5. */
+  context->GpuvaG3Poisoned = TRUE;
+  for (s = process->PrivateScenes; s; s = s->Next)
+    if (s->Context == context && s->Fence == fence && s->Queued && !s->Started)
+      s->Queued = 0u;
+  AdmissionG3PrivateSlotClear(context, fence);
+  (void)AdmissionG3PrivateReap(process);
+  ExReleaseFastMutex(&process->State->Lock);
 }
 
 /* q1: eviction retains keys, not process pointers, across process teardown. */
@@ -5491,7 +5940,11 @@ VOID AdmissionGpuvaG3BrokerRunExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
  * that got past their waits, then their us since the driver started in
  * APPLE_AGX_GPUVA_G3_PHASE_* order: 3 new tables, 4 pool placement, 5 frame
  * references, 6 leaves published, 7 records, 8 copy back to VidMm's page, 9
- * all from the lock to its release (the rest of a call is its waits).
+ * all from the lock to its release. Version 2: us 10 taking the lock, 11 the
+ * longest of one update, 12 in the check whether it may run beside a job, 13
+ * checking the private links (in 9), 14 in parent updates (in 9); 15 valid and
+ * 16 invalid PTEs of leaf updates; tables copied back 17 whole, 18 in part; 19
+ * times another change made whole copies necessary.
  *
  * Wom1PrivateEvictGrown likewise (default on; 0: requests above 246 units take
  * no scene from other processes, as before). Wom1PrivateEvictGrownReceipt,
@@ -5508,7 +5961,9 @@ VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   APPLE_AGX_GPUVA_G3_REGISTRY *registry;
   UNICODE_STRING name;
   LARGE_INTEGER frequency;
-  ULONGLONG words[15], leaf[12], fit[11], evict[5], phases[10], slab[7];
+  ULONGLONG words[15], leaf[12], fit[11], evict[5], phases[20], slab[7];
+  ULONGLONG privateStats[RTL_NUMBER_OF(state->PrivateStats)];
+  APPLE_AGX_GPUVA_V5_CLIENT client;
   BOOLEAN grow, buffer, sceneFit, evictGrown, nodeSlab;
   UINT i;
   if (adapter == NULL || key == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
@@ -5558,11 +6013,24 @@ VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   slab[4] = registry->SlabChunkPeak;
   slab[5] = registry->SlabRefused;
   slab[6] = registry->SlabNodes;
-  phases[0] = 1u; phases[1] = sizeof(phases);
+  phases[0] = 2u; phases[1] = sizeof(phases);
   phases[2] = state->LeafWork.PhaseUpdates;
   for (i = 0u; i < 7u; ++i)
     phases[3u + i] = state->LeafWork.Phase[i] * 1000000ULL /
         (ULONGLONG)frequency.QuadPart;
+  phases[10] = state->LeafWork.LockTicks;
+  phases[11] = state->LeafWork.LockMaxTicks;
+  phases[12] = state->LeafWork.CheckTicks;
+  phases[13] = state->LeafWork.LinkTicks;
+  phases[14] = state->LeafWork.ParentTicks;
+  for (i = 10u; i < 15u; ++i)
+    phases[i] = phases[i] * 1000000ULL / (ULONGLONG)frequency.QuadPart;
+  phases[15] = state->LeafWork.ValidPtes;
+  phases[16] = state->LeafWork.InvalidPtes;
+  phases[17] = state->LeafWork.Copies[0];
+  phases[18] = state->LeafWork.Copies[1];
+  phases[19] = (ULONGLONG)InterlockedCompareExchange64(
+      &state->LeafWork.CopyEpoch, 0, 0);
   state->SceneFit.On = sceneFit ? 1u : 0u;
   state->SceneFit.EvictGrown = evictGrown ? 1u : 0u;
   fit[0] = 1u; fit[1] = sizeof(fit);
@@ -5579,7 +6047,9 @@ VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   evict[2] = state->SceneFit.EvictGrown;
   evict[3] = state->SceneFit.GrownEvicted;
   evict[4] = state->SceneFit.GrownRefused;
-  ExReleaseFastMutex(&state->Lock);
+  client = state->Client;
+  RtlCopyMemory(privateStats, state->PrivateStats, sizeof(privateStats));
+  ExReleaseFastMutex(&state->Lock); /* StopDevice may free the state now */
   words[12] = (ULONGLONG)adapter->PagingProfile.Build[
       DXGK_OPERATION_UPDATE_PAGE_TABLE][0];
   words[13] = (ULONGLONG)adapter->PagingProfile.Build[
@@ -5598,6 +6068,9 @@ VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, evict, sizeof(evict));
   RtlInitUnicodeString(&name, L"Wom1PagingNodeSlabReceipt");
   (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, slab, sizeof(slab));
+  /* DWM does not arm frames while a game owns the screen (EXP3335). */
+  if (AdmissionPagingProfileChanged(adapter))
+    AdmissionRecordPagingProfileOnly(adapter, key, &client, privateStats);
 }
 
 VOID AdmissionGpuvaG3LockProfileExport(ADMISSION_CONTEXT *adapter, HANDLE key,
@@ -5703,6 +6176,7 @@ BOOLEAN AdmissionGpuvaG3CompleteJobTimestamp(ADMISSION_CONTEXT *adapter,
   state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
   if (state == NULL) return FALSE;
   ExAcquireFastMutex(&state->Lock);
+  AdmissionG3GdiBounceEnd(state, fence);
   process = state->ActiveProcess;
   /* A retried completion; rc102: the successor may run meanwhile. */
   if ((process == NULL || state->ActiveFence != fence) &&
@@ -5770,6 +6244,7 @@ _Use_decl_annotations_ VOID AdmissionGpuvaG3AbortJob(ADMISSION_CONTEXT *adapter,
   state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
   if (state == NULL) return;
   ExAcquireFastMutex(&state->Lock);
+  AdmissionG3GdiBounceUndo(state, fence);
   process = state->ActiveProcess;
   if (process != NULL &&
       (state->SuccessorFence == fence || state->ActiveFence == fence)) {
@@ -7223,6 +7698,7 @@ static NTSTATUS AdmissionG3QueuePresentCompute(ADMISSION_CONTEXT *adapter,
       &process->GdiArena : &process->PresentArena;
   ADMISSION_BACKEND_MEMORY_VIEW view;
   ADMISSION_RENDER_PACKET_DESCRIPTION packet;
+  APPLE_AGX_GDI_BOUNCE bounce;
   ULONGLONG mapping_generation;
   KIRQL old_irql;
   BOOLEAN deferred, prepared = FALSE, queued = FALSE;
@@ -7249,7 +7725,10 @@ static NTSTATUS AdmissionG3QueuePresentCompute(ADMISSION_CONTEXT *adapter,
       process->Graph.Uncertain ||
       (!deferred && state->PrivateCompletionFence) ||
       !AdmissionPresentComputeValid(present) ||
-      !AdmissionG3PresentAccessible(process, present)) {
+      (!AdmissionG3PresentAccessible(process, present) &&
+       (present->Gdi == NULL ||
+        !AdmissionG3GdiArenaProven(process, present) ||
+        !AdmissionG3GdiBouncePlan(process, present->Gdi, &bounce)))) {
     ULONG why = arena->Generation ? 7u : 6u;
     ExReleaseFastMutex(&state->Lock);
     ADMISSION_PRESENT_CPU(why);

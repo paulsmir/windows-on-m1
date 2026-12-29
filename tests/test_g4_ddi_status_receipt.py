@@ -135,3 +135,20 @@ int main(){
             self.assertIn('AdmissionQueueDdiStatus(',body)
         worker=function(text,'AdmissionPagingReceiptWorker')
         self.assertIn('AdmissionWriteDdiStatuses(context)',worker)
+
+    def test_worker_profile_export(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+        StopDevice frees the G3 state while the GPU worker still runs, so its
+        export may not read the state after it gave the lock back. It writes
+        the paging profile alone: DWM's other receipts are 36 KB.
+        """
+        from test_paging_ddi_no_registry_io import function
+        export=function((SRC/'gpuva_g3_windows.c').read_text(),
+                        'AdmissionGpuvaG3PagingIndexExport')
+        before,after=export.rsplit('ExReleaseFastMutex(&state->Lock);',1)
+        self.assertNotIn('state->',after)
+        self.assertIn('client = state->Client;',before)
+        self.assertIn('AdmissionRecordPagingProfileOnly(adapter, key, &client, privateStats)',after)
+        only=function((SRC/'receipts.c').read_text(),'AdmissionRecordPagingProfileOnly')
+        self.assertEqual(only.count('WriteBinary('),1)
+        self.assertNotIn('AdmissionQueueDdiStatus',only)

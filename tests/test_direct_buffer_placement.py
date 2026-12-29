@@ -8,7 +8,7 @@ Invariants:
 - CPU-visible Mesa class (classId != 0) allocations prefer the local
   segment within the admitted CPU-visible set (EXP1027: local-only refused);
 - CPU-visible class0 GDI/CDD surfaces stay in the aperture (EXP837);
-- no allocation requests Cached (direct buffers are GPU-accessed and mostly
+- no direct buffer requests Cached (they are GPU-accessed and mostly
   CPU write-only).
 """
 from pathlib import Path
@@ -31,7 +31,10 @@ class DirectBufferPlacement(unittest.TestCase):
         gdi = text[text.index('if (classId == 0u && description->CpuVisible != 0u && !presentStaging) {'):]
         gdi = gdi[:gdi.index('}')]
         self.assertIn('SupportedReadSegmentSet = ADMISSION_APERTURE_SEGMENT_SET', gdi)
-        self.assertNotIn('FlagsWddm2.Cached =', text)
+        # Only the GDI surfaces of Wom1GdiAccel=1, which the CPU reads.
+        self.assertEqual(text.count('FlagsWddm2.Cached ='), 1)
+        cached = text[:text.index('FlagsWddm2.Cached =')]
+        self.assertTrue(cached[cached.rindex('  if ('):].startswith('  if (gdiSurface) {'))
 
 
 if __name__ == '__main__':

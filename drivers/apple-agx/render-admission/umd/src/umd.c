@@ -1526,6 +1526,7 @@ static VOID APIENTRY AdmissionUmdCheckDirectFlipSupport(
 
 HRESULT AdmissionUmdSubmitPresent(ADMISSION_UMD_DEVICE *Device,
                                          ADMISSION_UMD_RESOURCE *Source,
+                                         const ADMISSION_UMD_RESOURCE *Destination,
                                          PVOID DxgiContext) {
   DXGIDDICB_PRESENT present;
   if (Device == NULL || !AdmissionUmdResourceIsPresentable(Source) ||
@@ -1572,6 +1573,8 @@ HRESULT AdmissionUmdSubmitPresent(ADMISSION_UMD_DEVICE *Device,
   }
   ZeroMemory(&present, sizeof(present));
   present.hSrcAllocation = Source->KernelAllocation;
+  if (Destination != NULL) /* GDI-2: dxgkrnl copies into it */
+    present.hDstAllocation = Destination->KernelAllocation;
   present.pDXGIContext = DxgiContext;
   present.hContext = Device->KernelContext;
 #if defined(APPLE_AGX_EXP907_FRAME_RECEIPT)
@@ -1637,7 +1640,7 @@ static HRESULT APIENTRY AdmissionUmdPresent(DXGI_DDI_ARG_PRESENT *Args) {
     return E_INVALIDARG;
   device = AdmissionUmdDeviceFromDxgi(Args->hDevice);
   source = AdmissionUmdResourceFromDxgi(Args->hSurfaceToPresent);
-  return AdmissionUmdSubmitPresent(device, source, Args->pDXGIContext);
+  return AdmissionUmdSubmitPresent(device, source, NULL, Args->pDXGIContext);
 }
 
 static HRESULT APIENTRY AdmissionUmdPresent1(DXGI_DDI_ARG_PRESENT1 *Args) {
@@ -1655,7 +1658,7 @@ static HRESULT APIENTRY AdmissionUmdPresent1(DXGI_DDI_ARG_PRESENT1 *Args) {
   device = AdmissionUmdDeviceFromDxgi(Args->hDevice);
   source = AdmissionUmdResourceFromDxgi(
       Args->phSurfacesToPresent[0].hSurface);
-  return AdmissionUmdSubmitPresent(device, source, Args->pDXGIContext);
+  return AdmissionUmdSubmitPresent(device, source, NULL, Args->pDXGIContext);
 }
 
 HRESULT APIENTRY AdmissionUmdSetDisplayMode(

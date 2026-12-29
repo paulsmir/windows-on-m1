@@ -86,12 +86,35 @@ static VOID AdmissionG3PoolPagingRefs(ADMISSION_CONTEXT *adapter,
   AdmissionMemoryPoolUnlock(adapter);
 }
 
+/* Eviction tracking: a user process's entries [first, first + count) are about
+ * to be published (+1) or have ended (-1). Exactly the arrays that become or
+ * were ResidentPtes, once each. The paging process has none. */
+VOID AdmissionG3PoolUserRefs(ADMISSION_G3_PROCESS *process,
+    const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *ptes, UINT first, UINT count,
+    const ADMISSION_POOL_PLACEMENT *owner, int delta) {
+  ADMISSION_CONTEXT *adapter = process->State->Adapter;
+  ADMISSION_POOL_DEMAND *demand = NULL;
+  UINT i;
+  if (ptes == NULL || adapter == NULL || !adapter->PoolEvictTrack) return;
+  for (i = first; i < first + count; ++i) {
+    if (!ptes[i].Flags || ptes[i].SegmentId != ADMISSION_MEMORY_POOL_SEGMENT)
+      continue;
+    if (demand == NULL && (demand = AdmissionMemoryPoolLock(adapter)) == NULL)
+      return;
+    AdmissionPoolEvictUserRef(demand, ptes[i].GuestIpa - adapter->PoolIpa,
+                              owner, process->Graph.ProcessId, delta);
+  }
+  if (demand != NULL) AdmissionMemoryPoolUnlock(adapter);
+}
+
 static BOOLEAN AdmissionG3RetireSystemSubtree(ADMISSION_G3_PROCESS *process,
     ULONGLONG table_ipa, ULONGLONG retired_parent, UINT depth) {
   APPLE_AGX_GPUVA_G3_NODE *edge;
   ADMISSION_G3_TABLE_SHADOW *shadow;
   if (!table_ipa || table_ipa == process->Graph.RootIpa) return TRUE;
   if (depth > 2u) return FALSE;
+  /* Clears leaves of tables that this update does not copy back. */
+  InterlockedIncrement64(&process->State->LeafWork.CopyEpoch);
   for (edge = process->Graph.Parents; edge; edge = edge->Next)
     if (edge->AuxIpa == table_ipa && !edge->SystemRetired &&
         edge->Ipa != retired_parent) return TRUE;
@@ -113,6 +136,7 @@ static BOOLEAN AdmissionG3RetireSystemSubtree(ADMISSION_G3_PROCESS *process,
   for (shadow = process->TableShadows; shadow; shadow = shadow->Next) {
     if (shadow->BrokerIpa != table_ipa) continue;
     AdmissionG3NativeInvalidatePtes(process, shadow->ResidentPtes, 0u, 8192u);
+    AdmissionG3PoolUserRefs(process, shadow->ResidentPtes, 0u, 8192u, NULL, -1);
     if (process->CpuOnlyMappings)
       AdmissionG3PoolPagingRefs(process->State->Adapter, shadow->LogicalPtes,
                                 NULL, 0u, 8192u);
@@ -149,6 +173,7 @@ static void AdmissionG3ResetTableShadow(ADMISSION_G3_PROCESS *process,
   for (s = process->TableShadows; s; s = s->Next) {
     if (s->BrokerIpa != table_ipa) continue;
     AdmissionG3NativeInvalidatePtes(process, s->ResidentPtes, 0u, 8192u);
+    AdmissionG3PoolUserRefs(process, s->ResidentPtes, 0u, 8192u, NULL, -1);
     if (s->ResidentPtes) {
       for (UINT i = 0u; i < 8192u; ++i)
         if (s->ResidentPtes[i].Flags &&
@@ -176,6 +201,8 @@ static BOOLEAN AdmissionG3RegisterTable(ADMISSION_G3_PROCESS *process,
     if (table->Ipa == table_ipa) break;
   reused = table && table->Level != level;
   if (reused) {
+    /* The broker's table is emptied here; VidMm's page is not. */
+    InterlockedIncrement64(&process->State->LeafWork.CopyEpoch);
     for (edge = process->Graph.Parents; edge; edge = edge->Next)
       if (edge->Ipa == table_ipa) ++count;
     if (count) {
@@ -223,8 +250,8 @@ static BOOLEAN AdmissionG3PrepareTableReuse(ADMISSION_G3_PROCESS *process,
   if (process->PrivateLeafIpa) {
     ULONGLONG roots[2] = { table_ipa, process->BootstrapIpa };
     ULONGLONG middles[2] = { 0ULL, 0ULL };
-    ULONGLONG vas[1u + APPLE_AGX_G3_TVB_LEAVES];
-    ULONGLONG leaves[1u + APPLE_AGX_G3_TVB_LEAVES];
+    ULONGLONG vas[ADMISSION_G3_PRIVATE_LEAVES];
+    ULONGLONG leaves[ADMISSION_G3_PRIVATE_LEAVES];
     UINT i, rejected;
     /* rc80: the private branch also holds the TVB window's leaves. */
     UINT leaf_count = AdmissionG3PrivateLeafSet(process, vas, leaves);
@@ -517,6 +544,9 @@ static NTSTATUS AdmissionG3PoolPlace(ADMISSION_CONTEXT *adapter,
                                     0x1000ULL))
           status = STATUS_INSUFFICIENT_RESOURCES;
     }
+    if (placed == AdmissionPoolPlaced)
+      AdmissionPoolEvictPlaced(demand, &handle->PoolPlacement,
+                               handle->Object.Description.Size);
   }
   AdmissionMemoryPoolUnlock(adapter);
   return status;
@@ -934,7 +964,9 @@ static NTSTATUS AdmissionG3UpdateLeaf(
   APPLE_AGX_GPUVA_G3_NATIVE_LEAF *before = NULL;
   ADMISSION_G3_TABLE_SHADOW *shadow;
   UINT i, j, first, count, first_group, groups, acquired = 0u, published = 0u;
+  UINT valid_ptes = 0u;
   UINT run_end = 0u; /* groups below it are mapped or were offered to a run */
+  BOOLEAN referenced = FALSE; /* candidate counts in the eviction tracking */
   APPLE_AGX_GPUVA_G3_LEAF_WORK *work = &process->State->LeafWork;
   /* With the kept table: a first resident record, installed on success. */
   APPLE_AGX_GPUVA_G3_LOGICAL_PTE *resident = NULL;
@@ -1034,7 +1066,11 @@ static NTSTATUS AdmissionG3UpdateLeaf(
         AppleAgxGpuvaG3PteInputIndex(i, update->Flags.Repeat)];
     ULONGLONG ipa, offset, allocation_offset;
     if (!pte->Valid) continue;
-    if (pte->Zero || pte->CacheCoherent || pte->NoExecute || pte->LargePage ||
+    ++valid_ptes;
+    /* CacheCoherent: only of a cache-coherent segment, which is reported with
+     * Wom1GdiAccel=1. Every leaf published here is coherent. */
+    if (pte->Zero || (pte->CacheCoherent && !adapter->GdiAccel) ||
+        pte->NoExecute || pte->LargePage ||
         pte->PhysicalAdapterIndex || pte->PageTablePageSize ||
         pte->SystemReserved0 || pte->Reserved ||
         !AppleAgxGpuvaG3PteAddressBytes(pte->PageAddress, &offset) ||
@@ -1068,6 +1104,8 @@ static NTSTATUS AdmissionG3UpdateLeaf(
       out->AllocationOffset = allocation_offset + (ULONGLONG)j * 0x1000ULL;
     }
   }
+  work->ValidPtes += valid_ptes;
+  work->InvalidPtes += update->NumPageTableEntries - valid_ptes;
 #ifdef APPLE_AGX_NATIVE_STAGING
   if (native_binding) {
     /* A run does not know the per-group rule of AdmissionG3NativeStagingGroup. */
@@ -1111,6 +1149,13 @@ static NTSTATUS AdmissionG3UpdateLeaf(
       goto Done;
     }
     ++acquired;
+  }
+  {
+    /* Before the first of them is published. */
+    const ADMISSION_ALLOCATION_HANDLE *handle = AdmissionG3LeafHandle(update);
+    AdmissionG3PoolUserRefs(process, candidate, first, count,
+                            handle ? &handle->PoolPlacement : NULL, 1);
+    referenced = TRUE;
   }
   started = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
   work->Phase[APPLE_AGX_GPUVA_G3_PHASE_FRAMES] += started - phase;
@@ -1196,6 +1241,15 @@ static NTSTATUS AdmissionG3UpdateLeaf(
         if (kept) work->Buffer = NULL; /* the shadow owns it now */
         candidate = NULL;
         acquired = 0u;
+        /* Both sets stay counted: either may still be in use. */
+        referenced = FALSE;
+        if (adapter->PoolEvictTrack) {
+          ADMISSION_POOL_DEMAND *demand = AdmissionMemoryPoolLock(adapter);
+          if (demand != NULL) {
+            ++demand->EvictStats.UncertainLeaves;
+            AdmissionMemoryPoolUnlock(adapter);
+          }
+        }
       }
       goto Done;
     }
@@ -1252,6 +1306,8 @@ static NTSTATUS AdmissionG3UpdateLeaf(
   work->Phase[APPLE_AGX_GPUVA_G3_PHASE_PUBLISH] += started - phase;
   phase = started;
   /* Publication and TLB acknowledgement precede release of the old lifetime. */
+  AdmissionG3PoolUserRefs(process, shadow->ResidentPtes, first, count, NULL, -1);
+  referenced = FALSE; /* the new ones stay with the shadow */
   AdmissionG3NativeInvalidatePtes(process, shadow->ResidentPtes,
       first_group * 4u, groups * 4u);
   AdmissionG3NativeInvalidatePtes(process, candidate,
@@ -1293,6 +1349,8 @@ static NTSTATUS AdmissionG3UpdateLeaf(
   work->Phase[APPLE_AGX_GPUVA_G3_PHASE_RECORD] +=
       (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart - phase;
 Done:
+  if (referenced)
+    AdmissionG3PoolUserRefs(process, candidate, first, count, NULL, -1);
   for (i = 0u; i < acquired; ++i)
     if (candidate[first + i].Flags &&
         ADMISSION_G3_FRAME_SEGMENT(candidate[first + i].SegmentId))
@@ -1640,6 +1698,25 @@ static NTSTATUS AdmissionG3EncodeVirtualPaging(
       STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
 }
 
+/* A write of the paging or GDI executor to the local segment, called before
+ * and after it. One into a page that ever held a table ends the copy epoch. */
+static VOID AdmissionG3NoteLocalWrite(ADMISSION_CONTEXT *adapter,
+    ULONGLONG ipa, UINT segment, UINT bytes) {
+  ADMISSION_G3_STATE *state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
+  ULONGLONG page, last;
+  if (state == NULL || segment != ADMISSION_MEMORY_LOCAL_SEGMENT) return;
+  last = (ipa + bytes - 1u) >> 14;
+  for (page = ipa >> 14; page <= last; ++page) {
+    LONG pages = InterlockedCompareExchange((volatile LONG *)
+        &state->LeafWork.TablePages[APPLE_AGX_GPUVA_G3_TABLE_PAGE_WORD(page)],
+        0, 0);
+    if (((ULONG)pages >> (page & 31u)) & 1u) {
+      InterlockedIncrement64(&state->LeafWork.CopyEpoch);
+      return;
+    }
+  }
+}
+
 static NTSTATUS AdmissionG3MapPagingIpa(
     ADMISSION_CONTEXT *adapter, const ADMISSION_SCANOUT_MEMORY_VIEW *view,
     ULONGLONG ipa, UINT segment, UINT bytes, PUCHAR *address,
@@ -1729,6 +1806,8 @@ NTSTATUS AdmissionG3ExecuteVirtualPaging(
       record->DestinationIpa, record->DestinationSegment, record->Bytes,
       &destination, &destination_mapping);
   if (!NT_SUCCESS(status)) return status;
+  AdmissionG3NoteLocalWrite(adapter, record->DestinationIpa,
+                            record->DestinationSegment, record->Bytes);
   if (record->Kind == AdmissionPagingVirtualTransfer) {
     status = AdmissionG3MapPagingIpa(adapter, &view,
         record->SourceIpa, record->SourceSegment, record->Bytes,
@@ -1747,6 +1826,8 @@ NTSTATUS AdmissionG3ExecuteVirtualPaging(
         destination[index] = value[record->PatternOffset + index];
   }
   KeMemoryBarrier();
+  AdmissionG3NoteLocalWrite(adapter, record->DestinationIpa,
+                            record->DestinationSegment, record->Bytes);
   if (source_mapping != NULL) MmUnmapIoSpace(source_mapping,
       ((SIZE_T)(record->SourceIpa & 0xfffu) + record->Bytes + 0xfffu) &
           ~(SIZE_T)0xfffu);
@@ -1786,6 +1867,9 @@ static unsigned char *AdmissionG3GdiCpuPage(void *opaque, unsigned long long va,
           APPLE_AGX_GDI_CPU_PAGE_BYTES - (UINT)(ipa & 0xfffu), &address,
           &cpu->Mapping[role])))
     return NULL;
+  if (role == APPLE_AGX_GDI_CPU_DESTINATION)
+    AdmissionG3NoteLocalWrite(adapter, ipa, segment,
+        APPLE_AGX_GDI_CPU_PAGE_BYTES - (UINT)(ipa & 0xfffu));
   return address;
 }
 
@@ -1868,6 +1952,142 @@ _Use_decl_annotations_ BOOLEAN AdmissionG3DrawGdiLocked(
                       current ? ADMISSION_GDI_LOST_PIXELS
                               : ADMISSION_GDI_LOST_CONTEXT);
   return TRUE;
+}
+
+/* Map the surface pages of [va, va + pages * 4 KiB) at the reserved address:
+ * one mapping for many pages, wherever Windows put them. Only system memory;
+ * the GPU maps what lies in the segments itself. */
+static PUCHAR AdmissionG3GdiBounceMapPages(ADMISSION_G3_PROCESS *process,
+    ULONGLONG va, ULONG pages, BOOLEAN write) {
+  ADMISSION_GDI_BOUNCE_MEMORY *memory = process->BounceMemory;
+  PFN_NUMBER *frames = MmGetMdlPfnArray(memory->View);
+  ULONG i;
+  for (i = 0u; i < pages; ++i) {
+    ULONGLONG ipa = 0ULL;
+    UINT segment = 0u;
+    if (!NT_SUCCESS(AdmissionG3ResolveLogicalVa(process,
+            process->Graph.RootIpa, va + (ULONGLONG)i * PAGE_SIZE, write, &ipa,
+            &segment)) ||
+        !NT_SUCCESS(AdmissionG3SnapshotAperture(process->State->Adapter, &ipa,
+            &segment)) ||
+        segment != 0u || (ipa & (PAGE_SIZE - 1ULL)) != 0ULL)
+      return NULL;
+    frames[i] = (PFN_NUMBER)(ipa >> PAGE_SHIFT);
+  }
+  MmInitializeMdl(memory->View, NULL, (SIZE_T)pages * PAGE_SIZE);
+  /* VidMm keeps the pages of a submission's allocations locked. */
+  memory->View->MdlFlags |= MDL_PAGES_LOCKED;
+  return (PUCHAR)MmMapLockedPagesWithReservedMapping(memory->Window,
+      ADMISSION_POOL_TAG, memory->View, MmCached);
+}
+
+static VOID AdmissionG3GdiBounceFlush(ADMISSION_GDI_BOUNCE_MEMORY *memory,
+    ULONG bytes, BOOLEAN read) {
+  MmPrepareMdlForReuse(memory->Part);
+  IoBuildPartialMdl(memory->Pages, memory->Part,
+                    MmGetMdlVirtualAddress(memory->Pages), bytes);
+  KeFlushIoBuffers(memory->Part, read, TRUE);
+}
+
+/* As the CPU drawing: slices, with the tables checked after each gap, and an
+ * end after ADMISSION_GDI_CPU_LIMIT_MS. Only the touched bytes of the touched
+ * rows are read or written. */
+_Use_decl_annotations_ BOOLEAN AdmissionG3GdiBounceCopyLocked(
+    ADMISSION_G3_STATE *state, ADMISSION_RENDER_CONTEXT *context,
+    const APPLE_AGX_GDI_JOB *job, const APPLE_AGX_GDI_BOUNCE *plan,
+    BOOLEAN out) {
+  ADMISSION_CONTEXT *adapter = state->Adapter;
+  ADMISSION_G3_PROCESS *process =
+      (ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
+  volatile LONG *counters = &adapter->GdiBounce[
+      out ? AdmissionGdiBounceRowsOut : AdmissionGdiBounceRowsIn];
+  LARGE_INTEGER frequency;
+  const LONGLONG start = KeQueryPerformanceCounter(&frequency).QuadPart;
+  const LONGLONG slice =
+      frequency.QuadPart * ADMISSION_GDI_CPU_SLICE_US / 1000000;
+  const LONGLONG end =
+      start + frequency.QuadPart * ADMISSION_GDI_CPU_LIMIT_MS / 1000;
+  LONGLONG now = start, sliceEnd = start + slice;
+  APPLE_AGX_GDI_BOUNCE_CURSOR cursor = {0};
+  APPLE_AGX_GDI_BOUNCE_SEGMENT piece;
+  LONGLONG mapping = 0;
+  ULONGLONG bytes = 0ULL;
+  ULONG i, rows = 0u;
+  LONG us;
+  BOOLEAN done = AdmissionG3GdiTableCurrent(state, context) &&
+      process->BounceMemory != NULL && process->BounceMapped ? TRUE : FALSE;
+  if (done && out)
+    AdmissionG3GdiBounceFlush(process->BounceMemory, plan->Bytes, TRUE);
+  while (done && AppleAgxGdiBounceNext(job, plan, out, &cursor, &piece)) {
+    const APPLE_AGX_GDI_BOUNCE_SEGMENT *s = &piece;
+    const ULONGLONG last =
+        s->Va + (ULONGLONG)(s->Rows - 1u) * s->Pitch + s->RowBytes;
+    ULONGLONG at = s->Va;
+    rows += s->Rows;
+    bytes += (ULONGLONG)s->Rows * s->RowBytes;
+    while (at < last) {
+      const ULONGLONG page = at & ~(PAGE_SIZE - 1ULL);
+      const ULONGLONG stop =
+          last - page > ADMISSION_GDI_BOUNCE_WINDOW_BYTES ?
+              page + ADMISSION_GDI_BOUNCE_WINDOW_BYTES : last;
+      const LONGLONG asked = KeQueryPerformanceCounter(NULL).QuadPart;
+      const PUCHAR surface = AdmissionG3GdiBounceMapPages(process, page,
+          (ULONG)((stop - page + PAGE_SIZE - 1ULL) / PAGE_SIZE), out);
+      ULONGLONG row = (at - s->Va) / s->Pitch;
+      mapping += KeQueryPerformanceCounter(NULL).QuadPart - asked;
+      if (surface == NULL) { done = FALSE; break; }
+      for (; row < s->Rows; ++row) {
+        const ULONGLONG first = s->Va + row * s->Pitch;
+        const ULONGLONG from = first > at ? first : at;
+        const ULONGLONG to =
+            first + s->RowBytes < stop ? first + s->RowBytes : stop;
+        PUCHAR arena;
+        if (first >= stop) break;
+        if (from >= to) continue;
+        arena = process->BounceMemory->Cpu + s->Offset +
+            (SIZE_T)(from - s->Va);
+        if (out)
+          RtlCopyMemory(surface + (SIZE_T)(from - page), arena,
+                        (SIZE_T)(to - from));
+        else
+          RtlCopyMemory(arena, surface + (SIZE_T)(from - page),
+                        (SIZE_T)(to - from));
+      }
+      KeMemoryBarrier();
+      MmUnmapReservedMapping(process->BounceMemory->Window,
+                             ADMISSION_POOL_TAG, process->BounceMemory->View);
+      at = stop;
+      now = KeQueryPerformanceCounter(NULL).QuadPart;
+      if (now < sliceEnd) continue;
+      ExReleaseFastMutex(&state->Lock);
+      KeStallExecutionProcessor(ADMISSION_GDI_CPU_GAP_US);
+      ExAcquireFastMutex(&state->Lock);
+      now = KeQueryPerformanceCounter(NULL).QuadPart;
+      sliceEnd = now + slice;
+      if (now >= end || !AdmissionG3GdiTableCurrent(state, context)) {
+        done = FALSE;
+        break;
+      }
+    }
+  }
+  if (done && !out)
+    AdmissionG3GdiBounceFlush(process->BounceMemory, plan->Bytes, FALSE);
+  us = (LONG)((KeQueryPerformanceCounter(NULL).QuadPart - start) * 1000000 /
+              frequency.QuadPart);
+  InterlockedExchangeAdd(&counters[0], (LONG)rows);
+  InterlockedExchangeAdd(&counters[1], (LONG)((bytes + 1023ULL) / 1024ULL));
+  InterlockedExchangeAdd(&counters[2], us);
+  if (us > counters[3]) InterlockedExchange(&counters[3], us);
+  if (!out) {
+    for (i = 0u, bytes = 0ULL; i < plan->Count; ++i)
+      if (plan->Segments[i].In)
+        bytes += (ULONGLONG)plan->Segments[i].Rows * plan->Segments[i].RowBytes;
+    InterlockedExchangeAdd(&adapter->GdiBounce[AdmissionGdiBounceKiBSpan],
+                           (LONG)((bytes + 1023ULL) / 1024ULL));
+    InterlockedExchangeAdd(&adapter->GdiBounce[AdmissionGdiBounceUsMapIn],
+                           (LONG)(mapping * 1000000 / frequency.QuadPart));
+  }
+  return done;
 }
 
 /* The paging worker, for an ADMISSION_CPU_PACKET_GDI: its fence is active on
@@ -2149,7 +2369,8 @@ static ULONG AdmissionG3LiveUpdateReason(ADMISSION_G3_PROCESS *Process,
     if (shadow && shadow->ResidentPtes && shadow->ResidentPtes[first + i].Flags)
       return AdmissionLiveWaitResidentOccupied;
     if (!pte->Valid) return AdmissionLiveWaitInvalidPte;
-    if (pte->Zero || pte->CacheCoherent || pte->NoExecute || pte->LargePage ||
+    if (pte->Zero || (pte->CacheCoherent && !Adapter->GdiAccel) ||
+        pte->NoExecute || pte->LargePage ||
         pte->PhysicalAdapterIndex || pte->PageTablePageSize ||
         pte->SystemReserved0 || pte->Reserved) return AdmissionLiveWaitPteFlags;
     if (!AppleAgxGpuvaG3PteAddressBytes(pte->PageAddress, &offset))
@@ -2198,12 +2419,13 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *adapter,
   ULONGLONG groups_before[8], groups_after[8];
   ULONG shapes_before;
   BOOLEAN unpublished_changed = FALSE, leaf64k_changed = FALSE,
-          groups_changed = FALSE, live_update = FALSE;
+          groups_changed = FALSE, live_update = FALSE, attached;
   ADMISSION_SCANOUT_MEMORY_VIEW view;
   APPLE_AGX_GPUVA_G3_NODE *table;
   ULONGLONG *table_words;
   UINT limit;
   UINT word_index;
+  UINT copy_first, copy_count;
   UINT wait_ms;
   const UINT job_wait_limit_ms = 3000u; /* > TdrDelay (2 s) */
   LARGE_INTEGER delay;
@@ -2434,15 +2656,20 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *adapter,
    * escape waits), with a 1 ms backstop; the bound is wall-clock. */
   ULONGLONG deadline = KeQueryInterruptTime() +
       (ULONGLONG)job_wait_limit_ms * 10000ULL;
+  ULONGLONG lock_ticks = 0ULL, check_ticks = 0ULL, asked, got;
   BOOLEAN timed_out = FALSE;
   ADMISSION_G3_LIVE_WAIT_ENTRY firstWait = {0}, detail = {0};
   ULONG liveReason = AdmissionLiveWaitEligible;
   RtlZeroMemory(&at, sizeof(at));
   for (wait_ms = 0u;; ++wait_ms) {
     KeClearEvent(&state->JobEvent);
+    asked = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
     ExAcquireFastMutex(&state->Lock);
+    got = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+    lock_ticks += got - asked;
     process = AdmissionGpuvaG3FindProcess(state, update->hProcess);
     liveReason = AdmissionG3LiveUpdateReason(process, original_table_ipa, update, adapter, &detail);
+    check_ticks += (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart - got;
     live_update = liveReason == AdmissionLiveWaitEligible ? TRUE : FALSE;
     timed_out = KeQueryInterruptTime() >= deadline ? TRUE : FALSE;
     if (process == NULL || process->Poisoned || process->Graph.Uncertain ||
@@ -2476,6 +2703,10 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *adapter,
     (void)KeWaitForSingleObject(&state->JobEvent, Executive, KernelMode,
                                 FALSE, &delay);
   }
+  state->LeafWork.LockTicks += lock_ticks;
+  if (lock_ticks > state->LeafWork.LockMaxTicks)
+    state->LeafWork.LockMaxTicks = lock_ticks;
+  state->LeafWork.CheckTicks += check_ticks;
   if (wait_ms) {
     firstWait.EndQpc = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
     firstWait.Iterations = wait_ms;
@@ -2543,6 +2774,9 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *adapter,
     for (table = process->Graph.Tables; table != NULL; table = table->Next)
       if (table->Ipa == table_ipa &&
           table->Level == 2u - update->PageTableLevel) break;
+    /* VidMm may have used the page for something else since its last copy. */
+    if (table == NULL || update->Flags.InitialUpdate)
+      InterlockedIncrement64(&state->LeafWork.CopyEpoch);
     if (table == NULL) {
       for (word_index = 0u; word_index < 0x4000u / sizeof(*table_words);
            ++word_index) {
@@ -2572,14 +2806,27 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *adapter,
                                        &failure);
         AdmissionG3RecordLeaf(process, table_ipa, update, status);
       } else {
+        phase = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
         status = AdmissionG3UpdateParent(process, table_ipa, update, adapter,
                                          &failure);
+        state->LeafWork.ParentTicks +=
+            (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart - phase;
       }
+    }
+    if (update->PageTableLevel == 0u) {
+      /* 16-KiB leaves: all that this update can have changed. */
+      UINT scale = update->Flags.Use64KBPages ? 16u : 1u;
+      copy_first = update->StartIndex * scale / 4u;
+      copy_count = ((update->StartIndex + update->NumPageTableEntries) * scale +
+                    3u) / 4u - copy_first;
+    } else {
+      copy_first = 0u;
+      copy_count = 2048u;
     }
     phase = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
     if (NT_SUCCESS(status) &&
         !NT_SUCCESS(AdmissionGpuvaG3MirrorTable(
-            process, original_table_ipa, table_words)))
+            process, original_table_ipa, table_words, copy_first, copy_count)))
       status = AdmissionG3RejectPaging(&failure,
           AdmissionG3PagingFailureTableMirror, MAXULONG, NULL, 0ULL,
           STATUS_DEVICE_HARDWARE_ERROR);
@@ -2598,8 +2845,12 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *adapter,
           AdmissionG3PagingFailureTableGraph, MAXULONG, NULL, 0ULL,
           STATUS_DEVICE_HARDWARE_ERROR);
     }
-    if (NT_SUCCESS(status) && process->PrivateLeafIpa &&
-        !AdmissionG3AttachPrivateLeaves(process)) {
+    phase = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+    attached = !NT_SUCCESS(status) || !process->PrivateLeafIpa ||
+               AdmissionG3AttachPrivateLeaves(process);
+    state->LeafWork.LinkTicks +=
+        (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart - phase;
+    if (!attached) {
       ADMISSION_G3_POISON(process,2u);
       status = AdmissionG3RejectPaging(&failure,
           AdmissionG3PagingFailureTableGraph, MAXULONG, NULL, 0ULL,

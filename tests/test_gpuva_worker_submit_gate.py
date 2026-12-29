@@ -20,6 +20,8 @@ class GpuvaWorkerSubmitGateTests(unittest.TestCase):
 #define MAXULONG UINT32_MAX
 #define FALSE 0
 #define NT_SUCCESS(s) ((s)>=0)
+#define STATUS_INVALID_ADDRESS (-7)
+typedef int NTSTATUS;
 #define J313_AGX_G2_HEARTBEAT_TIMEOUT_MS 500
 #define APPLE_AGX_SUBMIT_QUALIFICATION_NOT_ENABLED 1
 typedef uint32_t ULONG;
@@ -47,6 +49,8 @@ static void AdmissionFlushGdiReceipt(void *a){(void)a;}
 static void AdmissionRenderCorrelationWorkerWindows(void *a,unsigned b,int c,unsigned d){(void)a;(void)b;(void)c;(void)d;}
 static void AdmissionPlatformWorkerFinished(void *r){(void)r;}
 static int AdmissionGpuvaG3BeginJob(void *a,void *c,unsigned f){(void)a;(void)c;(void)f;return begin_result;}
+static int end_result, ends;
+static int AdmissionPlatformEndRefusedJob(void *r,void *c,unsigned f){(void)r;(void)c;assert(f==9189);++ends;return end_result;}
 static int AdmissionPrepareG4Manager(void *r){(void)r;return prepare_result;}
 static int unmanaged_result=1;
 static int AdmissionPrepareUnmanagedInitBm(void *r){(void)r;return unmanaged_result;}
@@ -75,6 +79,9 @@ int main(void){
 #ifdef APPLE_AGX_GPUVA_G3_QUALIFICATION
  run(3,0,1,1,0); /* Observed missed pong must not discard ready G3 work. */
  run(0,-1,1,0,1); /* Actual ownership failure remains fail-closed. */
+ assert(!ends); /* Refusals 1, 2, 8 and a foreign image: never one job's end. */
+ end_result=1;run(0,STATUS_INVALID_ADDRESS,1,0,0);assert(ends==1); /* One job's own fault. */
+ end_result=0;run(0,STATUS_INVALID_ADDRESS,1,0,1);assert(ends==2); /* Its end failed. */
  run(0,0,0,0,1); /* Actual manager preparation failure remains fail-closed. */
  unmanaged_result=0;run(0,0,1,0,1);unmanaged_result=1; /* So does the init buffer manager. */
  notification_result=8;run(0,0,1,0,1); /* Actual firmware crash remains fatal. */

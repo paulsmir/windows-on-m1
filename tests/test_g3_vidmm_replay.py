@@ -94,6 +94,20 @@ class G3VidMmReplayTests(unittest.TestCase):
                          G3_REPLAY_PROFILE=profile), text=True, capture_output=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
+    def test_heap_of_several_runs_is_mapped_and_released(self):
+        # EXP3386: the pool has room but no run as long as the heap.
+        r = subprocess.run([sys.executable, str(REPLAY)], cwd=ROOT,
+            env=dict(os.environ, G3_REPLAY_R137="1", G3_REPLAY_R137_COMBINED="1",
+                     G3_REPLAY_R137_PIECES="1"), text=True, capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_process_without_a_scene_waits_for_the_pool(self):
+        # EXP3386: a refusal at its first render cost a new process its device.
+        r = subprocess.run([sys.executable, str(REPLAY)], cwd=ROOT,
+            env=dict(os.environ, G3_REPLAY_R137="1", G3_REPLAY_R137_COMBINED="1",
+                     G3_REPLAY_R137_WAIT="1"), text=True, capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_heap_growth_is_counted_once(self):
         # Receipt-only: one growth of the TVB heap is one HEAP_GROW count.
         r = subprocess.run([sys.executable, str(REPLAY)], cwd=ROOT,
@@ -161,6 +175,14 @@ class G3VidMmReplayTests(unittest.TestCase):
                     env=env, text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("R132 system lifetime: PASS", result.stdout)
+
+    def test_copied_back_table_equals_the_whole_copy(self):
+        for extra in ({}, {"G3_REPLAY_LEAF_BUFFER": "1"}):
+            env = dict(os.environ, G3_REPLAY_TABLE_COPY="1", **extra)
+            result = subprocess.run([sys.executable, str(REPLAY)], cwd=ROOT,
+                                    env=env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("table copy: PASS", result.stdout)
 
     def test_paging_process_leaves_stay_cpu_only(self):
         env = dict(os.environ, G3_REPLAY_PAGING_CPU_ONLY="1")

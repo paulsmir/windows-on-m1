@@ -15,6 +15,11 @@
 typedef struct _ADMISSION_POOL_PLACEMENT {
   unsigned long long Base;
   unsigned long long Bytes;
+  /* Eviction tracking: a number no other allocation ever had; 0 not yet. */
+  unsigned long long Id;
+  /* Granules of it that went GONE where it is placed now, and where it was
+   * before, without a user PTE since. */
+  unsigned long long Away, Left;
 } ADMISSION_POOL_PLACEMENT;
 
 typedef struct _ADMISSION_POOL_GRANULE {
@@ -63,6 +68,69 @@ typedef struct _ADMISSION_POOL_DEMAND_STATS {
   unsigned long long CommitCalls; /* M2-f3c: runs committed */
 } ADMISSION_POOL_DEMAND_STATS;
 
+/* Eviction tracking (REG_DWORD Wom1PoolEvictTrack, read at start: 0 off, 1
+ * observe). VidMm does not say when an allocation has left segment 3. This
+ * derives it for each granule, and here only counts: nothing below changes
+ * Owner, the reclaim list or what is released.
+ * A granule is GONE (its content is safe in system memory) when
+ *   1. a page-out covered each of its pages that the allocation uses,
+ *   2. those very records have executed with success,
+ *   3. no user process has a valid PTE on it, and
+ *   4. no later paging record names it.
+ * Whatever may change the content starts the page-out proof again: a page-in,
+ * a fill, a new user PTE, a new placement, the loss of the owner. */
+#define ADMISSION_POOL_EVICT_OFF 0u
+#define ADMISSION_POOL_EVICT_OBSERVE 1u
+#define ADMISSION_POOL_EVICT_SCAN 8192u /* granules per 500 ms wake */
+typedef struct _ADMISSION_POOL_EVICT {
+  unsigned long long Id;     /* whose content this is about; 0: nobody's */
+  unsigned long long Epoch;  /* records up to this one are about older content */
+  unsigned long long OutAfter; /* >= Epoch: page-outs up to it prove nothing */
+  unsigned long long OutSeq; /* newest page-out counted in OutMask */
+  unsigned long long GoneAt; /* 1 + time */
+  unsigned long long UnmappedAt; /* 1 + time the last user PTE went; 0: mapped
+                                  * now or never since the placement */
+  unsigned int UserRefs;     /* user-process 4 KiB PTEs into it */
+  /* One bit for each 4 KiB page. */
+  unsigned short OutMask;    /* paged out, executed */
+  unsigned short Unused;     /* past the end of the allocation */
+  unsigned short InBuilt, InDone; /* written again since GONE */
+  unsigned char Gone;
+  unsigned char Owed;        /* was GONE; no user PTE has come back since */
+  unsigned char New;         /* no user PTE since its last owner came or went */
+} ADMISSION_POOL_EVICT;
+
+/* Receipt v20 in this order. Granules unless named otherwise. */
+typedef struct _ADMISSION_POOL_EVICT_STATS {
+  unsigned long long Mode;
+  unsigned long long Gone, GonePeak, GoneTotal;
+  /* A user PTE of the same allocation came back to a GONE granule: with no
+   * complete page-in built (the number that must stay 0), with one built but
+   * not executed, with one executed. The first of the first kind: 1 + segment
+   * offset, newest record number, process. */
+  unsigned long long ReturnedNoIn, ReturnedInBuilt, ReturnedInDone;
+  unsigned long long FirstReturn, FirstReturnSeq, FirstReturnProcess;
+  /* Page-outs that executed while user PTEs were valid or not. */
+  unsigned long long OutMapped, OutUnmapped;
+  /* Which came last before GONE: the PTE's end or the page-out. */
+  unsigned long long GoneByPte, GoneByOut;
+  unsigned long long LateOuts; /* page-outs of older content, ignored */
+  /* GONE but still mapped by the paging process: now, peak, longest ms. */
+  unsigned long long Held, HeldPeak, HeldMsMax;
+  /* Last complete scan: owned, once mapped, no user PTE now, not GONE; of
+   * these with some pages out; longest such time in ms. */
+  unsigned long long NoCopy, Partial, NoCopyMsMax;
+  /* Physical paging operations on segment 3 (records do not cover them). */
+  unsigned long long Discards, Physical;
+  /* Leaf updates that left both PTE sets referenced; poisoned processes. */
+  unsigned long long UncertainLeaves, PoisonedProcesses;
+  unsigned long long UserRefUnderflows;
+  /* A user PTE of an allocation with GONE granules came to a granule that did
+   * not hold them: it returned at another place, or someone else was at the old
+   * one meanwhile. At most as many as went GONE. */
+  unsigned long long ReturnedElsewhere;
+} ADMISSION_POOL_EVICT_STATS;
+
 typedef struct _ADMISSION_POOL_DEMAND {
   ADMISSION_POOL_DEMAND_OPS Ops;
   ADMISSION_POOL_GRANULE *Granules;
@@ -78,6 +146,12 @@ typedef struct _ADMISSION_POOL_DEMAND {
   /* Most granules one Commit call backs; 0: no limit. */
   unsigned long long MaxRun;
   ADMISSION_POOL_DEMAND_STATS Stats;
+  /* Eviction tracking; Evict 0: off, and nothing below is used. BuiltSeq is
+   * the newest record number built, NowMs the time: the caller sets both. */
+  ADMISSION_POOL_EVICT *Evict; /* Count entries */
+  unsigned long long BuiltSeq, NowMs, NextId;
+  unsigned long long ScanAt, ScanNoCopy, ScanPartial, ScanMsMax;
+  ADMISSION_POOL_EVICT_STATS EvictStats;
 } ADMISSION_POOL_DEMAND;
 
 typedef enum _ADMISSION_POOL_PLACE {
@@ -114,7 +188,7 @@ typedef struct _ADMISSION_POOL_RESERVE_FAILURE {
   unsigned long long PrivateGranules;
 } ADMISSION_POOL_RESERVE_FAILURE;
 
-#define ADMISSION_POOL_DEMAND_RECEIPT_VERSION 19u /* v19: cleared slots */
+#define ADMISSION_POOL_DEMAND_RECEIPT_VERSION 20u /* v20: eviction tracking */
 #define ADMISSION_POOL_DEMAND_RECEIPT_STEP 256u /* 16 MiB */
 typedef struct _ADMISSION_POOL_DEMAND_RECEIPT {
   unsigned int Version, Bytes, GranuleBytes, LastWindowResult;
@@ -204,6 +278,7 @@ typedef struct _ADMISSION_POOL_DEMAND_RECEIPT {
   unsigned long long CommitZeroGranules, CommitZeroUs;
   unsigned long long AheadZeroGranules, AheadZeroUs, AheadZeroUsMax;
   unsigned long long AheadZeroFailures, DirtyFreeGranules;
+  ADMISSION_POOL_EVICT_STATS Evict; /* v20; all 0 with the switch off */
 } ADMISSION_POOL_DEMAND_RECEIPT;
 
 /* POOL-PROBE diagnostic receipt Wom1PoolAllocProbe (pool_windows.c,
@@ -460,6 +535,29 @@ unsigned long long AdmissionPoolDemandReclaim(ADMISSION_POOL_DEMAND *Pool);
 /* As Reclaim, for granules releasable for ReleaseDelay by Now (increasing). */
 unsigned long long AdmissionPoolDemandReclaimAged(ADMISSION_POOL_DEMAND *Pool,
                                                   unsigned long long Now);
+
+/* Eviction tracking. Each call does nothing while tracking is off.
+ * Track holds Count zeroed entries. */
+void AdmissionPoolEvictStart(ADMISSION_POOL_DEMAND *Pool, ADMISSION_POOL_EVICT *Track);
+/* A page-table update placed Owner (AdmissionPoolDemandPlace returned Placed,
+ * also for an unchanged placement); Size is the allocation's own size. */
+void AdmissionPoolEvictPlaced(ADMISSION_POOL_DEMAND *Pool,
+                              const ADMISSION_POOL_PLACEMENT *Owner,
+                              unsigned long long Size);
+/* A user process's PTE of allocation Owner (0: not known) to the page at
+ * Offset is about to be published (+1), or an acknowledged one ended (-1). */
+void AdmissionPoolEvictUserRef(ADMISSION_POOL_DEMAND *Pool, unsigned long long Offset,
+                               const ADMISSION_POOL_PLACEMENT *Owner,
+                               unsigned long long Process, int Delta);
+/* Record Seq, which writes [Offset, + Bytes), was built. */
+void AdmissionPoolEvictWriteBuilt(ADMISSION_POOL_DEMAND *Pool, unsigned long long Offset,
+                                  unsigned long long Bytes, unsigned long long Seq);
+/* Record Seq itself has executed with success: it copied [Offset, + Bytes) to
+ * system memory (Out), or it wrote it. */
+void AdmissionPoolEvictExecuted(ADMISSION_POOL_DEMAND *Pool, unsigned long long Offset,
+                                unsigned long long Bytes, unsigned long long Seq, int Out);
+/* Looks at the next Max granules for NoCopy, Partial and the longest hold. */
+void AdmissionPoolEvictScan(ADMISSION_POOL_DEMAND *Pool, unsigned long long Max);
 
 /* Counts only. What Windows pages out of the pool and back. OutBytes and
  * InBytes: transfers that have executed. InFlightMax: the most bytes on their

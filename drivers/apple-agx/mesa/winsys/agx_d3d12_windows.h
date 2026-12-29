@@ -497,6 +497,17 @@ void AgxD3d12OwnerDestroyPresentationTexture(AGX_D3D12_OWNER *Owner, void *Prese
  * flush for present, publish the allocation's direct map) and returns its
  * D3DKMT allocation in *Allocation. */
 HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *Owner, void *Presentation, UINT *Allocation);
+/* GDI-2: the KMD's Wom1GdiAccel is effective. */
+BOOL AgxD3d12OwnerGdiAccel(AGX_D3D12_OWNER *Owner);
+/* GDI-2: a blt present of Source into the window's shared surface Presentation:
+ * its D3DKMT allocation, mapped and resident, in *Allocation; 0 on a refusal.
+ * The runtime queues the kernel's copy on Context after this call. */
+HRESULT AgxD3d12OwnerPresentDestination(AGX_D3D12_OWNER *Owner, void *Source, void *Presentation, HANDLE Context,
+                                        UINT *Allocation);
+/* GDI-2: before Presentation is released (or, with NULL, before Context goes):
+ * waits for the kernel's copies that name it. The caller does not hold the
+ * owner lock, which a queue may need to come to them. */
+void AgxD3d12OwnerPresentsEnd(AGX_D3D12_OWNER *Owner, void *Presentation, HANDLE Context);
 /* C8b: a GPU copy between texture regions of the same format class
  * (resource_copy_region); Layers counts array layers from each layer start. */
 HRESULT AgxD3d12OwnerCopyTextureRegion(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Dst, unsigned DstLevel,
@@ -616,6 +627,10 @@ typedef struct {
   /* receipt-only: bit 0 depth test, 1 depth write, 2 stencil, from bit 4 the
    * D3D12 comparison */
   unsigned DepthReceipt;
+  /* receipt-only, render target 0 in D3D12's numbers: bit 0 blending, 1 Src,
+   * 6 Dst, 11 Op, 14 SrcAlpha, 19 DstAlpha, 24 OpAlpha, 27 write mask, 31 a
+   * logic operation or alpha to coverage */
+  unsigned BlendReceipt;
 } AGX_D3D12_GRAPHICS;
 HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *Owner, const AGX_D3D12_GRAPHICS_DESC *Desc,
                                     AGX_D3D12_GRAPHICS *Graphics);
@@ -788,6 +803,9 @@ HRESULT AgxD3d12OwnerSubmitAndWait(AGX_D3D12_OWNER *Owner);
 /* C83: caller holds the owner lock across replay.
  * Flush then queue a GPU wait, or CPU-retire on unavailable/failed GPU wait. */
 HRESULT AgxD3d12OwnerSubmitForQueue(AGX_D3D12_OWNER *Owner, HANDLE Context);
+/* C84: a queue may hold work behind a wait from now on: no CPU lock may wait for
+ * the whole device any more. Caller holds no lock the owner's holder needs. */
+void AgxD3d12OwnerDeferredWork(AGX_D3D12_OWNER *Owner);
 /* rc125 diagnostic (APPLE_AGX_D3D12_SPLIT_TAGS): ends the current batch so
  * the next command starts a new KMD job; the firmware times each job.
  * Caller holds the owner lock across replay. */

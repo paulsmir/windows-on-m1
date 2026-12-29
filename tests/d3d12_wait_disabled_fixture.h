@@ -31,4 +31,8 @@ enum { ADMISSION_UMD_SETTLE_SUBMIT = 1, ADMISSION_UMD_SETTLE_TOUCH, ADMISSION_UM
 template <class Device> static inline int AdmissionUmdGpuvaSettlePaging(Device *, unsigned) { return 1; }
 template <class Device> static inline int settle_paging(Device *, unsigned, unsigned long long) { return 1; }
 #endif
+/* tests/test_umd_cpu_pool_rehome.py runs the real one. */
+#ifdef __cplusplus
+template <class Device> static inline void pool_pressure(Device *) {}
+#endif
 #endif

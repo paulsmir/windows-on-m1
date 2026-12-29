@@ -23,7 +23,15 @@ typedef enum _APPLE_AGX_BACKEND_COMPLETION_STATUS {
   /* G4-r2b: the firmware dropped the job after a Timeout/Fault event and
    * was resumed; the queue stays usable, the job's work was not done. */
   AppleAgxBackendCompletionDropped,
+  /* The KMD refused the job when it was to start: it never had a graph job,
+   * a private scene in use or a firmware command. The backend never reports
+   * this one. */
+  AppleAgxBackendCompletionRefused,
 } APPLE_AGX_BACKEND_COMPLETION_STATUS;
+
+/* The device-specific fault code Windows gets for such a job. Above every
+ * firmware event kind, which is the code of a dropped job. */
+#define APPLE_AGX_BACKEND_REFUSED_FAULT_CODE 0x10000u
 
 typedef enum _APPLE_AGX_BACKEND_RUNTIME_PHASE {
   AppleAgxBackendRuntimeStopped = 0,

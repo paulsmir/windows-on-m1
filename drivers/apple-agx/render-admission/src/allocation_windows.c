@@ -891,7 +891,13 @@ static NTSTATUS AdmissionCreateAllocationImpl(
                                  allocation->PoolReserved != 0u);
   }
   /* Every GDI context of this driver addresses its surfaces by GPU VA. */
-  if (gdiSurface) info->FlagsWddm2.AccessedPhysically = 0u;
+  if (gdiSurface) {
+    info->FlagsWddm2.AccessedPhysically = 0u;
+    /* STAGING_CPUVISIBLE and EXISTINGSYSMEM: GDI draws there with the CPU,
+     * reads there, and the bounce copy reads there. The WDK wants them in a
+     * cache-coherent aperture (AdmissionGdiAccelCaps). */
+    info->FlagsWddm2.Cached = description->CpuVisible != 0u;
+  }
   /* The present blt addresses its staging surface through the GPU VA. */
   if (presentStaging) {
     info->FlagsWddm2.AccessedPhysically = 0u;

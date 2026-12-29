@@ -63,7 +63,7 @@ static void grown(void) {
  for(i=0;i<4;++i) assert(AppleAgxG3PrivateAllocate(&t.PrivatePool,1,60*U,&held[i])); /* 240 */
  assert(AppleAgxG3PrivateRaiseOwnerLimit(&t.PrivatePool,1,322)==322);
 #define REFUSED() (assert(!AppleAgxG3PrivateAllocate(&t.PrivatePool,1,10*U,&mine)),\
-  AppleAgxG3PrivatePoolStats(&t.PrivatePool,1,&f),AdmissionG3PrivateEvictPressure(&game,&view,10*U,&f))
+  AppleAgxG3PrivatePoolStats(&t.PrivatePool,1,&f),AdmissionG3PrivateEvictPressure(&game,&view,10*U,FALSE,FALSE,&f))
  /* The compositor: 40 idle scenes of 10; others hold 300. 84 units stay free
   * in one run, yet the reserve (10 + 82) refuses: one scene cures it. */
  for(i=0;i<DWM;++i) {
@@ -104,7 +104,7 @@ static void grown(void) {
  /* The process's own limit is no pressure. */
  dwm.PrivateScenes=&s[5];s[5].Next=&s[6];s[6].Next=NULL;
  f.OwnerUnits=320;f.LargestFreeUnits=0;
- assert(!AdmissionG3PrivateEvictPressure(&game,&view,10*U,&f) && !s[5].Released && !s[6].Released);
+ assert(!AdmissionG3PrivateEvictPressure(&game,&view,10*U,FALSE,FALSE,&f) && !s[5].Released && !s[6].Released);
 }
 /* The scene that cures the request is taken, not the oldest one: units are free
  * in total, but only the newest scene lies beside a gap that becomes a run. */
@@ -128,14 +128,75 @@ static void in_the_way(void) {
  for(i=0;i<2;++i) {s[i].Context=&ctx;s[i].Cached=s[i].Reported=s[i].ReleaseRequested=1;s[i].CachedAt=i+1;}
  dwm.PrivateScenes=&s[0];s[0].Next=&s[1];
 #define ASK() (assert(!AppleAgxG3PrivateAllocate(&t.PrivatePool,1,20*U,&mine)),\
-  AppleAgxG3PrivatePoolStats(&t.PrivatePool,1,&f),AdmissionG3PrivateEvictPressure(&game,&view,20*U,&f))
+  AppleAgxG3PrivatePoolStats(&t.PrivatePool,1,&f),AdmissionG3PrivateEvictPressure(&game,&view,20*U,FALSE,FALSE,&f))
  AppleAgxG3PrivatePoolStats(&t.PrivatePool,1,&f);assert(f.LargestFreeUnits==15);
  s[1].Queued=1;assert(!ASK() && !s[0].Released && !s[1].Released);s[1].Queued=0;
  assert(ASK() && s[1].Released && !s[0].Released && t.SceneFit.GrownEvicted==1);
  assert(AppleAgxG3PrivateAllocate(&t.PrivatePool,1,20*U,&mine));
 }
+/* Heap storage takes free units wherever they lie. Above the base only the
+ * reserve can refuse it, and the oldest idle scenes that restore the reserve
+ * are the cure, also when no run of the whole length can come of them. */
+static void heap_split(void) {
+ enum {U=0x10000u};
+ static ADMISSION_G3_STATE t; static ADMISSION_G3_PRIVATE_SCENE s;
+ ADMISSION_G3_PROCESS game={0},dwm={0}; CONTEXT ctx={0}; ADMISSION_BACKEND_MEMORY_VIEW view={0};
+ APPLE_AGX_G3_PRIVATE_EXTENT e,gap[10]; APPLE_AGX_G3_PRIVATE_POOL_STATS f; unsigned i;
+ t.Processes.Flink=&game.Link;game.Link.Flink=&dwm.Link;dwm.Link.Flink=&t.Processes;
+ game.State=dwm.State=&t;game.Graph.Created=dwm.Graph.Created=1;
+ game.Graph.ProcessId=1;dwm.Graph.ProcessId=2;t.SceneFit.EvictGrown=1;
+ for(i=0;i<4;++i) TAKE(1,60,&e);
+ assert(AppleAgxG3PrivateRaiseOwnerLimit(&t.PrivatePool,1,322)==322);
+ TAKE(2,40,&s.Storage.Extents[0]);TAKE(7,4,&e);
+ for(i=0;i<10;++i) {TAKE(9,10,&gap[i]);TAKE(7,10,&e);}
+ for(i=0;i<4;++i) TAKE(10+i,120,&e);
+ TAKE(14,60,&e);
+ for(i=0;i<10;++i) assert(AppleAgxG3PrivateFree(&t.PrivatePool,9,&gap[i]));
+ s.Context=&ctx;s.Cached=s.Reported=s.ReleaseRequested=1;s.CachedAt=1;dwm.PrivateScenes=&s;
+ AppleAgxG3PrivatePoolStats(&t.PrivatePool,1,&f);
+ assert(f.GlobalUnits==924 && f.LargestFreeUnits==10); /* 48 + 82 units asked */
+ assert(!AdmissionG3PrivateEvictPressure(&game,&view,48*U,FALSE,FALSE,&f) && !s.Released);
+ assert(AdmissionG3PrivateEvictPressure(&game,&view,48*U,TRUE,FALSE,&f) && s.Released);
+ AppleAgxG3PrivatePoolStats(&t.PrivatePool,1,&f);
+ assert(AppleAgxG3PrivateDecide(&t.PrivatePool,1,48)==APPLE_AGX_G3_POOL_DECISION_GREW);
+}
+/* A request that waits for the pool asks each few ms, here below the base. It
+ * takes scenes of others only when that cures it, a few a second, and counts
+ * no refusal: the compositor keeps its scenes meanwhile. */
+static void waiting(void) {
+ enum {U=0x10000u};
+ static ADMISSION_G3_STATE t; static ADMISSION_G3_PRIVATE_SCENE s[12];
+ ADMISSION_G3_PROCESS game={0},dwm={0}; CONTEXT ctx={0}; ADMISSION_BACKEND_MEMORY_VIEW view={0};
+ APPLE_AGX_G3_PRIVATE_EXTENT e; APPLE_AGX_G3_PRIVATE_POOL_STATS f; unsigned i,taken=0;
+ clock_100ns+=20000000;
+ t.Processes.Flink=&game.Link;game.Link.Flink=&dwm.Link;dwm.Link.Flink=&t.Processes;
+ game.State=dwm.State=&t;game.Graph.Created=dwm.Graph.Created=1;
+ game.Graph.ProcessId=1;dwm.Graph.ProcessId=2;t.SceneFit.EvictGrown=1;
+ for(i=0;i<12;++i) {
+  TAKE(2,10,&s[i].Storage.Extents[0]);TAKE(7,1,&e);
+  s[i].Context=&ctx;s[i].Cached=s[i].Reported=s[i].ReleaseRequested=1;s[i].CachedAt=i+1;
+  s[i].Next=dwm.PrivateScenes;dwm.PrivateScenes=&s[i];
+ }
+ for(i=0;i<7;++i) TAKE(10+i,120,&e);
+ TAKE(17,52,&e);
+ AppleAgxG3PrivatePoolStats(&t.PrivatePool,1,&f);assert(f.GlobalUnits==1024);
+ /* No run of 20 comes of these scenes, and 90 units need more than eight. */
+ assert(!AdmissionG3PrivateEvictPressure(&game,&view,20*U,FALSE,TRUE,&f));
+ assert(!AdmissionG3PrivateEvictPressure(&game,&view,90*U,TRUE,TRUE,&f));
+ for(i=0;i<12;++i) assert(!s[i].Released);
+ /* A heap of 16 units needs two scenes: the oldest two. */
+ while(!AppleAgxG3PrivateDecide(&t.PrivatePool,1,16) || f.GlobalUnits>1008) {
+  assert(AdmissionG3PrivateEvictPressure(&game,&view,16*U,TRUE,TRUE,&f));++taken;
+  AppleAgxG3PrivatePoolStats(&t.PrivatePool,1,&f);
+ }
+ assert(taken==2 && s[0].Released && s[1].Released && !s[2].Released);
+ /* Eight a second at most. */
+ for(i=0;i<12;++i) {f.GlobalUnits=1024;f.LargestFreeUnits=0;
+  taken+=!!AdmissionG3PrivateEvictPressure(&game,&view,10*U,TRUE,TRUE,&f);}
+ assert(taken==8 && !t.SceneFit.GrownRefused);
+}
 int main(void) {
- grown();in_the_way();
+ grown();in_the_way();heap_split();waiting();
  ADMISSION_G3_PROCESS p[6]={0}; ADMISSION_G3_PRIVATE_SCENE s[6]={0};
  CONTEXT ctx={0}; ADMISSION_BACKEND_MEMORY_VIEW view={0};
  APPLE_AGX_G3_PRIVATE_EXTENT fill[6]={0},wanted={0}; APPLE_AGX_G3_PRIVATE_POOL_STATS failure;
@@ -159,33 +220,33 @@ int main(void) {
  assert(!AppleAgxG3PrivateAllocate(&st.PrivatePool,1,0x10000u,&wanted));
  p[1].Graph.JobInFlight=1;p[2].Graph.JobInFlight=1;p[3].Poisoned=1;s[4].Queued=1;
  /* Only owner6 is idle and safe; caller owns no cached scene. */
- assert(AdmissionG3PrivateEvictPressure(&p[0],&view,0x10000u,&failure));
+ assert(AdmissionG3PrivateEvictPressure(&p[0],&view,0x10000u,FALSE,FALSE,&failure));
  assert(s[5].Released && !s[1].Released && !s[2].Released && !s[3].Released && !s[4].Released);
  assert(AppleAgxG3PrivateAllocate(&st.PrivatePool,1,0x10000u,&wanted));
  assert(st.PrivatePressure[1]==1 && st.PrivatePressure[2]==100 && st.PrivatePressure[3]==105);
  /* No foreign eviction for quota refusal, even if other cache is safe. */
  p[1].Graph.JobInFlight=0; failure.OwnerUnits=APPLE_AGX_G3_PROCESS_UNITS;
- assert(!AdmissionG3PrivateEvictPressure(&p[0],&view,0x10000u,&failure));assert(!s[1].Released);
+ assert(!AdmissionG3PrivateEvictPressure(&p[0],&view,0x10000u,FALSE,FALSE,&failure));assert(!s[1].Released);
  failure.OwnerUnits=25;
  /* An allocator hard size refusal is not physical pressure. */
- assert(!AdmissionG3PrivateEvictPressure(&p[0],&view,9u<<20,&failure));assert(!s[1].Released);
+ assert(!AdmissionG3PrivateEvictPressure(&p[0],&view,9u<<20,FALSE,FALSE,&failure));assert(!s[1].Released);
  refuse_release=1;
- assert(!AdmissionG3PrivateEvictPressure(&p[0],&view,0x10000u,&failure));assert(!s[1].Released);
+ assert(!AdmissionG3PrivateEvictPressure(&p[0],&view,0x10000u,FALSE,FALSE,&failure));assert(!s[1].Released);
  refuse_release=0;p[1].Graph.Uncertain=1;
- assert(!AdmissionG3PrivateEvictPressure(&p[0],&view,0x10000u,&failure));
+ assert(!AdmissionG3PrivateEvictPressure(&p[0],&view,0x10000u,FALSE,FALSE,&failure));
  /* Contiguous allocation requires more than the remaining19-unit run.
   * Reclaim one85-unit scene, then the32-unit request must succeed. */
  p[1].Graph.Uncertain=0;
  AppleAgxG3PrivatePoolStats(&st.PrivatePool,1,&failure);
  assert(failure.LargestFreeUnits==19 && !AppleAgxG3PrivateAllocate(&st.PrivatePool,1,32*0x10000u,&wanted));
- assert(AdmissionG3PrivateEvictPressure(&p[0],&view,32*0x10000u,&failure));
+ assert(AdmissionG3PrivateEvictPressure(&p[0],&view,32*0x10000u,FALSE,FALSE,&failure));
  assert(s[1].Released && AppleAgxG3PrivateAllocate(&st.PrivatePool,1,32*0x10000u,&wanted));
  /* Quarantine, submission and nonexistent graph cannot be reclaimed. */
  p[2].Graph.JobInFlight=0;s[2].Submitting=1;s[4].Queued=0;s[4].Quarantined=1;
  failure.LargestFreeUnits=0;
- assert(!AdmissionG3PrivateEvictPressure(&p[0],&view,0x10000u,&failure));
+ assert(!AdmissionG3PrivateEvictPressure(&p[0],&view,0x10000u,FALSE,FALSE,&failure));
  s[2].Submitting=0;p[2].Graph.Created=0;
- assert(!AdmissionG3PrivateEvictPressure(&p[0],&view,0x10000u,&failure));
+ assert(!AdmissionG3PrivateEvictPressure(&p[0],&view,0x10000u,FALSE,FALSE,&failure));
  puts("PASS");
 }
 '''
@@ -200,10 +261,12 @@ class GlobalPrivatePressure(unittest.TestCase):
             function(text, 'AdmissionG3PrivateSceneInRun'),
             function(text, 'AdmissionG3PrivateGrownVictim')])
         pressure = function(text, 'AdmissionG3PrivateEvictPressure')
+        # Every try of the escape after its first is a retry.
+        self.assertEqual(text.count('poolDeadline!=0ULL,&'), 3)
         if not pressure:
             pressure = '''static BOOLEAN AdmissionG3PrivateEvictPressure(ADMISSION_G3_PROCESS *p,
- ADMISSION_BACKEND_MEMORY_VIEW *v,UINT bytes,const APPLE_AGX_G3_PRIVATE_POOL_STATS *s) {
- (void)bytes;(void)s;return AdmissionG3PrivateEvictCached(p,v); }'''
+ ADMISSION_BACKEND_MEMORY_VIEW *v,UINT bytes,BOOLEAN split,BOOLEAN retry,const APPLE_AGX_G3_PRIVATE_POOL_STATS *s) {
+ (void)bytes;(void)split;(void)retry;(void)s;return AdmissionG3PrivateEvictCached(p,v); }'''
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp)/'pressure.c'; exe = Path(tmp)/'pressure'
             source.write_text(PROGRAM.replace('@@FUNCTIONS@@', funcs+'\n'+pressure))

@@ -23,8 +23,8 @@ class NativeStagingAllocation(unittest.TestCase):
         """
         from test_g4_segment_placement_replay import SHIM, allocation_body
         shim = SHIM.replace('ULONGLONG PoolReserved;', 'ULONGLONG PoolReserved;void *NativeStagingBinding;')
-        shim = shim.replace('unsigned Value, CpuVisible, AccessedPhysically;',
-                            'unsigned Value, CpuVisible, AccessedPhysically, ExistingSysMem;')
+        shim = shim.replace('unsigned Value, CpuVisible, AccessedPhysically, Cached;',
+                            'unsigned Value, CpuVisible, AccessedPhysically, Cached, ExistingSysMem;')
         shim = shim.replace('assert(bytes == sizeof(*input));',
                             'assert(bytes == sizeof(*input) || bytes == sizeof(*input)+16);')
         extra = r'''

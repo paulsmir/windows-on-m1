@@ -349,6 +349,12 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
    * the worker, or the Resetting holder with the worker idle). */
   BOOLEAN HaltResumed;
   ULONG ResumedHaltCount;
+  /* An event was taken as one of a resumed halt (stays set until a firmware
+   * restart). LateHaltCount / LateHaltSinceMs: the unresumed halt the job
+   * poll sees and since when, 0 = none. Same owner as above. */
+  BOOLEAN HaltEventTakenAsOld;
+  ULONG LateHaltCount;
+  ULONGLONG LateHaltSinceMs;
   /* G4-recovery receipt: submit-to-recovery latency, jobs past the KMD
    * deadline (no longer terminal) and the longest job. */
   ULONGLONG JobSubmitMs;
@@ -2198,7 +2204,8 @@ typedef struct _ADMISSION_COMPLETION_NOTIFICATION {
   APPLE_AGX_U32 Fence;
   APPLE_AGX_U32 Node;
   APPLE_AGX_U32 Engine;
-  /* G4-r2b: the firmware dropped this job (event kind for the fault code). */
+  /* G4-r2b: the firmware dropped this job (event kind for the fault code),
+   * or the KMD refused to start it (APPLE_AGX_BACKEND_REFUSED_FAULT_CODE). */
   BOOLEAN Dropped;
   APPLE_AGX_U32 DroppedEventKind;
 } ADMISSION_COMPLETION_NOTIFICATION;
@@ -4323,7 +4330,8 @@ static VOID AdmissionGpuFaultCapture(ADMISSION_PLATFORM_RUNTIME *Runtime,
    * guest (rc92, EXP2027). Only the firmware's own Timeout/Fault is read, and
    * not while a reset is under way: the event may then be long past. */
   Event->InfoSkip = AdmissionGpuFaultInfoSkip(&halt,
-      EventKind == ADMISSION_TDR_HOST_HALT_EVENT_KIND ? 1u : 0u,
+      EventKind == ADMISSION_TDR_HOST_HALT_EVENT_KIND ||
+              EventKind == ADMISSION_LATE_HALT_EVENT_KIND ? 1u : 0u,
       InterlockedCompareExchange(&Runtime->Resetting, 0, 0) != 0 ? 1u : 0u,
       Runtime->ReadFaultInfo ? 1u : 0u, Runtime->SgxBase != NULL ? 1u : 0u);
   if (Event->InfoSkip == ADMISSION_GPU_FAULT_SKIP_NONE) {
@@ -4464,8 +4472,48 @@ static APPLE_AGX_BACKEND_BOOL AdmissionTransportHaltResumed(void *Context) {
     return APPLE_AGX_BACKEND_FALSE;
   KeMemoryBarrier();
   AdmissionFirmwareHaltState(runtime, status, &halt);
-  return AdmissionGpuHaltAlreadyResumed(&halt) != 0u
-             ? APPLE_AGX_BACKEND_TRUE : APPLE_AGX_BACKEND_FALSE;
+  if (AdmissionGpuHaltAlreadyResumed(&halt) == 0u)
+    return APPLE_AGX_BACKEND_FALSE;
+  runtime->HaltEventTakenAsOld = TRUE;
+  return APPLE_AGX_BACKEND_TRUE;
+}
+
+/* In the job poll. An event whose halt shows up later than the wait of
+ * AdmissionTransportRecover is taken as an old one, and no other event comes
+ * for that halt: resume it here. Only after such a verdict, and only when the
+ * same halt has stood for 100 ms: until then its own event may be on its way
+ * and is handled first (with its FAULT_INFO read). */
+static VOID AdmissionLateHaltPoll(ADMISSION_PLATFORM_RUNTIME *Runtime) {
+  const volatile ULONG *status;
+  ADMISSION_GPU_HALT_STATE halt;
+  ULONGLONG now;
+  if (!Runtime->HaltEventTakenAsOld)
+    return;
+  status = (const volatile ULONG *)Runtime->Initdata
+      .DataObjects[AppleAgxInitdataMemoryFirmwareStatus].CpuAddress;
+  if (status == NULL)
+    return;
+  KeMemoryBarrier();
+  AdmissionFirmwareHaltState(Runtime, status, &halt);
+  if (halt.Halted == 0u || halt.Resume != 0u ||
+      halt.HaltCount == halt.ResumedHaltCount) {
+    Runtime->LateHaltSinceMs = 0ULL;
+    return;
+  }
+  now = AdmissionPlatformNowMs();
+  if (Runtime->LateHaltSinceMs == 0ULL ||
+      Runtime->LateHaltCount != halt.HaltCount) {
+    Runtime->LateHaltCount = halt.HaltCount;
+    Runtime->LateHaltSinceMs = now;
+    return;
+  }
+  if (now - Runtime->LateHaltSinceMs < 100u)
+    return;
+  /* A refused resume is tried again at the next poll. */
+  if (AppleAgxG13QueueRuntimeRecoverHostHalt(
+          &Runtime->Provider.QueueProvider.Runtime,
+          ADMISSION_LATE_HALT_EVENT_KIND) == AppleAgxG13QueueRuntimeResultOk)
+    Runtime->LateHaltSinceMs = 0ULL;
 }
 
 #define ADMISSION_TDR_HALT_PENDING_NONE 0u    /* nothing is owed */
@@ -6097,7 +6145,9 @@ static BOOLEAN AdmissionNotifyCompletionAtInterrupt(PVOID Context) {
       const ADMISSION_GPU_FAULT_EVENT *fault = &runtime->GpuFault.Last;
       const ULONG valid = ADMISSION_GPU_FAULT_INFO_READ |
           ADMISSION_GPU_FAULT_INFO_VALID | ADMISSION_GPU_FAULT_JOB_KNOWN;
-      if (fault->Fence == notification->Fence &&
+      if (notification->DroppedEventKind !=
+              APPLE_AGX_BACKEND_REFUSED_FAULT_CODE &&
+          fault->Fence == notification->Fence &&
           runtime->CompletionContext != NULL &&
           fault->ContextToken == (ULONGLONG)(ULONG_PTR)runtime->CompletionContext &&
           (fault->Flags & valid) == valid &&
@@ -6180,6 +6230,8 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBackendComplete(
   BOOLEAN local = FALSE;
   BOOLEAN reported = FALSE;
   BOOLEAN preemption_waiting = FALSE;
+  BOOLEAN faulted;
+  BOOLEAN gdi_lost;
   NTSTATUS sync_status;
   KIRQL old_irql;
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
@@ -6189,10 +6241,11 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBackendComplete(
   if (runtime == NULL)
     return APPLE_AGX_BACKEND_FALSE;
   /* G4-r2b: a job the firmware dropped retires like a completed one in the
-   * KMD and is reported to Windows as faulted. */
+   * KMD and is reported to Windows as faulted (a GDI job: see gdi_lost). */
   if (Fence == 0u || Node != 0u || Engine != 0u ||
       (Status != AppleAgxBackendCompletionSuccess &&
-       Status != AppleAgxBackendCompletionDropped))
+       Status != AppleAgxBackendCompletionDropped &&
+       Status != AppleAgxBackendCompletionRefused))
     return APPLE_AGX_BACKEND_FALSE;
   adapter = runtime->Adapter;
 #if ADMISSION_JOB_AHEAD_BUILD
@@ -6228,7 +6281,8 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBackendComplete(
     return AdmissionB1Complete(runtime, adapter, Fence);
 #endif
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
-  {
+  /* A refused job has no graph job, stamps, manager or timestamp to end. */
+  if (Status != AppleAgxBackendCompletionRefused) {
     ADMISSION_RENDER_CONTEXT *g3_context = runtime->CompletionContext;
     ULONGLONG timestampVa = 0ULL, timestampEnd = 0ULL;
     if (g3_context == NULL && adapter != NULL)
@@ -6298,8 +6352,24 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBackendComplete(
       return APPLE_AGX_BACKEND_FALSE;
     }
   }
+  /* Windows owns the device of a GDI context and stops with bugcheck 0x119
+   * if any of its jobs fails (render_gdi_job.h), a present included. Such a
+   * fence completes without the drawing and the context stays good. The
+   * context tells, not the image: that may hold the next job already.
+   * Dropped comes only after every queue of the job retired its entries
+   * (AppleAgxG13PollRecovery): the GPU no longer uses its memory. A job that
+   * still hangs never gets here; it is the reset's. */
+  gdi_lost = Status != AppleAgxBackendCompletionSuccess &&
+                     runtime->CompletionContext != NULL &&
+                     (runtime->CompletionContext->Object.Flags &
+                      ADMISSION_CONTEXT_GDI) != 0u
+                 ? TRUE
+                 : FALSE;
+  faulted = Status != AppleAgxBackendCompletionSuccess && !gdi_lost
+                ? TRUE
+                : FALSE;
   if (runtime->Completion.Phase == AppleAgxCompletionClaimed) {
-    if (!(Status == AppleAgxBackendCompletionDropped
+    if (!(faulted
               ? AppleAgxSchedulerFaultActiveFence(
                     &adapter->Scheduler, Node, Engine, Fence)
               : AppleAgxSchedulerCompleteActiveFence(
@@ -6314,7 +6384,7 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBackendComplete(
   }
   if (runtime->Completion.Phase == AppleAgxCompletionSchedulerCommitted) {
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
-    if (Status == AppleAgxBackendCompletionDropped)
+    if (faulted)
       runtime->CompletionContext->GpuvaG3Poisoned = TRUE;
 #endif
 #if defined(APPLE_AGX_SUBMIT_QUALIFICATION)
@@ -6449,8 +6519,11 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBackendComplete(
     notification.Fence = Fence;
     notification.Node = Node;
     notification.Engine = Engine;
-    notification.Dropped = Status == AppleAgxBackendCompletionDropped;
-    notification.DroppedEventKind = runtime->LastFirmwareRecoveryKind;
+    notification.Dropped = faulted;
+    notification.DroppedEventKind =
+        Status == AppleAgxBackendCompletionRefused
+            ? APPLE_AGX_BACKEND_REFUSED_FAULT_CODE
+            : runtime->LastFirmwareRecoveryKind;
     sync_status = adapter->Interface.DxgkCbSynchronizeExecution(
         adapter->Interface.DeviceHandle,
         AdmissionNotifyCompletionAtInterrupt, &notification, 0u,
@@ -6492,7 +6565,17 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBackendComplete(
     runtime->Depth2LastReported = Fence;
   }
   runtime->AheadFinishedDropped =
-      Status == AppleAgxBackendCompletionDropped ? TRUE : FALSE;
+      Status != AppleAgxBackendCompletionSuccess ? TRUE : FALSE;
+  /* The fault itself stays in its own receipts (Wom1GpuFault,
+   * Wom1FirmwareRecovery); this one counts the lost drawing. */
+  if (gdi_lost) {
+    InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobLost]);
+    InterlockedExchange(&adapter->GdiJobs[AdmissionGdiJobLostWhy],
+                        Status == AppleAgxBackendCompletionDropped
+                            ? ADMISSION_GDI_LOST_DROPPED
+                            : ADMISSION_GDI_LOST_CONTEXT);
+    AdmissionRecordGdiJobs(adapter);
+  }
 #if defined(APPLE_AGX_EXP907_FRAME_RECEIPT)
   AdmissionDwmFrameRecordCompletion(adapter, runtime->CompletionContext, Fence);
 #endif
@@ -8094,6 +8177,62 @@ static BOOLEAN AdmissionJobWindowNextWindows(ADMISSION_CONTEXT *adapter,
 }
 #endif
 
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+/* The active job could not be started for a reason of its own
+ * (AdmissionGpuvaG3BeginJob: STATUS_INVALID_ADDRESS). Only its fence ends,
+ * and it ends as faulted. Windows took the job in DxgkDdiSubmitCommandVirtual,
+ * the one place where a malformed job can be returned; after that Microsoft
+ * has DMA_COMPLETED for work that was done and DMA_PAGE_FAULTED for an error
+ * that needs the device put in error, with the address 0 and a device-specific
+ * code when the cause is not an address (DXGK_INTERRUPT_TYPE,
+ * DXGKARGCB_NOTIFY_INTERRUPT_DATA). So the owner's device is lost and every
+ * other context goes on; before this the scheduler stopped for all of them
+ * until a TDR.
+ * A job of a GDI context is the exception: AdmissionBackendComplete completes
+ * its fence without the drawing, and the context stays good.
+ * FALSE: the scheduler must stop; no completion is left half done, or the
+ * first job after the reset could not be reported either. */
+static BOOLEAN AdmissionPlatformEndRefusedJob(
+    ADMISSION_PLATFORM_RUNTIME *runtime, ADMISSION_RENDER_CONTEXT *context,
+    ULONG fence) {
+  ADMISSION_CONTEXT *adapter = runtime->Adapter;
+  BOOLEAN stopped;
+  KIRQL old_irql;
+  /* A reset poisons the active job's context and stops the scheduler under
+   * this lock: that job is the reset's, which aborts what never reached the
+   * firmware. A reset that comes later waits for this worker and finds the
+   * fence ended. */
+  KeAcquireSpinLock(&adapter->SchedulerLock, &old_irql);
+  stopped = InterlockedCompareExchange(&runtime->Stopping, 0, 0) != 0 ||
+      InterlockedCompareExchange(&runtime->Resetting, 0, 0) != 0 ||
+      InterlockedCompareExchange(&adapter->SchedulerFaulted, 0, 0) != 0;
+  KeReleaseSpinLock(&adapter->SchedulerLock, old_irql);
+  if (stopped)
+    return FALSE;
+  /* A GDI context stays good; its jobs have no private scene to let go. */
+  if ((context->Object.Flags & ADMISSION_CONTEXT_GDI) == 0u)
+    AdmissionGpuvaG3RefuseJob(adapter, context, fence);
+  if (AdmissionBackendComplete(runtime, fence, 0u, 0u,
+                               AppleAgxBackendCompletionRefused))
+    return TRUE;
+  KeAcquireSpinLock(&adapter->SchedulerLock, &old_irql);
+  InterlockedCompareExchange(&adapter->SchedulerFaulted,
+                             0x40000L | __LINE__, 0);
+  if (runtime->Completion.Phase != AppleAgxCompletionIdle &&
+      runtime->Completion.Fence == fence) {
+    /* A packet that is still active keeps its fence for the reset. */
+    if (AdmissionRenderPacketState(&adapter->RenderPacket) !=
+        AdmissionRenderPacketActive)
+      AdmissionContextRetireFence(context, fence);
+    AppleAgxCompletionTransactionInitialize(&runtime->Completion);
+    runtime->CompletionContext = NULL;
+    InterlockedExchange(&adapter->SubmitReportedFence, 0);
+  }
+  KeReleaseSpinLock(&adapter->SchedulerLock, old_irql);
+  return FALSE;
+}
+#endif
+
 static VOID AdmissionPlatformWorker(
     _In_ PDEVICE_OBJECT DeviceObject, _In_opt_ PVOID Context) {
   ADMISSION_CONTEXT *adapter = Context;
@@ -8382,9 +8521,14 @@ AdoptedJob:
        * select the process VM slot independently of this envelope. */
       AdmissionJobTimingMarkWindows(runtime, description.Fence,
           AdmissionJobPhaseBeginBefore);
-      if (!NT_SUCCESS(AdmissionGpuvaG3BeginJob(
-              adapter, g3_context, description.Fence))) {
-        InterlockedCompareExchange(&adapter->SchedulerFaulted, 0x40000L | __LINE__, 0);
+      NTSTATUS begun = AdmissionGpuvaG3BeginJob(
+          adapter, g3_context, description.Fence);
+      if (!NT_SUCCESS(begun)) {
+        if (begun != STATUS_INVALID_ADDRESS ||
+            !AdmissionPlatformEndRefusedJob(runtime, g3_context,
+                                            description.Fence))
+          InterlockedCompareExchange(&adapter->SchedulerFaulted,
+              0x40000L | __LINE__, 0);
         AdmissionPlatformWorkerFinished(runtime);
         return;
       }
@@ -8527,6 +8671,9 @@ AdoptedKicked:
     InterlockedCompareExchange(&adapter->SchedulerFaulted, 0x40000L | __LINE__, 0);
   }
 #endif
+  /* The 100 ms of a late halt are counted within one job: a time left by an
+   * earlier job would resume at the first poll. */
+  runtime->LateHaltSinceMs = 0ULL;
   /* rc102: the job ends when the backend no longer holds it as its pending
    * job (at depth 2 its successor may be pending right after). */
   while (runtime->Backend.Phase == AppleAgxBackendRuntimeSubmitted &&
@@ -8682,6 +8829,9 @@ AdoptedKicked:
       InterlockedCompareExchange(&adapter->SchedulerFaulted, 0x40000L | __LINE__, 0);
       break;
     }
+    /* After the events of this poll: a halt whose event was still in the ring
+     * is resumed by it, with its FAULT_INFO read. */
+    AdmissionLateHaltPoll(runtime);
     UNREFERENCED_PARAMETER(drained);
     UNREFERENCED_PARAMETER(completed);
 #if defined(APPLE_AGX_SUBMIT_QUALIFICATION)
@@ -9438,6 +9588,13 @@ static NTSTATUS AdmissionPlatformDestroy(
       Runtime->Backend.Phase != AppleAgxBackendRuntimeStopped ||
       Runtime->Backend.Firmware.CompletedMask != 0u ||
       Runtime->Backend.Firmware.CleanupMask != 0u) {
+    /* A halt of the last reset may have been acknowledged with no job left
+     * to look for it. No worker runs any more: resume it before the stop
+     * conversation, while the firmware and its status page are still there. */
+    if (Runtime->Rtkit.Running != APPLE_AGX_RTKIT_FALSE) {
+      APPLE_AGX_G13_QUEUE_RUNTIME_RESULT queued;
+      (void)AdmissionTdrHaltPendingResolve(Runtime, &queued);
+    }
     if (!Runtime->ProviderReady &&
         Runtime->Backend.Phase == AppleAgxBackendRuntimeStopped) {
       if (AppleAgxFirmwareRollback(&Runtime->Backend.Firmware,
@@ -10754,6 +10911,8 @@ static VOID AdmissionFwRestartResetKmdState(
   /* The new firmware counts its halts from the rebuilt status block. */
   runtime->HaltResumed = FALSE;
   runtime->ResumedHaltCount = 0u;
+  runtime->HaltEventTakenAsOld = FALSE;
+  runtime->LateHaltSinceMs = 0ULL;
   InterlockedExchange(&runtime->TdrHaltPending, 0);
   /* The template buffer manager's InitBM named a slot to the old firmware. */
   runtime->UnmanagedInitBmSlot = 0u;

@@ -178,7 +178,7 @@ VARIANT_CACHE_KEY = r'''
 /* Windows: a process-lifetime, in-memory variant store
  * (winsys/agx_win32_variant_cache.h) stands in for Mesa's disk cache, which
  * this build does not have (no ENABLE_SHADER_CACHE; agx_disk_cache_init is
- * removed, screen->disk_cache is NULL). With APPLE_AGX_D3D12_DISK_CACHE=1 the
+ * removed, screen->disk_cache is NULL). Unless APPLE_AGX_D3D12_DISK_CACHE=0 the
  * same entries also go to the D3D12 runtime's cache (agx_win32_disk_cache.h),
  * whose own key adds the driver build, the GPU and every environment switch.
  *
@@ -507,7 +507,7 @@ VARIANT_CACHE_RETRIEVE = r'''
    if (disk && binary)
       agx_win32_variant_cache_put(data, size, buffer, blob_size, &origin);
    else if (disk)
-      agx_win32_disk_reject();
+      agx_win32_disk_reject(AGX_WIN32_DISK_NATIVE);
 
    free(buffer);
 
@@ -3555,8 +3555,7 @@ _Present('''),
       pPresentData && pPresentData->pDXGIContext != NULL};
    AgxD3d10WindowsDiagnostic("native-present-entry",
       pPresentData ? S_OK : E_INVALIDARG, presentValues, 6u);
-   if (!pPresentData || pPresentData->hDstResource != 0 ||
-       pPresentData->SrcSubResourceIndex != 0 ||
+   if (!pPresentData || pPresentData->SrcSubResourceIndex != 0 ||
        (pPresentData->Flags.Value != 0x1u && pPresentData->Flags.Value != 0x2u) ||
        (pPresentData->FlipInterval != DXGI_DDI_FLIP_INTERVAL_IMMEDIATE &&
         pPresentData->FlipInterval != DXGI_DDI_FLIP_INTERVAL_ONE))
@@ -3566,6 +3565,18 @@ _Present('''),
    if (!device || !resource || resource->owner_device != device ||
        !resource->presentation)
       return E_INVALIDARG;
+   if (pPresentData->hDstResource != 0) {
+      /* GDI-2: a blt into the window's shared surface; the kernel copies. */
+      Resource *destination = CastResource(pPresentData->hDstResource);
+      if (!AgxD3d10WindowsKernelGdiAccel(device->windows) ||
+          pPresentData->Flags.Value != 0x1u ||
+          pPresentData->DstSubResourceIndex != 0 || !destination ||
+          destination->owner_device != device || !destination->presentation)
+         return E_INVALIDARG;
+      return AgxD3d10WindowsPresentationSubmitTo(device->windows,
+         resource->presentation, destination->presentation,
+         pPresentData->pDXGIContext);
+   }
    return AgxD3d10WindowsPresentationSubmit(
       device->windows, resource->presentation, pPresentData->pDXGIContext);'''),
         ('''_GetGammaCaps( DXGI_DDI_ARG_GET_GAMMA_CONTROL_CAPS *GetCaps )

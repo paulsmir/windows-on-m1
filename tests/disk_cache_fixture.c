@@ -20,10 +20,10 @@ static int read_fails; /* the read itself fails */
 static int calls;
 static _Thread_local unsigned taken; /* stores by this thread */
 
-static int fake_get(void *user, const uint8_t hash[16], const void *key, size_t key_size, void *value, size_t *value_size)
+static int fake_get(void *user, enum agx_win32_disk_kind kind, const uint8_t hash[16], const void *key, size_t key_size, void *value, size_t *value_size)
 {
    int result = 1;
-   CHECK(user == &lock && hash);
+   CHECK(user == &lock && hash && kind >= 1 && kind <= AGX_WIN32_DISK_KINDS);
    pthread_mutex_lock(&lock);
    ++calls;
    for (unsigned i = 0; i < count; ++i) {
@@ -45,9 +45,9 @@ static int fake_get(void *user, const uint8_t hash[16], const void *key, size_t 
    pthread_mutex_unlock(&lock);
    return result;
 }
-static int fake_store(void *user, const uint8_t hash[16], const void *key, size_t key_size, const void *value, size_t value_size)
+static int fake_store(void *user, enum agx_win32_disk_kind kind, const uint8_t hash[16], const void *key, size_t key_size, const void *value, size_t value_size)
 {
-   CHECK(user == &lock && hash);
+   CHECK(user == &lock && hash && kind >= 1 && kind <= AGX_WIN32_DISK_KINDS);
    ++taken;
    if (refuse) return 1;
    pthread_mutex_lock(&lock);
@@ -58,7 +58,7 @@ static int fake_store(void *user, const uint8_t hash[16], const void *key, size_
    pthread_mutex_unlock(&lock);
    return 0;
 }
-static const struct agx_win32_disk_runtime runtime = {fake_get, fake_store, &lock};
+static const struct agx_win32_disk_runtime runtime = {fake_get, fake_store, &lock, AGX_WIN32_DISK_ALL};
 static const char key[] = "the key of a shader";
 static uint8_t value[300];
 
@@ -115,11 +115,11 @@ int main(void)
 
    /* a scope without the runtime inside one with it: nothing goes out */
    struct agx_win32_disk_scope outer, inner;
-   CHECK(!agx_win32_disk_active());
+   CHECK(!agx_win32_disk_active(AGX_WIN32_DISK_NATIVE));
    agx_win32_disk_scope_begin(&outer, &runtime);
-   CHECK(agx_win32_disk_active());
+   CHECK(agx_win32_disk_active(AGX_WIN32_DISK_NATIVE));
    agx_win32_disk_scope_begin(&inner, NULL);
-   CHECK(!agx_win32_disk_active());
+   CHECK(!agx_win32_disk_active(AGX_WIN32_DISK_NATIVE));
    agx_win32_disk_put(AGX_WIN32_DISK_NATIVE, "x", 1, value, sizeof(value));
    CHECK(!agx_win32_disk_get(AGX_WIN32_DISK_NATIVE, key, sizeof(key), &size));
    agx_win32_disk_scope_end(&inner);
@@ -127,9 +127,9 @@ int main(void)
    CHECK(got);
    free(got);
    uint32_t before[AGX_WIN32_DISK_WORDS];
-   agx_win32_disk_stats(before);
-   agx_win32_disk_reject(); /* its reader finds a count beyond a limit */
-   agx_win32_disk_stats(s);
+   agx_win32_disk_stats(AGX_WIN32_DISK_NATIVE, before);
+   agx_win32_disk_reject(AGX_WIN32_DISK_NATIVE); /* its reader finds a count beyond a limit */
+   agx_win32_disk_stats(AGX_WIN32_DISK_NATIVE, s);
    CHECK(s[AGX_WIN32_DISK_HITS] == before[AGX_WIN32_DISK_HITS] - 1 && s[AGX_WIN32_DISK_BAD] == before[AGX_WIN32_DISK_BAD] + 1);
    agx_win32_disk_scope_end(&outer);
    CHECK(count == 1);
@@ -165,8 +165,32 @@ int main(void)
    refuse = 1;
    put(AGX_WIN32_DISK_NATIVE, key, sizeof(key));
    refuse = 0;
-   agx_win32_disk_stats(s);
+   agx_win32_disk_stats(AGX_WIN32_DISK_NATIVE, s);
    CHECK(s[AGX_WIN32_DISK_REFUSED] == 1 && s[AGX_WIN32_DISK_STORES] == 1 && s[AGX_WIN32_DISK_BAD] >= whole);
+
+   /* a kind that is not chosen: not asked for, not stored, not counted; the others as before */
+   for (unsigned kind = 1; kind <= AGX_WIN32_DISK_KINDS; ++kind) {
+      const struct agx_win32_disk_runtime some = {fake_get, fake_store, &lock, AGX_WIN32_DISK_ALL & ~AGX_WIN32_DISK_BIT(kind)};
+      for (unsigned k = 1; k <= AGX_WIN32_DISK_KINDS; ++k) {
+         const char name[2] = {(char)kind, (char)k};
+         uint32_t a[AGX_WIN32_DISK_WORDS], b[AGX_WIN32_DISK_WORDS];
+         const int asked = calls;
+         const unsigned stored = count;
+         agx_win32_disk_stats(k, a);
+         agx_win32_disk_scope_begin(&outer, &some);
+         CHECK(agx_win32_disk_active(k) == (k != kind));
+         CHECK(!agx_win32_disk_get(k, name, sizeof(name), &size));
+         agx_win32_disk_put(k, name, sizeof(name), value, sizeof(value));
+         agx_win32_disk_scope_end(&outer);
+         agx_win32_disk_stats(k, b);
+         CHECK((calls - asked == 1) == (k != kind) && (count - stored == 1) == (k != kind));
+         CHECK(b[AGX_WIN32_DISK_GETS] - a[AGX_WIN32_DISK_GETS] == (k != kind) && b[AGX_WIN32_DISK_STORES] - a[AGX_WIN32_DISK_STORES] == (k != kind));
+         CHECK(b[AGX_WIN32_DISK_WRITTEN_BYTES] - a[AGX_WIN32_DISK_WRITTEN_BYTES] == (k != kind ? slots[count - 1].value_size : 0));
+         CHECK(hit(k, name, sizeof(name)) == (k != kind));
+         agx_win32_disk_stats(k, a);
+         CHECK(a[AGX_WIN32_DISK_READ_BYTES] - b[AGX_WIN32_DISK_READ_BYTES] == (k != kind ? slots[count - 1].value_size : 0));
+      }
+   }
 
    pthread_t t[4];
    for (uintptr_t i = 0; i < 4; ++i) CHECK(!pthread_create(&t[i], NULL, worker, (void *)(i + 1)));

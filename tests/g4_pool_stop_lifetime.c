@@ -30,7 +30,7 @@ typedef struct {
   LONG Stopping, WorkPending;
   struct {ULONG Helpers;} Parallel;
   int Timer, Lock;
-  void *HighMemory, *LowMemory, *Work, *PrefillWork, *SlotOf, *Candidates, *Granules;
+  void *HighMemory, *LowMemory, *Work, *PrefillWork, *SlotOf, *Candidates, *Granules, *Evict;
   ADMISSION_POOL_SLAB **SlabOf;
   struct {ULONGLONG Count;} Demand;
   ADMISSION_POOL_SLABS Slabs;

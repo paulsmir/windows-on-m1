@@ -35,7 +35,6 @@ static VOID AdmissionRenderCorrelationExportWorker(
   UNREFERENCED_PARAMETER(DeviceObject);
   if (context == NULL)
     return;
-Restart:
   for (;;) {
     InterlockedExchange(&context->RenderCorrelationDirty, 0);
     KeAcquireSpinLock(&context->RenderCorrelationLock, &oldIrql);
@@ -70,30 +69,37 @@ Restart:
         KeReleaseSpinLock(&context->RenderCorrelationLock, oldIrql);
       }
     }
+    /* Under this lock the idle event is set exactly when no worker is
+     * queued: a request comes either before this end, and is seen here, or
+     * after it, and queues the item again with the event cleared. */
+    KeAcquireSpinLock(&context->RenderCorrelationLock, &oldIrql);
     if (InterlockedCompareExchange(
-            &context->RenderCorrelationDirty, 0, 0) == 0)
-      break;
+            &context->RenderCorrelationDirty, 0, 0) == 0) {
+      InterlockedExchange(&context->RenderCorrelationWorkerQueued, 0);
+      KeSetEvent(&context->RenderCorrelationIdle, IO_NO_INCREMENT, FALSE);
+      KeReleaseSpinLock(&context->RenderCorrelationLock, oldIrql);
+      return;
+    }
+    KeReleaseSpinLock(&context->RenderCorrelationLock, oldIrql);
   }
-  InterlockedExchange(&context->RenderCorrelationWorkerQueued, 0);
-  KeMemoryBarrier();
-  if (InterlockedCompareExchange(&context->RenderCorrelationDirty, 0, 0) != 0 &&
-      InterlockedCompareExchange(
-          &context->RenderCorrelationWorkerQueued, 1, 0) == 0)
-    goto Restart;
-  KeSetEvent(&context->RenderCorrelationIdle, IO_NO_INCREMENT, FALSE);
 }
 
 static VOID AdmissionRenderCorrelationQueueExport(
     ADMISSION_CONTEXT *Context) {
+  KIRQL oldIrql;
   if (Context == NULL || Context->RenderCorrelationWorkItem == NULL)
     return;
-  InterlockedExchange(&Context->RenderCorrelationDirty, 1);
-  if (InterlockedCompareExchange(
-          &Context->RenderCorrelationWorkerQueued, 1, 0) != 0)
-    return;
-  KeClearEvent(&Context->RenderCorrelationIdle);
-  IoQueueWorkItem(Context->RenderCorrelationWorkItem,
-      AdmissionRenderCorrelationExportWorker, DelayedWorkQueue, Context);
+  KeAcquireSpinLock(&Context->RenderCorrelationLock, &oldIrql);
+  if (Context->RenderCorrelationWorkItem != NULL) {
+    InterlockedExchange(&Context->RenderCorrelationDirty, 1);
+    if (InterlockedCompareExchange(
+            &Context->RenderCorrelationWorkerQueued, 1, 0) == 0) {
+      KeClearEvent(&Context->RenderCorrelationIdle);
+      IoQueueWorkItem(Context->RenderCorrelationWorkItem,
+          AdmissionRenderCorrelationExportWorker, DelayedWorkQueue, Context);
+    }
+  }
+  KeReleaseSpinLock(&Context->RenderCorrelationLock, oldIrql);
 }
 
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
@@ -171,6 +177,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionRenderCorrelationStartWindows(
 _Use_decl_annotations_ NTSTATUS AdmissionRenderCorrelationStopWindows(
     ADMISSION_CONTEXT *Context) {
   PIO_WORKITEM workItem;
+  KIRQL oldIrql;
   if (Context == NULL)
     return STATUS_INVALID_PARAMETER;
   workItem = Context->RenderCorrelationWorkItem;
@@ -178,9 +185,19 @@ _Use_decl_annotations_ NTSTATUS AdmissionRenderCorrelationStopWindows(
     return STATUS_SUCCESS;
   InterlockedExchange(&Context->RenderCorrelationStopping, 1);
   AdmissionRenderCorrelationQueueExport(Context);
-  (void)KeWaitForSingleObject(&Context->RenderCorrelationIdle,
-      Executive, KernelMode, FALSE, NULL);
+  for (;;) {
+    (void)KeWaitForSingleObject(&Context->RenderCorrelationIdle,
+        Executive, KernelMode, FALSE, NULL);
+    /* The worker set the event under this lock: once it is ours, the worker
+     * is done with the adapter. A request may still have come in between. */
+    KeAcquireSpinLock(&Context->RenderCorrelationLock, &oldIrql);
+    if (InterlockedCompareExchange(
+            &Context->RenderCorrelationWorkerQueued, 0, 0) == 0)
+      break;
+    KeReleaseSpinLock(&Context->RenderCorrelationLock, oldIrql);
+  }
   Context->RenderCorrelationWorkItem = NULL;
+  KeReleaseSpinLock(&Context->RenderCorrelationLock, oldIrql);
   IoFreeWorkItem(workItem);
   return STATUS_SUCCESS;
 }

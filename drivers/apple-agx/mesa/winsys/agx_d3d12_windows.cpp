@@ -17,6 +17,7 @@ extern "C" {
 #include "agx_d3d12_windows.h"
 #include "../../d3d12/agx_d3d12_shared_open.h"
 #include "../../d3d12/agx_d3d12_queue_sync.h"
+#include "../../d3d12/agx_d3d12_worker.h"
 #include "../../d3d12/agx_d3d12_job_barriers.h"
 #include "../../d3d12/agx_d3d12_ta_proof.h"
 #if defined(APPLE_AGX_D3D12_PREPARED_NIR_OWNER) && APPLE_AGX_D3D12_PREPARED_NIR_OWNER
@@ -79,7 +80,8 @@ struct AGX_D3D12_OWNER {
   HANDLE KernelContext;
   bool QueueWaitCompleted;
   volatile LONG CreatesOutside; /* creations that left Lock for a wait */
-  HANDLE SpareThread, SpareWake; /* APPLE_AGX_D3D12_CODE_SPARES; NULL: none */
+  AgxD3d12Worker *SpareThread; /* APPLE_AGX_D3D12_CODE_SPARES; NULL: none */
+  HANDLE SpareWake;
   volatile LONG SpareStop;
   AGX_D3D12_ERROR_CALLBACK Error;
   void *ErrorContext;
@@ -157,7 +159,9 @@ struct AGX_D3D12_OWNER {
   /* depth and stencil tests off: every draw without a depth-stencil view */
   void *NoDepthDsa;
   UINT StripReceipts; /* strip_receipt lines since the last present */
+  UINT TagReceipts;   /* tag_receipt lines since the last present */
   struct AGX_D3D12_PRESENTATION *PendingPresentations; /* C7b: released, kernel allocation still registered */
+  struct AGX_D3D12_BLT *Blts; /* GDI-2: one per presentation and context that a blt present named together */
   /* C70 (EXP1905/1906 GravityMark D3D12): the linear texture every upload
    * into a compressed texture stages through. Asahi's texture_map made a
    * new staging texture per map; hundreds of mip uploads in a burst held
@@ -251,9 +255,9 @@ extern "C" void (*AgxWin32CompileOutsideHook)(int leave);
 extern "C" void AgxD3d12OwnerLock(AGX_D3D12_OWNER *owner) { if (owner) EnterCriticalSection(&owner->Lock); }
 extern "C" void AgxD3d12OwnerUnlock(AGX_D3D12_OWNER *owner) {
   if (!owner) return;
-  /* the end of an execution that used spares */
-  const HANDLE wake = owner->Lock.RecursionCount == 1 && owner->Backend.CodeSpareCount < owner->Backend.CodeSpareWanted
-      ? owner->SpareWake : NULL;
+  /* the end of an execution that used spares; not in the pause after a refusal */
+  const HANDLE wake = owner->Lock.RecursionCount == 1 && owner->Backend.CodeSpareCount < owner->Backend.CodeSpareWanted &&
+      os_time_get_nano() >= owner->Backend.CodeSpareUntil ? owner->SpareWake : NULL;
   LeaveCriticalSection(&owner->Lock);
   if (wake) SetEvent(wake);
 }
@@ -286,23 +290,28 @@ struct OwnerCreateOutside {
   OwnerCreateOutside &operator=(const OwnerCreateOutside &) = delete;
 };
 /* SPARES: keeps the spare shader buffers (agx_win32_shader_code.h) full. It
- * holds the lock only between two kernel calls, so an execution never waits
- * for one of its waits. Receipt measure-code-spares-wait {taken, missed,
+ * leaves the lock in a creation, a paging wait and pfnLockCb. The proof of a
+ * map ends with a GPU wait that must keep it (the next render fence is written
+ * after that wait), so it maps only while no submission is unfinished: then an
+ * execution waits at most for one empty packet. Receipt measure-code-spares-wait {taken, missed,
  * refilled, dropped, refused, there now, wanted}, totals of this owner, when
  * one changed: once a second and at the end. */
-static DWORD WINAPI owner_spare_thread(void *context) {
+static int owner_spare_idle(const void *context) {
+  return AdmissionUmdGpuvaRenderIdle(&static_cast<const AGX_D3D12_OWNER *>(context)->Runtime);
+}
+static void owner_spare_thread(void *context) {
   auto *owner = static_cast<AGX_D3D12_OWNER *>(context);
   AGX_WIN32_ASAHI_BACKEND *const b = &owner->Backend;
   UINT values[AgxWin32CodeSpareStats + 2u] = {}, told[AgxWin32CodeSpareStats + 2u] = {};
   ULONGLONG next = 0;
   for (bool stop = false; !stop;) {
     stop = InterlockedCompareExchange(&owner->SpareStop, 0, 0) != 0;
-    bool more = false;
+    int more = 0;
     EnterCriticalSection(&owner->Lock);
     if (!stop) {
       OwnerCreateOutside outside(owner);
       t_wait_outside = true;
-      more = AgxWin32AsahiCodeSpareFill(b) != 0;
+      more = AgxWin32AsahiCodeSpareFill(b);
       t_wait_outside = false;
     }
     memcpy(values, b->CodeSpareStats, sizeof(b->CodeSpareStats));
@@ -315,17 +324,15 @@ static DWORD WINAPI owner_spare_thread(void *context) {
       memcpy(told, values, sizeof(told));
       next = GetTickCount64() + 1000u;
     }
-    if (!stop && !more)
-      (void)WaitForSingleObject(owner->SpareWake, memcmp(values, told, sizeof(values)) ? 1000u : INFINITE);
+    if (!stop && more <= 0)
+      (void)WaitForSingleObject(owner->SpareWake, more ? 10u : memcmp(values, told, sizeof(values)) ? 1000u : INFINITE);
   }
-  return 0;
 }
 static void owner_spares_stop(AGX_D3D12_OWNER *owner) {
   if (owner->SpareThread) {
     InterlockedExchange(&owner->SpareStop, 1);
     SetEvent(owner->SpareWake);
-    (void)WaitForSingleObject(owner->SpareThread, INFINITE);
-    CloseHandle(owner->SpareThread);
+    (void)AgxD3d12WorkerStop(owner->SpareThread);
     owner->SpareThread = NULL;
   }
   if (owner->SpareWake) CloseHandle(owner->SpareWake);
@@ -343,8 +350,10 @@ static void owner_spares_start(AGX_D3D12_OWNER *owner) {
   if (!wanted) return;
   owner->SpareWake = CreateEventW(NULL, FALSE, FALSE, NULL);
   if (!owner->SpareWake) return;
+  owner->Backend.CodeSpareIdle = owner_spare_idle;
+  owner->Backend.CodeSpareContext = owner;
   owner->Backend.CodeSpareWanted = wanted < AGX_WIN32_CODE_SPARES_MAX ? wanted : AGX_WIN32_CODE_SPARES_MAX;
-  owner->SpareThread = CreateThread(NULL, 0, owner_spare_thread, owner, 0, NULL);
+  owner->SpareThread = AgxD3d12WorkerStart(owner_spare_thread, owner);
   if (!owner->SpareThread) {
     owner->Backend.CodeSpareWanted = 0;
     owner_spares_stop(owner);
@@ -444,6 +453,12 @@ extern "C" void AgxD3d12OwnerMeasureHeapStaging(AGX_D3D12_OWNER *owner, BOOL beg
 #endif
 }
 
+/* GDI-2: the kernel may still copy for a blt present on Context that named Presentation */
+struct AGX_D3D12_BLT {
+  struct AGX_D3D12_BLT *Next;
+  const void *Presentation;
+  HANDLE Context;
+};
 /* C7b: a presentation texture (agx_d3d10_windows.cpp
  * AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE) */
 struct AGX_D3D12_PRESENTATION {
@@ -2135,6 +2150,10 @@ extern "C" HRESULT AgxD3d12OwnerDestroy(AGX_D3D12_OWNER *owner) {
   hr = destroy_kernel_context(owner);
   if (FAILED(hr)) return hr;
   DeleteCriticalSection(&owner->Lock);
+  while (struct AGX_D3D12_BLT *b = owner->Blts) {
+    owner->Blts = b->Next;
+    HeapFree(GetProcessHeap(), 0, b);
+  }
   HeapFree(GetProcessHeap(), 0, owner);
   return S_OK;
 }
@@ -2344,6 +2363,12 @@ extern "C" HRESULT AgxD3d12OwnerCreate(const AGX_D3D12_OWNER_ARGS *args, AGX_D3D
 #endif
     owner->Runtime.CreateOutside = owner_create_outside;
     owner->Runtime.WaitOutside = owner_wait_outside;
+    owner->Runtime.OwnerLock = &owner->Lock;
+#ifdef APPLE_AGX_GPUVA_WINSYS
+    char lock2[2] = {};
+    owner->Runtime.Lock2Mode = AdmissionUmdLock2Mode(
+        GetEnvironmentVariableA("APPLE_AGX_D3D12_LOCK2", lock2, sizeof(lock2)) == 1 ? lock2[0] : '\0');
+#endif
     owner->Runtime.NativeBoLabel = AgxWin32AsahiBoLabel;
     owner->Owner.Device = &owner->Runtime;
     owner->Owner.Backend = &owner->Backend;
@@ -3178,7 +3203,9 @@ static BOOL disk_switches(struct blob *out) {
   static const wchar_t *const prefixes[] = {L"APPLE_AGX_", L"AGX_", L"ASAHI_", L"DXIL_", L"MESA_", L"NIR_", L"GALLIUM_"};
   static const wchar_t *const traces[] = {
       L"APPLE_AGX_UMD_TRACE_FILE=",     L"APPLE_AGX_UMD_TRACE_SYNC=",        L"APPLE_AGX_UMD_REFUSALS_ONLY=",
+      L"APPLE_AGX_D3D12_DRAW_TRACE_TAG=", /* tag_receipt */
       L"APPLE_AGX_UMD_DDI_TRACE=",      L"APPLE_AGX_D3D12_DISK_CACHE=",      L"APPLE_AGX_D3D12_PASS_CACHE=",
+      L"APPLE_AGX_D3D12_DISK_CACHE_KINDS=", /* which entries, not what is in one */
       L"APPLE_AGX_D3D12_ASYNC_PSO=",    L"APPLE_AGX_D3D12_TRANSLATION_CACHE=",
       L"APPLE_AGX_D3D12_PASS_CACHE_CHECK="}; /* it checks what the other runs stored */
   uint8_t all[BLAKE3_KEY_LEN] = {}; /* the order of the block does not matter */
@@ -4711,6 +4738,7 @@ extern "C" HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *owner, void *pre
   if (allocation) *allocation = 0;
   if (!owner || !owner->Context || !record || !allocation || !record->Resource.KernelAllocation) return E_INVALIDARG;
   owner->StripReceipts = 0;
+  owner->TagReceipts = 0;
   if (record->Converted && record->RenderResource) {
     /* C40: the rendered 10-bit texture into the RGBA8 presentation storage;
      * C66: the multisampled one resolved into it; C66b: BGRX into BGRA;
@@ -4754,6 +4782,58 @@ extern "C" HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *owner, void *pre
           static_cast<UINT>(record->RenderBuffer.Transport.Token), 0u);
   if (SUCCEEDED(hr)) *allocation = record->Resource.KernelAllocation;
   return hr;
+}
+
+static bool blt_note(AGX_D3D12_OWNER *owner, const void *presentation, HANDLE context) {
+  for (const struct AGX_D3D12_BLT *b = owner->Blts; b; b = b->Next)
+    if (b->Presentation == presentation && b->Context == context) return true;
+  auto *b = static_cast<struct AGX_D3D12_BLT *>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(struct AGX_D3D12_BLT)));
+  if (!b) return false;
+  *b = {owner->Blts, presentation, context};
+  owner->Blts = b;
+  return true;
+}
+/* One context to wait for, its note removed; without a presentation all notes of the context. NULL: none is left. */
+static HANDLE blt_take(AGX_D3D12_OWNER *owner, const void *presentation, HANDLE context) {
+  OwnerLock lock(owner);
+  HANDLE found = NULL;
+  for (struct AGX_D3D12_BLT **link = &owner->Blts; *link;) {
+    struct AGX_D3D12_BLT *b = *link;
+    if (presentation ? b->Presentation != presentation : b->Context != context) {
+      link = &b->Next;
+      continue;
+    }
+    found = b->Context;
+    *link = b->Next;
+    HeapFree(GetProcessHeap(), 0, b);
+    if (presentation) break;
+  }
+  return found;
+}
+extern "C" void AgxD3d12OwnerPresentsEnd(AGX_D3D12_OWNER *owner, void *presentation, HANDLE context) {
+  if (!AgxD3d12OwnerGdiAccel(owner)) return;
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  while (HANDLE on = blt_take(owner, presentation, context)) (void)AdmissionUmdPresentsEnd(&owner->Runtime, on);
+#else
+  (void)presentation; (void)context;
+#endif
+}
+extern "C" HRESULT AgxD3d12OwnerPresentDestination(AGX_D3D12_OWNER *owner, void *source, void *presentation, HANDLE context,
+                                                   UINT *allocation) {
+  OwnerLock lock(owner);
+  auto *record = static_cast<struct AGX_D3D12_PRESENTATION *>(presentation);
+  if (allocation) *allocation = 0;
+  if (!owner || !source || !record || !context || !allocation || !record->Resource.KernelAllocation) return E_INVALIDARG;
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  if (!AdmissionUmdGpuvaPresentDestination(&owner->Runtime, record->RenderBuffer.Transport.Token)) return E_FAIL;
+#endif
+  if (!blt_note(owner, source, context) || !blt_note(owner, record, context)) return E_OUTOFMEMORY;
+  *allocation = record->Resource.KernelAllocation;
+  return S_OK;
+}
+/* no lock: nothing changes the device info after the owner's creation */
+extern "C" BOOL AgxD3d12OwnerGdiAccel(AGX_D3D12_OWNER *owner) {
+  return owner && (owner->Runtime.Screen.Info.Features & AGX_WIN32_DEVICE_FEATURE_GDI_ACCEL) != 0u;
 }
 
 /* C8b: texture-to-texture copies on the GPU */
@@ -6133,6 +6213,10 @@ extern "C" HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *owner, const AGX
     blend.logicop_func = logic_ops[desc->LogicOp];
   }
   graphics->Blend = pipe->create_blend_state(pipe, &blend);
+  const auto &rt0 = desc->Rt[0];
+  graphics->BlendReceipt = (rt0.BlendEnable ? 1u : 0u) | (rt0.Src & 31u) << 1 | (rt0.Dst & 31u) << 6 | (rt0.Op & 7u) << 11 |
+                           (rt0.SrcAlpha & 31u) << 14 | (rt0.DstAlpha & 31u) << 19 | (rt0.OpAlpha & 7u) << 24 |
+                           (rt0.WriteMask & 15u) << 27 | (desc->LogicOpEnable || desc->AlphaToCoverage ? 1u << 31 : 0u);
   struct pipe_depth_stencil_alpha_state dsa = {};
   dsa.depth_enabled = desc->DepthEnable ? 1 : 0;
   dsa.depth_writemask = desc->DepthEnable && desc->DepthWrite ? 1 : 0;
@@ -7283,6 +7367,73 @@ static void strip_receipt(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRAW *draw, co
   values[12] = static_cast<UINT>(draw->Pipeline->StatsHash[4]);
   AdmissionUmdDiagnostic("measure-d3d12-strip", S_OK, values, 13u);
 }
+/* EXP3361: a pixel shader that draws right in one frame and wrong in another
+ * may be given another state. APPLE_AGX_D3D12_DRAW_TRACE_TAG=<hex>, read once,
+ * names it by the word that ends its measure-d3d12-draw lines; unset, 0 or not
+ * a number: no lines. */
+static UINT draw_trace_tag(void) {
+  static volatile LONG state; /* 0 unread, 1 read */
+  static volatile UINT tag;
+  if (!state) {
+    char text[12] = {}, *end = text;
+    const DWORD length = GetEnvironmentVariableA("APPLE_AGX_D3D12_DRAW_TRACE_TAG", text, sizeof(text));
+    const unsigned long value = length && length < sizeof(text) ? strtoul(text, &end, 16) : 0ul;
+    tag = end != text && !*end ? static_cast<UINT>(value) : 0u;
+    InterlockedExchange(&state, 1);
+  }
+  return tag;
+}
+/* Receipt measure-d3d12-tag-draw for the first 16 draws of that shader after a
+ * present, as the application bound them:
+ * {number, pipeline (its address), vertex shader's first hash word,
+ * BlendReceipt, targets | DXGI format of the first << 8,
+ * first pixel shader texture: slot (~0: none in a slot), DXGI format of the
+ * view, component mapping, width | height << 16, first level | levels << 16,
+ * first sampler: slot (~0: none), D3D12 filter, address modes u | v << 4 | w << 8,
+ * first constant buffer: slot (~0: none) | words read << 8 | 1 << 16 when the
+ * CPU cannot read it, its first eight words (0 where not read)}. */
+static void tag_receipt(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRAW *draw, UINT tag) {
+  const AGX_D3D12_GRAPHICS *pso = draw->Pipeline;
+  if (static_cast<UINT>(pso->StatsHash[4]) != tag || owner->TagReceipts >= 16u) return;
+  UINT values[22] = {owner->TagReceipts++, static_cast<UINT>(reinterpret_cast<uintptr_t>(pso)), static_cast<UINT>(pso->StatsHash[0]),
+                     pso->BlendReceipt, draw->NumRtvs | (draw->NumRtvs ? static_cast<UINT>(draw->Rtv[0].Format) << 8 : 0u)};
+  values[5] = values[10] = values[13] = ~0u;
+  for (UINT i = 0; i < draw->Ps.SrvCount && i < AGX_D3D12_SRV_SLOTS; ++i) {
+    const AGX_D3D12_SRV &srv = draw->Ps.Srvs[i];
+    if (!srv.Buffer || !srv.Texture) continue;
+    const auto *texture = static_cast<const struct pipe_resource *>(srv.Buffer->Resource);
+    values[5] = i;
+    values[6] = static_cast<UINT>(srv.Format);
+    values[7] = srv.ComponentMapping;
+    values[8] = texture ? texture->width0 | static_cast<UINT>(texture->height0) << 16 : 0u;
+    values[9] = srv.FirstLevel | srv.Levels << 16;
+    break;
+  }
+  for (UINT i = 0; i < AGX_D3D12_SAMPLER_SLOTS; ++i) {
+    const AGX_D3D12_SAMPLER &sampler = draw->Ps.Samplers[i];
+    if (!sampler.Valid) continue;
+    values[10] = i;
+    values[11] = sampler.Filter;
+    values[12] = sampler.AddressU | sampler.AddressV << 4 | sampler.AddressW << 8;
+    break;
+  }
+  for (UINT i = 0; i < AGX_D3D12_CBV_SLOTS; ++i) {
+    const AGX_D3D12_CBV &cbv = draw->Ps.Cbvs[i];
+    if (!cbv.Buffer && !cbv.Data) continue;
+    const auto *bytes = static_cast<const unsigned char *>(cbv.Buffer ? cbv.Buffer->Cpu : cbv.Data);
+    unsigned long long room = cbv.Bytes;
+    if (cbv.Buffer) {
+      const unsigned long long rest = cbv.Offset < cbv.Buffer->Bytes ? cbv.Buffer->Bytes - cbv.Offset : 0ull;
+      if (!room || room > rest) room = rest;
+      if (bytes) bytes += cbv.Offset;
+    }
+    const UINT words = !bytes ? 0u : room >= 32u ? 8u : static_cast<UINT>(room / 4u);
+    if (words) memcpy(values + 14, bytes, words * sizeof(UINT));
+    values[13] = i | words << 8 | (bytes ? 0u : 1u << 16);
+    break;
+  }
+  AdmissionUmdDiagnostic("measure-d3d12-tag-draw", S_OK, values, 22u);
+}
 
 extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRAW *draw) {
   OwnerLock lock(owner);
@@ -7351,6 +7502,7 @@ extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRA
   fb.height = height;
   fb.layers = 1;
   strip_receipt(owner, draw, &fb);
+  if (const UINT tag = draw_trace_tag()) tag_receipt(owner, draw, tag);
   /* vertex elements with this draw's strides (cached per pipeline) */
   struct pipe_vertex_element elements[AGX_D3D12_MAX_ELEMENTS] = {};
   unsigned count = 0, vb_count = 0;
@@ -7946,6 +8098,18 @@ static HRESULT submit_owner(AGX_D3D12_OWNER *owner, HANDLE context) {
 extern "C" HRESULT AgxD3d12OwnerSubmitAndWait(AGX_D3D12_OWNER *owner) {
   OwnerLock lock(owner);
   return submit_owner(owner, NULL);
+}
+/* Before the first signal behind a queue's wait: from here on the buffers of
+ * this device are locked with pfnLock2Cb (umd_lock2.h). Under the owner's lock, so that
+ * no such call of a thread that has it is still in the kernel. */
+extern "C" void AgxD3d12OwnerDeferredWork(AGX_D3D12_OWNER *owner) {
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  if (!owner || owner->Runtime.Lock2Ingress) return;
+  OwnerLock lock(owner);
+  (void)InterlockedExchange(&owner->Runtime.Lock2Ingress, 1);
+#else
+  (void)owner;
+#endif
 }
 extern "C" HRESULT AgxD3d12OwnerSubmitForQueue(AGX_D3D12_OWNER *owner, HANDLE context) {
   OwnerLock lock(owner);

@@ -1319,9 +1319,14 @@ static int AdmissionReadWow64Umd(PDEVICE_OBJECT PhysicalDeviceObject) {
  * are declared with it. */
 static VOID AdmissionGdiAccelCaps(DXGK_PRESENTATIONCAPS *Caps) {
   Caps->SupportKernelModeCommandBuffer = 1u;
-  /* The aperture segment is not CacheCoherent and its CPU views are
-   * write-combined: a CPU read of a staging surface is slow, never stale. */
-  Caps->NoCacheCoherentApertureMemory = 1u;
+  /* "Only if the cache-coherent GPU aperture segment exists and there is no
+   * significant performance penalty when the CPU accesses the memory" (WDK,
+   * SupportKernelModeCommandBuffer). So the aperture segment is reported
+   * CacheCoherent (memory_windows.c) and the staging surfaces are Cached
+   * (allocation_windows.c); NoCacheCoherentApertureMemory stays 0. EXP3392 ran
+   * without the three: the CPU read write-combined staging pages at 225 MB/s.
+   * True for this GPU: its leaves of system pages have the shared attribute,
+   * which snoops the CPU caches (Asahi maps its cached BOs the same way). */
   /* 2^4: the smallest pitch step of every GDI surface (render_allocation.h). */
   Caps->AlignmentShift = 4u;
   /* 2^(2 + 11) = ADMISSION_PRESENTATION_MAX_EXTENT, what the openers take. */
@@ -1413,6 +1418,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryAdapterInfo(
     /* OV5 step 2: Wom1Ov5TaWaiver = 1 with the 3D-queue Barrier path. */
     if (InterlockedCompareExchange(&context->GpuRenderTaIndependent, 0, 0) != 0)
       info->Features |= AGX_WIN32_DEVICE_FEATURE_RENDER_TA_INDEPENDENT;
+    /* GDI-2: the effective switch, the one the caps answer with. */
+    if (context->GdiAccel)
+      info->Features |= AGX_WIN32_DEVICE_FEATURE_GDI_ACCEL;
     /* S2: Wom1MpoTwoPlanes effective (broker bit 9 + V3 read back at start). */
     if (AdmissionScanoutMpoEffective(context))
       info->Features |= AGX_WIN32_DEVICE_FEATURE_MPO_TWO_PLANES;

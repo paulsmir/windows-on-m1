@@ -7,6 +7,9 @@ fence/context; stale or unread register data must stay unknown. Exercise the pro
 only WDK services, image/graph release and the packet container are modeled.
 A failed RC40 timestamp capture/publication must leave the success fence active;
 the dropped-job path must continue reporting its fault without publishing.
+A dropped job of a GDI context (its GDI jobs and its presents) must complete:
+Windows stops with bugcheck 0x119 when such a job fails. It is counted as lost,
+the context stays good and the fault record stays as captured.
 """
 from pathlib import Path
 import os
@@ -50,6 +53,8 @@ SHIM = retire_source() + r'''
 #include "apple_agx_submission.h"
 #include "apple_agx_backend_runtime.h"
 #include "render_gpu_fault.h"
+#include "render_gdi_job.h"
+#include "render_objects.h"
 #include "render_job_window.h"
 #include "render_rc_progress.h"
 /* rc102: the receipt of the wired depth-2 window (no successor here). */
@@ -88,7 +93,7 @@ typedef struct {
   } DmaPageFaulted;
 } DXGKARGCB_NOTIFY_INTERRUPT_DATA;
 typedef struct {
-  struct { unsigned FenceOutstanding; } Object;
+  struct { unsigned FenceOutstanding, Flags; } Object;
   BOOLEAN GpuvaG3Poisoned;
   void *GpuvaG3Process;
 } ADMISSION_RENDER_CONTEXT;
@@ -108,6 +113,7 @@ typedef struct {
   unsigned SchedulerLock, BackendImage, BackendSnapshot;
   PACKET RenderPacket;
   LONG RenderDpcFence, SchedulerDpcPending;
+  LONG GdiJobs[AdmissionGdiJobCounters];
   LONG SubmitReportedFence; /* SubmitPath v2: reported, retire pending */
   ULONG SubmitRequeue; /* F-A2: Wom1SubmitRequeue, off here */
 } ADMISSION_CONTEXT;
@@ -144,6 +150,9 @@ static void memset_zero(void *p, size_t n) { memset(p, 0, n); }
 static void KeAcquireSpinLock(unsigned *l, KIRQL *irql) { (void)l; *irql=0; assert(!lock_depth++); }
 static void KeReleaseSpinLock(unsigned *l, KIRQL irql) { (void)l; (void)irql; assert(lock_depth--==1); }
 static LONG InterlockedExchange(LONG *p, LONG v) { LONG old=*p; *p=v; return old; }
+static LONG InterlockedIncrement(volatile LONG *p) { return ++*p; }
+static unsigned gdi_records;
+static void AdmissionRecordGdiJobs(ADMISSION_CONTEXT *c) { (void)c; ++gdi_records; }
 static UINT64 KeQueryInterruptTime(void) { return 1; }
 static unsigned AdmissionRenderPacketState(PACKET *p) { return p->State; }
 static int AdmissionRenderPacketComplete(PACKET *p, unsigned f) {
@@ -202,10 +211,11 @@ static NTSTATUS sync_callback(void *a, BOOLEAN (*fn)(PVOID), PVOID p, unsigned n
 CASES = r'''
 int main(void) {
   const unsigned prior_fences[] = {40u, 0x161du, 0xfffffffeu};
-  unsigned sample, before, mode, rejected, ahead;
+  unsigned sample, before, mode, rejected, ahead, gdi;
   /* rc90: ahead = the image was released right after the kick; the
    * completion must not release it again, and records the finished fence
    * the worker may chain from. */
+  for (gdi=0; gdi<2; ++gdi)
   for (ahead=0; ahead<2; ++ahead)
   for (sample=0; sample<3; ++sample)
   for (before=0; before<2; ++before)
@@ -222,7 +232,9 @@ int main(void) {
     APPLE_AGX_BACKEND_COMPLETION_STATUS status = mode==0
         ? AppleAgxBackendCompletionSuccess : AppleAgxBackendCompletionDropped;
     const unsigned expect_release = ahead ? 0u : 1u;
-    notifications=dpcs=released=lock_depth=sync_fail=0;
+    const unsigned faulted = mode!=0 && !gdi, lost = mode!=0 && gdi;
+    ADMISSION_GPU_FAULT_RECEIPT evidence;
+    notifications=dpcs=released=lock_depth=sync_fail=gdi_records=0;
     r.Adapter=&a; r.LastFirmwareRecoveryKind=4;
     if (ahead) r.AheadReleasedFence=failed;
     a.InterfaceValid=1; a.Interface.DxgkCbNotifyInterrupt=notify;
@@ -236,6 +248,8 @@ int main(void) {
     a.RenderPacket.State=2; a.RenderPacket.Description.Fence=failed;
     a.RenderPacket.Description.ContextToken=(UINT64)(uintptr_t)&culprit;
     culprit.Object.FenceOutstanding=failed; other.Object.FenceOutstanding=next;
+    culprit.Object.Flags=ADMISSION_CONTEXT_VIRTUAL_ADDRESSING|(gdi ? ADMISSION_CONTEXT_GDI : 0u);
+    other.Object.Flags=ADMISSION_CONTEXT_VIRTUAL_ADDRESSING|(gdi ? 0u : ADMISSION_CONTEXT_GDI);
     if (mode>=3) {
       ADMISSION_GPU_FAULT_EVENT *fault=&r.GpuFault.Last;
       fault->Fence=failed; fault->ContextToken=(UINT64)(uintptr_t)&culprit;
@@ -250,6 +264,7 @@ int main(void) {
       if (mode==10) fault->FaultInfo=ADMISSION_GPU_FAULT_INFO_NOT_READ;
       if (mode==9) fault->FaultInfo=((0x8000000040ULL>>6)<<30)|1u|(1u<<4);
     }
+    evidence=r.GpuFault;
     if (before)
       assert(AppleAgxSchedulerBeginBoundaryPreemption(&a.Scheduler,0,0,77,next,failed));
     /* No success notification or image release before timestamp publication. */
@@ -268,7 +283,9 @@ int main(void) {
     if (mode==2) {
       sync_fail=1;
       assert(!AdmissionBackendComplete(&r,failed,0,0,status));
-      assert(!notifications && released==expect_release && a.Scheduler.LastAbortedFence==failed);
+      assert(!notifications && released==expect_release &&
+             a.Scheduler.LastAbortedFence==(faulted ? failed : 0u));
+      assert(!a.GdiJobs[AdmissionGdiJobLost]);
       sync_fail=0; /* retry must not complete the aborted fence or release twice */
     }
     assert(AdmissionBackendComplete(&r,failed,0,0,status));
@@ -276,9 +293,13 @@ int main(void) {
     assert(!r.AheadReleasedFence && !r.AheadManager);
     assert(r.AheadFinishedFence==failed && r.AheadFinishedDropped==(mode!=0));
     assert(!culprit.Object.FenceOutstanding && other.Object.FenceOutstanding==next);
-    assert(!other.GpuvaG3Poisoned && culprit.GpuvaG3Poisoned==(mode!=0));
-    if (mode==0) {
+    assert(!other.GpuvaG3Poisoned && culprit.GpuvaG3Poisoned==(int)faulted);
+    assert(a.GdiJobs[AdmissionGdiJobLost]==(int)lost && gdi_records==lost);
+    assert(a.GdiJobs[AdmissionGdiJobLostWhy]==(lost ? (int)ADMISSION_GDI_LOST_DROPPED : 0));
+    assert(r.LastFirmwareRecoveryKind==4 && !memcmp(&evidence,&r.GpuFault,sizeof(evidence)));
+    if (!faulted) {
       assert(observed.InterruptType==DXGK_INTERRUPT_DMA_COMPLETED);
+      assert(observed.DmaCompleted.SubmissionFenceId==failed);
       assert(a.Scheduler.CompletedFence==reported && !a.Scheduler.LastAbortedFence);
     } else {
       assert(observed.InterruptType==DXGK_INTERRUPT_DMA_PAGE_FAULTED);
@@ -302,7 +323,7 @@ int main(void) {
     assert(preemption.PreemptionFence==77 && preemption.LastCompletedFence==reported);
     assert(AppleAgxSchedulerCommitBoundaryPreemption(&a.Scheduler,77));
     assert(!AdmissionBackendComplete(&r,failed,0,0,status));
-    assert(notifications==1 && released==expect_release);
+    assert(notifications==1 && released==expect_release && gdi_records==lost);
     assert(AppleAgxSchedulerResetEngine(&a.Scheduler,0,0,&aborted));
     assert(aborted==reported && a.Scheduler.CompletedFence==reported);
     assert(AppleAgxSchedulerQueueResubmittedPagingFence(&a.Scheduler,0,0,next));

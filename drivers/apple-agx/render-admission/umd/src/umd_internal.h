@@ -3,6 +3,7 @@
 
 #include "umd_va_alias.h"
 #include "umd_cpu_access.h"
+#include "umd_lock2.h"
 #define ADMISSION_UMD_VA_ALIAS_INITIAL 1024u
 #include "umd_staging_sync.h"
 #include "direct_flip_contract.h"
@@ -82,6 +83,8 @@ typedef struct _ADMISSION_UMD_SCREEN_BUFFER {
 #ifdef APPLE_AGX_GPUVA_WINSYS
   BOOL WrittenPrimary;
   D3DKMT_HANDLE StagingAllocation;
+  BOOL Lock2Held; /* locked with pfnLock2Cb: unlock with pfnUnlock2Cb (umd_lock2.h) */
+  BOOL ProofDeferred; /* mapped without its pool proof; the next submission proves it */
   D3DKMT_HANDLE FailedCpuLock; /* exact handle retained after refused-map Unlock failure */
   /* EXP1022: CPU-only staging of an unshared slot is ordinary process memory
    * (EXP1016-1021: VidMm CPU mappings read at ~80 MB/s vs 2.5 GB/s). */
@@ -296,11 +299,18 @@ typedef struct _ADMISSION_UMD_DEVICE {
    * the thread that fills the spare shader buffers, which is what it returns
    * (-1 only asks). NULL: none. */
   int (*WaitOutside)(int Leave);
+  /* The owner's lock, only to name its holder in a lock record. NULL: none. */
+  const CRITICAL_SECTION *OwnerLock;
   /* The label of a slot's NativeBo, for receipts; called under
    * ScreenBufferLock, so the BO is not detached meanwhile. NULL: no labels. */
   const char *(*NativeBoLabel)(const void *NativeBo);
 #ifdef APPLE_AGX_GPUVA_WINSYS
   BOOL HeapStaging;
+  UINT Lock2Mode; /* ADMISSION_UMD_LOCK2_* (umd_lock2.h) */
+  volatile LONG Lock2Refused; /* in a row */
+  volatile LONG Lock2RefusedTotal;
+  volatile LONG Lock2Ingress; /* a queue has deferred work: pfnLock2Cb for all (umd_lock2.h) */
+  volatile LONG PoolPressure; /* the pool was short once: maps are proved at the map (pool_pressure) */
   BOOL DirectCpuPool; /* RC25: opt-in canonical WC maps with pool proof */
 #ifdef APPLE_AGX_NATIVE_STAGING
   BOOL NativeStagingDisabled;
@@ -436,6 +446,7 @@ HRESULT AdmissionUmdReleaseRuntimeResource(
     D3D10DDI_HDEVICE DeviceHandle, D3D10DDI_HRESOURCE ResourceHandle);
 HRESULT AdmissionUmdSubmitPresent(ADMISSION_UMD_DEVICE *Device,
                                   ADMISSION_UMD_RESOURCE *Source,
+                                  const ADMISSION_UMD_RESOURCE *Destination,
                                   PVOID DxgiContext);
 HRESULT APIENTRY AdmissionUmdSetDisplayMode(
     DXGI_DDI_ARG_SETDISPLAYMODE *Args);
@@ -458,8 +469,13 @@ extern "C" {
 void AdmissionUmdVaRecordDeallocate(const void *device, ULONGLONG token,
                                     D3DKMT_HANDLE allocation, ULONGLONG va,
                                     HRESULT hr);
+int AdmissionUmdGpuvaWaitLastUse(ADMISSION_UMD_DEVICE *device,
+                                 uint64_t fence);
+int AdmissionUmdGpuvaDeferCpuPoolMap(ADMISSION_UMD_DEVICE *device,
+                                     uint64_t token);
 int AdmissionUmdGpuvaValidateCpuPoolMap(ADMISSION_UMD_DEVICE *device,
                                        APPLE_AGX_U64 token);
+int AdmissionUmdGpuvaRenderIdle(const ADMISSION_UMD_DEVICE *device);
 int AdmissionUmdGpuvaSettlePaging(ADMISSION_UMD_DEVICE *device, UINT reason);
 int AdmissionUmdGpuvaRestoreCpuMapResidency(ADMISSION_UMD_DEVICE *device,
                                            uint64_t token);
@@ -496,6 +512,20 @@ int AdmissionUmdGpuvaFinishDirectMap(ADMISSION_UMD_DEVICE *device,
                                      uint64_t token);
 int AdmissionUmdGpuvaPublishDirectMap(ADMISSION_UMD_DEVICE *device,
                                       uint64_t token);
+/* GDI-2: the destination of a blt present is mapped and resident, its paging
+ * reached. No submission names it, so nothing else waits for that. */
+int AdmissionUmdGpuvaPresentDestination(ADMISSION_UMD_DEVICE *device,
+                                        uint64_t token);
+/* GDI-2: returns when everything queued on Context has ended: the copies
+ * dxgkrnl makes for blt presents name two allocations of ours, and nothing
+ * documents that releasing one waits for them. For the release of such an
+ * allocation, before its context goes; no lock that the context's progress may
+ * need is held. S_OK also after a device removal. Not for ever: a queue the
+ * application itself has stopped gives up after ADMISSION_UMD_PRESENT_END_MS
+ * (longer than Windows' own GPU timeout), and the release goes on as without
+ * this wait. */
+#define ADMISSION_UMD_PRESENT_END_MS 3000u
+HRESULT AdmissionUmdPresentsEnd(ADMISSION_UMD_DEVICE *device, HANDLE context);
 /* Sends delayed presentation uploads whose surface nobody uses; no wait. */
 void AdmissionUmdGpuvaRetryUploads(ADMISSION_UMD_DEVICE *device);
 /* The last attempt, before the slot's allocations are released. */
@@ -675,6 +705,22 @@ HRESULT AdmissionUmdScreenQueryNativeBo(
 HRESULT AdmissionUmdScreenDetachNativeBo(
     ADMISSION_UMD_DEVICE *Device, APPLE_AGX_U64 Token,
     const void *NativeBo, APPLE_AGX_U64 NativeBoSerial);
+#ifdef APPLE_AGX_GPUVA_WINSYS
+/* ADMISSION_UMD_LOCK2_WAY_* of this buffer now */
+int AdmissionUmdScreenLock2Way(const ADMISSION_UMD_DEVICE *Device,
+                               const ADMISSION_UMD_SCREEN_BUFFER *Buffer);
+BOOL AdmissionUmdScreenLock2(ADMISSION_UMD_DEVICE *Device,
+                             const ADMISSION_UMD_SCREEN_BUFFER *Buffer,
+                             UINT Site, D3DDDICB_LOCK *Lock);
+#endif
+#ifdef APPLE_AGX_GPUVA_WINSYS
+BOOL AdmissionUmdScreenLock2Shared(ADMISSION_UMD_DEVICE *Device,
+                                   const ADMISSION_UMD_SCREEN_BUFFER *Buffer,
+                                   UINT Site, ULONGLONG LastUse,
+                                   D3DDDICB_LOCK *Lock);
+#endif
+HRESULT AdmissionUmdScreenUnlock(ADMISSION_UMD_DEVICE *Device,
+                                 D3DKMT_HANDLE Allocation, BOOL Lock2);
 HRESULT AdmissionUmdScreenPrepareSubmissionMaps(
     ADMISSION_UMD_DEVICE *Device,
     const ADMISSION_UMD_DRAW_SUBMISSION *Submission);

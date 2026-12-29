@@ -22,7 +22,7 @@
  * switch, so a run with the switch off still shows whether the read would
  * have been allowed (SWITCH_OFF = only the switch was missing). */
 #define ADMISSION_GPU_FAULT_SKIP_NONE 0u         /* read allowed (or an older package) */
-#define ADMISSION_GPU_FAULT_SKIP_HOST_HALT 1u    /* no firmware event behind the halt */
+#define ADMISSION_GPU_FAULT_SKIP_HOST_HALT 1u    /* no firmware event is being handled */
 #define ADMISSION_GPU_FAULT_SKIP_NOT_HALTED 2u   /* halted stayed 0 for 100 ms */
 #define ADMISSION_GPU_FAULT_SKIP_RESUME_GIVEN 3u /* the halt was already resumed */
 #define ADMISSION_GPU_FAULT_SKIP_SWITCH_OFF 4u   /* Wom1GpuFaultInfoRead is not 1 */
@@ -439,6 +439,9 @@ typedef struct _ADMISSION_GPU_TDR_HALT_OBSERVE {
  * event, Wom1FirmwareRecovery last kind): the RTKit halt message type,
  * outside the firmware's event kinds (APPLE_AGX_G13_EVENT_KIND). */
 #define ADMISSION_TDR_HOST_HALT_EVENT_KIND 0x85u
+/* A halt of the firmware found by the job poll after its event had been taken
+ * as old (AdmissionLateHaltPoll). Not a firmware event kind either. */
+#define ADMISSION_LATE_HALT_EVENT_KIND 0x86u
 typedef struct _ADMISSION_GPU_TDR_HALT_RECOVER {
   unsigned int Recover;        /* ADMISSION_TDR_HALT_RECOVER_* */
   unsigned int SkipReason;     /* ADMISSION_TDR_RECOVER_SKIP_* */

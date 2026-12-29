@@ -203,7 +203,7 @@ map_read(const unsigned char *value, size_t size, const uint32_t *limits, struct
 static void *
 from_disk(const struct dxbc_translation_input *in, struct dxbc_binding_map *map, size_t *bytes)
 {
-   if (!agx_win32_disk_active())
+   if (!agx_win32_disk_active(AGX_WIN32_DISK_TRANSLATION))
       return NULL;
    struct blob other;
    unsigned char *value = NULL, *copy = NULL;
@@ -214,7 +214,7 @@ from_disk(const struct dxbc_translation_input *in, struct dxbc_binding_map *map,
    if (value) {
       const size_t head = map_read(value, size, in->limits, map);
       if (!head || head == size) {
-         agx_win32_disk_reject();
+         agx_win32_disk_reject(AGX_WIN32_DISK_TRANSLATION);
       } else if ((copy = malloc(size - head)) != NULL) {
          *bytes = size - head;
          memcpy(copy, value + head, *bytes);
@@ -267,7 +267,7 @@ dxbc_translation_cache_get(const struct dxbc_translation_input *in, struct dxbc_
    if (disk && whole)
       keep(&key, copy, bytes, &found);
    else if (disk)
-      agx_win32_disk_reject();
+      agx_win32_disk_reject(AGX_WIN32_DISK_TRANSLATION);
    blob_finish(&key);
    free(copy);
    if (!whole) {
@@ -294,7 +294,8 @@ dxbc_translation_cache_put(const struct dxbc_translation_input *in, const struct
       if (!body.out_of_memory)
          keep(&key, body.data, body.size, map);
    }
-   if (agx_win32_disk_active() && dxbc_binding_map_whole(map) && body.size && !body.out_of_memory && write_key(&other, in, false)) {
+   if (agx_win32_disk_active(AGX_WIN32_DISK_TRANSLATION) && dxbc_binding_map_whole(map) && body.size &&
+       !body.out_of_memory && write_key(&other, in, false)) {
       struct blob value;
       blob_init(&value);
       struct dxbc_binding_map own = *map;

@@ -97,8 +97,11 @@ static void SubmitThreadpoolWork(PTP_WORK w) {
     w->changed.notify_all();
 }
 static void WaitForThreadpoolWorkCallbacks(PTP_WORK w, BOOL cancel) {
-    if (cancel) std::abort(); // a cancelled callback would leave `active` set
+    // Not cancelling waits for callbacks whose thread has not begun: under the
+    // loader lock (a device released in DllMain) such a thread never begins.
+    if (!cancel) std::abort();
     std::unique_lock<std::mutex> guard(w->lock);
+    w->submitted = w->concurrent; // what has not begun is dropped
     w->changed.wait(guard, [w] { return w->done == w->submitted; });
 }
 static void CloseThreadpoolWork(PTP_WORK w) {

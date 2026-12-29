@@ -568,7 +568,10 @@ class TdrHaltRecover(unittest.TestCase):
                         observe.index('AppleAgxG13QueueRuntimeRecoverHostHalt('))
         resolve = body(BACKEND, 'AdmissionTdrHaltPendingResolve')
         self.assertEqual(resolve.count('AppleAgxG13QueueRuntimeRecoverHostHalt('), 1)
-        self.assertEqual(BACKEND.count('AppleAgxG13QueueRuntimeRecoverHostHalt('), 2)
+        # The third caller resumes a halt of the firmware itself in the job poll.
+        late = body(BACKEND, 'AdmissionLateHaltPoll')
+        self.assertEqual(late.count('AppleAgxG13QueueRuntimeRecoverHostHalt('), 1)
+        self.assertEqual(BACKEND.count('AppleAgxG13QueueRuntimeRecoverHostHalt('), 3)
 
     def test_late_halt_is_looked_for_before_every_use_of_the_firmware(self):
         """F1: each pass of the reset's wait looks for the owed halt before it
@@ -590,6 +593,17 @@ class TdrHaltRecover(unittest.TestCase):
                                    'AppleAgxBackendRuntimeSubmitted &&\n         !drilled'):]
         self.assertLess(poll.index('(void)AdmissionTdrHaltPendingResolve(runtime, &queued);'),
                         poll.index('AdmissionJobWindowKickWindows('))
+        # Driver stop: once, with the worker gone and the firmware still running.
+        destroy = body(BACKEND, 'AdmissionPlatformDestroy')
+        self.assertEqual(destroy.count('AdmissionTdrHaltPendingResolve('), 1)
+        self.assertRegex(destroy, r'if \(Runtime->Rtkit\.Running != APPLE_AGX_RTKIT_FALSE\) \{\s*'
+                                  r'APPLE_AGX_G13_QUEUE_RUNTIME_RESULT queued;\s*'
+                                  r'\(void\)AdmissionTdrHaltPendingResolve\(Runtime, &queued\);')
+        late = destroy.index('AdmissionTdrHaltPendingResolve(')
+        self.assertLess(destroy.index('KeWaitForSingleObject(&Runtime->WorkIdle'), late)
+        self.assertLess(destroy.index('Runtime->JobThreadObject = NULL;'), late)
+        self.assertLess(late, destroy.index('AppleAgxFirmwareRollback('))
+        self.assertLess(late, destroy.index('AppleAgxBackendRuntimeStop('))
 
 
 if __name__ == '__main__':

@@ -266,9 +266,10 @@ typedef struct _ADMISSION_POOL_PARALLEL {
 /* Stock ahead of demand (REG_DWORD Wom1PoolStockAhead: most slabs, absent
  * STOCK_AHEAD_SLABS, 0 off). EXP3251: with parallel allocation an
  * application's first large frame still waited 0.8 s for 280 slabs and 0.4 s
- * for 64 TVB slabs, after seconds without demand. Once a burst of growth is
- * QUIET_MS old, the Wom1PoolParallel helpers allocate up to half of what the
- * pool holds, one slab per call, without the pool lock.
+ * for 64 TVB slabs, after seconds without demand. Once a burst of growth and
+ * the last slab a user took from Windows are QUIET_MS old, the
+ * Wom1PoolParallel helpers allocate up to half of what the pool holds, one
+ * slab per call, without the pool lock.
  * Stocked slabs live in Ahead.List / Ahead.Count only, in no Slabs counter:
  * Trim, the spare cache and HeldGranules do not see them until
  * AdmissionPoolNewSlab hands one out as a new slab. Held plus stocked slabs
@@ -356,7 +357,7 @@ typedef struct _ADMISSION_POOL_AHEAD {
   ULONGLONG BaseSlabs, HeldAtStart;
   ULONGLONG Want, Done; /* slabs of this stock: to make, made */
   ULONG InFlight;       /* helpers inside an allocation call */
-  /* Last new slab for a user; last slab stocked or used. */
+  /* Last slab a user took from Windows; last slab stocked or used. */
   ULONGLONG LastDemandMs, LastMs;
   LARGE_INTEGER OverlapStart;
   /* Receipt. Made = Used + Unused + Count. */
@@ -387,6 +388,7 @@ typedef struct _ADMISSION_POOL_RUNTIME {
   ADMISSION_CONTEXT *Context;
   ADMISSION_POOL_DEMAND Demand;
   ADMISSION_POOL_GRANULE *Granules;
+  ADMISSION_POOL_EVICT *Evict; /* Wom1PoolEvictTrack=1, else NULL */
   ULONGLONG *Candidates;
   /* M2-f3e: pages come in 2 MiB slabs of 32 granule slots. */
   ADMISSION_POOL_SLABS Slabs;
@@ -419,6 +421,7 @@ typedef struct _ADMISSION_POOL_RUNTIME {
   ULONGLONG CommitZeroGranules, CommitZeroUs;
   ULONGLONG AheadZeroGranules, AheadZeroUs, AheadZeroUsMax, AheadZeroFailures;
   ULONGLONG StagedCleared;
+  ADMISSION_POOL_EVICT_STATS StagedEvict;
   ULONGLONG CacheDrops;
   /* rc86: time of the last reservation; the empty-slab cache ages from it. */
   ULONGLONG LastReserveMs;
@@ -785,7 +788,10 @@ static ADMISSION_POOL_SLAB *AdmissionPoolAheadTake(ADMISSION_POOL_RUNTIME *Pool,
   LONG limit = InterlockedCompareExchange(&Pool->Parallel.Limit, 0, 0);
   if (InterlockedCompareExchange(&ahead->Cap, 0, 0) > 0 && limit > 0) {
     ULONGLONG held = Pool->Slabs.Stats.Slabs;
-    ahead->LastDemandMs = AdmissionPoolNowMs();
+    /* A slab from the stock keeps nobody waiting for Windows: the helpers go
+     * on. EXP3396: such uses paused a stock during a fast load, and the first
+     * large frames found it short (1.16 s and 0.49 s, else about 0.3 s). */
+    if (!Take || ahead->List == NULL) ahead->LastDemandMs = AdmissionPoolNowMs();
     if (held < ahead->BaseSlabs) ahead->BaseSlabs = held;
     if (AdmissionPoolAheadBurst(held + 1ULL, ahead->BaseSlabs) &&
         InterlockedCompareExchange(&ahead->Armed, 1, 0) == 0)
@@ -1038,6 +1044,13 @@ _Use_decl_annotations_ ADMISSION_POOL_DEMAND *AdmissionMemoryPoolLock(
   if (Context == NULL || Context->PoolDemand == NULL) return NULL;
   pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
   ExAcquireFastMutex(&pool->Lock);
+  if (pool->Evict != NULL) {
+    pool->Demand.NowMs = AdmissionPoolNowMs();
+    pool->Demand.BuiltSeq = (ULONGLONG)InterlockedCompareExchange64(
+        &Context->PagingRecordSeq, 0, 0);
+    pool->Demand.EvictStats.PoisonedProcesses =
+        (ULONGLONG)InterlockedCompareExchange64(&Context->PoisonedProcesses, 0, 0);
+  }
   return &pool->Demand;
 }
 
@@ -1061,20 +1074,27 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
   ULONGLONG pressure = pool->Pressure.Waits + pool->Pressure.FastFails;
   ULONGLONG paged = pool->PageFlow.OutBytes + pool->PageFlow.InBytes;
   ULONGLONG cleared = pool->CommitZeroGranules + pool->AheadZeroGranules;
+  /* For the change test: the two longest times grow while nothing happens. */
+  ADMISSION_POOL_EVICT_STATS evict = pool->Demand.EvictStats;
+  BOOLEAN exact, stage;
+  evict.HeldMsMax = evict.NoCopyMsMax = 0ULL;
   /* rc104: the periodic worker stages any change, so the receipt read after
    * an app has exited holds exact values (EXP2033 compared post-app values
    * that could each be up to one step stale). */
-  BOOLEAN exact = pool->StageExact &&
+  exact = pool->StageExact &&
       (moved != 0ULL || reserved != 0ULL || paged != pool->StagedPaged ||
        cleared != pool->StagedCleared ||
+       (pool->Evict != NULL &&
+        RtlCompareMemory(&pool->StagedEvict, &evict, sizeof(evict)) !=
+            sizeof(evict)) ||
        pool->Slabs.Stats.Slabs != pool->StagedSlabs);
-  BOOLEAN stage = moved >= ADMISSION_POOL_DEMAND_RECEIPT_STEP ||
-                  reserved >= ADMISSION_POOL_DEMAND_RECEIPT_STEP ||
-                  pool->NativeStagingBytes != pool->StagedNativeBytes ||
-                  failures != pool->StagedFailures ||
-                  pressure != pool->StagedPressure ||
-                  paged - pool->StagedPaged >= ADMISSION_POOL_DEMAND_RECEIPT_STEP *
-                      ADMISSION_POOL_DEMAND_GRANULE || exact;
+  stage = moved >= ADMISSION_POOL_DEMAND_RECEIPT_STEP ||
+          reserved >= ADMISSION_POOL_DEMAND_RECEIPT_STEP ||
+          pool->NativeStagingBytes != pool->StagedNativeBytes ||
+          failures != pool->StagedFailures ||
+          pressure != pool->StagedPressure ||
+          paged - pool->StagedPaged >= ADMISSION_POOL_DEMAND_RECEIPT_STEP *
+              ADMISSION_POOL_DEMAND_GRANULE || exact;
   pool->StageExact = FALSE;
   if (stage) {
     receipt.Version = ADMISSION_POOL_DEMAND_RECEIPT_VERSION;
@@ -1168,6 +1188,10 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
     receipt.AheadZeroFailures = pool->AheadZeroFailures;
     receipt.DirtyFreeGranules = pool->Slabs.DirtyFree;
     pool->StagedPaged = paged;
+    if (pool->Evict != NULL) {
+      receipt.Evict = pool->Demand.EvictStats;
+      pool->StagedEvict = evict;
+    }
     pool->StagedCleared = cleared;
     pool->StagedPressure = pressure;
     pool->StagedSlabs = pool->Slabs.Stats.Slabs;
@@ -1179,7 +1203,7 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
   /* Idle granules, cached empty slabs and uncleared slots wait for the
    * periodic worker. */
   if ((pool->Demand.Candidates != 0u || pool->Slabs.HoldSlots != 0u ||
-       pool->Slabs.DirtyFree != 0ULL ||
+       pool->Slabs.DirtyFree != 0ULL || pool->Evict != NULL ||
        AdmissionPoolSlabHasSurplus(&pool->Slabs, ADMISSION_POOL_SPARE_SLABS)) &&
       InterlockedCompareExchange(&pool->Stopping, 0, 0) == 0 &&
       InterlockedCompareExchange(&pool->TimerArmed, 1, 0) == 0) {
@@ -1208,6 +1232,10 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolNoteRecord(
       Record->SourceIpa >= Context->PoolIpa)
     AdmissionPoolDemandRecord(demand, Record->SourceIpa - Context->PoolIpa,
                               Record->Bytes, Record->Seq);
+  if (Record->DestinationSegment == ADMISSION_MEMORY_POOL_SEGMENT &&
+      Record->DestinationIpa >= Context->PoolIpa)
+    AdmissionPoolEvictWriteBuilt(demand, Record->DestinationIpa - Context->PoolIpa,
+                                 Record->Bytes, Record->Seq);
   if (AdmissionPagingPoolDirection(Record) > 0)
     AdmissionPoolPageInEncoded(&((ADMISSION_POOL_RUNTIME *)Context->PoolDemand)->PageFlow,
                                Record->Bytes);
@@ -1223,6 +1251,39 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolExecuted(
   AdmissionPoolPageExecuted(&((ADMISSION_POOL_RUNTIME *)Context->PoolDemand)->PageFlow,
                             PagedOut, PagedIn);
   AdmissionPoolReclaimLocked((ADMISSION_POOL_RUNTIME *)Context->PoolDemand);
+  AdmissionMemoryPoolUnlock(Context);
+}
+
+_Use_decl_annotations_ VOID AdmissionMemoryPoolRecordsExecuted(
+    ADMISSION_CONTEXT *Context, const ADMISSION_PAGING_RECORD *Records,
+    ULONG Count) {
+  ADMISSION_POOL_DEMAND *demand;
+  ULONG i;
+  if (Context == NULL || !Context->PoolEvictTrack || Count == 0u) return;
+  demand = AdmissionMemoryPoolLock(Context);
+  if (demand == NULL) return;
+  for (i = 0u; i < Count; ++i) {
+    const ADMISSION_PAGING_RECORD *r = &Records[i];
+    if (r->Kind == AdmissionPagingPhysical) continue;
+    if (AdmissionPagingPoolDirection(r) < 0 && r->SourceIpa >= Context->PoolIpa)
+      AdmissionPoolEvictExecuted(demand, r->SourceIpa - Context->PoolIpa,
+                                 r->Bytes, r->Seq, 1);
+    if (r->DestinationSegment == ADMISSION_MEMORY_POOL_SEGMENT &&
+        r->DestinationIpa >= Context->PoolIpa)
+      AdmissionPoolEvictExecuted(demand, r->DestinationIpa - Context->PoolIpa,
+                                 r->Bytes, r->Seq, 0);
+  }
+  AdmissionMemoryPoolUnlock(Context);
+}
+
+_Use_decl_annotations_ VOID AdmissionMemoryPoolNotePhysical(
+    ADMISSION_CONTEXT *Context, BOOLEAN Discard) {
+  ADMISSION_POOL_DEMAND *demand;
+  if (Context == NULL || !Context->PoolEvictTrack) return;
+  demand = AdmissionMemoryPoolLock(Context);
+  if (demand == NULL) return;
+  if (Discard) ++demand->EvictStats.Discards;
+  else ++demand->EvictStats.Physical;
   AdmissionMemoryPoolUnlock(Context);
 }
 
@@ -1511,7 +1572,7 @@ static ULONG AdmissionPoolAheadStep(ADMISSION_POOL_RUNTIME *Pool) {
     ExReleaseFastMutex(&Pool->Lock);
     return ADMISSION_POOL_AHEAD_TICK_MS;
   }
-  /* A foreground job or fresh demand goes first. */
+  /* A foreground job or fresh demand on Windows goes first. */
   if (InterlockedCompareExchange(&Pool->Parallel.Busy, 0, 0) != 0 ||
       now - ahead->LastDemandMs < ADMISSION_POOL_AHEAD_QUIET_MS) {
     if (ahead->Filling && !ahead->Paused) {
@@ -2166,6 +2227,7 @@ static VOID AdmissionPoolReclaimWork(_In_ PDEVICE_OBJECT Device,
   if (InterlockedCompareExchange(&pool->Stopping, 0, 0) == 0) {
     ADMISSION_POOL_DEMAND *demand = AdmissionMemoryPoolLock(pool->Context);
     if (demand != NULL) {
+      AdmissionPoolEvictScan(demand, ADMISSION_POOL_EVICT_SCAN);
       /* A process graph can drop the last broker hold without executing a
        * newer paging record. Give Busy candidates one retry per timer wake
        * (500 ms), otherwise they can keep dead allocations' backing forever.
@@ -2316,6 +2378,7 @@ static VOID AdmissionPoolDemandFree(ADMISSION_POOL_RUNTIME *Pool) {
   if (Pool->SlabOf) ExFreePoolWithTag(Pool->SlabOf, ADMISSION_POOL_TAG);
   if (Pool->Candidates) ExFreePoolWithTag(Pool->Candidates, ADMISSION_POOL_TAG);
   if (Pool->Granules) ExFreePoolWithTag(Pool->Granules, ADMISSION_POOL_TAG);
+  if (Pool->Evict) ExFreePoolWithTag(Pool->Evict, ADMISSION_POOL_TAG);
   ExFreePoolWithTag(Pool, ADMISSION_POOL_TAG);
 }
 
@@ -3196,6 +3259,15 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
                                count, &ops)) {
     AdmissionPoolDemandFree(pool);
     return FALSE;
+  }
+  /* Wom1PoolEvictTrack: 0 or absent = off, 1 = observe. Without the memory
+   * for it the pool runs untracked (receipt Evict.Mode 0). */
+  Context->PoolEvictTrack = FALSE;
+  if (AdmissionStartSwitch(Context, L"Wom1PoolEvictTrack")) {
+    pool->Evict = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+        (SIZE_T)(count * sizeof(*pool->Evict)), ADMISSION_POOL_TAG);
+    AdmissionPoolEvictStart(&pool->Demand, pool->Evict);
+    Context->PoolEvictTrack = pool->Evict != NULL ? TRUE : FALSE;
   }
   pool->Work = IoAllocateWorkItem(Context->PhysicalDeviceObject);
   if (pool->Work == NULL) {

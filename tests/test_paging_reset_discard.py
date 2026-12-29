@@ -185,7 +185,7 @@ class PagingResetDiscard(unittest.TestCase):
         shim = shim.replace(old, '''  int SchedulerLock,PagingLock;
   struct {UINT CompletedFence,LastSubmittedFence,LastAbortedFence;} Scheduler,PagingScheduler;
   struct {int HaltObserve;} GpuReset;
-  volatile LONG PagingAdapterResetting,SchedulerInitialized,PagingCallbacksActive;
+  volatile LONG SchedulerInitialized,PagingCallbacksActive;
   ULONG PagingNodeCount,LiveAdditivePaging;
 ''' + FIELDS)
         cut = shim.index('struct _ADMISSION_CONTEXT {')

@@ -82,7 +82,7 @@ class SubmitPathReceipt(unittest.TestCase):
 
     def test_reported_fence_marker_is_bounded_by_notify_and_retire(self):
         backend = (RENDER / 'src/backend_platform_windows.c').read_text()
-        self.assertEqual(backend.count('SubmitReportedFence'), 2)
+        self.assertEqual(backend.count('SubmitReportedFence'), 3)
         notify = backend.index('AdmissionNotifyCompletionAtInterrupt, &notification, 0u,')
         refused = backend.index('if (!NT_SUCCESS(sync_status) || !reported)', notify)
         mark = backend.index('InterlockedExchange(&adapter->SubmitReportedFence, (LONG)Fence);')
@@ -93,6 +93,12 @@ class SubmitPathReceipt(unittest.TestCase):
         self.assertLess(mark, retire)
         self.assertLess(retire, clear)
         self.assertLess(clear, unlock)   # cleared under SchedulerLock, with the retire
+        # the third: a refused job whose end stayed half done, the same way
+        half = backend[backend.index('static BOOLEAN AdmissionPlatformEndRefusedJob('):]
+        half = half[:half.index('\n}\n')]
+        lost = half.index('AdmissionContextRetireFence(context, fence);')
+        self.assertLess(lost, half.index('InterlockedExchange(&adapter->SubmitReportedFence, 0);'))
+        self.assertLess(half.index('SubmitReportedFence, 0);'), half.rindex('KeReleaseSpinLock('))
         g3 = (RENDER / 'src/gpuva_g3_windows.c').read_text()
         why = g3[g3.index('static BOOLEAN AdmissionG4PendingAdmissibleWhy('):]
         why = why[:why.index('\n}\n')]

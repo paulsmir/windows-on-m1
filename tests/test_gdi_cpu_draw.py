@@ -63,6 +63,8 @@ typedef union {LONGLONG QuadPart;} PHYSICAL_ADDRESS;
 typedef struct {void *CpuAddress;ULONGLONG GuestIpaAddress,Bytes;} ADMISSION_SCANOUT_MEMORY_VIEW;
 typedef struct _SHADOW {struct _SHADOW *Next;ULONGLONG BrokerIpa;APPLE_AGX_GPUVA_G3_LOGICAL_PTE *LogicalPtes;} ADMISSION_G3_TABLE_SHADOW;
 typedef struct {void *GpuvaG3State;struct {int Aperture;} Memory;volatile LONG GdiJobs[AdmissionGdiJobCounters];} ADMISSION_CONTEXT;
+/* The real one runs in tests/g3_table_copy_cases.c. */
+#define AdmissionG3NoteLocalWrite(a,i,s,b) ((void)0)
 typedef struct {ADMISSION_CONTEXT *Adapter;int Lock;} ADMISSION_G3_STATE;
 typedef struct {ADMISSION_G3_STATE *State;BOOLEAN Poisoned;struct {int Created,Uncertain;ULONGLONG RootIpa;APPLE_AGX_GPUVA_G3_NODE *Parents;} Graph;ADMISSION_G3_TABLE_SHADOW *TableShadows;} ADMISSION_G3_PROCESS;
 typedef struct {void *GpuvaG3Process;ULONGLONG GpuvaG3RootIpa;BOOLEAN GpuvaG3Poisoned,GpuvaG3Closing;} ADMISSION_RENDER_CONTEXT;

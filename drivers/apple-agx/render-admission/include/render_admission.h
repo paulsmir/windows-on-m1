@@ -816,8 +816,8 @@ typedef struct _ADMISSION_G3_LEAF_HISTORY {
   ULONG First, Count, ValidCount, Flags, Status, FirstSegment;
 } ADMISSION_G3_LEAF_HISTORY;
 /* EXP1052 receipt-only paging profile. Triplets are {count, ticks, max}.
- * Kept in memory on the paging path; published only from the DWM frame-arm
- * escape (PASSIVE, rate-limited, no flush). */
+ * Kept in memory on the paging path; published by AdmissionRecordPagingProfile
+ * (PASSIVE, rate-limited, no flush). */
 #define ADMISSION_PAGING_PROFILE_OPS 32u
 typedef struct _ADMISSION_PAGING_PROFILE {
   volatile LONG64 Build[ADMISSION_PAGING_PROFILE_OPS][3];
@@ -825,6 +825,7 @@ typedef struct _ADMISSION_PAGING_PROFILE {
   volatile LONG64 QueueToDispatch[3], DispatchToWorker[3], Worker[3];
   volatile LONG64 NotifyToDpc[3];
   volatile LONG64 LastPublishedQpc;
+  volatile LONG64 PublishedCalls; /* sum of Build[][0] at the last write */
 } ADMISSION_PAGING_PROFILE;
 /* EXP1121 receipt-only: the last 128 VIRTUAL_TRANSFER, VIRTUAL_FILL and
  * UPDATE_PAGE_TABLE operations VidMm built, kept in memory on the paging
@@ -1117,6 +1118,8 @@ typedef struct _ADMISSION_CONTEXT {
   ADMISSION_LOCAL_CHARGE_TABLE LocalCharge;
   /* Sequence number of the last encoded paging record. */
   volatile LONG64 PagingRecordSeq;
+  BOOLEAN PoolEvictTrack; /* set at start (Wom1PoolEvictTrack) */
+  volatile LONG64 PoisonedProcesses; /* G3 processes, counted once each */
   PVOID PlatformRuntime;
   PVOID ScanoutRuntime;
   APPLE_AGX_SOFTWARE_APERTURE_ENTRY *ApertureEntries;
@@ -1397,6 +1400,7 @@ typedef struct _ADMISSION_CONTEXT {
   /* The job BackendImage.Present.Gdi points to while one is bound. */
   APPLE_AGX_GDI_JOB GdiBoundJob;
   volatile LONG GdiJobs[AdmissionGdiJobCounters];
+  volatile LONG GdiBounce[AdmissionGdiBounceCounters];
   /* A GDI fence that was accepted and has no packet of its own (the last
    * resort of AdmissionCpuQueueSubmit), until it is reported; 0: none. */
   ULONG GdiLostFence;
@@ -2058,6 +2062,12 @@ void AdmissionRecordG3PagingWait(_In_opt_ ADMISSION_CONTEXT *Context);
 void AdmissionRecordG3LiveWait(_In_opt_ ADMISSION_CONTEXT *Context,
     _In_ const ADMISSION_G3_LIVE_WAIT_ENTRY *Entry);
 VOID AdmissionPagingProfileAdd(_Inout_ volatile LONG64 *Triplet, LONGLONG Ticks);
+/* TRUE if Windows built paging operations since the profile was written. */
+BOOLEAN AdmissionPagingProfileChanged(_In_opt_ ADMISSION_CONTEXT *Context);
+void AdmissionRecordPagingProfileOnly(_In_opt_ ADMISSION_CONTEXT *Context,
+    _In_opt_ HANDLE Key,
+    _In_opt_ const struct _APPLE_AGX_GPUVA_V5_CLIENT *Client,
+    _In_opt_ const ULONGLONG *PrivateStats);
 /* Caller at PASSIVE_LEVEL outside the paging path; Client may be NULL. */
 void AdmissionRecordPagingProfile(_In_opt_ ADMISSION_CONTEXT *Context,
     _In_opt_ const struct _APPLE_AGX_GPUVA_V5_CLIENT *Client,
@@ -2102,6 +2112,8 @@ VOID AdmissionDwmFrameRecordPrivateReset(_In_ ADMISSION_CONTEXT *Adapter,
     _In_ BOOLEAN Succeeded);
 #endif
 void AdmissionRecordG3PrivateFailure(_In_opt_ ADMISSION_CONTEXT *Context);
+void AdmissionRecordG3PrivateHeaps(_In_opt_ ADMISSION_CONTEXT *Context,
+    _In_reads_bytes_(Bytes) const VOID *Values, _In_ ULONG Bytes);
 /* EXP1114 receipt-only: per-process private storage snapshot. */
 void AdmissionRecordG3PrivatePressure(_In_opt_ ADMISSION_CONTEXT *Context,
     _In_reads_bytes_(Bytes) const ULONG *Values, _In_ ULONG Bytes);
@@ -2135,7 +2147,8 @@ void AdmissionRecordG3Reservation(_In_opt_ ADMISSION_CONTEXT *Context,
 #define ADMISSION_LOCAL_CHARGE_RECEIPT_WORDS 22u
 void AdmissionRecordLocalCharge(_In_opt_ ADMISSION_CONTEXT *Context,
                                 _In_ BOOLEAN Now);
-/* Wom1GdiJobs: version 1, then the AdmissionGdiJob* counters. */
+/* Wom1GdiJobs, Wom1GdiBounce: a version, then the AdmissionGdiJob* and
+ * AdmissionGdiBounce* counters. */
 void AdmissionRecordGdiJobs(_In_opt_ ADMISSION_CONTEXT *Context);
 void AdmissionRecordG2PresentPath(_In_opt_ ADMISSION_CONTEXT *Context,
     _In_reads_(ADMISSION_G2_PRESENT_PATH_RECEIPT_WORDS) const ULONG *Values);
@@ -2324,6 +2337,15 @@ _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionMemoryPoolExecuted(_In_opt_ ADMISSION_CONTEXT *Context,
                                  ULONGLONG Seq, ULONGLONG PagedOut,
                                  ULONGLONG PagedIn);
+/* Eviction tracking; both do nothing while it is off. The first Count records
+ * have each executed with success. */
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionMemoryPoolRecordsExecuted(_In_opt_ ADMISSION_CONTEXT *Context,
+                                        _In_reads_(Count) const ADMISSION_PAGING_RECORD *Records,
+                                        ULONG Count);
+/* A physical paging operation named segment 3: no record covers it. */
+VOID AdmissionMemoryPoolNotePhysical(_In_opt_ ADMISSION_CONTEXT *Context,
+                                     BOOLEAN Discard);
 /* DestroyAllocation: the placement ends. */
 VOID AdmissionMemoryPoolForget(_In_opt_ ADMISSION_CONTEXT *Context,
                                _Inout_ ADMISSION_POOL_PLACEMENT *Placement);

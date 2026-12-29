@@ -156,7 +156,7 @@ static void AdmissionNoteGdiSurface(ADMISSION_CONTEXT *context,
   ++replay_gdi_created; replay_gdi_type = type; replay_gdi_segment = segment;
   replay_gdi_bytes = bytes;
 }
-typedef struct { unsigned Value, CpuVisible, AccessedPhysically; } WDDM_FLAGS;
+typedef struct { unsigned Value, CpuVisible, AccessedPhysically, Cached; } WDDM_FLAGS;
 typedef struct {
   void *pPrivateDriverData;
   unsigned PrivateDriverDataSize;

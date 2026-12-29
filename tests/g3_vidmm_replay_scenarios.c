@@ -28,6 +28,7 @@ static void update(ADMISSION_CONTEXT *adapter, HANDLE process, UINT level,
 #include "g3_system_lifetime_cases.c"
 #include "g3_paging_cpu_only_cases.c"
 #include "g3_paging_coalesce_cases.c"
+#include "g3_table_copy_cases.c"
 #include "g3_r133_publication_cases.c"
 #include "g3_r135_root_reuse_cases.c"
 #include "g3_r137_reservation_cases.c"
@@ -45,6 +46,7 @@ int main(void) {
   if(getenv("G3_REPLAY_R168")) {r168_capacity_cases();return 0;}
   if(getenv("G3_REPLAY_PAGING_CPU_ONLY")) {paging_cpu_only_cases();return 0;}
   if(getenv("G3_REPLAY_PAGING_COALESCE")) {paging_coalesce_cases();return 0;}
+  if(getenv("G3_REPLAY_TABLE_COPY")) {table_copy_cases();return 0;}
   if (getenv("G3_REPLAY_R145")) { r145_copy_cases(); return 0; }
   if (getenv("G3_REPLAY_R144")) { r144_local_bounds_cases(); return 0; }
   if (getenv("G3_REPLAY_RESERVE_BASE"))

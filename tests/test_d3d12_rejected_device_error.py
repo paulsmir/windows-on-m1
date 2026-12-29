@@ -86,6 +86,8 @@ class RejectedDeviceError(unittest.TestCase):
             actual += block(source, list_helper) + '\n'
         actual += block(source, 'static AgxD3d12Device *DeviceOf(') + '\n'
         actual += block(source, 'struct AgxD3d12CommandQueue {') + ';\n'
+        if 'static void QueueListed(' in source:
+            actual += block(source, 'static void QueueListed(') + '\n'
         actual += block(source, 'static SIZE_T APIENTRY CalcPrivateCommandQueueSize(') + '\n'
         actual += block(source, 'static HRESULT APIENTRY CreateCommandQueue(') + '\n'
         queue_helper = 'static void ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE handle, HRESULT error, UINT line) {'

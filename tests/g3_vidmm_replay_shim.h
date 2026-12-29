@@ -109,7 +109,16 @@ typedef const void VOID_CONST;
 #define ADMISSION_PATCH_LIST_SIZE 64u
 #define UNREFERENCED_PARAMETER(x) (void)(x)
 #define RtlZeroMemory(p,n) memset((p),0,(n))
-#define RtlCopyMemory(d,s,n) memcpy((d),(s),(n))
+/* Tables the test names are device memory: only whole aligned 64-byte blocks. */
+static const char *replay_device_page[4];
+static void replay_copy(void *d,const void *s,size_t n) {
+  for(int i=0;i<4;++i)
+    if(replay_device_page[i] && (const char *)s>=replay_device_page[i] &&
+       (const char *)s<replay_device_page[i]+0x4000)
+      assert(((((uintptr_t)s)|((uintptr_t)d)|n)&63u)==0u);
+  memcpy(d,s,n);
+}
+#define RtlCopyMemory(d,s,n) replay_copy((d),(s),(n))
 #define RtlMoveMemory(d,s,n) memmove((d),(s),(n))
 #define RtlCompareMemory(a,b,n) ((SIZE_T)(memcmp((a),(b),(n))==0 ? (n) : 0))
 #define KeMemoryBarrier() __sync_synchronize()
@@ -139,6 +148,11 @@ static NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE m, BOOLEAN a, LARGE_INTEG
   (void)m;(void)a;assert(i && i->QuadPart<0);assert(replay_irql==PASSIVE_LEVEL);
   replay_interrupt_time+=(unsigned long long)(-i->QuadPart);
   ++replay_delay_calls; if(replay_delay_hook) replay_delay_hook(); return 0; }
+typedef void *PETHREAD;
+#define NTKERNELAPI static
+#define PsGetCurrentThread() ((PETHREAD)0)
+static BOOLEAN replay_thread_dies;
+static BOOLEAN PsIsThreadTerminating(PETHREAD t) {(void)t;return replay_thread_dies;}
 /* EXP1138: the G3 job event; a timed wait behaves like the old delay. */
 typedef struct { int Signaled; } KEVENT;
 typedef enum { NotificationEvent, SynchronizationEvent } EVENT_TYPE;
@@ -162,6 +176,9 @@ static void ExFreePoolWithTag(void *p,ULONG tag) {(void)tag;free(p);}
 static LONG InterlockedExchange(volatile LONG *p,LONG n) {LONG old=*p;*p=n;return old;}
 static LONG InterlockedIncrement(volatile LONG *p) {return ++*p;}
 static LONG InterlockedCompareExchange(volatile LONG *p,LONG n,LONG old) { LONG v=*p;if(v==old){if(p==replay_query_claim_watch && n==1)replay_query_claim_irql=replay_irql;*p=n;}return v; }
+static long long InterlockedIncrement64(volatile long long *p) {return __atomic_add_fetch(p,1,__ATOMIC_SEQ_CST);}
+static long long InterlockedCompareExchange64(volatile long long *p,long long v,long long c) {__atomic_compare_exchange_n(p,&c,v,0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST);return c;}
+static LONG InterlockedOr(volatile LONG *p,LONG v) {return __atomic_fetch_or(p,v,__ATOMIC_SEQ_CST);}
 
 typedef struct { long long QuadPart; } PHYSICAL_ADDRESS;
 typedef struct { UINT SegmentId, Padding; UINT64 SegmentOffset; } D3DGPU_PHYSICAL_ADDRESS;
@@ -389,7 +406,9 @@ typedef struct { ULONGLONG ProcessId,Va; ULONG Bytes,Hash,GpuHash,Checks; } ADMI
 #ifdef G3_REPLAY_ALL_DDI
 #include "render_omitted_leaves.h"
 #endif
-typedef struct _ADMISSION_G3_STATE { ADMISSION_CONTEXT *Adapter; FAST_MUTEX Lock; KEVENT JobEvent; LIST_ENTRY Processes; APPLE_AGX_GPUVA_V5_CLIENT Client; APPLE_AGX_GPUVA_G3_REGISTRY Registry; APPLE_AGX_G3_PRIVATE_POOL PrivatePool; ULONGLONG NextProcessId; ULONG ProcessCount; ADMISSION_G3_PROCESS *ActiveProcess; void *ActiveContext; ULONG ActiveFence,LastCompletedFence,PrivateCompletionFence; ULONGLONG UnpublishedGroups[32]; ULONGLONG Leaf64KPtes[32]; ULONGLONG SystemGroups[8]; ADMISSION_G3_SYSTEM_SHAPE SystemShapes[ADMISSION_G3_SYSTEM_SHAPE_COUNT]; ULONG SystemShapesGeneration; ADMISSION_G3_UPLOAD_TRACE UploadTrace[ADMISSION_G3_UPLOAD_TRACE_COUNT]; ULONG UploadTraceNext,UploadVerifyChecks,UploadVerifyMismatch,UploadVerifyUnmapped; ADMISSION_G3_UPLOAD_TRACE UploadFirstMismatch; ADMISSION_G3_LEAF_HISTORY LeafHistory[ADMISSION_G3_LEAF_RING]; ULONG LeafHistoryNext; ADMISSION_G3_ALLOC_TRACK AllocTrack[ADMISSION_G3_ALLOC_TRACK_COUNT]; ULONGLONG PrivateStats[16]; struct { ULONG On; ULONGLONG Reused[2],Bytes,Misses,Waits[2],WaitTicks[2]; ULONG EvictGrown,GrownInWindow; ULONGLONG GrownWindow,GrownEvicted,GrownRefused; } SceneFit; ULONG PrivatePressure[12]; LONGLONG ProcessReceiptQpc; LONG ReserveMade,ReserveRefused,PresentArenasMade,PresentArenasRefused; LONG TvbMapRuns; struct { ULONGLONG Steps,Pages,Us,UsMax,Runs,Refused; } TvbGrowth[2]; ULONG TvbGrowthReason;
+#include "gdi_bounce_replay.h"
+typedef struct { ULONG Version,Bytes,First,FirstSplit,Grown,GrownSplit,MaxRuns,Waits,WaitGranted,WaitRefused,WaitEnded,WaitMsMax; } ADMISSION_G3_PRIVATE_HEAPS;
+typedef struct _ADMISSION_G3_STATE { ADMISSION_G3_GDI_BOUNCE GdiBounce; ADMISSION_CONTEXT *Adapter; FAST_MUTEX Lock; KEVENT JobEvent; LIST_ENTRY Processes; APPLE_AGX_GPUVA_V5_CLIENT Client; APPLE_AGX_GPUVA_G3_REGISTRY Registry; APPLE_AGX_G3_PRIVATE_POOL PrivatePool; ULONGLONG NextProcessId; ULONG ProcessCount; ADMISSION_G3_PROCESS *ActiveProcess; void *ActiveContext; ULONG ActiveFence,LastCompletedFence,PrivateCompletionFence; ULONGLONG UnpublishedGroups[32]; ULONGLONG Leaf64KPtes[32]; ULONGLONG SystemGroups[8]; ADMISSION_G3_SYSTEM_SHAPE SystemShapes[ADMISSION_G3_SYSTEM_SHAPE_COUNT]; ULONG SystemShapesGeneration; ADMISSION_G3_UPLOAD_TRACE UploadTrace[ADMISSION_G3_UPLOAD_TRACE_COUNT]; ULONG UploadTraceNext,UploadVerifyChecks,UploadVerifyMismatch,UploadVerifyUnmapped; ADMISSION_G3_UPLOAD_TRACE UploadFirstMismatch; ADMISSION_G3_LEAF_HISTORY LeafHistory[ADMISSION_G3_LEAF_RING]; ULONG LeafHistoryNext; ADMISSION_G3_ALLOC_TRACK AllocTrack[ADMISSION_G3_ALLOC_TRACK_COUNT]; ULONGLONG PrivateStats[16]; struct { ULONG On; ULONGLONG Reused[2],Bytes,Misses,Waits[2],WaitTicks[2]; ULONG EvictGrown,GrownInWindow; ULONGLONG GrownWindow,GrownEvicted,GrownRefused; } SceneFit; ADMISSION_G3_PRIVATE_HEAPS PrivateHeaps; ULONG PrivatePressure[12]; LONGLONG ProcessReceiptQpc; LONG ReserveMade,ReserveRefused,PresentArenasMade,PresentArenasRefused; LONG TvbMapRuns; struct { ULONGLONG Steps,Pages,Us,UsMax,Runs,Refused; } TvbGrowth[2]; ULONG TvbGrowthReason;
 #ifdef G3_REPLAY_ALL_DDI
   APPLE_AGX_GPUVA_G3_LEAF_WORK LeafWork; ADMISSION_OMITTED_LEAVES OmittedLeaves;
   void *SuccessorContext; ULONG SuccessorFence; ADMISSION_G3_PROCESS *SuccessorProcess;
@@ -402,7 +421,7 @@ enum { ADMISSION_G3_PRIVATE_STAT_HIT, ADMISSION_G3_PRIVATE_STAT_MISS, ADMISSION_
   ADMISSION_G3_PRIVATE_STAT_RELEASED, ADMISSION_G3_PRIVATE_STAT_MAPPED_PAGES, ADMISSION_G3_PRIVATE_STAT_UNMAPPED_PAGES,
   ADMISSION_G3_PRIVATE_STAT_CACHED_RELEASE, ADMISSION_G3_PRIVATE_STAT_CACHED_REAP, ADMISSION_G3_PRIVATE_STAT_RELEASE_QUEUED,
   ADMISSION_G3_PRIVATE_STAT_MISS_OTHER_GEOMETRY, ADMISSION_G3_PRIVATE_STAT_HEAP_GROW, ADMISSION_G3_PRIVATE_STAT_MISS_SHAPE=12 };
-typedef struct _ADMISSION_G3_TABLE_SHADOW { struct _ADMISSION_G3_TABLE_SHADOW *Next,*NextBroker; APPLE_AGX_MEMORY_OBJECT Memory; ULONGLONG OriginalIpa,BrokerIpa; APPLE_AGX_GPUVA_G3_LOGICAL_PTE *LogicalPtes,*ResidentPtes,*PendingPtes; } ADMISSION_G3_TABLE_SHADOW;
+typedef struct _ADMISSION_G3_TABLE_SHADOW { struct _ADMISSION_G3_TABLE_SHADOW *Next,*NextBroker; APPLE_AGX_MEMORY_OBJECT Memory; ULONGLONG OriginalIpa,BrokerIpa; APPLE_AGX_GPUVA_G3_LOGICAL_PTE *LogicalPtes,*ResidentPtes,*PendingPtes; LONGLONG CopiedEpoch; } ADMISSION_G3_TABLE_SHADOW;
 typedef struct _ADMISSION_G3_PRIVATE_SCENE {
   struct _ADMISSION_G3_PRIVATE_SCENE *Next;
   ADMISSION_RENDER_CONTEXT *Context;
@@ -440,6 +459,7 @@ struct _ADMISSION_G3_PROCESS {
   ULONG MaxTvbBlocks, MaxShape; /* EXP1114 */
   APPLE_AGX_G3_PRIVATE_EXTENT PrivateTables[2];
   APPLE_AGX_G3_PRIVATE_EXTENT PresentArena, GdiArena;
+  GDI_BOUNCE_PROCESS_FIELDS
   APPLE_AGX_G3_PRIVATE_MANAGER PrivateManager;
   APPLE_AGX_RENDER_MANAGER_STATE FirmwareManager;
   ULONGLONG TvbVa;
@@ -520,13 +540,15 @@ struct _ADMISSION_CONTEXT { REPLAY_PACKET RenderPacket;
   int SchedulerLock,Scheduler,PagingLock;
   LONG PagingRecordsUnsubmitted;
   ULONG CpuQueueCount,PagingFence,PagingLastSubmittedFence,PagingLastCompletedFence;
-  volatile LONG PagingPending,PagingWorkersActive,PagingDpcPending,PagingDpcsActive,SchedulerFaulted;
+  volatile LONG PagingPending,PagingWorkersActive,PagingDpcPending,PagingDpcsActive,SchedulerFaulted,PagingAdapterResetting;
   ADMISSION_BACKEND_IMAGE BackendImage;
   volatile LONG GdiJobs[AdmissionGdiJobCounters];
+  volatile LONG GdiBounce[AdmissionGdiBounceCounters];
   ADMISSION_BACKEND_IMAGE_SNAPSHOT BackendSnapshot;
   struct { REPLAY_APERTURE Aperture; } Memory;
   /* M2-f3 demand pool. */
   void *PoolDemand;
+  BOOLEAN PoolEvictTrack; volatile LONG64 PoisonedProcesses;
   ULONGLONG PoolIpa;
   volatile long long PagingRecordSeq;
 #ifdef G3_REPLAY_ALL_DDI
@@ -577,6 +599,7 @@ static NTSTATUS IoOpenDeviceRegistryKey(PDEVICE_OBJECT device,ULONG kind,ULONG a
 }
 static unsigned leaf_history_registry_writes;
 static unsigned private_procs_registry_writes;
+static ADMISSION_G3_PRIVATE_HEAPS private_heaps_receipt;
 static void WriteBinary(HANDLE key,const wchar_t *name,const VOID *data,ULONG bytes) {
   if (!wcscmp(name,L"Wom1G3CopyTransferFailure")) {
     assert(key==(HANDLE)0x5588 && bytes==sizeof(transfer_registry_receipt) && replay_irql==PASSIVE_LEVEL);
@@ -585,6 +608,10 @@ static void WriteBinary(HANDLE key,const wchar_t *name,const VOID *data,ULONG by
   if (!wcscmp(name,L"Wom1G3PrivateAcquireFailure")) {
     assert(key==(HANDLE)0x5588 && bytes==sizeof(private_registry_receipt) && replay_irql==PASSIVE_LEVEL);
     memcpy(&private_registry_receipt,data,bytes);++private_registry_writes;return;
+  }
+  if (!wcscmp(name,L"Wom1G3PrivateHeaps")) {
+    assert(key==(HANDLE)0x5588 && bytes==sizeof(private_heaps_receipt) && replay_irql==PASSIVE_LEVEL);
+    memcpy(&private_heaps_receipt,data,bytes);return;
   }
   if (!wcscmp(name,L"Wom1G3PrivateProcs")) {
     /* EXP1114 receipt-only snapshot; never flushed. */
@@ -704,6 +731,7 @@ static BOOLEAN AdmissionMemoryPoolTvbGive(ADMISSION_CONTEXT *a,ADMISSION_POOL_PR
   (void)a;if(!l->Slab)return TRUE;l->Slab=NULL;l->Slot=0u;--replay_tvb_live;return TRUE;}
 static ADMISSION_POOL_DEMAND *AdmissionMemoryPoolLock(ADMISSION_CONTEXT *a) {return a&&a->PoolDemand?replay_pool_demand:NULL;}
 static VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *a) {(void)a;}
+VOID AdmissionG3PoolUserRefs(ADMISSION_G3_PROCESS *,const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *,UINT,UINT,const ADMISSION_POOL_PLACEMENT *,int);
 static VOID AdmissionMemoryPoolNoteRecord(ADMISSION_CONTEXT *a,ADMISSION_PAGING_RECORD *r) {
   ADMISSION_POOL_DEMAND *d;
   if(!a||!r)return;
@@ -883,12 +911,19 @@ static BOOLEAN AdmissionG3TvbRelease(ADMISSION_G3_PROCESS *p);
 static BOOLEAN AdmissionG3TvbReturnLeases(ADMISSION_G3_PROCESS *p);
 static NTSTATUS AdmissionGpuvaG3ResolveTable(ADMISSION_CONTEXT *,const DXGK_PAGETABLEUPDATEADDRESS *,DXGK_PAGETABLEUPDATEMODE,ULONGLONG *);
 static NTSTATUS AdmissionGpuvaG3BrokerTable(ADMISSION_G3_PROCESS *,ULONGLONG,BOOLEAN,ULONGLONG *);
-static NTSTATUS AdmissionGpuvaG3MirrorTable(ADMISSION_G3_PROCESS *,ULONGLONG,PVOID);
+static NTSTATUS AdmissionGpuvaG3MirrorTable(ADMISSION_G3_PROCESS *,ULONGLONG,PVOID,UINT,UINT);
 static NTSTATUS AdmissionGpuvaG3AttachContext(ADMISSION_RENDER_CONTEXT *,ADMISSION_DEVICE *);
 static NTSTATUS AdmissionGpuvaG3EnsurePresentArena(ADMISSION_RENDER_CONTEXT *);
 /* No surface of Wom1GdiAccel here (tests/g4_aperture_native_leaf.c counts). */
 static void AdmissionNoteGdiGroup(BOOLEAN mapped) { (void)mapped; abort(); }
 static NTSTATUS AdmissionGpuvaG3EnsureGdiArena(ADMISSION_RENDER_CONTEXT *);
+/* Windows' memory manager: the real ones run in test_gdi_bounce_copy.py. */
+static void AdmissionG3GdiBounceEnsure(ADMISSION_G3_PROCESS *p) { (void)p; }
+#ifndef InterlockedDecrement
+#define InterlockedDecrement(p) (--*(p))
+#endif
+static void *gdi_bounce_freed;
+static void AdmissionGdiBounceFree(void *memory) { assert(memory); gdi_bounce_freed = memory; }
 static void AdmissionGpuvaG3DetachContext(ADMISSION_RENDER_CONTEXT *);
 #if defined(G3_PRIVATE_COMBINED)
 #include "g3_r137_completion_shim.h"

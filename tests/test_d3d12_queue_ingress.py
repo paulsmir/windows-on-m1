@@ -13,7 +13,10 @@ nothing at all happens in a process that opened no foreign texture. A tile
 mapping update stays behind the queue's deferred Executes; work dropped with
 its queue never lets the application's fence pass; the worker never enters the
 runtime's error callback, whose lock the thread destroying the queue may hold.
-A replay that fails does not let the queue pass work still on the GPU.
+A replay that fails does not let the queue pass work still on the GPU. A device
+removed while an entry is replayed does not free that entry twice. Before the
+first wait of a queue for its worker the owner is told, without its lock held by
+the caller, so that no CPU lock waits for the whole device.
 """
 from pathlib import Path
 import os
@@ -44,6 +47,7 @@ SHIM = r'''
 #include <string>
 #include <thread>
 #include <vector>
+#include <unistd.h>
 using UINT=unsigned; using UINT64=uint64_t; using SIZE_T=size_t; using LONG=int; using LONGLONG=int64_t; using DWORD=unsigned;
 using HANDLE=void*; using D3DKMT_HANDLE=unsigned; using HRESULT=int32_t; using BOOL=int; using LPVOID=void*;
 #define WINAPI
@@ -67,19 +71,29 @@ static void *HeapReAlloc(void*,UINT,void*p,SIZE_T n){return realloc(p,n);}
 static void HeapFree(void*,unsigned,void*p){std::lock_guard<std::mutex> l(live_lock);assert(p);--live;free(p);}
 struct SRWLOCK{void*p;}; static std::map<SRWLOCK*,std::mutex> locks; static std::mutex locks_lock;
 static std::mutex &of(SRWLOCK*s){std::lock_guard<std::mutex> l(locks_lock);return locks[s];}
-static void InitializeSRWLock(SRWLOCK*){} static void AcquireSRWLockExclusive(SRWLOCK*s){of(s).lock();} static void ReleaseSRWLockExclusive(SRWLOCK*s){of(s).unlock();}
+static void InitializeSRWLock(SRWLOCK*){} static void AcquireSRWLockExclusive(SRWLOCK*s){of(s).lock();} static void ReleaseSRWLockExclusive(SRWLOCK*s){of(s).unlock();} static void AcquireSRWLockShared(SRWLOCK*s){of(s).lock();} static void ReleaseSRWLockShared(SRWLOCK*s){of(s).unlock();}
+struct CONDITION_VARIABLE{void*p;}; static std::map<CONDITION_VARIABLE*,std::condition_variable_any> leaves;
+static std::condition_variable_any &of(CONDITION_VARIABLE*c){std::lock_guard<std::mutex> l(locks_lock);return leaves[c];}
+static void InitializeConditionVariable(CONDITION_VARIABLE*){} static void WakeAllConditionVariable(CONDITION_VARIABLE*c){of(c).notify_all();}
+static BOOL SleepConditionVariableSRW(CONDITION_VARIABLE*c,SRWLOCK*s,DWORD ms,unsigned){if(ms==INFINITE){of(c).wait(of(s));return TRUE;}return of(c).wait_for(of(s),std::chrono::milliseconds(ms))==std::cv_status::no_timeout;}
 struct Object{bool manual,set;std::thread *thread;};
 static HANDLE CreateEventW(void*,BOOL manual,BOOL set,void*){{std::lock_guard<std::mutex> l(live_lock);++live;}return new Object{manual!=0,set!=0,nullptr};}
 static void SetEvent(HANDLE h){std::lock_guard<std::mutex> l(big);((Object*)h)->set=true;changed.notify_all();}
 static DWORD WaitForMultipleObjects(DWORD n,const HANDLE*h,BOOL,DWORD ms){
- std::unique_lock<std::mutex> l(big);
+ std::unique_lock<std::mutex> l(big);const auto end=std::chrono::steady_clock::now()+std::chrono::milliseconds(ms==INFINITE?0:ms);
  for(;;){for(DWORD i=0;i<n;++i){auto*o=(Object*)h[i];if(o->set){if(!o->manual)o->set=false;return i;}}
-  if(!ms)return WAIT_TIMEOUT; changed.wait(l);}
+  if(ms==INFINITE)changed.wait(l);else if(std::chrono::steady_clock::now()>=end)return WAIT_TIMEOUT;else changed.wait_until(l,end);}
 }
 static DWORD WaitForSingleObject(HANDLE h,DWORD ms){return WaitForMultipleObjects(1,&h,FALSE,ms);}
-static HANDLE CreateThread(void*,size_t,DWORD(*f)(void*),void*c,DWORD,DWORD*){auto*o=(Object*)CreateEventW(nullptr,1,0,nullptr);o->thread=new std::thread([=]{f(c);SetEvent(o);});return o;}
+static bool unborn; static std::atomic<Object*> killed{nullptr}; /* a thread the loader lock holds back; one the end of the process killed */
+static HANDLE CreateThread(void*,size_t,DWORD(*f)(void*),void*c,DWORD,DWORD*){auto*o=(Object*)CreateEventW(nullptr,1,0,nullptr);if(unborn)return o;o->thread=new std::thread([=]{f(c);SetEvent(o);});return o;}
+typedef void*HMODULE;typedef const wchar_t*LPCWSTR;
+#define GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS 4
+static std::atomic<int> modules;static BOOL GetModuleHandleExW(DWORD,LPCWSTR,HMODULE*m){++modules;*m=&modules;return TRUE;}
+static BOOL FreeLibrary(HMODULE){--modules;return TRUE;}
+#define FreeLibraryAndExitThread(m,code) do{FreeLibrary(m);return code;}while(0) /* the last statement of the thread */
 static void forget(Object*); /* the kernel keeps its own reference to an event */
-static void CloseHandle(HANDLE h){auto*o=(Object*)h;forget(o);if(o->thread){o->thread->join();delete o->thread;}delete o;std::lock_guard<std::mutex> l(live_lock);--live;}
+static void CloseHandle(HANDLE h){auto*o=(Object*)h;if(o==killed)return;forget(o);if(o->thread){o->thread->join();delete o->thread;}delete o;std::lock_guard<std::mutex> l(live_lock);--live;}
 static void Sleep(DWORD ms){std::this_thread::sleep_for(std::chrono::milliseconds(ms));}
 static DWORD GetLastError(){return 0;}
 union LARGE_INTEGER{int64_t QuadPart;};
@@ -95,13 +109,14 @@ struct Packet{int kind;D3DKMT_HANDLE fence;UINT64 value;int work;};  /* 0 wait, 
 static std::map<HANDLE,std::deque<Packet>> contexts; static std::map<D3DKMT_HANDLE,UINT64*> fences;
 struct Waiter{D3DKMT_HANDLE fence;UINT64 value;Object*event;}; static std::vector<Waiter> waiters;
 static void forget(Object*o){std::lock_guard<std::mutex> l(big);for(auto w=waiters.begin();w!=waiters.end();)w=w->event==o?waiters.erase(w):w+1;}
+static DWORD GetCurrentThreadId(){static std::atomic<DWORD> last{0};static thread_local DWORD id=++last;return id;}
 static std::vector<int> gpu; static bool gpu_busy; static uintptr_t names=100;
 static void run_locked(){
  for(bool again=true;again;){again=false;
   for(auto&c:contexts)while(!c.second.empty()){auto p=c.second.front();
    if(p.kind==0&&*fences[p.fence]<p.value)break;
    if(p.kind==2&&gpu_busy)break;
-   if(p.kind==1)*fences[p.fence]=p.value; /* written as it stands, also backwards */
+   if(p.kind==1&&*fences[p.fence]!=~0ull)*fences[p.fence]=p.value; /* written as it stands, also backwards; a removed device's stay */
    if(p.kind==2)gpu.push_back(p.work);
    c.second.pop_front();again=true;}}
  for(auto w=waiters.begin();w!=waiters.end();)if(*fences[w->fence]>=w->value){w->event->set=true;w=waiters.erase(w);}else ++w;
@@ -145,20 +160,22 @@ struct D3DDDI_DEVICECALLBACKS{
 static const D3DDDI_DEVICECALLBACKS kernel={k_context,k_context_gone,k_fence,k_fence_gone,k_signal,k_signal_cpu,k_wait_cpu,k_wait};
 
 /* the driver's types the bridge uses */
-struct AGX_D3D12_OWNER{std::recursive_mutex lock;HANDLE context=context_new();D3DKMT_HANDLE fence=fence_new();UINT64 value=0;HRESULT result=S_OK;};
+struct AGX_D3D12_OWNER{std::recursive_mutex lock;HANDLE context=context_new();D3DKMT_HANDLE fence=fence_new();UINT64 value=0;HRESULT result=S_OK;std::atomic<bool> deferred{false};};
 struct D3D12DDI_HCOMMANDLIST{void*pDrvPrivate;}; struct D3D12DDI_HCOMMANDQUEUE{void*pDrvPrivate;};
 using LONG_=int; static LONG InterlockedExchange(volatile LONG*p,LONG v){return __atomic_exchange_n(p,v,__ATOMIC_SEQ_CST);}
 static LONG InterlockedIncrement(volatile LONG*p){return __atomic_add_fetch(p,1,__ATOMIC_SEQ_CST);}
 static LONG InterlockedCompareExchange(volatile LONG*p,LONG v,LONG c){__atomic_compare_exchange_n(p,&c,v,false,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST);return c;}
+static LONG InterlockedDecrement(volatile LONG*p){return __atomic_sub_fetch(p,1,__ATOMIC_SEQ_CST);}
+#include "agx_d3d12_worker.h"
 struct Runtime{HANDLE handle;}; struct Callbacks{void(*pfnSetErrorCb)(Runtime,HRESULT);HRESULT(*pfnDestroyContextCb)(HANDLE,const D3DDDICB_DESTROYCONTEXT*);};
-struct AgxD3d12Device{const D3DDDI_DEVICECALLBACKS*kernel;Runtime runtime;UINT generation;void*owner;const Callbacks*callbacks;volatile LONG worker_error;};
+struct AgxD3d12Device{const D3DDDI_DEVICECALLBACKS*kernel;Runtime runtime;UINT generation;void*owner;const Callbacks*callbacks;volatile LONG worker_error,blt_presented;SRWLOCK queues_lock;struct AgxD3d12CommandQueue*queues;};
 static std::vector<HRESULT> errors; static void AgxD3d12OwnerRecordError(AGX_D3D12_OWNER*,HRESULT){}
 /* the runtime: its error callback wants the device lock, which it holds while it destroys a queue */
 static void set_error(Runtime,HRESULT e){std::lock_guard<std::recursive_mutex> r(runtime_lock);assert(std::this_thread::get_id()==app);errors.push_back(e);}
 static const Callbacks callbacks={set_error,k_context_gone};
 //DEVICE_ERROR
 
-struct AgxD3d12CommandQueue{bool gpu_wait;HANDLE runtime;UINT flags;HANDLE context;AgxD3d12Device*device;struct AgxD3d12Ingress*ingress;SRWLOCK ingress_admission;bool ingress_tried;};
+struct AgxD3d12CommandQueue{bool gpu_wait;HANDLE runtime;UINT flags;HANDLE context;AgxD3d12Device*device;struct AgxD3d12Ingress*ingress;SRWLOCK ingress_admission;bool ingress_tried;volatile LONG blt_thread;AgxD3d12CommandQueue*next;};
 struct AgxD3d12ViewportSet{AgxD3d12ViewportSet*next;UINT count;};
 enum:UINT{kCommandCopy=1,kCommandDispatch=2,kCommandDraw=5,kCommandGsBind=10,kCommandHsBind=13,kCommandDsBind=14};
 //HEAP_RANGE_TYPES
@@ -176,8 +193,10 @@ static void AgxD3d12OwnerLock(AGX_D3D12_OWNER*o){o->lock.lock();} static void Ag
 static void AgxD3d12OwnerMeasureHeapStaging(AGX_D3D12_OWNER*,BOOL){} static void AgxD3d12OwnerStageUploads(AGX_D3D12_OWNER*){}
 static HRESULT AgxD3d12QueueWaitForOwner(const D3DDDI_DEVICECALLBACKS*k,HANDLE d,HANDLE c,D3DKMT_HANDLE f,UINT64 v){D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU w={c,1,&f,&v};return k->pfnWaitForSynchronizationObjectFromGpuCb(d,&w);}
 static HRESULT AgxD3d12OwnerSubmitForQueue(AGX_D3D12_OWNER*o,HANDLE c){put(o->context,{1,o->fence,++o->value,0});return AgxD3d12QueueWaitForOwner(&kernel,RT,c,o->fence,o->value);}
+static void AgxD3d12OwnerDeferredWork(AGX_D3D12_OWNER*o){std::lock_guard<std::recursive_mutex> l(o->lock);o->deferred=true;}
 static HRESULT AgxD3d12OwnerSubmitAndWait(AGX_D3D12_OWNER*){abort();}
 static HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER*o,void*record,UINT*){put(o->context,{2,0,0,*(int*)record});return S_OK;}
+static void AgxD3d12OwnerPresentsEnd(AGX_D3D12_OWNER*,void*,HANDLE){}
 static void ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE q,HRESULT e){SetDeviceError(((AgxD3d12CommandQueue*)q.pDrvPrivate)->device,e);}
 /* ASYNC_PSO: the compiles an Execute waits for; a failed one is its answer */
 static std::atomic<HRESULT> pipelines{S_OK};
@@ -217,11 +236,11 @@ static void IngressStop(AgxD3d12CommandQueue*); static void IngressFree(AgxD3d12
 
 MAIN = r'''
 /* the runtime's side */
-struct Queue:AgxD3d12CommandQueue{Queue(AgxD3d12Device*d):AgxD3d12CommandQueue{}{gpu_wait=true;device=d;context=context_new();}
+struct Queue:AgxD3d12CommandQueue{Queue(AgxD3d12Device*d):AgxD3d12CommandQueue{}{gpu_wait=true;device=d;context=context_new();QueueListed(this,true);}
  void gone(){DestroyCommandQueue(D3D12DDI_HDEVICE{device},D3D12DDI_HCOMMANDQUEUE{this});}
  void wait(D3DKMT_HANDLE f,UINT64 v){put(context,{0,f,v,0});} void signal(D3DKMT_HANDLE f,UINT64 v){put(context,{1,f,v,0});}
  HRESULT run(UINT n,const D3D12DDI_HCOMMANDLIST*l){
-  if(IngressWanted(this)){const HRESULT hr=IngressGate(this,AGX_C2_KIND_EXECUTE,n,l,nullptr);if(hr!=S_FALSE)return hr;}
+  if(IngressWanted(this)){const HRESULT hr=IngressGate(this,AGX_C2_KIND_EXECUTE,n,l,nullptr);assert(hr!=S_OK||((AGX_D3D12_OWNER*)device->owner)->deferred);if(hr!=S_FALSE)return hr;}
   auto*o=(AGX_D3D12_OWNER*)device->owner;AgxD3d12OwnerLock(o);const HRESULT hr=ReplayAndSubmit(this,n,l);AgxD3d12OwnerUnlock(o);return hr==S_OK?S_FALSE:hr;}};
 static AgxD3d12CommandList *list(std::vector<int> work){auto*l=(AgxD3d12CommandList*)HeapAlloc(0,0,sizeof(AgxD3d12CommandList));l->commands=(UINT)work.size();
  l->command=(AgxD3d12Command*)HeapAlloc(0,0,sizeof(AgxD3d12Command)*work.size());for(size_t i=0;i<work.size();++i){l->command[i].kind=kCommandCopy;l->command[i].work=work[i];}return l;}
@@ -232,7 +251,7 @@ static HRESULT exec(Queue&q,AgxD3d12CommandList*l){D3D12DDI_HCOMMANDLIST h={l};r
 static HRESULT once(Queue&q,std::vector<int> w){auto*l=list(w);const HRESULT hr=exec(q,l);gone(l);return hr;}  /* freed at once */
 static bool until(D3DKMT_HANDLE f,UINT64 v){for(int i=0;i<2000;++i){if(reached(f)>=v)return true;Sleep(1);}return false;}
 static std::vector<int> done(){std::lock_guard<std::mutex> l(big);auto g=gpu;gpu.clear();return g;}
-static AgxD3d12Device device(AGX_D3D12_OWNER*o){return AgxD3d12Device{&kernel,{RT},1,o,&callbacks,0};}
+static AgxD3d12Device device(AGX_D3D12_OWNER*o){return AgxD3d12Device{&kernel,{RT},1,o,&callbacks,0,0,{},nullptr};}
 using V=std::vector<int>;
 static const D3D12DDI_HRESOURCE res(AgxD3d12Resource*r){return {r};}
 static void map(Queue&q,AgxD3d12Resource*r,AgxD3d12Heap*h,UINT tile,UINT to){ /* the arguments go when the call returns */
@@ -245,6 +264,11 @@ int main(int argc,char**argv){
   assert(!IngressWanted(&q)&&once(q,{1})==S_FALSE&&!q.ingress&&!q.ingress_tried&&got("measure-d3d12-ingress")==0);
   if(argc>2){g_foreign_textures=1;assert(!IngressWanted(&q));}  /* the off word */
   return 0;}
+ if(mode=="unborn"||mode=="killed"){/* the ends without the worker's own: queued work is dropped here, or left with the worker's lock */
+  unborn=mode=="unborn";g_foreign_textures=1;Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{1})==S_OK&&q.ingress->gate.count==1);
+  alarm(20);if(unborn){q.gone();assert(!q.ingress&&done().empty());std::lock_guard<std::mutex> l(live_lock);assert(live==2);return 0;} /* the thread's own block and event */
+  Sleep(20);AcquireSRWLockExclusive(&q.ingress->lock);killed=(Object*)q.ingress->worker->Thread;SetEvent(killed.load());
+  IngressStop(&q);assert(got("measure-d3d12-ingress-total")==1);_exit(0);}
  if(mode!="always")g_foreign_textures=1;
  {/* nothing pending: at once. Then a wait: held until its signal, before the application's fence, list reset at once */
   Queue q(&d);auto f=fence_new(),g=fence_new();
@@ -337,6 +361,15 @@ int main(int argc,char**argv){
   owner.result=DXGI_ERROR_DEVICE_HUNG;cpu_signal(f,1);assert(until(g,1)&&done().empty());
   assert(errors.empty()&&once(q,{63})==DXGI_ERROR_DEVICE_HUNG&&errors==std::vector<HRESULT>({DXGI_ERROR_DEVICE_HUNG}));
   assert(once(q,{64})==DXGI_ERROR_DEVICE_REMOVED&&done().empty());q.gone();errors.clear();}
+ owner.result=S_OK;
+ {/* the device is removed while the worker replays, and an application thread sees it first: the entry is freed once */
+  Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{66})==S_OK&&once(q,{67})==S_OK);
+  {std::lock_guard<std::recursive_mutex> o(owner.lock);cpu_signal(f,1);Sleep(50); /* the worker stands in its replay */
+   {std::lock_guard<std::mutex> l(big);*fences[q.ingress->ingress_fence]=~0ull;}
+   assert(once(q,{68})==DXGI_ERROR_DEVICE_REMOVED);assert(q.ingress->gate.state==AGX_C2_REMOVED&&q.ingress->gate.count==2);}
+  for(int i=0;i<2000;++i){AcquireSRWLockExclusive(&q.ingress->lock);const bool empty=!q.ingress->gate.count;ReleaseSRWLockExclusive(&q.ingress->lock);if(empty)break;Sleep(1);}
+  assert(q.ingress->gate.dropped==2&&!q.ingress->gate.replayed);q.gone();done();errors.clear();}
+ owner.result=DXGI_ERROR_DEVICE_HUNG;
  {/* the same while the runtime destroys the queue under its lock: no deadlock, reported by the destroying thread */
   Queue q(&d);auto f=fence_new();q.wait(f,1);assert(once(q,{65})==S_OK);
   std::lock_guard<std::recursive_mutex> r(runtime_lock);cpu_signal(f,1);Sleep(30);q.gone();
@@ -353,8 +386,9 @@ def bridge():
     end = text.index('#endif\n/* EXP1822: one replay and its submission', start)
     free = re.search(r'static void FreeViewportSets\(.*?\n\}\n', text, re.S).group(0)
     tiles = text[text.index('struct AgxTileEmit {'):text.index("/* C53 T2D: D3D12_PACKED_MIP_INFO's")]
+    listed = re.search(r'static void QueueListed\(.*?\n\}\n', text, re.S).group(0)
     destroy = re.search(r'static VOID APIENTRY DestroyCommandQueue\(.*?\n\}\n', text, re.S).group(0)
-    return heap_ranges.lists(text) + free + tiles + destroy + text[start:end]
+    return heap_ranges.lists(text) + free + tiles + listed + destroy + text[start:end]
 
 
 def device_error():
@@ -395,6 +429,10 @@ class QueueIngress(unittest.TestCase):
     def test_dormant_without_a_foreign_texture(self):
         self.run_model('dormant')
 
+    def test_ends_without_the_worker(self):
+        self.run_model('unborn')   # DllMain: what the worker would have dropped is dropped
+        self.run_model('killed')   # process exit: the worker died inside its own lock
+
     def test_off_word(self):
         self.run_model('dormant', 'foreign', switch='0')
 
@@ -412,6 +450,8 @@ class QueueIngress(unittest.TestCase):
                         present.index('AgxD3d12OwnerPreparePresent('))
         opened = body('static HRESULT APIENTRY OpenHeapAndResource(')
         self.assertLess(opened.index('if (FAILED(hr)) return hr;'), opened.index('InterlockedIncrement(&g_foreign_textures);'))
+        admit = body('static HRESULT IngressAdmit(')
+        self.assertLess(admit.index('AgxD3d12OwnerDeferredWork('), admit.index('IngressSignalGpu('))
         # the one call of the runtime's error callback is SetDeviceError's
         self.assertEqual(text.count('->pfnSetErrorCb('), 1)
 
