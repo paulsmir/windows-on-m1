@@ -115490,3 +115490,12 @@ EXP3446 HARDWARE ACTUAL 2026-12-29T18:50:45Z: INCOMPLETE by a mistake of the ben
 - The short GravityMark never began: its settle was still waiting when the owner decided that only sound is tested until sound is on at every start.
 - MISTAKE: at 18:49Z I stopped the background task of that wait. The same task had started the launcher, so the stop signal reached run_uefi.py too and the host rebooted the Air; full.log has HOST CONTROL and no Windows reset. Windows went down without a shutdown. Nothing was playing, SpeakerProtection was 0. No fault of m1n1, of a driver or of Windows.
 - Rule from now on: a boot is started in its own session, a task that started a boot is never stopped. The GravityMark of step 1 of BRIGHT-POWER-MARK stays open for later. Next: EXP3449, the same images again, for run 1 of the speakers.
+
+EXP3449 HARDWARE BEFORE 2026-12-29T18:51:31Z:
+Start from the proxy for run 1 of the speakers. m1n1 84fc405e + Mu MUWLANAUDSPK002 6952e63b, AP GPIO filter on, GPU 30.0.3140.0, not the standing package (that stays 30.0.3137.0), the three display values absent. AppleAudio 0.1.20.40 still installed, SpeakerProtection 0, no sound.
+SINGLE VARIABLE: none new against EXP3446, the same images and packages. EXP3446 was stopped by the host, a mistake of the bench, so Windows went down without a shutdown. HYPOTHESIS: the start is as clean as EXP3446.
+WHY THIS HYPOTHESIS: 1. EXP3446 passed all checks with the same set; 2. nothing was being installed when it was stopped; 3. earlier hard stops came back clean.
+WINDOWS CONTRACT / AGX-ASAHI CONTRACT / TRANSLATION: unchanged. WHAT IS STILL UNKNOWN: whether the hard stop left a pending start of the GPU driver.
+WHY 84fc405e: decision of the architect 2026-12-29, run 1 goes on the firmware that would stay; same guard code as 3814a7f9.
+STOP: GPU problem code, a reset, events of ACPI, WHEA or BugCheck. RECOVERY: standing pair 750619fa + 170a91b4.
+- Launcher launch-kbd3449.sh sha256 edba087ce629daf0 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 84fc405e6f863acc1077ad1656572fa8e55d3e2e16908c258bd10fb847bf7d4e; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 3b023fcf0.
