@@ -115360,3 +115360,11 @@ EXP3435 HARDWARE ACTUAL 2026-12-29T15:59:46Z: INCOMPLETE, stopped in A5 at 15:58
 - Two values above the limits of A3 and A4, already in A1 and A2 without load: 1. the whole DPC 77 us in A1, 184 us in A2 (limit 100), its work without the wait for the lock 69 us, so the rest is waiting for StreamLock; 2. blocks not known 33.3 percent in A1 (750 of 2250), 31.1 in A2 (1198 of 3850), 31.4 at the stop (1362 of 4342).
 - During the stop the mute was confirmed, but amps_down read 0 because the muted sound still played; the player was ended after that. End: SpeakerProtection 0, no speaker endpoint, no Windows reset.
 - Evidence: EXP3427-vis/evidence/q42.
+
+EXP3437 HARDWARE BEFORE 2026-12-29T16:01:04Z: AppleAudio 0.1.20.40, rest of part A, MUTED, same boot EXP3427-vis and same installed driver as EXP3435, GPU 30.0.3137.0, the STANDING package. Ruling of the architect 2026-12-29.
+- CHANGE OF METHOD in A5: pnputil /restart-device three times while a muted sound plays, in place of disable and enable, which Windows refuses for this device. A restart stops and starts the device, and that ends the thread. It does not count as a test of disable or removal; that stays open.
+- Hypothesis: the thread ends and starts again with the device, back within 10 s each time, the next muted start plays, no fault, m1n1 counters 0; A6, A6b, A6c, A3 and A4 pass as with 0.1.19.40. SINGLE VARIABLE against EXP3430: the audio driver.
+- WHY THIS HYPOTHESIS: 1. A0 to A2 passed in EXP3435; 2. the device was restarted four times today without a stream and came back; 3. the source joins the thread at the end of the device.
+- STOP in A5: refused, a reboot asked for, not back within 10 s; no second try. Other stops as in EXP3435. A Windows reset: the dump first.
+- Report, no stop: the whole DPC above 100 us makes A3 and A4 not passed, with the split with and without the lock; share of blocks not known for A3 and A4.
+- Muted twice, read back after every restart before the next sound. Kit KIT-SPK43, sums bb57fdf15b025eed, dry run on recordings passes, 8 fault cases judged as intended. RECOVERY as in EXP3435. Evidence: EXP3427-vis/evidence/q43.
