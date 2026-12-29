@@ -115100,3 +115100,5 @@ EXP3421 NOTE (2026-12-29T12:09:06Z, STOP: the machine reset by itself in round B
 - Before the round all was as wanted: SHORTS_CHECK starts=7 run=7, volume code 200 only, grants 7 drops 7, m1n1 violations, link_faults, expiries 0, SOCPS and dram as before.
 - The kit could not end: SpeakerProtection stands at 1, the display timeout of Windows at 60 s, the short sounds were muted. The amplifiers are off, m1n1 holds the line low at a boot.
 - No repeat. Evidence: EXP3419-vis/full.log, evidence/watch.log, evidence/q21. Next: read the event log and the dump at the next boot, on the word of the architect.
+
+EXP3421 NOTE (2026-12-29T12:09:35Z, correction to the last note, which left open whether it was a crash): the reset stack equals those of EXP3317-vis (ended by the bugcheck of EXP3322, Vulkan draw 1) and, in its first six frames, EXP3193-std (bugcheck while a package was removed). No ordered restart in the logs of EXP3100 to EXP3419 has it. So Windows stopped with a bugcheck, about 18 to 23 s after the display timeout went from never to 60 s. Code and driver at fault are not known; the same stack only names the common reset path.
