@@ -115528,3 +115528,5 @@ EXP3445 HARDWARE NOTE 2026-12-29T19:50:14Z: the stop of PAUSES is a fault of the
 - New condition, fixed before the repeat: counts=1 reason=OK, and as differences over the step exactly 41 RUN, 41 PAUSE, 41 capture starts and 41 stops, one stream, its buffer back, doubts 0, rests 0, mute on throughout. Any other number is a stop.
 - Second mistake, of my kit, found before the repeat by reading: the count before the step was taken from the stream receipt of the driver start before (301, STALE). The copy KIT-SPK46B starts from 0 then and asks at the end that the receipts are of this start. The rest of the kit is unchanged. Kit sums 7ba6e430648e180f.
 - After CPU and GM have passed: PAUSES once more with the hard end, SWEEP, DEVICE, WINDOWS. Muted.
+
+EXP3445 HARDWARE CORRECTION 2026-12-29T19:50:49Z: the kit sums of KIT-SPK46B in the note before (7ba6e430648e180f) left out the two files of its judge folder. Sealed again with all 27 files before any use, no file changed: 1b21741bbdfc094c.
