@@ -115250,3 +115250,8 @@ EXP3430 HARDWARE BEFORE 2026-12-29T13:49:04Z: AppleAudio 0.1.19.40, part A of SP
 - Kit KIT-SPK36, sums 300c6dabf717de92, parta.sh ff1c679cbc8f3c27. AppleAudio.sys 42755e69fd7bfeadeb055079b4a21e793aaf6a6a245d4610f857c17895dfde8a. Simulated with recordings of EXP3420: good run passes, eight planted faults stop. Beat check PASS.
 - EXPECTED: A0 to A3c pass, 8 ranges, 300 closes with status 0. STOP: bugcheck (dump first, machine left alone), fault, doubt, lost grant, timer above 20000 us, growth of the m1n1 counters, mute or slider not read back. RECOVERY: SpeakerProtection 0 and restart of the audio device; package removal; 750619fa + 170a91b4.
 - Not tested by it: headphones, microphone, special pool (A4 waits for the owner), display off (part B). Evidence: EXP3427-vis/evidence/q41.
+
+EXP3430 HARDWARE NOTE 2026-12-29T13:51:35Z: A0 passed at 13:50:17Z with KIT-SPK36, then A1 stopped at 13:50:44Z by a mistake of the kit, before anything played (played_ms=0, reason STOP_ASKED).
+- Mistake: the kit sent spk mute once more between prep and the run. This command also leaves the sign that asks a run to stop, so the run ended itself. The simulation did not know this side effect; it does now, and shows the same stop with the old kit.
+- No sound, no driver value, doubt, lost grant, fault or m1n1 counter was involved. Receipts were saved, SpeakerProtection 0, device restarted.
+- Restart 1 of at most 2 of this step, under the standing rule of the architect for muted steps: KIT-SPK37, sums 2c1a992ca17063fb, starts at A1. Mute and slider are read back after prep as before, only the second mute command is gone. No condition is loosened. Simulated: good run passes, eight planted faults stop.
