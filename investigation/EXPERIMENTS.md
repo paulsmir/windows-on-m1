@@ -115660,3 +115660,10 @@ EXP3450 HARDWARE NOTE 2026-12-29T23:13:45Z: music with bass at -40 dB, everyday 
 - The owner made three pauses, one reached the driver: capture starts 2, pauses 1. A short pause can leave the stream open; no repeat, 41 muted pauses passed in run 1.
 - Reports: SpkLock held 34923 us once (event), whole DPC 324 us, receipts lost 1.
 - NEXT if the owner wants: display off, sleep, volume keys; then 0.1.23.40 back, muted.
+
+EXP3450 HARDWARE NOTE 2026-12-29T23:32:32Z: visit complete on 0.1.24.40 at -40 dB, display off, sleep and volume keys all PASS (23:18:37Z to 23:29:40Z). Accepted by the architect.
+- doubts, faults, revokes, lost grants 0 in every step. Display off 58 s, sound data 1279 ms after the wake, the owner heard the music go on. Sleep by the power button off 43 s, 1495 ms after the wake; the player stayed paused until the owner pressed play, then the sound was there at once. Keys: volume codes 0x50 to 0x53 and 0xc8, the sound followed.
+- REPORT, new: level not known 0 % at the end of the music step, 14 % after display off, 13.6 % after sleep, 27.1 % after the keys, without load or a game. Question is with the audio line.
+- The owner sees the taskbar flicker on the volume keys, GPU 3140.
+- STOP at 23:30:33Z in the closing step off: mistake of the kit operator, the owner was not asked to stop the music, so the grant stayed open and m1n1 was not asked. Endpoint muted and confirmed all the time, SpeakerProtection written 0, no driver value involved. The closing step runs again once the music is off.
+- judge-Vb.txt NOT PASSED stays; the correction of the audio line lies beside it, sha256 c61362de0f8a7250482f09cc32aa89f07ef89246e8784b868a95f9c96206fcce.
