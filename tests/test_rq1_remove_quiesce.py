@@ -51,6 +51,13 @@ OWNERS = {
     ("backend_platform_windows.c", "runtime->JobPollTimer = ExAllocateTimer"): "AdmissionPlatformRuntimeQuiesce",
     ("render_call_correlation_windows.c", "IoAllocateWorkItem(Context->PhysicalDeviceObject)"):
         "AdmissionRenderCorrelationStopWindows",
+    # The external display is a layer in front of the panel's DDI: it ends its
+    # own before the call goes on (test_external_display_ends_first).
+    ("display_ext_pipe_windows.c", "KeInitializeDpc(&unit->Dpc"): "DexUnitStop",
+    ("display_ext_pipe_windows.c", "KeInitializeDpc(&unit->TimerDpc"): "DexUnitStop",
+    ("display_ext_pipe_windows.c", "KeInitializeTimer(&unit->Timer)"): "DexUnitStop",
+    ("display_ext_pipe_windows.c", "unit->Tick = ExAllocateTimer"): "DexUnitStop",
+    ("display_ext_pipe_windows.c", "PsCreateSystemThread(&thread"): "DexUnitStop",
 }
 # Not in the production G3 build (APPLE_AGX_SUBMIT_QUALIFICATION only); its
 # owner is AdmissionPlatformDestroy's output-thread stop.
@@ -166,6 +173,30 @@ class RemoveQuiesce(unittest.TestCase):
         for token in ("Stopping", "KeCancelTimer", "KeFlushQueuedDpcs", "WorkPending",
                       "AdmissionPoolParallelJoin"):
             self.assertIn(token, pool)
+
+    def test_external_display_ends_first(self):
+        """RemoveDevice of the layer ends every pipe before the panel's code, which
+        may refuse, is called; and the end cancels and waits."""
+        windows = (SRC / "display_ext_windows.c").read_text()
+        pipe = (SRC / "display_ext_pipe_windows.c").read_text()
+        self.assertIn("Initialization->DxgkDdiRemoveDevice = DexRemoveDevice;", windows)
+        remove = function_body(windows, "DexRemoveDevice")
+        order = [remove.index(t) for t in ("EndPipes(a)", "FreePipes(a)",
+                                           "DexPanel->DxgkDdiRemoveDevice(Context)")]
+        self.assertEqual(order, sorted(order))
+        self.assertNotIn("return", remove[:order[2]])
+        end = function_body(windows, "EndPipes")
+        self.assertIn("i < units", end)
+        self.assertIn("DexUnitStop(a->Unit[i])", end)
+        stop = function_body(pipe, "DexUnitStop")
+        order = [stop.index(t) for t in ("DexUnitEnd(Unit, 0)", "OsWaitInterrupt(Unit)",
+                                         "KeCancelTimer(&Unit->Timer)",
+                                         "ExDeleteTimer(tick, TRUE, TRUE, NULL)",
+                                         "KeFlushQueuedDpcs()")]
+        self.assertEqual(order, sorted(order))
+        wait = function_body(pipe, "DexUnitEnd")
+        self.assertIn("KeWaitForSingleObject(Unit->Thread", wait)
+        self.assertIn("Until == 0 ? NULL", wait)  # 0: no limit
 
     def test_timeout_pins_the_image(self):
         quiesce = function_body((ROOT / LIFECYCLE).read_text(), "AdmissionRemoveQuiesce")
