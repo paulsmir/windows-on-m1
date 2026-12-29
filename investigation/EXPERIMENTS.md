@@ -115209,3 +115209,10 @@ WINDOWS CONTRACT: Windows takes the memory ranges of APPL0006 from _CRS at start
 EXPECTED: mark 0x53445a05, APPL0006 with 8 memory ranges, 64 maps and 15 routes as EXP3422, preflight with --mark and --log PASS. Boot contract, GPU without a problem code, Wi-Fi, display, keyboard and input as usual. The resource list is read from the present device by the configuration manager.
 STOP: bugcheck, hang, a load that is not emulated, Unmapped IPA, another mark, another number of ranges. RECOVERY: 750619fa + 170a91b4 with LCV2-pc-81c450e2 and no filter.
 - Launcher launch-kbd3427.sh sha256 a8f2d65bb9fd1949 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 3814a7f98cbc5d5816674175f928ce091a00b4254593809a015480d9da8e6442; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 7e1eec745.
+
+EXP3427 HARDWARE ACTUAL 2026-12-29T12:51:00Z: CONFIRMED, start c passed, all checks of KIT-MARK4 good.
+- Times: kit 12:48:29Z, guest up 12:49:47Z, end of the checks 12:51:00Z.
+- APPL0006: RES boot mem=8 
+RES boot memlar. Mark lines in the m1n1 log: [0x53445a05]. Maps and routes: 64/15, contract without another difference.
+- GPU 3137 without a problem code, display output, keyboard, input, cable network and Wi-Fi (SSH over Wi-Fi) alive. No bugcheck, no load that is not emulated, no Unmapped IPA. No sound, no audio package.
+- Evidence: EXP3427-vis/evidence, chain3427.log. Verdict: confirmed.
