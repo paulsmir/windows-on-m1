@@ -198,8 +198,144 @@ static void test_j313_descriptor(void)
     CHECK(memcmp(out, eject, sizeof(eject)) == 0);
 }
 
+/* ---- media keys on the function row ---- */
+
+static uint8_t media_descriptor[sizeof(j313) + AI_MEDIA_COLLECTION_SIZE];
+
+static bool step(const struct ai_media_map *m, struct ai_media_state *st, bool first,
+                 int fn, uint8_t k0, uint8_t k1, uint8_t *out, uint8_t *consumer)
+{
+    uint8_t in[10] = {0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+
+    in[3] = k0;
+    in[4] = k1;
+    in[9] = (uint8_t)(fn ? 0x02 : 0x00);
+    memset(consumer, 0xEE, AI_MEDIA_REPORT_SIZE);
+    return ai_media_process(m, st, first, in, sizeof(in), out, consumer);
+}
+
+static bool sent(const struct ai_media_map *m, const uint8_t *c, unsigned usage)
+{
+    return c[0] == m->report_id && c[1] == (usage & 0xFFu) && c[2] == (usage >> 8);
+}
+
+static void test_media_descriptor(void)
+{
+    struct ai_media_map m;
+    struct ai_hid_input_contract before, after;
+    size_t n;
+    unsigned id;
+    uint8_t no_ids[sizeof(bitmap_like)];
+    uint8_t room[256];
+
+    n = ai_media_descriptor_build(j313, sizeof(j313), media_descriptor,
+                                  sizeof(media_descriptor), &m);
+    CHECK(n == sizeof(media_descriptor) && m.valid);
+    CHECK(memcmp(media_descriptor, j313, sizeof(j313)) == 0);
+    /* An id the keyboard does not use (1, 0x52, 9 and 0x3F are taken). */
+    CHECK(m.report_id != 0 && m.report_id != 1 && m.report_id != 0x52 &&
+          m.report_id != 9 && m.report_id != 0x3F);
+    /* Consumer page, Consumer Control, balanced collection. */
+    CHECK(media_descriptor[sizeof(j313)] == 0x05 && media_descriptor[sizeof(j313) + 1] == 0x0C);
+    CHECK(media_descriptor[sizeof(j313) + 2] == 0x09 && media_descriptor[sizeof(j313) + 3] == 0x01);
+    CHECK(media_descriptor[sizeof(media_descriptor) - 1] == 0xC0);
+    CHECK(ai_hid_input_contract_parse(j313, sizeof(j313), &before) == AI_OK);
+    CHECK(ai_hid_input_contract_parse(media_descriptor, n, &after) == AI_OK);
+    for (id = 0; id < AI_HID_REPORT_ID_CAPACITY; id++)
+        CHECK(after.bytes_by_id[id] ==
+              (id == m.report_id ? AI_MEDIA_REPORT_SIZE : before.bytes_by_id[id]));
+
+    CHECK(ai_media_descriptor_build(j313, sizeof(j313), media_descriptor,
+                                    sizeof(media_descriptor) - 1, &m) == 0 && !m.valid);
+    memcpy(no_ids, bitmap_like, sizeof(no_ids));
+    CHECK(ai_media_descriptor_build(no_ids, sizeof(no_ids), room, sizeof(room), &m) == 0);
+    CHECK(!m.valid);
+    CHECK(ai_media_descriptor_build(NULL, 0, room, sizeof(room), &m) == 0 && !m.valid);
+}
+
+static void test_media_keys(void)
+{
+    static const struct { uint8_t key; unsigned usage; } keys[] = {
+        {0x3A, 0x70}, {0x3B, 0x6F}, {0x43, 0xE2}, {0x44, 0xEA}, {0x45, 0xE9}};
+    struct ai_media_map m;
+    struct ai_media_state st;
+    uint8_t out[10], c[AI_MEDIA_REPORT_SIZE];
+    size_t i;
+    int first;
+
+    ai_media_descriptor_build(j313, sizeof(j313), media_descriptor,
+                              sizeof(media_descriptor), &m);
+    for (first = 0; first < 2; first++) {
+        for (i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+            memset(&st, 0, sizeof(st));
+            /* media key: one press, no repeat while held, one release */
+            CHECK(step(&m, &st, first, !first, keys[i].key, 0x04, out, c));
+            CHECK(sent(&m, c, keys[i].usage));
+            CHECK(out[3] == 0 && out[4] == 0x04);
+            CHECK(!step(&m, &st, first, !first, keys[i].key, 0x04, out, c));
+            CHECK(!step(&m, &st, first, first, keys[i].key, 0, out, c)); /* Fn changes */
+            CHECK(out[3] == 0);
+            CHECK(step(&m, &st, first, first, 0, 0, out, c) && sent(&m, c, 0));
+            /* the other Fn state: a plain F-key */
+            CHECK(!step(&m, &st, first, first, keys[i].key, 0, out, c));
+            CHECK(out[3] == keys[i].key);
+            CHECK(!step(&m, &st, first, !first, keys[i].key, 0, out, c));
+            CHECK(out[3] == keys[i].key);
+            CHECK(!step(&m, &st, first, first, 0, 0, out, c));
+        }
+        /* F5/F6 are never touched here. */
+        memset(&st, 0, sizeof(st));
+        CHECK(!step(&m, &st, first, !first, 0x3E, 0x3F, out, c));
+        CHECK(out[3] == 0x3E && out[4] == 0x3F);
+    }
+}
+
+static void test_media_overlap_and_bounds(void)
+{
+    struct ai_media_map m;
+    struct ai_media_state st;
+    uint8_t in[10] = {0x01, 0, 0, 0x43, 0, 0, 0, 0, 0, 0x02};
+    uint8_t out[10], c[AI_MEDIA_REPORT_SIZE];
+
+    ai_media_descriptor_build(j313, sizeof(j313), media_descriptor,
+                              sizeof(media_descriptor), &m);
+    memset(&st, 0, sizeof(st));
+    CHECK(step(&m, &st, false, 1, 0x44, 0, out, c) && sent(&m, c, 0xEA));
+    CHECK(step(&m, &st, false, 1, 0x44, 0x45, out, c) && sent(&m, c, 0xE9));
+    CHECK(out[3] == 0 && out[4] == 0);
+    CHECK(!step(&m, &st, false, 1, 0x45, 0, out, c));      /* older key released */
+    CHECK(step(&m, &st, false, 1, 0, 0, out, c) && sent(&m, c, 0));
+
+    /* Too many keys (ErrorRollOver in every slot) says nothing about a held
+     * key: mute must not toggle a second time when the keys are back. */
+    memset(&st, 0, sizeof(st));
+    CHECK(step(&m, &st, false, 1, 0x43, 0, out, c) && sent(&m, c, 0xE2));
+    memset(in + 3, 0x01, 6);
+    CHECK(!ai_media_process(&m, &st, false, in, sizeof(in), out, c));
+    CHECK(memcmp(in, out, sizeof(in)) == 0);
+    CHECK(!step(&m, &st, false, 1, 0x43, 0, out, c));
+
+    /* Other report id, truncated report, invalid map: pass unchanged. */
+    memset(&st, 0, sizeof(st));
+    memset(in, 0, sizeof(in));
+    in[0] = 0x52;
+    in[3] = 0x43;
+    in[9] = 0x02;
+    CHECK(!ai_media_process(&m, &st, false, in, sizeof(in), out, c));
+    CHECK(memcmp(in, out, sizeof(in)) == 0);
+    in[0] = 0x01;
+    CHECK(!ai_media_process(&m, &st, false, in, 5, out, c));
+    CHECK(memcmp(in, out, 5) == 0);
+    m.valid = false;
+    CHECK(!ai_media_process(&m, &st, true, in, sizeof(in), out, c));
+    CHECK(memcmp(in, out, sizeof(in)) == 0);
+}
+
 int main(void)
 {
+    test_media_descriptor();
+    test_media_keys();
+    test_media_overlap_and_bounds();
     test_j313_descriptor();
     test_parse();
     test_array_process();

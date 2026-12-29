@@ -312,3 +312,132 @@ int ai_hotkey_process(const struct ai_hotkey_map *map, struct ai_hotkey_state *s
         key_scrub(map, report, length, AI_HOTKEY_USAGE_F6, &map->f6, out);
     return step;
 }
+
+/* ---- media keys on the function row ---- */
+
+static const struct {
+    uint8_t key;                    /* keyboard page usage of the F-key */
+    uint16_t usage;                 /* Consumer page usage sent to Windows */
+} ai_media_keys[AI_MEDIA_KEY_COUNT] = {
+    { 0x3Au, 0x0070u },             /* F1:  Display Brightness Decrement */
+    { 0x3Bu, 0x006Fu },             /* F2:  Display Brightness Increment */
+    { 0x43u, 0x00E2u },             /* F10: Mute */
+    { 0x44u, 0x00EAu },             /* F11: Volume Decrement */
+    { 0x45u, 0x00E9u },             /* F12: Volume Increment */
+};
+
+#define AI_MEDIA_FIRST_KEY 0x3Au    /* F1 */
+#define AI_MEDIA_LAST_KEY 0x45u     /* F12 */
+#define AI_MEDIA_ID_OFFSET 7u       /* of the report id in the collection */
+#define AI_KEY_ERROR_ROLLOVER 0x01
+
+static const uint8_t ai_media_collection[AI_MEDIA_COLLECTION_SIZE] = {
+    0x05, 0x0C,                     /* Usage Page (Consumer) */
+    0x09, 0x01,                     /* Usage (Consumer Control) */
+    0xA1, 0x01,                     /* Collection (Application) */
+    0x85, 0x00,                     /*   Report ID (filled in) */
+    0x15, 0x00,                     /*   Logical Minimum (0) */
+    0x26, 0xFF, 0x03,               /*   Logical Maximum (0x3FF) */
+    0x19, 0x00,                     /*   Usage Minimum (0) */
+    0x2A, 0xFF, 0x03,               /*   Usage Maximum (0x3FF) */
+    0x75, 0x10,                     /*   Report Size (16) */
+    0x95, 0x01,                     /*   Report Count (1) */
+    0x81, 0x00,                     /*   Input (Data, Array, Absolute) */
+    0xC0                            /* End Collection */
+};
+
+/* True when any item of a well-formed descriptor declares this report id. */
+static bool report_id_used(const uint8_t *d, size_t length, uint8_t id)
+{
+    size_t pos = 0;
+
+    while (pos < length) {
+        size_t size = d[pos] & 3u;
+
+        if (size == 3)
+            size = 4;
+        if ((d[pos] & 0xFCu) == 0x84u && size != 0 && pos + 1 < length &&
+            d[pos + 1] == id)
+            return true;
+        pos += 1 + size;
+    }
+    return false;
+}
+
+size_t ai_media_descriptor_build(const uint8_t *descriptor, size_t length, uint8_t *out,
+                                 size_t capacity, struct ai_media_map *map)
+{
+    uint32_t id;
+
+    if (!map)
+        return 0;
+    AI_MEMSET(map, sizeof(*map));
+    if (!out || capacity < AI_MEDIA_COLLECTION_SIZE ||
+        length > capacity - AI_MEDIA_COLLECTION_SIZE ||
+        ai_hotkey_map_from_descriptor(descriptor, length, &map->keys) != AI_HOTKEY_OK)
+        return 0;
+    if (!map->keys.uses_report_ids || !map->keys.keys.present ||
+        map->keys.keys.usage_min > AI_MEDIA_FIRST_KEY ||
+        map->keys.keys.usage_max < AI_MEDIA_LAST_KEY)
+        return 0;
+    for (id = 1; id < AI_HID_REPORT_ID_CAPACITY; id++)
+        if (!report_id_used(descriptor, length, (uint8_t)id))
+            break;
+    if (id == AI_HID_REPORT_ID_CAPACITY)
+        return 0;
+    AI_MEMCPY(out, descriptor, length);
+    AI_MEMCPY(out + length, ai_media_collection, AI_MEDIA_COLLECTION_SIZE);
+    out[length + AI_MEDIA_ID_OFFSET] = (uint8_t)id;
+    map->report_id = (uint8_t)id;
+    map->valid = true;
+    return length + AI_MEDIA_COLLECTION_SIZE;
+}
+
+bool ai_media_process(const struct ai_media_map *map, struct ai_media_state *state,
+                      bool media_first, const uint8_t *report, size_t length,
+                      uint8_t *out, uint8_t consumer_report[AI_MEDIA_REPORT_SIZE])
+{
+    uint16_t active;
+    uint32_t i;
+    bool fn;
+
+    if (!report || !out || length == 0)
+        return false;
+    AI_MEMCPY(out, report, length);
+    if (!map || !state || !consumer_report || !map->valid ||
+        !report_matches(&map->keys, map->keys.keys.report_id, report, length) ||
+        ai_hotkey_field_value(&map->keys, &map->keys.fn, report, length) < 0)
+        return false;
+    /* Too many keys down: the slots do not tell which, keep the state. */
+    if (array_has(&map->keys, report, length, AI_KEY_ERROR_ROLLOVER, NULL))
+        return false;
+    fn = read_bit(&map->keys, &map->keys.fn, report, length);
+    active = state->active;
+    for (i = 0; i < AI_MEDIA_KEY_COUNT; i++) {
+        uint8_t bit = (uint8_t)(1u << i);
+
+        if (!array_has(&map->keys, report, length, ai_media_keys[i].key, NULL)) {
+            if ((state->swallowed & bit) != 0 && state->active == ai_media_keys[i].usage &&
+                active == state->active)
+                active = 0;
+            state->down = (uint8_t)(state->down & ~bit);
+            state->swallowed = (uint8_t)(state->swallowed & ~bit);
+            continue;
+        }
+        /* Fn decides at the press; the key keeps that meaning until released. */
+        if ((state->down & bit) == 0 && fn != media_first) {
+            state->swallowed = (uint8_t)(state->swallowed | bit);
+            active = ai_media_keys[i].usage;
+        }
+        state->down = (uint8_t)(state->down | bit);
+        if ((state->swallowed & bit) != 0)
+            (void)array_has(&map->keys, report, length, ai_media_keys[i].key, out);
+    }
+    if (active == state->active)
+        return false;
+    state->active = active;
+    consumer_report[0] = map->report_id;
+    consumer_report[1] = (uint8_t)(active & 0xFFu);
+    consumer_report[2] = (uint8_t)(active >> 8);
+    return true;
+}

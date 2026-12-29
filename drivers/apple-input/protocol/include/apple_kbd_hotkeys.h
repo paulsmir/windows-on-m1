@@ -75,4 +75,46 @@ int ai_hotkey_process(const struct ai_hotkey_map *map,
                       struct ai_hotkey_state *state,
                       const uint8_t *report, size_t length, uint8_t *out);
 
+/*
+ * Media keys on the function row.  The built-in keyboard reports F1..F12 as
+ * plain keyboard usages plus the Fn field; its own Consumer collection has
+ * only transport keys.  The driver therefore adds one Consumer Control
+ * collection to the descriptor it gives Windows and turns these keys into
+ * Consumer usages (layout of the Microsoft display-brightness sample: one
+ * 16-bit array item, 0 = released, one usage at a time, no key repeat).
+ *   F1 / F2        display brightness down / up
+ *   F10 / F11 / F12  mute / volume down / volume up
+ * Only keyboards with an array key field that covers F1..F12, an Fn field and
+ * report ids are supported; otherwise nothing is added and nothing changes.
+ */
+#define AI_MEDIA_KEY_COUNT 5u
+#define AI_MEDIA_COLLECTION_SIZE 25u
+#define AI_MEDIA_REPORT_SIZE 3u       /* report id, usage low, usage high */
+
+struct ai_media_map {
+    bool valid;
+    uint8_t report_id;                /* free id used by the added collection */
+    struct ai_hotkey_map keys;
+};
+
+struct ai_media_state {
+    uint8_t down;                     /* bit per key, as in the raw report */
+    uint8_t swallowed;                /* taken as media key until released */
+    uint16_t active;                  /* usage last sent, 0 = released */
+};
+
+/* Copy 'descriptor' and append the Consumer collection.  Returns the new
+ * length, or 0 when the keyboard is not supported or 'capacity' is too small
+ * (then map->valid is false and the original descriptor must be used). */
+size_t ai_media_descriptor_build(const uint8_t *descriptor, size_t length,
+                                 uint8_t *out, size_t capacity,
+                                 struct ai_media_map *map);
+
+/* Process one raw keyboard report; 'out' gets the report to forward.  With
+ * media_first the keys are media keys without Fn and F-keys with Fn; else the
+ * reverse.  Returns true when consumer_report must be sent to Windows. */
+bool ai_media_process(const struct ai_media_map *map, struct ai_media_state *state,
+                      bool media_first, const uint8_t *report, size_t length,
+                      uint8_t *out, uint8_t consumer_report[AI_MEDIA_REPORT_SIZE]);
+
 #endif

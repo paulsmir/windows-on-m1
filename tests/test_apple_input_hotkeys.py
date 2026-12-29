@@ -19,6 +19,7 @@ class AppleInputHotkeyTests(unittest.TestCase):
                 "-I", str(PROTOCOL / "include"),
                 str(PROTOCOL / "tests" / "apple_kbd_hotkeys_test.c"),
                 str(PROTOCOL / "src" / "apple_kbd_hotkeys.c"),
+                str(PROTOCOL / "src" / "apple_hid_contract.c"),
                 "-o", str(output),
             ], check=True, cwd=ROOT)
             result = subprocess.run([str(output)], check=True, text=True,
