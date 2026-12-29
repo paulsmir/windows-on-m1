@@ -115515,3 +115515,6 @@ EXP3445 HARDWARE BEFORE 2026-12-29T19:28:03Z: run 1 of the speakers, AppleAudio 
 - Stop: a doubt, a fault, a rest after three doubts, a lost grant, past the lease, a restart of the capture, missing sense data, a buffer not given back, a mute that does not read back, growth of the m1n1 counters, a reset that was not ordered.
 - Recovery: mute, receipts first, SpeakerProtection 0, restart of the audio device; way back to the standing set by one restart from the Mac. Evidence: EXP3449-vis/evidence/run1.
 - The older package 0.1.20.40 leaves the driver store after the install, by the order of one audio package at a time; its folder stays on the Mac.
+
+EXP3445 HARDWARE NOTE 2026-12-29T19:31:11Z: first start stopped at 19:29:23Z before step 0 by a mistake of the kit. It read the file properties from a folder that no longer exists, so they came back empty. The driver 0.1.23.40 was installed and running with the right hash; 0.1.20.40 has left the driver store.
+- No sound, no stream, no driver value, no doubt, no grant and no m1n1 counter was involved. Corrected: the properties are read from the driver file that runs; read back right by hand. No condition is looser. First restart of two under the standing rule of the architect. Kit sums now 9a14f48de5c36f4e.
