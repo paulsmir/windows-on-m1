@@ -413,6 +413,9 @@ void (*AgxWin32TileLayoutHook)(const uint32_t *values, unsigned count);
  * conflict mask, reads, writes} per submitted batch (MSVC only, like the
  * render trace: the host models extract the submit bodies alone). */
 void (*AgxWin32BatchDepsHook)(const uint32_t *values, unsigned count);
+/* PASS-END receipt-only (agx_win32_pass_end.h): every submitted render batch,
+ * the reason of its flush and its framebuffer key. NULL: nothing is built. */
+void (*AgxWin32PassEndHook)(const uint32_t *values, unsigned count);
 /* N4c-v4 receipt-only: measure-batch-deps-exact (agx_win32_batch_deps.h
  * AgxWin32BatchExactCommit, AGX_WIN32_BATCH_EXACT_VALUES values) of every
  * submitted batch, only with the OV2 cross-lead feature; the owner keeps
@@ -443,6 +446,7 @@ unsigned (*AgxWin32RenderTaHook)(unsigned prelude);
 extern volatile unsigned AgxWin32Ov5Feature;
 #ifdef _MSC_VER
 #include "agx_win32_batch_deps.h"
+#include "agx_win32_pass_end.h"
 static AGX_WIN32_BATCH_DEPS batch_deps;
 static AGX_WIN32_BATCH_EXACT batch_exact;
 static void note_batch_deps(struct agx_batch *batch, unsigned kind) {
@@ -1305,6 +1309,11 @@ int AgxWin32AsahiBatchFinish(struct agx_batch *batch,
     (void)AgxWin32BatchKindHook(1u | (batch->cdm.bo ? 0x100u : 0u) | agx_win32_fold_kind(batch) |
                                 agx_win32_fold_seal_kind(batch));
   note_batch_deps(batch,1u);
+  if(AgxWin32PassEndHook) {
+    uint32_t values[AGX_WIN32_PASS_END_VALUES];
+    const unsigned count_values=agx_win32_pass_end_values(batch,values);
+    AgxWin32PassEndHook(values,count_values);
+  }
 #endif
   capture_native_refs(batch);
   capture_compute_addresses(batch,compute);

@@ -1069,6 +1069,7 @@ AgxWin32AsahiScreenCreate(AGX_WIN32_ASAHI_BACKEND *backend, AGX_WIN32_SCREEN *wi
     project_compile_outside(out,save)
     project_pass_store(out,save)
     project_wait_timing(out,save)
+    project_pass_end(out,save)
 
 
 def project_query_timeline(out, save):
@@ -1930,3 +1931,28 @@ def project_wait_timing(out, save):
                 '   agx_sync_batch_for_reason(ctx, batch, "Too many batches");\n'
                 '   AgxWin32WaitEnd(slot_wait);')
         save(path, text)
+
+
+def project_pass_end(out, save):
+    """PASS-END (agx_win32_pass_end.h, receipt only): the reason a flush function was given, for its length.
+
+    Set on entry and restored on every exit, so a flush asked for an idle batch leaves nothing behind and a flush without
+    a reason names none. One pointer load and two stores per call; nothing reads it unless the receipt is on.
+    """
+    hp = 'src/gallium/drivers/asahi/agx_state.h'
+    h = (out/hp).read_text()
+    h = replace(h, '   struct agx_query *windows_retired_queries;\n',
+                '   struct agx_query *windows_retired_queries;\n   const char *windows_flush_cause;\n')
+    save(hp, h)
+    path = 'src/gallium/drivers/asahi/agx_batch.c'
+    text = (out/path).read_text()
+    for name in ('agx_flush_all', 'agx_sync_all', 'agx_flush_batch_for_reason', 'agx_sync_batch_for_reason',
+                 'agx_flush_readers_except', 'agx_flush_writer_except'):
+        a, b = function(text, name)
+        original = text[a+1:b-1]
+        if re.search(r'\breturn\b', original):
+            raise RuntimeError('Pass end scope needs one exit: ' + name)
+        text = (text[:a] + '{\n#ifdef APPLE_AGX_GPUVA_WINSYS\n   const char *const outer_cause = ctx->windows_flush_cause;\n'
+                '   ctx->windows_flush_cause = reason;\n#endif' + original.rstrip() +
+                '\n#ifdef APPLE_AGX_GPUVA_WINSYS\n   ctx->windows_flush_cause = outer_cause;\n#endif\n}' + text[b:])
+    save(path, text)

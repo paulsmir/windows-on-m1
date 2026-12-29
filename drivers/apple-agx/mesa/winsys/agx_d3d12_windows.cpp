@@ -1985,6 +1985,12 @@ static void owner_batch_deps(const uint32_t *values, unsigned count) {
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
   if (valid) AdmissionUmdDiagnostic("measure-d3d12-job-barriers", S_OK, job, AGX_D3D12_JOB_BARRIER_VALUES);
 }
+/* PASS-END: measure-d3d12-pass-end per submitted render batch (agx_win32_pass_end.h), only with
+ * APPLE_AGX_D3D12_JOB_BARRIERS=1 and a trace file, like the per-batch lines above */
+extern "C" void (*AgxWin32PassEndHook)(const uint32_t *values, unsigned count);
+static void owner_pass_end(const uint32_t *values, unsigned count) {
+  AdmissionUmdDiagnostic("measure-d3d12-pass-end", S_OK, values, count);
+}
 /* N4c-v4: the measure-batch-deps-exact row of the execution-first compute
  * batch (the winsys reports every batch; the hook of a batch follows its
  * AgxWin32BatchKindHook) */
@@ -2442,6 +2448,7 @@ extern "C" HRESULT AgxD3d12OwnerCreate(const AGX_D3D12_OWNER_ARGS *args, AGX_D3D
     AgxWin32GpuOnlyMapHook = owner_gpu_only_map;
     AgxWin32TileLayoutHook = owner_tile_layout;
     AgxWin32BatchDepsHook = owner_batch_deps;
+    AgxWin32PassEndHook = owner_job_receipt_enabled() ? owner_pass_end : NULL;
     AgxWin32BatchDepsExactHook = owner_batch_deps_exact; /* N4c-v4 */
     AgxWin32BatchKindHook = owner_batch_kind; /* OV1/OV2 */
     AgxWin32RenderTaHook = owner_render_ta;   /* OV5 */
