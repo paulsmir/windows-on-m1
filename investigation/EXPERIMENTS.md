@@ -115631,3 +115631,9 @@ WHY THIS HYPOTHESIS: 1. the same driver file passed run 1 (EXP3445, EXP3448); 2.
 WINDOWS CONTRACT / AGX-ASAHI CONTRACT / TRANSLATION: unchanged, the values come from the INF instead of by hand. WHAT IS STILL UNKNOWN: the mute and the level Windows shows after a start in which nobody set them.
 AFTER THE START: the receipts of the last stream are saved before anything plays, then steps.sh first. STOP: not muted, a dump, a reset, another package. RECOVERY: daily.sh back, or the standing pair 750619fa + 170a91b4 with SpeakerProtection 0.
 - Launcher launch-kbd3450.sh sha256 5dadadbd8ca7dc4b (launch-kbd.sh 7a1e552094f7eb2c); m1n1 84fc405e6f863acc1077ad1656572fa8e55d3e2e16908c258bd10fb847bf7d4e; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 129c4ba86.
+
+EXP3450 HARDWARE NOTE 2026-12-29T22:43:39Z: the first start with the everyday audio package 0.1.24.40, no sound so far.
+- EXP3448 ended with an ordinary restart of Windows (down 22:16:17Z, no stop code). The new start was good at 22:18:57Z, GPU package 30.0.3140.0 by its hashes.
+- Nobody set mute or level in this start: Windows shows the speakers, level -60.00 dB, muted=1, confirmed=1, amps_down=1; ceilingCdB=-4000, SpeakerProtection 1 from the INF. The hypothesis holds.
+- The receipts of the last stream before the restart were saved before anything played (evidence/raw-first.txt), not yet judged.
+- Receipts switched on, device restarted, muted again, 22:19:35Z: guard report violations 0, link faults 0, expiries 0. Beat check of the sweep player passed. The first audible row waits for the own yes of the owner.
