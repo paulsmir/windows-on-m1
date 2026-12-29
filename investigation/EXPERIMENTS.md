@@ -115604,3 +115604,5 @@ EXP3448 HARDWARE ACTUAL 2026-12-29T21:07:00Z: the start is good (Windows reachab
 - WAYBACK passed at 21:06:16Z in the third try: 0.1.23.40 is the only audio package, running file 1a3cd085, ceilingCdB=-4000, muted. The session ended 21:06:43Z with SpeakerProtection 0.
 - m1n1 at the end: violations 0, expiries 0, link faults 0; no reset of Windows, BUGCHECK=0, SERR=1.
 - NEXT: by the word of the architect, the visit of the owner or the muted run of the next version; the cause of the refused prep mute from the audio line.
+
+EXP3445 HARDWARE NOTE 2026-12-29T21:07:27Z: decision of the architect. Run 1 counts for the attended visit at -50 and -40 dB without the lost data part. It does not count for everyday use: the everyday set does not become standing before L0 to L3 have passed. The try of LOST at 20:57:28Z to 20:59:26Z is VOID, stopped before anything was played. A muted repeat is released in advance only if the player or the command alone changes, the audio line names the cause, the simulation passes and the package 63a2a3bb stays the same.
