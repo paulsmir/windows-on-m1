@@ -115121,3 +115121,8 @@ EXP3421 HARDWARE ACTUAL 2026-12-29T12:18:31Z: FAIL, stopped by a Windows bugchec
 - Before the crash: 7 of 7 short sounds muted, grants 7 = drops 7, no doubt, no fault. Display timeout of 60 s set 12:03:59Z. No event 506 found afterwards. Display, input, SSH lost with the reset; the machine went to the proxy by itself.
 - The older MEMORY.DMP on the guest was overwritten by this crash and is lost.
 - Verdict: part B FAIL. The wake delay stays untested. Next: the audio line settles which path frees too early; no repeat of part B before that and without the word of the architect.
+
+EXP3422 HARDWARE ACTUAL 2026-12-29T12:18:46Z: CONFIRMED. Launch 2026-12-29T12:10:58Z, SSH answered and the display timeout was back 12:11:41Z (read back 0x00000000 on AC, 0x000000b4 on battery), SpeakerProtection 0, audio device restarted 12:11:43Z, chain end 12:11:50Z with rc 0. No sound, no display step.
+- Event 1001 names the stop code of EXP3421. MEMORY.DMP 791565500 bytes, sha256 ff44e6258e3ca5b2519c5555e1ac07d1d44bbebdd97582862a269cf1015c0bf9; minidump 122926-7734-01.dmp, sha256 d3370ff7b80d29a34a50318ad62ddd97ee4109b5adff7f6c49b7c7d95acc4a72; both hashes equal on guest and Mac. The dumps stay local.
+- Evidence: EXP3422-vis/evidence/crash, fix.log. The analysis is in the ACTUAL of EXP3421.
+- Verdict: confirmed, the crash left a complete dump and the settings are back. AppleAudio 0.1.18.40 stays loaded, so the defect of EXP3421 is still present in this boot.
