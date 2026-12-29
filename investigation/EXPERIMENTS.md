@@ -115368,3 +115368,10 @@ EXP3437 HARDWARE BEFORE 2026-12-29T16:01:04Z: AppleAudio 0.1.20.40, rest of part
 - STOP in A5: refused, a reboot asked for, not back within 10 s; no second try. Other stops as in EXP3435. A Windows reset: the dump first.
 - Report, no stop: the whole DPC above 100 us makes A3 and A4 not passed, with the split with and without the lock; share of blocks not known for A3 and A4.
 - Muted twice, read back after every restart before the next sound. Kit KIT-SPK43, sums bb57fdf15b025eed, dry run on recordings passes, 8 fault cases judged as intended. RECOVERY as in EXP3435. Evidence: EXP3427-vis/evidence/q43.
+
+EXP3437 HARDWARE ACTUAL 2026-12-29T16:03:47Z: A5 NOT PASSED, stopped at 16:02:52Z in its first round; A6, A6b, A6c, A3 and A4 not run. Boot EXP3427-vis, AppleAudio 0.1.20.40.
+- A5: the restart of the device while the muted sound played was refused: a reboot is needed. Windows names the reason, event 225 of Kernel-PnP at 16:02:40Z: audiodg.exe, process 2196, stopped the removal of ACPI APPL0006. The driver was not asked to stop, so the end of the thread is still not tested. No second try.
+- Not known: whether this veto is normal for a sound device in Windows or comes from the way our driver offers its streams. A restart without a playing sound worked four times today.
+- State before the refusal as on the page: grants 1, drops 0, volume code c8, doubts, faults and lost grants 0, timer 221 us, event 30409 us. m1n1 counters 0 after the stop.
+- STATE NOW: IsRebootRequired True, device OK, ConfigFlags 0. SpeakerProtection reads 0 but takes effect only at the next start of Windows, because the restart of the device is refused until then. So the speaker endpoint is still active: muted 1, slider at -95.5 dB, amplifiers down, no stream. No Windows reset.
+- Evidence: EXP3427-vis/evidence/q43.
