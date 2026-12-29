@@ -115226,3 +115226,12 @@ EXP3428 HARDWARE ACTUAL 2026-12-29T13:13:57Z: CONFIRMED. GravityMark short run 6
 - No refusal, no GPU reset, no bugcheck, dwm the same process before and after. The settle before the run took 1016 s because of activity on the guest.
 - After the run: guard mark 0x53445a05 as the only answer, APPL0006 still with 8 memory ranges, no load that is not emulated, no Unmapped IPA, SSH over Wi-Fi answers. No sound, no audio package.
 - Boot EXP3427-vis is left running. Evidence: EXP3427-vis/evidence/gm. Verdict: confirmed.
+
+EXP3429 HARDWARE BEFORE 2026-12-29T13:15:09Z: quiet soak of the mark firmware in the running boot EXP3427-vis (m1n1 3814a7f9 + Mu 6952e63b, filter on, Windows up since 12:48:57Z). Order of the architect 2026-12-29. GPU 30.0.3137.0, the STANDING package, no audio package, no sound.
+- Hypothesis: the new firmware runs for hours without a fault. SINGLE VARIABLE: time. WHY THIS HYPOTHESIS: 1. two starts of this pair and a short GravityMark were clean; 2. the guard has nothing to do without an audio driver.
+- State at the start: GPU without a problem code; mark 0x53445a05; m1n1 log with 0 bugchecks, resets, loads not emulated, Unmapped IPA, IRQ STORM and IRQ PACED; Wi-Fi up, connected 12:49:56Z, no disconnect; cable up; no standby.
+- Known and not new: four AppleAns 11 at the boot and one Service Control Manager 7023 a few minutes later are in earlier boots too.
+- Method: KIT-SOAK3429/soak.sh about once an hour and before the end, reads only. No timed run, no load, no sound, no change of settings. The owner may use the machine; use is noted if seen.
+- Limit: m1n1 prints guard status lines only when the guard works. Without an audio driver there is none, and the mark is read by Windows only at the start. So a latch shows only if m1n1 prints a new line about it.
+- STOP: bugcheck, reset, GPU problem, loss of the guest or of Wi-Fi: evidence first, then report. RECOVERY: 750619fa + 170a91b4.
+- Not shown by this run and still open: the guard under GPU load with the audio driver loaded (EXP3416 comes back after the audio fix); long deep idle with a stream; the Wi-Fi disconnect 14 s after connecting in EXP3407.
