@@ -115503,3 +115503,5 @@ STOP: GPU problem code, a reset, events of ACPI, WHEA or BugCheck. RECOVERY: sta
 EXP3449 HARDWARE ACTUAL 2026-12-29T18:54:36Z: CONFIRMED for the sound work, one check not passed. Windows is back at 18:52:23Z after the stop by the host: GPU 30.0.3140.0 bound without a latch, dwm up, no events of ACPI, WHEA or BugCheck, contract, guard mark and capability lines good, AppleAudio 0.1.20.40 there, SpeakerProtection 0. No sound.
 - NOT PASSED: SSH over Wi-Fi at 18:52:53Z and twice at 18:54Z, Windows says disconnected; the cable is in and works. In EXP3442 and EXP3446 the same check passed on its first try. The speaker run uses the cable, so it goes on here; the Wi-Fi line gets the note.
 - Next: EXP3445, run 1 of the speakers, when both packages are built and released.
+
+EXP3449 HARDWARE NOTE 2026-12-29T18:55:17Z: addition to the ACTUAL. A second connect order over the cable brought Wi-Fi up, SSH over Wi-Fi then answered. So Wi-Fi works on m1n1 84fc405e with GPU 30.0.3140.0; with the cable in Windows does not connect by itself.
