@@ -71,7 +71,7 @@ struct pipe_resource {uint64_t words[4];};
 #define rzalloc(ctx,type) ((type *)calloc(1,sizeof(type)))
 #define ralloc_set_destructor(p,f) ((void)(p),(void)(f))
 #define ralloc_free(p) free(p)
-static unsigned live_bos,flushes,writes;
+static unsigned live_bos,flushes,submits,writes;
 static uint64_t clock_seed;
 static struct agx_bo *agx_bo_create(struct agx_device *d,size_t bytes,unsigned align,unsigned flags,const char *name) {
  (void)d;(void)align;(void)flags;(void)name;
@@ -99,7 +99,7 @@ static void AgxWin32AsahiMarkContextFault(struct agx_context *c,unsigned site) {
 static uint64_t agx_get_gpu_timestamp(struct agx_device *d) {(void)d;return clock_seed;}
 static const char *util_str_query_type(unsigned t,bool b) {(void)t;(void)b;return "query";}
 static void agx_flush_batch_for_reason(struct agx_context *c,struct agx_batch *b,const char *s) {
- (void)s;flushes++;BITSET_CLEAR(c->batches.active,b->index);BITSET_SET(c->batches.submitted,b->index);
+ (void)s;flushes++;if(BITSET_TEST(c->batches.active,b->index))submits++;BITSET_CLEAR(c->batches.active,b->index);BITSET_SET(c->batches.submitted,b->index);
 }
 static struct agx_batch *agx_get_compute_batch(struct agx_context *c) {return &c->batches.slots[c->consumer];}
 static void agx_batch_init_state(struct agx_batch *b) {b->initialized=true;}
@@ -213,7 +213,27 @@ static void occlusion_generations(bool reuse) {
  assert(agx_oq_index(&c,other)==old);agx_destroy_query(&c.base,(void *)other);
  agx_destroy_oq_heap(c.oq);free(c.oq);assert(!live_bos);
 }
+/* OCCLUSION-DEFER: the D3D12 owner resolves after the pass instead of inside it. Queries counted by one open render
+ * and resolved together submit it once; resolved one by one, each resolve submits the render that is open then. */
+static void occlusion_resolved_together(bool together) {
+ struct agx_context c;init_context(&c);struct pipe_resource dst[4]={0};struct agx_query *q[4];
+ struct agx_batch *reader=open_batch(&c,9,false,true),*writer=NULL;c.consumer=9;const unsigned before=submits;
+ for(unsigned i=0;i<4;i++) {
+  q[i]=(void *)agx_create_query(&c.base,i&1?PIPE_QUERY_OCCLUSION_PREDICATE:PIPE_QUERY_OCCLUSION_COUNTER,0);
+  assert(agx_begin_query(&c.base,(void *)q[i]));
+  if(!i||!together)writer=open_batch(&c,i,false,true); /* the pass goes on, or starts again */
+  agx_add_query_to_batch(writer,q[i]);*(uint64_t *)q[i]->ptr.cpu=7+i;assert(agx_end_query(&c.base,(void *)q[i]));
+  if(!together)assert(resolve(&c,q[i],&dst[i]));
+ }
+ for(unsigned i=0;together&&i<4;i++)assert(resolve(&c,q[i],&dst[i]));
+ assert(submits-before==(together?1:4));
+ for(unsigned i=0;i<4;i++)agx_destroy_query(&c.base,(void *)q[i]); /* after the copies are recorded */
+ execute_commands();for(unsigned i=0;i<4;i++)assert(dst[i].words[1]==(i&1?1:7+i));
+ for(unsigned i=0;i<(together?1:4);i++)retire(&c.batches.slots[i],5);
+ retire(reader,6);assert(!c.windows_retired_queries);agx_destroy_oq_heap(c.oq);free(c.oq);assert(!live_bos);
+}
 int main(void) {
  timestamp_generations();occlusion_generations(false);occlusion_generations(true);
+ occlusion_resolved_together(true);occlusion_resolved_together(false);
  assert(!queued&&!live_bos);puts("Actual timestamp/OQ generation lifetimes: PASS");return 0;
 }

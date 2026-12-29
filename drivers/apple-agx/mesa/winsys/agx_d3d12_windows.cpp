@@ -52,9 +52,18 @@ extern "C" {
 #define AGX_D3D12_OWNER_OV3 1
 /* OV3 drain reasons (bit numbers of ResolveDrainReasons) */
 enum : unsigned { kResolveDrainEnd = 0u, kResolveDrainNative = 1u, kResolveDrainBarrier = 2u, kResolveDrainQuery = 3u,
-                  kResolveDrainRefused = 4u, kResolveDrainPresent = 5u, kResolveDrainUnflushed = 6u };
+                  kResolveDrainRefused = 4u, kResolveDrainPresent = 5u, kResolveDrainUnflushed = 6u,
+                  /* OCCLUSION-DEFER only: a command uses the destination, no room, something is destroyed */
+                  kResolveDrainUse = 7u, kResolveDrainFull = 8u, kResolveDrainDestroy = 9u };
 /* declared ahead of its first use in AgxD3d12OwnerDestroy (x86 clang build) */
 static void owner_resolve_drain /* forward */ (AGX_D3D12_OWNER *, unsigned);
+/* OCCLUSION-DEFER (agx_d3d12_windows.h AgxD3d12OwnerOcclusionDefer): the copies one execution may keep waiting. A slow
+ * Portal 2 frame has 21 queries (EXP3397); a full queue is copied and starts again, one render restart per
+ * AGX_D3D12_OCCLUSION_RESOLVES queries instead of one per query. */
+#define AGX_D3D12_OCCLUSION_RESOLVES 256u
+static void owner_occlusion_drain /* forward */ (AGX_D3D12_OWNER *, unsigned);
+static void owner_occlusion_order /* forward */ (AGX_D3D12_OWNER *, const void *, unsigned long long, unsigned long long,
+                                                 unsigned);
 
 /* The D3D10 frontend's DXGI -> pipe format table (gallium/frontends/d3d10umd
  * Format.cpp, linked in the native runtime archive). */
@@ -99,6 +108,18 @@ struct AGX_D3D12_OWNER {
   UINT DeferredResolves;
   bool ResolveDefer;
   UINT ResolveDeferred, ResolveIntoRender, ResolveDrained, ResolveDrainReasons;
+  /* OCCLUSION-DEFER: occlusion resolves of this execution not yet copied, in their order (Query NULL: never used, a
+   * zero), and the distinct resources they write. Empty between executions. */
+  struct {
+    struct pipe_query *Query;
+    struct pipe_resource *Resource;
+    unsigned Offset;
+  } Occlusion[AGX_D3D12_OCCLUSION_RESOLVES];
+  struct pipe_resource *OcclusionTarget[AGX_D3D12_OCCLUSION_TARGET_SLOTS];
+  UINT OcclusionResolves, OcclusionTargets;
+  bool OcclusionAllowed; /* the replay's word for the next resolve only */
+  unsigned long long OcclusionHeapSerial[2]; /* a whole heap whose reads, whose writes reach none of the targets */
+  UINT OcclusionDeferred, OcclusionDrained, OcclusionDrainReasons, OcclusionMost;
   LONGLONG DispatchTicks[4];
   UINT TimedDispatches;
   /* Immutable CPU descriptors only. Bindings and batch handles are never cached. */
@@ -2080,6 +2101,7 @@ extern "C" HRESULT AgxD3d12OwnerDestroy(AGX_D3D12_OWNER *owner) {
   if (owner->Context) {
 #if defined(AGX_D3D12_OWNER_OV3)
     owner_resolve_drain(owner, kResolveDrainUnflushed); /* OV3 */
+    owner_occlusion_drain(owner, kResolveDrainUnflushed);
 #endif
     owner->Context->flush(owner->Context, NULL, 0);
     if (!AgxWin32AsahiContextRetire(owner->Context, 5000u)) return HRESULT_FROM_WIN32(ERROR_BUSY);
@@ -2705,6 +2727,9 @@ extern "C" void AgxD3d12OwnerDestroyBuffer(AGX_D3D12_OWNER *owner, AGX_D3D12_BUF
   OwnerLock lock(owner);
   if (!owner || !buffer || !buffer->Resource) return;
   struct pipe_resource *resource = static_cast<struct pipe_resource *>(buffer->Resource);
+#if defined(AGX_D3D12_OWNER_OV3)
+  owner_occlusion_order(owner, resource, 0, ~0ull, kResolveDrainDestroy);
+#endif
 #ifdef APPLE_AGX_GPUVA_WINSYS
   remove_upload_target(owner, resource);
 #endif
@@ -2726,6 +2751,9 @@ extern "C" HRESULT AgxD3d12OwnerReadBuffer(AGX_D3D12_OWNER *owner, const AGX_D3D
   if (!owner || !owner->Context || !buffer || !buffer->Resource || !data || !bytes || offset > buffer->Bytes ||
       bytes > buffer->Bytes - offset || buffer->Bytes > 0xffffffffull)
     return E_INVALIDARG;
+#if defined(AGX_D3D12_OWNER_OV3)
+  owner_occlusion_order(owner, buffer->Resource, offset, offset + bytes, kResolveDrainUse);
+#endif
   struct pipe_context *pipe = owner->Context;
   struct pipe_transfer *transfer = NULL;
   struct pipe_box box = {};
@@ -2755,6 +2783,10 @@ static HRESULT owner_copy_buffer(AGX_D3D12_OWNER *owner, const AGX_D3D12_BUFFER 
       dst_offset > dst->Bytes || bytes > dst->Bytes - dst_offset || src_offset > src->Bytes ||
       bytes > src->Bytes - src_offset || dst->Bytes > 0x7fffffffull || src->Bytes > 0x7fffffffull)
     return E_INVALIDARG;
+#if defined(AGX_D3D12_OWNER_OV3)
+  owner_occlusion_order(owner, dst->Resource, dst_offset, dst_offset + bytes, kResolveDrainUse);
+  owner_occlusion_order(owner, src->Resource, src_offset, src_offset + bytes, kResolveDrainUse);
+#endif
   struct pipe_box box = {}; /* u_box_1d: the UMD Mesa tree has no util/u_box.h */
   box.x = static_cast<int>(src_offset);
   box.width = static_cast<int>(bytes);
@@ -4207,6 +4239,9 @@ extern "C" HRESULT AgxD3d12OwnerClearUav(AGX_D3D12_OWNER *owner, const AGX_D3D12
   struct pipe_resource *resource = static_cast<struct pipe_resource *>(uav->Buffer->Resource);
   const unsigned long long room = uav->Offset < uav->Buffer->Bytes ? uav->Buffer->Bytes - uav->Offset : 0;
   const unsigned long long bytes = uav->Bytes && uav->Bytes < room ? uav->Bytes : room;
+#if defined(AGX_D3D12_OWNER_OV3)
+  owner_occlusion_order(owner, resource, uav->Offset, uav->Offset + bytes, kResolveDrainUse);
+#endif
   if (!uav->Format) {
     /* raw/structured: Values[0] in every word; a float clear has no
      * defined meaning for untyped views */
@@ -4327,6 +4362,14 @@ extern "C" HRESULT AgxD3d12OwnerCreateQueryHeap(AGX_D3D12_OWNER *owner, unsigned
 extern "C" void AgxD3d12OwnerDestroyQueryHeap(AGX_D3D12_OWNER *owner, AGX_D3D12_QUERY_HEAP *heap) {
   OwnerLock lock(owner);
   if (!heap) return;
+#if defined(AGX_D3D12_OWNER_OV3)
+  for (UINT e = 0; owner && e < owner->OcclusionResolves; ++e)
+    for (unsigned i = 0; owner->Occlusion[e].Query && i < heap->Count * heap->Slots; ++i)
+      if (heap->Query[i] == owner->Occlusion[e].Query) {
+        owner_occlusion_drain(owner, kResolveDrainDestroy);
+        break;
+      }
+#endif
   for (unsigned i = 0; owner && owner->Context && i < heap->Count * heap->Slots; ++i)
     if (heap->Query[i]) owner->Context->destroy_query(owner->Context, heap->Query[i]);
   HeapFree(GetProcessHeap(), 0, heap);
@@ -4390,6 +4433,12 @@ extern "C" HRESULT AgxD3d12OwnerQuery(AGX_D3D12_OWNER *owner, AGX_D3D12_QUERY_HE
   const unsigned s = type == 1u ? 1u : 0u;
   const unsigned pipe_type = heap->Type == 1 ? PIPE_QUERY_TIMESTAMP
                            : type == 1u     ? PIPE_QUERY_OCCLUSION_PREDICATE : PIPE_QUERY_OCCLUSION_COUNTER;
+#if defined(AGX_D3D12_OWNER_OV3)
+  /* OCCLUSION-DEFER: a waiting copy must read this query before it counts again */
+  for (UINT i = 0; i < owner->OcclusionResolves; ++i)
+    if (owner->Occlusion[i].Query && owner->Occlusion[i].Query == heap->Query[index * heap->Slots + s])
+      owner_occlusion_drain(owner, kResolveDrainQuery);
+#endif
   struct pipe_query *q = heap_query(pipe, heap, index, s, pipe_type, 0);
   if (!q || !(begin ? pipe->begin_query(pipe, q) : pipe->end_query(pipe, q))) return E_FAIL;
   return S_OK;
@@ -4414,6 +4463,86 @@ static void owner_resolve_drain(AGX_D3D12_OWNER *owner, unsigned reason) {
   ++owner->PendingDispatches;
 }
 
+/* OCCLUSION-DEFER (agx_d3d12_windows.h). APPLE_AGX_D3D12_OCCLUSION_DEFER exactly "0", read once per process, brings the
+ * native resolve back. */
+static bool owner_occlusion_defer_on() {
+  static const bool on = [] {
+    char value[2] = {};
+    return !(GetEnvironmentVariableA("APPLE_AGX_D3D12_OCCLUSION_DEFER", value, sizeof(value)) == 1 && value[0] == '0');
+  }();
+  return on;
+}
+/* The waiting copies, in their order, into the current compute batch. The first copy of a query submits the render that
+ * counts it; the tracker hears of foreign work after each one, for the batch that holds it. */
+static void owner_occlusion_drain(AGX_D3D12_OWNER *owner, unsigned reason) {
+  if (!owner || !owner->OcclusionResolves) return;
+  static const UINT64 zero = 0;
+  struct pipe_context *pipe = owner->Context;
+  const UINT count = owner->OcclusionResolves;
+  owner->OcclusionDrainReasons |= 1u << reason;
+  ++owner->OcclusionDrained;
+  owner->OcclusionResolves = owner->OcclusionTargets = 0;
+  owner->OcclusionHeapSerial[0] = owner->OcclusionHeapSerial[1] = 0;
+  owner_job_foreign();
+  for (UINT i = 0; i < count; ++i) {
+    const auto copy = owner->Occlusion[i];
+    owner->Occlusion[i] = {};
+    if (!pipe || AgxWin32AsahiContextFaulted(pipe)) continue;
+    if (copy.Query)
+      pipe->get_query_result_resource(pipe, copy.Query, PIPE_QUERY_WAIT, PIPE_QUERY_TYPE_U64, 0, copy.Resource,
+                                      copy.Offset);
+    else
+      pipe->clear_buffer(pipe, copy.Resource, copy.Offset, 8u, &zero, 8);
+    owner_job_foreign();
+  }
+  ++owner->PendingDispatches;
+}
+/* Work that uses [lo, hi) of resource is about to be recorded (resource NULL: of anything) */
+static void owner_occlusion_order(AGX_D3D12_OWNER *owner, const void *resource, unsigned long long lo,
+                                  unsigned long long hi, unsigned reason) {
+  if (!owner || !owner->OcclusionResolves) return;
+  bool hit = !resource;
+  for (UINT t = 0; !hit && t < owner->OcclusionTargets; ++t) hit = owner->OcclusionTarget[t] == resource;
+  if (!hit) return;
+  hit = !resource;
+  for (UINT i = 0; !hit && i < owner->OcclusionResolves; ++i)
+    hit = owner->Occlusion[i].Resource == resource && owner->Occlusion[i].Offset < hi &&
+          lo < owner->Occlusion[i].Offset + 8ull;
+  if (hit) owner_occlusion_drain(owner, reason);
+}
+/* one result waits; false: no room */
+static bool owner_occlusion_add(AGX_D3D12_OWNER *owner, struct pipe_query *query, struct pipe_resource *resource,
+                                unsigned offset) {
+  UINT t = 0;
+  while (t < owner->OcclusionTargets && owner->OcclusionTarget[t] != resource) ++t;
+  if (owner->OcclusionResolves == AGX_D3D12_OCCLUSION_RESOLVES || t == AGX_D3D12_OCCLUSION_TARGET_SLOTS) return false;
+  if (t == owner->OcclusionTargets) {
+    owner->OcclusionTarget[owner->OcclusionTargets++] = resource;
+    owner->OcclusionHeapSerial[0] = owner->OcclusionHeapSerial[1] = 0;
+  }
+  auto &entry = owner->Occlusion[owner->OcclusionResolves++];
+  entry.Query = query;
+  entry.Resource = resource;
+  entry.Offset = offset;
+  if (owner->OcclusionResolves > owner->OcclusionMost) owner->OcclusionMost = owner->OcclusionResolves;
+  return true;
+}
+extern "C" void AgxD3d12OwnerOcclusionDefer(AGX_D3D12_OWNER *owner, unsigned allowed) {
+  OwnerLock lock(owner);
+  if (owner) owner->OcclusionAllowed = allowed && owner_occlusion_defer_on();
+}
+extern "C" unsigned AgxD3d12OwnerOcclusionTargets(AGX_D3D12_OWNER *owner,
+                                                  const void *resources[AGX_D3D12_OCCLUSION_TARGET_SLOTS]) {
+  OwnerLock lock(owner);
+  for (UINT t = 0; owner && t < owner->OcclusionTargets; ++t) resources[t] = owner->OcclusionTarget[t];
+  return owner ? owner->OcclusionTargets : 0u;
+}
+extern "C" void AgxD3d12OwnerOcclusionOrder(AGX_D3D12_OWNER *owner, const AGX_D3D12_BUFFER *buffer, unsigned long long lo,
+                                            unsigned long long hi, int barrier) {
+  OwnerLock lock(owner);
+  owner_occlusion_order(owner, buffer ? buffer->Resource : NULL, lo, hi, barrier ? kResolveDrainBarrier : kResolveDrainUse);
+}
+
 /* OV3b is the only placement (C-b): the copies wait for a render batch that
  * already has a compute prelude and never create one. A prelude added to a
  * prelude-free render puts it behind the overlapping compute (EXP2197,
@@ -4423,6 +4552,7 @@ extern "C" void AgxD3d12OwnerResolveExecution(AGX_D3D12_OWNER *owner, int begin,
   OwnerLock lock(owner);
   if (!owner || !owner->Context) return;
   owner_resolve_drain(owner, kResolveDrainEnd);
+  owner_occlusion_drain(owner, kResolveDrainEnd);
 #ifdef APPLE_AGX_GPUVA_WINSYS
   owner->ResolveDefer = begin && known && AgxWin32Ov2Feature && AgxD3d12OwnerJobBarriersEnabled();
 #else
@@ -4431,6 +4561,14 @@ extern "C" void AgxD3d12OwnerResolveExecution(AGX_D3D12_OWNER *owner, int begin,
   if (!begin && (owner->ResolveDeferred || owner->ResolveDrained) && AdmissionUmdMeasureEnabled())
     receipt("measure-d3d12-resolve-defer", S_OK, owner->ResolveDeferred, owner->ResolveIntoRender,
             owner->ResolveDrained, owner->ResolveDrainReasons, 1u /* existing prelude only */);
+  /* {results deferred, drains, reasons as bits, most waiting at once} */
+  if (!begin && owner->OcclusionDeferred && AdmissionUmdMeasureEnabled()) {
+    const UINT values[] = {owner->OcclusionDeferred, owner->OcclusionDrained, owner->OcclusionDrainReasons,
+                           owner->OcclusionMost};
+    AdmissionUmdDiagnostic("measure-d3d12-occlusion-defer", S_OK, values, 4u);
+  }
+  if (!begin)
+    owner->OcclusionDeferred = owner->OcclusionDrained = owner->OcclusionDrainReasons = owner->OcclusionMost = 0;
   if (!begin) owner->ResolveDeferred = owner->ResolveIntoRender = owner->ResolveDrained = owner->ResolveDrainReasons = 0;
 }
 
@@ -4492,6 +4630,8 @@ extern "C" HRESULT AgxD3d12OwnerResolveQueries(AGX_D3D12_OWNER *owner, AGX_D3D12
   OwnerLock lock(owner);
 #if defined(AGX_D3D12_OWNER_OV3)
   const void *job_heap = owner_job_resolve_take(); /* N4c-v3: staged by the replay */
+  const bool occlusion_allowed = owner && owner->OcclusionAllowed;
+  if (owner) owner->OcclusionAllowed = false;
 #endif
   if (!owner || !owner->Context || !heap || !dst || !dst->Resource || start > heap->Count ||
       count > heap->Count - start)
@@ -4507,6 +4647,26 @@ extern "C" HRESULT AgxD3d12OwnerResolveQueries(AGX_D3D12_OWNER *owner, AGX_D3D12
   if (AgxWin32AsahiContextFaulted(pipe)) return owner_failure(owner, DXGI_ERROR_DEVICE_HUNG);
   struct pipe_resource *resource = static_cast<struct pipe_resource *>(dst->Resource);
 #if defined(AGX_D3D12_OWNER_OV3)
+  /* OCCLUSION-DEFER: the results wait, and with them the end of the render that counts the queries */
+  if (heap->Type == 0 && occlusion_allowed) {
+    /* a statistics copy still waiting for the same buffer comes first */
+    for (UINT i = 0; i < owner->DeferredResolves; ++i)
+      if (owner->DeferredResolve[i].Resource == resource) owner_resolve_drain(owner, kResolveDrainUse);
+    owner_job_local();
+    for (unsigned i = 0; i < count; ++i) {
+      struct pipe_query *q = heap->Query[(start + i) * heap->Slots + type];
+      const unsigned at = static_cast<unsigned>(offset + i * 8ull);
+      if (!owner_occlusion_add(owner, q, resource, at)) {
+        owner_occlusion_drain(owner, kResolveDrainFull);
+        (void)owner_occlusion_add(owner, q, resource, at); /* an empty queue has room */
+      }
+    }
+    owner->OcclusionDeferred += count;
+    return AgxWin32AsahiContextFaulted(pipe) ? owner_failure(owner, DXGI_ERROR_DEVICE_HUNG) : S_OK;
+  }
+  const UINT occlusion_drained = owner->OcclusionDrained;
+  owner_occlusion_order(owner, resource, offset, offset + bytes, kResolveDrainUse);
+  if (owner->OcclusionDrained != occlusion_drained) job_heap = NULL; /* foreign work: nothing to place below */
   /* OV3: every statistic of every query waits for the next draw's render
    * batch; the query writers are submitted now, as the native resolve does */
   const UINT capacity = static_cast<UINT>(sizeof(owner->DeferredResolve) / sizeof(owner->DeferredResolve[0]));
@@ -4643,6 +4803,7 @@ extern "C" void AgxD3d12OwnerAfterEarlierWork(AGX_D3D12_OWNER *owner) {
   if (!owner || !owner->Context) return;
 #if defined(AGX_D3D12_OWNER_OV3)
   owner_resolve_drain(owner, kResolveDrainNative);
+  owner_occlusion_drain(owner, kResolveDrainNative);
 #endif
 #ifdef APPLE_AGX_GPUVA_WINSYS
   if (AgxWin32AsahiContextOpenRenders(owner->Context))
@@ -4763,6 +4924,7 @@ extern "C" HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *owner, void *pre
   }
 #if defined(AGX_D3D12_OWNER_OV3)
   owner_resolve_drain(owner, kResolveDrainPresent); /* OV3 */
+  owner_occlusion_drain(owner, kResolveDrainPresent);
 #endif
   InterlockedIncrement(&owner_presents);
   owner_fold_receipt(owner);
@@ -5789,6 +5951,12 @@ static HRESULT staged_download(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_C
   return hr;
 }
 
+/* no byte of the copy's buffer side lies at or after this: Height rows (a block row is at most one per texel row) of
+ * every slice, one pitch each */
+static unsigned long long texture_copy_end(const AGX_D3D12_TEXTURE_COPY *copy) {
+  const unsigned long long slice = static_cast<unsigned long long>(copy->Pitch) * copy->Height;
+  return copy->Offset + (copy->Depth > 1 ? (copy->Depth - 1ull) * copy->SlicePitch : 0ull) + slice;
+}
 extern "C" HRESULT AgxD3d12OwnerCopyTexture(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COPY *copy) {
   OwnerLock lock(owner);
   if (!owner || !owner->Context || !copy || !copy->Texture || !copy->Texture->Resource || !copy->Buffer ||
@@ -5796,6 +5964,10 @@ extern "C" HRESULT AgxD3d12OwnerCopyTexture(AGX_D3D12_OWNER *owner, const AGX_D3
     return E_INVALIDARG;
   struct pipe_context *pipe = owner->Context;
   struct pipe_resource *texture = static_cast<struct pipe_resource *>(copy->Texture->Resource);
+#if defined(AGX_D3D12_OWNER_OV3)
+  /* before every path below; the rows are not checked yet, so to the last byte they may reach */
+  owner_occlusion_order(owner, copy->Buffer->Resource, copy->Offset, texture_copy_end(copy), kResolveDrainUse);
+#endif
   if (reserved_texture(texture)) return copy_reserved_texture(owner, copy);
   struct pipe_resource *buffer = static_cast<struct pipe_resource *>(copy->Buffer->Resource);
   /* a depth/stencil texture is copied plane by plane: mapped whole, the
@@ -6652,6 +6824,20 @@ extern "C" HRESULT AgxD3d12OwnerSetHeap(AGX_D3D12_OWNER *owner, unsigned stage, 
                   (binding->TextureCount && !binding->Textures) || (binding->WriteCount && !binding->Writes) ||
                   (binding->SamplerCount && !binding->Samplers) || binding->SamplerCount > DXBC_HEAP_SAMPLER_MAP_MAX))
     return E_INVALIDARG;
+#if defined(AGX_D3D12_OWNER_OV3)
+  /* OCCLUSION-DEFER: before the draw or dispatch, never inside it. What a table reaches is known by resource only. A
+   * whole heap's serial names its lists: those that reach no target are looked through once. */
+  if (binding && owner->OcclusionResolves) {
+    const AGX_D3D12_BUFFER *const reached[2] = {binding->Textures, binding->Writes};
+    const unsigned counts[2] = {binding->TextureCount, binding->WriteCount};
+    for (unsigned l = 0; l < 2u; ++l) {
+      if (!counts[l] || (binding->WholeSerial && binding->WholeSerial == owner->OcclusionHeapSerial[l])) continue;
+      for (unsigned i = 0; owner->OcclusionResolves && i < counts[l]; ++i)
+        owner_occlusion_order(owner, reached[l][i].Resource, 0, ~0ull, kResolveDrainUse);
+      if (owner->OcclusionResolves) owner->OcclusionHeapSerial[l] = binding->WholeSerial;
+    }
+  }
+#endif
   if (binding) owner->PendingHeaps[stage] = *binding;
   else memset(&owner->PendingHeaps[stage], 0, sizeof(owner->PendingHeaps[stage]));
   return S_OK;
@@ -8004,6 +8190,7 @@ static HRESULT submit_owner(AGX_D3D12_OWNER *owner, HANDLE context) {
   if (!owner || !owner->Context) return E_INVALIDARG;
 #if defined(AGX_D3D12_OWNER_OV3)
   owner_resolve_drain(owner, kResolveDrainUnflushed); /* OV3: normally empty (replay end) */
+  owner_occlusion_drain(owner, kResolveDrainUnflushed);
 #endif
   if (owner->PendingDraws) {
     /* drop the draw bindings so they never outlive the heaps */

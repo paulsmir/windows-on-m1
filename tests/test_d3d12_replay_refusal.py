@@ -9,6 +9,8 @@ real ReplayAndSubmit runs here against a scripted owner:
 - clears handed to a refused draw, or behind a refused clear, are not lost,
   nor are the optional-stage binds recorded before them;
 - the refused draw takes no deferred query copies; the receipt stays bounded.
+OCCLUSION-DEFER: an occlusion resolve may wait only in a list whose later
+barriers are all known, and nothing waits into a list with an unknown one.
 """
 from pathlib import Path
 import os
@@ -59,7 +61,7 @@ struct AGX_D3D12_RESOLVE_REGION { UINT a, b, c, d, e, f; };
 enum { D3D12DDI_RESOLVE_MODE_MIN = 1, D3D12DDI_RESOLVE_MODE_MAX, AgxD3d12ResolveAverage = 0, AgxD3d12ResolveMin, AgxD3d12ResolveMax };
 struct AGX_D3D12_TEXTURE_COPY { AGX_D3D12_BUFFER *Texture, *Buffer; UINT64 Level, Layer, X, Y, Width, Height, Depth, Offset, Pitch, SlicePitch, ToBuffer, Plane; };
 struct AGX_D3D12_PLANE_POINT { AGX_D3D12_BUFFER *Texture; UINT a, b, c, d, e; };
-struct Heap { void *owner; };
+struct Heap { void *owner; UINT type; };
 struct View { Heap *heap; UINT format, level, first_layer, layers; };
 /* the script of a command: its name in the trace and the owner's answer */
 struct AgxD3d12Copy { char name; HRESULT hr; Heap *dst, *src; UINT64 dst_offset, src_offset, bytes; };
@@ -79,13 +81,14 @@ struct AgxD3d12Device { void *owner; };
 struct AgxD3d12CommandQueue { AgxD3d12Device *device; int gpu_wait; void *context; };
 struct AgxD3d12JobBarrierRecord { UINT position, type, flags, before, after, id, heap, lo, hi; };
 @@COMMAND@@
-struct AgxD3d12CommandList { UINT commands; AgxD3d12Device *device; AgxD3d12Command *command; UINT job_barrier_count, job_barriers_lost;
+struct AgxD3d12CommandList { UINT commands; AgxD3d12Device *device; AgxD3d12Command *command; UINT job_barrier_count, job_barriers_lost, resolve_barriers_lost;
   AgxD3d12JobBarrierRecord *job_barriers; UINT barriers[2]; };
 struct D3D12DDI_HCOMMANDLIST { void *pDrvPrivate; };
 struct AgxD3d12DrawScratch {}; struct AgxD3d12CopyRuns {};
 struct AgxUmdWaitScope { explicit AgxUmdWaitScope(int) {} };
 static struct { UINT walks, walked, packs; LONGLONG ticks; } g_heap_walk;
-static const int JobHeapBytes = 0, JobHeapResource = 0, JobHeapAlias = 0;
+static const int JobHeapBytes = 0, JobHeapResource = 0;
+static unsigned JobHeapAlias(const void *h) { return h ? static_cast<const Heap *>(h)->type : 0; }
 static AGX_D3D12_BUFFER HeapBuffer(const Heap *) { return {}; }
 static AgxD3d12DrawScratch *NewDrawScratch() { static AgxD3d12DrawScratch s; return &s; }
 @@NOOPS@@
@@ -99,6 +102,10 @@ static HRESULT AgxD3d12OwnerSubmitAndWait(AGX_D3D12_OWNER *) { trace += "S"; ret
 static HRESULT AgxD3d12OwnerSubmitForQueue(AGX_D3D12_OWNER *, void *) { trace += "S"; return S_OK; }
 static void AgxD3d12OwnerResolveAfterDraw(AGX_D3D12_OWNER *) { trace += "'"; }
 static void SetDeviceError(AgxD3d12Device *, HRESULT) { trace += "E"; }
+/* OCCLUSION-DEFER: o = what waits is copied, D/N = the next resolve may wait or not, r = the resolve */
+static void AgxD3d12OwnerOcclusionOrder(AGX_D3D12_OWNER *, const AGX_D3D12_BUFFER *b, UINT64, UINT64, int) { trace += b ? "?" : "o"; }
+static void AgxD3d12OwnerOcclusionDefer(AGX_D3D12_OWNER *, unsigned allowed) { trace += allowed ? "D" : "N"; }
+template <class... T> static HRESULT AgxD3d12OwnerResolveQueries(T...) { trace += "r"; return S_OK; }
 @@CODE@@
 /* the owner: a refused clear or draw loses what comes after it */
 static HRESULT ReplayDraw(AGX_D3D12_OWNER *, const AgxD3d12Draw &d, const AgxD3d12OptionalBinds &o, AgxD3d12DrawScratch *,
@@ -124,6 +131,21 @@ static std::string run(std::vector<AgxD3d12Command> commands) {
 static void expect(std::vector<AgxD3d12Command> commands, const char *want, HRESULT hr = S_OK) {
   const std::string got = run(commands);
   if (got != want || last != hr) { fprintf(stderr, "got %s hr %x, want %s\n", got.c_str(), last, want); exit(1); } }
+/* two lists of one execution: a resolve in the first, a dispatch in the second */
+static void lists(UINT first_lost, UINT resolve_lost, UINT second_lost, UINT query_type, UINT alias, const char *want) {
+  static AGX_D3D12_OWNER owner;
+  AgxD3d12Device device = {&owner}; AgxD3d12CommandQueue queue = {&device, 0, nullptr};
+  Heap queries = {}, dst = {}; queries.type = query_type; dst.type = alias;
+  AgxD3d12Command resolve = {}; resolve.kind = kCommandQuery; resolve.query.op = kQueryResolve; resolve.query.count = 1;
+  resolve.query.heap = &queries; resolve.query.dst = &dst;
+  AgxD3d12Command other = copy('b');
+  AgxD3d12CommandList list[2] = {};
+  list[0].commands = list[1].commands = 1; list[0].device = list[1].device = &device;
+  list[0].command = &resolve; list[1].command = &other;
+  list[0].job_barriers_lost = first_lost; list[0].resolve_barriers_lost = resolve_lost; list[1].job_barriers_lost = second_lost;
+  const D3D12DDI_HCOMMANDLIST handles[2] = {{&list[0]}, {&list[1]}};
+  trace.clear(); last = ReplayAndSubmit(&queue, 2, handles, nullptr);
+  if (trace != want || last != S_OK) { fprintf(stderr, "lists got %s, want %s\n", trace.c_str(), want); exit(1); } }
 int main(int argc, char **argv) {
   const std::string mode = argc > 1 ? argv[1] : "";
   if (mode == "strict") {
@@ -132,6 +154,14 @@ int main(int argc, char **argv) {
     return 0;
   }
   expect({copy('a'), draw('d'), copy('b')}, "ad'bS");
+  /* OCCLUSION-DEFER: every barrier known; one before the resolve unknown; one after it; a later list's; other queries;
+   * a destination another heap may map */
+  lists(0, 0, 0, 0, 0, "DrbS");
+  lists(1, 0, 0, 0, 0, "oDrbS");
+  lists(1, 1, 0, 0, 0, "oNrbS");
+  lists(0, 0, 1, 0, 0, "DrobS");
+  lists(0, 0, 0, 1, 0, "rbS");
+  lists(0, 0, 0, 0, 1, "NrbS");
   assert(!dropped);
   /* the rest runs; the refused draw takes no deferred query copies */
   expect({copy('a'), draw('d', E_NOTIMPL), copy('b')}, "a-bS");

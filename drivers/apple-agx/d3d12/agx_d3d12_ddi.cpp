@@ -4968,6 +4968,9 @@ struct AgxD3d12CommandList {
     /* OV2: a ResourceBarrier of this recording was not logged (logging off
      * when recorded, or the log could not grow): its executions never pair */
     UINT job_barriers_lost;
+    /* OCCLUSION-DEFER: the recording resolved an occlusion query, so from there on its barriers are logged without
+     * the tracker too; a barrier after that resolve was not logged, and its resolves stay native */
+    UINT occlusion_resolved, resolve_barriers_lost;
     UINT predicated; /* the last SetPredication named a buffer */
     UINT immediates, immediates_out; /* receipt: WriteBufferImmediate values, MARKER_OUT ones */
     /* slots 16..31; the last member: CopyListState leaves it out while it is
@@ -5102,6 +5105,7 @@ static VOID APIENTRY ResetCommandList(D3D12DDI_HCOMMANDLIST handle, const D3D12D
     memset(list->barriers, 0, sizeof(list->barriers));
     list->job_barrier_count = 0;
     list->job_barriers_lost = 0;
+    list->occlusion_resolved = list->resolve_barriers_lost = 0;
     list->immediates = list->immediates_out = 0;
     list->predicated = 0;
     list->state = 0;
@@ -5687,6 +5691,7 @@ static void RecordQuery(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HQUERYHEAP heap_h
     if (!slot) return;
     slot->kind = kCommandQuery;
     slot->query = {heap, op, static_cast<UINT>(type), index, count, dst, dst_offset};
+    if (op == kQueryResolve && heap->type == 0u) list->occlusion_resolved = 1;
 }
 static VOID APIENTRY BeginQuery(D3D12DDI_HCOMMANDLIST list, D3D12DDI_HQUERYHEAP heap, D3D12DDI_QUERY_TYPE type, UINT index) {
     RecordQuery(list, heap, kQueryBegin, type, index, 1u, nullptr, 0);
@@ -7948,7 +7953,16 @@ struct AgxD3d12JobBarrierRecord {
 /* OV3: a barrier on a deferred resolve's destination copies it the native
  * way first. A UAV barrier never names a COPY_DEST destination. */
 static void ReplayResolveBarrier(AGX_D3D12_OWNER *owner, const AgxD3d12JobBarrierRecord &r) {
-    if (!owner || r.type == 2u) return;
+    if (!owner) return;
+    /* OCCLUSION-DEFER: every kind. One that names no resource, or says that memory changes its user (aliasing; ranged
+     * with the ALIASING flag), orders everything; a resource without a buffer of its own is no destination. */
+    if (!r.heap || r.type == 1u || (r.type == 3u && (r.flags & 8u))) {
+        AgxD3d12OwnerOcclusionOrder(owner, nullptr, 0, 0, 1);
+    } else if (r.heap->native) {
+        const AGX_D3D12_BUFFER heap = HeapBuffer(r.heap);
+        AgxD3d12OwnerOcclusionOrder(owner, &heap, r.lo, r.hi, 1);
+    }
+    if (r.type == 2u) return;
     if (r.heap && r.heap->native) {
         const AGX_D3D12_BUFFER heap = HeapBuffer(r.heap);
         AgxD3d12OwnerResolveBarrier(owner, &heap);
@@ -7960,12 +7974,13 @@ static void ReplayResolveBarrier(AGX_D3D12_OWNER *owner, const AgxD3d12JobBarrie
 template<class Barrier> static void RecordJobBarriers(AgxD3d12CommandList *list, UINT count, const Barrier *barriers) {
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
     if (!list || !barriers || !count) return;
-    if (!AgxD3d12OwnerJobBarriersEnabled()) {
+    if (!list->occlusion_resolved && !AgxD3d12OwnerJobBarriersEnabled()) {
         list->job_barriers_lost = 1; /* OV2: unknown, never pairs */
         return;
     }
     if (count > kListCommands || list->job_barrier_count > kListCommands - count) {
         list->job_barriers_lost = 1;
+        list->resolve_barriers_lost = list->occlusion_resolved;
         return;
     }
     if (list->job_barrier_count + count > list->job_barrier_capacity) {
@@ -7976,6 +7991,7 @@ template<class Barrier> static void RecordJobBarriers(AgxD3d12CommandList *list,
                           : HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(AgxD3d12JobBarrierRecord));
         if (!grown) { /* the list records on; OV2 treats it as unknown */
             list->job_barriers_lost = 1;
+            list->resolve_barriers_lost = list->occlusion_resolved;
             return;
         }
         list->job_barriers = static_cast<AgxD3d12JobBarrierRecord *>(grown);
@@ -8603,6 +8619,70 @@ static void JobStageCounters(JobRangeSink sink, const AgxD3d12Dispatch &b, unsig
         if (counter) sink(counter, offset, offset + 4ull, 1u | flags | AGX_D3D12_JOB_SRC_VIEW);
     }
 }
+/* OCCLUSION-DEFER: what a draw or dispatch binds by name (what a table reaches, the owner sees in SetHeap). The API
+ * wants a barrier before any of it can meet a resolve's destination, and that barrier is replayed; this keeps the
+ * result right without one too. Nothing but one call while no result waits. */
+struct OcclusionUses {
+    AGX_D3D12_OWNER *owner;
+    const void *target[AGX_D3D12_OCCLUSION_TARGET_SLOTS];
+    UINT count;
+    explicit OcclusionUses(AGX_D3D12_OWNER *o) : owner(o), count(AgxD3d12OwnerOcclusionTargets(o, target)) {}
+    void Use(const AgxD3d12Heap *heap, UINT64 offset, UINT64 bytes) const {
+        for (UINT t = 0; heap && t < count; ++t) {
+            if (heap->native != target[t]) continue;
+            const AGX_D3D12_BUFFER buffer = HeapBuffer(heap);
+            AgxD3d12OwnerOcclusionOrder(owner, &buffer, offset, bytes ? offset + bytes : HeapSpanEnd(heap, offset), 0);
+            return;
+        }
+    }
+    void View(const AgxD3d12Descriptor *v) const {
+        if (v) Use(v->heap, v->offset, v->bytes);
+    }
+    void Indirect(const AgxD3d12Indirect &in) const {
+        Use(in.args, in.args_offset, in.max_count ? static_cast<UINT64>(in.max_count - 1u) * in.stride + in.record_bytes : 0);
+        Use(in.count, in.count_offset, 4u);
+    }
+    void Stage(const AgxD3d12Dispatch &b) const {
+        for (UINT u = 0; u < kUavSlots; ++u) {
+            Use(b.uav_heap[u], b.uav_offset[u], 0);
+            if (!b.uav_descriptor[u]) continue;
+            View(b.uav_descriptor[u]);
+            UINT offset = 0;
+            const AgxD3d12Heap *counter = UavCounter(*b.uav_descriptor[u], &offset);
+            Use(counter, offset, 4u);
+        }
+        for (UINT t = 0; t < kSrvSlots; ++t) {
+            Use(b.srv_heap[t], b.srv_offset[t], 0);
+            View(b.srv_descriptor[t]);
+        }
+        for (UINT c = 0; c < kCbSlots; ++c) {
+            Use(b.cb_heap[c], b.cb_offset[c], 0);
+            View(b.cb_descriptor[c]);
+        }
+    }
+};
+static void OcclusionDraw(AGX_D3D12_OWNER *owner, const AgxD3d12Draw &d, const AgxD3d12OptionalBinds &optional) {
+    const OcclusionUses uses(owner);
+    if (!uses.count) return;
+    for (const AgxD3d12VertexBuffer &vb : d.vb) uses.Use(vb.heap, vb.offset, vb.size);
+    if (d.index_size) uses.Use(d.index_heap, d.index_offset, d.index_bytes);
+    uses.Indirect(d.indirect);
+    for (const AgxD3d12SoTarget &so : d.so) {
+        uses.Use(so.heap, so.offset, so.size);
+        uses.Use(so.filled, so.filled_offset, 4u);
+    }
+    uses.Stage(d.vs_bind);
+    uses.Stage(d.ps_bind);
+    if (optional.gs) uses.Stage(*optional.gs);
+    if (optional.hs) uses.Stage(*optional.hs);
+    if (optional.ds) uses.Stage(*optional.ds);
+}
+static void OcclusionDispatch(AGX_D3D12_OWNER *owner, const AgxD3d12Dispatch &dispatch) {
+    const OcclusionUses uses(owner);
+    if (!uses.count) return;
+    uses.Stage(dispatch);
+    uses.Indirect(dispatch.indirect);
+}
 /* R5 overlap: may another heap map this one's memory? */
 static unsigned JobHeapAlias(const void *heap) {
     const auto *h = static_cast<const AgxD3d12Heap *>(heap);
@@ -8674,6 +8754,7 @@ static void DiagIndirectArgs(AGX_D3D12_OWNER *owner, const AgxD3d12Dispatch &dis
     DiagIndirectArgsReceipt(dispatch.pso->cs_tag, values, source, ring[3]);
 }
 static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const AgxD3d12Dispatch &dispatch) {
+    OcclusionDispatch(owner, dispatch);
     const bool job = AgxD3d12OwnerJobBarriersEnabled() != FALSE;
     /* N4c-v3: the heap walk places the table accesses (cross-lead feature, or the observation-only TABLE-FEED) */
     const JobRangeSink table = job && AgxD3d12OwnerJobTableSink() ? AgxD3d12OwnerJobDispatchTableRange : nullptr;
@@ -8890,6 +8971,7 @@ static __declspec(noinline) HRESULT ReplayDraw(AGX_D3D12_OWNER *owner, const Agx
     /* the draw's owner records live in the caller's scratch (NewDrawScratch) */
     if (!scratch) return E_OUTOFMEMORY;
     if (clear_count > kDeferredClears) return E_INVALIDARG;
+    OcclusionDraw(owner, d, optional);
     for (UINT k = 0; k < clear_count; ++k) { /* rc76: the arguments the replay loop's clear branches pass */
         AGX_D3D12_DRAW_CLEAR &out = scratch->clears[k];
         memset(&out, 0, sizeof(out));
@@ -9378,12 +9460,14 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
         AgxD3d12OptionalBinds run_pending = {};
         UINT job_barrier = 0; /* OV1 receipt-only: the next list->job_barriers entry */
         bool predicated = false; /* SetPredication stops the commands; a list starts without */
+        /* OCCLUSION-DEFER: a barrier of this list is unknown: what an earlier list deferred is copied first */
+        if (list->job_barriers_lost) AgxD3d12OwnerOcclusionOrder(static_cast<AGX_D3D12_OWNER *>(list->device->owner), nullptr, 0, 0, 1);
         for (UINT c = 0; SUCCEEDED(hr) && c < list->commands; ++c) {
             const AgxD3d12Command &command = list->command[c];
             for (; job_barrier < list->job_barrier_count && list->job_barriers[job_barrier].position <= c; ++job_barrier) {
                 const AgxD3d12JobBarrierRecord &r = list->job_barriers[job_barrier];
-                AgxD3d12OwnerJobBarrier(r.type, r.flags, r.before, r.after, r.id);
-                AgxD3d12OwnerJobBarrierRange(r.type, r.id, r.heap, r.lo, r.hi);
+                if (job_receipt) AgxD3d12OwnerJobBarrier(r.type, r.flags, r.before, r.after, r.id);
+                if (job_receipt) AgxD3d12OwnerJobBarrierRange(r.type, r.id, r.heap, r.lo, r.hi);
                 AgxD3d12CopyRunsBreak(runs); /* an application barrier ends a copy run */
                 ReplayResolveBarrier(static_cast<AGX_D3D12_OWNER *>(list->device->owner), r);
                 AgxD3d12OwnerJobSplit(static_cast<AGX_D3D12_OWNER *>(list->device->owner)); /* OV4 */
@@ -9513,6 +9597,8 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                                                      q.dst_offset + static_cast<UINT64>(q.count) * (q.type == 3u ? 88u : 8u));
                     /* N4c-v3: the destination's tracker identity, for the placed native copy */
                     if (job_command) AgxD3d12OwnerJobResolveHeap(q.dst);
+                    if (q.heap->type == 0u)
+                        AgxD3d12OwnerOcclusionDefer(owner, !list->resolve_barriers_lost && !JobHeapAlias(q.dst));
                     hr = AgxD3d12OwnerResolveQueries(owner, queries, q.type, q.index, q.count, &dst, q.dst_offset);
                 } else {
                     hr = AgxD3d12OwnerQuery(owner, queries, q.type, q.index, q.op == kQueryBegin);
@@ -9575,8 +9661,8 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
         /* OV1 receipt-only: barriers after the list's last command */
         for (; SUCCEEDED(hr) && job_barrier < list->job_barrier_count; ++job_barrier) {
             const AgxD3d12JobBarrierRecord &r = list->job_barriers[job_barrier];
-            AgxD3d12OwnerJobBarrier(r.type, r.flags, r.before, r.after, r.id);
-            AgxD3d12OwnerJobBarrierRange(r.type, r.id, r.heap, r.lo, r.hi);
+            if (job_receipt) AgxD3d12OwnerJobBarrier(r.type, r.flags, r.before, r.after, r.id);
+            if (job_receipt) AgxD3d12OwnerJobBarrierRange(r.type, r.id, r.heap, r.lo, r.hi);
             ReplayResolveBarrier(static_cast<AGX_D3D12_OWNER *>(list->device->owner), r);
             AgxD3d12OwnerJobSplit(static_cast<AGX_D3D12_OWNER *>(list->device->owner)); /* OV4 */
         }

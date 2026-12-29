@@ -128,6 +128,7 @@ struct AgxD3d12CommandList {
     struct AgxD3d12JobBarrierRecord *job_barriers;
     UINT job_barrier_count, job_barrier_capacity;
     UINT job_barriers_lost; /* OV2 */
+    UINT occlusion_resolved, resolve_barriers_lost; /* OCCLUSION-DEFER */
 };
 /* RECORDER */
 static void check(bool ok) { if (!ok) std::abort(); }
@@ -151,6 +152,14 @@ int main() {
     /* OV2: barriers recorded while logging is off make the list unknown */
     check(list.job_barrier_count == 0 && list.commands == 7 && !list.job_barriers &&
           list.job_barriers_lost == 1);
+    /* OCCLUSION-DEFER: from the first occlusion resolve on they are logged all the same */
+    list.occlusion_resolved = 1;
+    RecordJobBarriers(&list, 4, old);
+    check(list.job_barrier_count == 4 && list.job_barriers_lost == 1 && !list.resolve_barriers_lost);
+    /* one that cannot be logged is told from one before that resolve */
+    RecordJobBarriers(&list, kListCommands, old);
+    check(list.job_barrier_count == 4 && list.resolve_barriers_lost == 1);
+    list.occlusion_resolved = list.resolve_barriers_lost = list.job_barrier_count = 0;
     list.job_barriers_lost = 0;
     enabled = 1;
     RecordJobBarriers(&list, 4, old);

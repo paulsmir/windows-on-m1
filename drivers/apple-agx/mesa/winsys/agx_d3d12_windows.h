@@ -144,6 +144,23 @@ void AgxD3d12OwnerJobUnplaced(unsigned Dispatch);
 void AgxD3d12OwnerResolveExecution(AGX_D3D12_OWNER *Owner, int Begin, unsigned Known);
 void AgxD3d12OwnerResolveBarrier(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Heap);
 void AgxD3d12OwnerResolveAfterDraw(AGX_D3D12_OWNER *Owner);
+/* OCCLUSION-DEFER: the native resolve of an occlusion query submits the render that counts it. Direct3D 9 on 12 resolves
+ * right after every End, inside the pass: N queries, N + 1 render jobs. Asahi counts any number of queries in one
+ * render (counting or binary, any sample count), so the results wait and are copied together into the execution's
+ * compute batch.
+ * Defer: the replay's word for the next ResolveQueries that every barrier after it is replayed and that no other heap
+ * maps the destination's memory; without it that resolve is native. The results are copied, in their order, before:
+ * a Begin or End of a waiting query; owner work on their bytes (buffer and texture copies, UAV clears, CPU reads,
+ * other resolves, what a descriptor table reaches); the destruction of the destination or the query heap; a full
+ * queue; AfterEarlierWork; ResolveExecution, Present and every submission.
+ * Order: the replay names what the owner does not see before it runs: a barrier's range (Barrier 1), a range a draw
+ * or dispatch binds (0). Buffer NULL: everything. Targets: the distinct resources that wait for results, so a draw's
+ * bindings are compared without a call each; 0 almost always. */
+#define AGX_D3D12_OCCLUSION_TARGET_SLOTS 8u
+void AgxD3d12OwnerOcclusionDefer(AGX_D3D12_OWNER *Owner, unsigned Allowed);
+unsigned AgxD3d12OwnerOcclusionTargets(AGX_D3D12_OWNER *Owner, const void *Resources[AGX_D3D12_OCCLUSION_TARGET_SLOTS]);
+void AgxD3d12OwnerOcclusionOrder(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Buffer, unsigned long long Lo,
+                                 unsigned long long Hi, int Barrier);
 BOOL AgxD3d12OwnerCpuMapIsPrivate(AGX_D3D12_OWNER *Owner, const void *Cpu);
 HRESULT AgxD3d12OwnerDestroy(AGX_D3D12_OWNER *Owner);
 /* CpuVisible: the heap's CPU page property is not NOT_AVAILABLE; only such
