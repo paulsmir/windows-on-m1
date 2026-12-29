@@ -115011,3 +115011,13 @@ EXP3417 NOTE (order of events around the display off, from dec-M18.txt, dec-M22.
 - Sound came back by itself: position queries again in the second of about 17:52:16Z, none for three seconds (second standby 17:52:15.268Z to 17:52:19.115Z), then from about 17:52:20Z, steady with 37 to 38 a second from about 17:52:24Z to the end of the stream.
 - The lost grant was seen by the watch at 17:52:23Z, its first reading after the wake, so it belongs somewhere between 17:50:45Z and 17:52:23Z; the watch was suspended in between. Grants 7 to 12, five more, drops the same at the end.
 - D0 exit and entry: the receipts do NOT hold it. They show only the last start (D0STEP 499, status 0) without time or counter. Whether the device left D0 in the 27 standby changes cannot be read. A counter and a time stamp for D0 exit, D0 entry, pause and run would close this gap in the next package.
+
+EXP3418 HARDWARE BEFORE (2026-12-29T11:24:21Z, AppleAudio 0.1.18.40, part A of SPEAKER_BENCH_QUIET40.md at d239ac47a, all muted):
+- Hypothesis: without registry writes under SpkLock the driver starts and stops 20 times with the line, the grants and the times of the page. Single variable against EXP3414: the audio package 0.1.18.40 instead of 0.1.17.40.
+- WHY THIS HYPOTHESIS: in EXP3417 one start held SpkLock for 234713 us and the lease ran out; nine registry values were written inside such a start (speaker_stream.c of 0.1.17.40). That a write blocked is supported, not proven.
+- Release of the architect 2026-12-29 after review 35, only for the muted part A. Part B is not released.
+- State: boot EXP3412 (hashes there), standing GPU package 3137 (5e3c787c0). Package AUDIO-SPK-0.1.18.40, source d239ac47af3c40c905403ba7013b587f85facec5, AppleAudio.sys a26577b307439fc3cfcf7c9dc50edf7104c52e72d7ce03342d852886fcb3d67a, SHA256SUMS bed68ae5f72fad32b9c1a1af4c0e288ff8fa1334b3687e88d90636fe693abef1, decoder 0700acec80962c6a.
+- Command: KIT-SPK27 beatgate.sh, then parta.sh; SHA256SUMS of the kit abfc25c862209b4c680e30095834ce29be2b838745b92c94c09be820e53cd531. GO-SPK27.txt.
+- Course: A0 file properties, package 0.1.17.40 out, 0.1.18.40 in, first receipts; A1 silent run of 60 s, judged; A2 20 short sounds, next start.
+- STOP: a doubt, a lost grant, a fault, no growth of fed within 5 s, timer hold above 20000 us. REPORT: timer above 10000 us, event or regrant above 50000 us without a lost grant, a tick late by a whole period, receipts lost. The page limit of 5000 us for timer is written beside it.
+- Recovery: mute, receipts, SpeakerProtection 0, device restart; way back is the package 0.1.17.40 (sys 9ef299613964a57c). Evidence: EXP3412-vis/evidence/q18a.
