@@ -276,3 +276,29 @@ passed to Windows. Without the backlight device, or without a recognisable Fn bi
 reports pass unchanged. Disable the link with
 `HKLM\SYSTEM\CurrentControlSet\Services\AppleInput\Parameters\BacklightHotkeys = 0`.
 Not yet validated on hardware (experiment KB3).
+
+## Media keys on the function row
+
+The built-in keyboard reports F1 to F12 as plain keyboard usages plus the Fn field, and its
+own Consumer collection (report 0x52) has only the transport keys. AppleInput therefore adds
+one Consumer Control collection to the descriptor it gives Windows and sends:
+
+| Key | Consumer usage |
+|---|---|
+| F1 / F2 | 0x70 / 0x6F, display brightness down / up |
+| F10 | 0xE2, mute |
+| F11 / F12 | 0xEA / 0xE9, volume down / up |
+
+The collection and the report rules (one usage at a time, 0 on release, Windows repeats a held
+key) follow Microsoft's
+[Display Brightness Control](https://learn.microsoft.com/en-us/windows-hardware/drivers/hid/display-brightness-control)
+page. No ACPI notification is used.
+
+Switches in `HKLM\SYSTEM\CurrentControlSet\Services\AppleInput\Parameters` (DWORD, read when the
+device is added; restart the device after a change):
+
+- `MediaKeysFirst`: absent or 0 = Fn+key is the media key, the same as Fn+F5/F6; 1 = the five keys
+  above are media keys without Fn and F-keys with Fn, as in macOS. Fn+F5/F6 does not change.
+- `MediaKeys`: 0 = no added collection, reports pass unchanged; absent = on.
+
+F3, F4 and F7 to F9 stay plain F-keys. Not yet validated on hardware.
