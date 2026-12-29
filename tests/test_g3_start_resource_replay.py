@@ -60,6 +60,7 @@ class G3StartResourceReplay(unittest.TestCase):
         header = HEADER.read_text()
         mpo_types = header[header.index("typedef struct _ADMISSION_DISPLAY_MODES_RECEIPT {"):
                            header.index("typedef enum _ADMISSION_START_STAGE {")]
+        mpo_types += "\n" + "\n".join(re.findall(r"^#define ADMISSION_DISPLAY_POWER_SWAP_\w+ \d+u", header, re.M)) + "\n"
         view_type = re.search(r"typedef struct _ADMISSION_SCANOUT_MEMORY_VIEW.*?} ADMISSION_SCANOUT_MEMORY_VIEW;", HEADER.read_text(), re.S).group()
         constants = "\n".join(re.findall(r"^#define ADMISSION_(?:LOCAL|PRIVATE|BACKEND)[^\n]+", memory_source, re.M))
         queries = (ROOT / "tests/fixtures/g3_segment_query_replay.inc").read_text().replace(

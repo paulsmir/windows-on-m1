@@ -159,6 +159,7 @@ typedef struct {
   ULONGLONG MpoScratchPoolOffset; PUCHAR MpoScratchCpu;
   ADMISSION_HIDDEN_SOURCE_RECEIPT HiddenSource;
   ULONG GdiAccel;
+  struct { volatile LONG ScanoutGeneration; } DisplayPower;
 } ADMISSION_CONTEXT;
 /* The two-plane switch is off here: the scan-out start this test checks is the
  * one every access keeps "as before S2" (scanout_windows.c). */
@@ -467,6 +468,7 @@ typedef int KTIMER, KDPC;
 #define KeFlushQueuedDpcs() ((void)0)
 /* PRODUCTION_SCANOUT_RUNTIME */
 static void AdmissionScanoutTimerDpc(void) {}
+static void AdmissionScanoutDisplayLeaseDpc(void) {}
 static void AdmissionScanoutVsyncRecord(ADMISSION_SCANOUT_RUNTIME *r, ULONG k, NTSTATUS s) {(void)r;(void)k;(void)s;}
 static NTSTATUS replay_sync(void *d,BOOLEAN (*f)(void *),void *c,ULONG n,BOOLEAN *out) {(void)d;(void)n;*out=f(c);return 0;}
 
