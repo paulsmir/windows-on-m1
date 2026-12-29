@@ -115074,3 +115074,13 @@ EXP3420 NOTE (2026-12-29T11:45:09Z, KIT-SPK33 stopped before A2, again by a mist
 - KIT-SPK34: switches the model on and restarts the device before the mute, as A0 did; nothing else. SHA256SUMS 3c2e1af2897332ae0116649430cfd76b12914447d5af2963b201aa413934d916. Not started.
 - New check of the kits, offline: the whole script runs against a simulated guest that answers with the real recordings of today (KIT-SPKSIM). It repeats the stop of KIT-SPK33, passes KIT-SPK34 to the end, and stops when a sound of the burst fails.
 - KIT-SPK30 (part B) went through the same simulation: good rounds, a round without event 507 (not tested), a volume code other than mute (stop), display timeout put back at the end and after a stop. The second log is started again if it stood still. Its log script and event script were run once on the machine, reading only. The sound script was only parsed there. SHA256SUMS now df44720315885ff25fc76cba283fd98ccda4e75b023caad8c5ced9c2e4c72732. Display timeout of the machine now: 0 s on AC (never), 180 s on battery.
+
+EXP3420 HARDWARE ACTUAL:
+- Verdict: CONFIRMED. AppleAudio 0.1.18.40 passes part A of SPEAKER_BENCH_QUIET40.md, muted: A0 and A1 with KIT-SPK32, A2 with KIT-SPK34, all in the boot EXP3419.
+- A2: BURST_END starts=20 bad=0, grants grew 20 and drops 20, then one more start and stop, 21 and 21. No doubt, no lost grant, fault 0, ioFailed=0, regrant 0, whole period 0, receipts lost 0. Longest start 33117 us, timer hold 4604 us, longest registry value 159 us, read 4031 us.
+- Latest tick 26910 us late, wait for SpkLock 26619 us: inside the known 18 to 28 ms at a start.
+- REPORT: one timer hold of 12554 us in A1 (see the NOTE). Passed on by the architect to the audio line.
+- m1n1 at the end: violations 0, link_faults 0, expiries 0. HV PACED=0 STORM=0 BUGCHECK=0 DART=0. Display, SSH and storage alive.
+- Two stops before A2 were mistakes of the kits (KIT-SPK32, KIT-SPK33), named in the notes; no sound was played in them.
+- This does not show that the delay of EXP3417 is gone: no start fell into a wake of the display. Next: part B with KIT-SPK30, released by the architect 2026-12-29 on two conditions: the own yes of the owner to the display timeout of one minute, and the owner at the machine.
+- Ended muted, SpeakerProtection 0, speakers endpoint off.
