@@ -115102,3 +115102,13 @@ EXP3421 NOTE (2026-12-29T12:09:06Z, STOP: the machine reset by itself in round B
 - No repeat. Evidence: EXP3419-vis/full.log, evidence/watch.log, evidence/q21. Next: read the event log and the dump at the next boot, on the word of the architect.
 
 EXP3421 NOTE (2026-12-29T12:09:35Z, correction to the last note, which left open whether it was a crash): the reset stack equals those of EXP3317-vis (ended by the bugcheck of EXP3322, Vulkan draw 1) and, in its first six frames, EXP3193-std (bugcheck while a package was removed). No ordered restart in the logs of EXP3100 to EXP3419 has it. So Windows stopped with a bugcheck, about 18 to 23 s after the display timeout went from never to 60 s. Code and driver at fault are not known; the same stack only names the common reset path.
+
+EXP3422 HARDWARE BEFORE 2026-12-29T12:11:07Z:
+One boot after the bugcheck of EXP3421, only to put two settings back and to read the crash. Order: architect 2026-12-29. Nothing audible, no display step, no repeat of part B.
+Pair for this boot only: m1n1 86cda775 (release guard) + Mu MUWLANAUDSPK001 03d706a5, as in EXP3419. GPU package 30.0.3137.0 (5e3c787c0), the STANDING package, stays bound; AppleAudio 0.1.18.40 stays installed. Started from the Mac only, nothing is written to the boot partition.
+SINGLE VARIABLE against EXP3419: none in the boot. Left by the crash: display timeout 60 s, SpeakerProtection 1. A script on the Mac waits for SSH and sets the timeout to never on AC and 180 s on battery, reads both back, then SpeakerProtection 0 and a restart of the audio device.
+WHY THIS HYPOTHESIS: the event 1001 and the dump of the crash are on the disk and are complete; 1. EXP2305 and later crashes left both; 2. the machine reset by itself and was not cut off.
+WINDOWS CONTRACT, AGX/ASAHI CONTRACT, TRANSLATION: as EXP3419. WHAT IS STILL UNKNOWN: stop code and driver of the bugcheck.
+EXPECTED: boot as EXP3419, settings back within seconds after SSH, event 1001 with the stop code, a new minidump and MEMORY.DMP.
+STOP: another bugcheck or reset before or after the settings are back: no third boot, report. RECOVERY: machine stays at the proxy.
+- Launcher launch-kbd3422.sh sha256 0020f9f500a843b2 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 86cda77560ebac7d8ca86479f9b1ed2a1ba11558514ab14c5d23fefad77ce654; Mu 03d706a5cc35cec9a15b09e851ff945e8880baab6ec56153ef55da2abcf030d9; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD cc694df99.
