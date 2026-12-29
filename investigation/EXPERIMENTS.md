@@ -115468,3 +115468,11 @@ STOP: bugcheck, GPU reset, refusal, smoke differs, picture fault, GravityMark mo
 EXP3447 HARDWARE BEFORE 2026-12-29T18:20:19Z: volume display on GPU 30.0.3140.0, boot EXP3442-vis (3140 under test, base 30.0.3137.0 STANDING), AppleAudio 0.1.20.40, muted at 0, nothing plays.
 - SINGLE VARIABLE against EXP3444: the GPU package. Question: does a capture show a changed taskbar while volume down is pressed. WHY THIS HYPOTHESIS: 1. a person saw flicker on 3137; 2. EXP3444 did not show it in captures; 3. the same reading on 3140 tells whether captures still agree. It can not prove the flicker gone.
 - STOP: mute not confirmed, a reset. End: SpeakerProtection 0. Evidence: EXP3442-vis/evidence/flick.
+
+EXP3442 HARDWARE ACTUAL 2026-12-29T18:30:47Z: CONFIRMED, GPU 30.0.3140.0 (59937bd09) without its two values behaves as 3138. Guest up 18:02:25Z on m1n1 3814a7f9 + Mu 6952e63b, chain end 18:03:38Z rc 0, log and contract checks good, 0 contract differences.
+- Smoke 18:05:11Z: 18 of 18 equal to the reference, no refusal, no reset. Short GravityMark 18:29:55Z: 62.714 frames per second, valid, wanted 62.68 to 62.89 less 1 percent; no refusal, private pool and GDI readers good.
+- Display, USB input, cable and Wi-Fi SSH alive; AppleAudio 0.1.20.40 stayed, SpeakerProtection 0, no sound. No Windows reset.
+- Bench notes: the first try of the short run ended 18:20:06Z before it began, my script waited for the queue of heavy jobs on the Mac to empty; the quiet hold pauses those jobs, corrected. Before the start 23 of my own closed logs in the guest were compressed by NTFS, free space 5111 to 5470 MB, nothing deleted.
+- Not covered: Portal 2 and Counter-Strike (their path is unchanged since 3138, order of the architect), display off, the two new values. Next: EXP3446.
+
+EXP3447 HARDWARE ACTUAL 2026-12-29T18:30:47Z: CONFIRMED as a reading, no change of the taskbar in 220 captures on 30.0.3140.0, 9 key presses fell into them, difference 0 on every taskbar point read. Muted before and after, SpeakerProtection 0, m1n1 counters 0. As in EXP3444 a capture does not see an overlay plane or the panel, so this does not say that the flicker is gone; a person looks in the visit.
