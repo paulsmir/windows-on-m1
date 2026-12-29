@@ -332,7 +332,6 @@ struct AgxD3d12Dispatch{AgxD3d12Heap *uav_heap[kUavSlots];UINT64 uav_offset[kUav
  AgxD3d12Heap *srv_heap[kSrvSlots];UINT64 srv_offset[kSrvSlots];const AgxD3d12Descriptor *srv_descriptor[kSrvSlots];
  AgxD3d12Heap *cb_heap[kCbSlots];UINT64 cb_offset[kCbSlots];const AgxD3d12Descriptor *cb_descriptor[kCbSlots];AgxD3d12Indirect indirect;};
 struct AgxD3d12Draw{AgxD3d12Dispatch vs_bind,ps_bind;AgxD3d12VertexBuffer vb[2];AgxD3d12Heap *index_heap;UINT64 index_offset;UINT index_size,index_bytes;AgxD3d12Indirect indirect;AgxD3d12SoTarget so[2];};
-struct AgxD3d12OptionalBinds{const AgxD3d12Dispatch *gs,*hs,*ds;};
 struct AgxD3d12JobBarrierRecord{UINT position,type,flags,before,after,id;const AgxD3d12Heap *heap;UINT64 lo,hi;};
 static UINT64 HeapSpanEnd(const AgxD3d12Heap *h,UINT64){return h->bytes;}
 static AGX_D3D12_BUFFER HeapBuffer(const AgxD3d12Heap *h){return {h->native};}

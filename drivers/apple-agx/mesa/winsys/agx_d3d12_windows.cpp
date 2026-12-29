@@ -58,7 +58,7 @@ enum : unsigned { kResolveDrainEnd = 0u, kResolveDrainNative = 1u, kResolveDrain
 /* declared ahead of its first use in AgxD3d12OwnerDestroy (x86 clang build) */
 static void owner_resolve_drain /* forward */ (AGX_D3D12_OWNER *, unsigned);
 /* OCCLUSION-DEFER (agx_d3d12_windows.h AgxD3d12OwnerOcclusionDefer): the copies one execution may keep waiting. A slow
- * Portal 2 frame has 21 queries (EXP3397); a full queue is copied and starts again, one render restart per
+ * Portal 2 frame has 21 queries (EXP3398); a full queue is copied and starts again, one render restart per
  * AGX_D3D12_OCCLUSION_RESOLVES queries instead of one per query. */
 #define AGX_D3D12_OCCLUSION_RESOLVES 256u
 static void owner_occlusion_drain /* forward */ (AGX_D3D12_OWNER *, unsigned);

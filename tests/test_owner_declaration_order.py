@@ -66,6 +66,30 @@ def preprocess(src, defined):
     return '\n'.join(out)
 
 
+def declared_in_headers():
+    """Names the project's own headers forward-declare (typedef struct X X;)."""
+    text = '\n'.join(h.read_text() for d in {f.parent for f in FILES} for h in sorted(d.glob('*.h')))
+    return set(re.findall(r'^(?:typedef\s+)?(?:struct|union)\s+(\w+)\s*(?:\w+\s*)?;', text, re.M))
+
+
+def type_violations(path, defined):
+    """File-scope structs, unions and enums of the file that are named before their first declaration."""
+    src = preprocess(strip_comments(path.read_text()), defined)
+    first = {}
+    for m in re.finditer(r'^(?:typedef\s+)?(?:struct|union|enum(?:\s+class)?)\s+([A-Za-z_]\w*)\s*(?=[:{;])', src, re.M):
+        first.setdefault(m.group(1), m.start(1))
+    found = []
+    for name in declared_in_headers():
+        first.pop(name, None)
+    for name, pos in first.items():
+        # "struct X *p" declares X itself; "a.X", "a->X" and "N::X" are other names
+        use = re.search(r'(?<!struct )(?<!union )(?<!enum )(?<![\w.>:])' + re.escape(name) + r'\b', src[:pos])
+        if use:
+            found.append('%s:%d: type %s used before its declaration at line %d' % (
+                path.name, src[:use.start()].count('\n') + 1, name, src[:pos].count('\n') + 1))
+    return found
+
+
 def violations(path, defined):
     src = preprocess(strip_comments(path.read_text()), defined)
     first = {}
@@ -87,6 +111,15 @@ class DeclarationOrder(unittest.TestCase):
         for defined in configs:
             for path in FILES:
                 found.update(violations(path, defined))
+        self.assertEqual(sorted(found), [])
+
+    def test_types_declared_before_use(self):
+        """SYNCHECK of 1d1e81e0e: OcclusionDraw named AgxD3d12OptionalBinds 180 lines above the struct."""
+        configs = [set(BASE)] + [set(BASE) | {o} for o in OPTIONAL] + [set(BASE) | set(OPTIONAL)]
+        found = set()
+        for defined in configs:
+            for path in FILES:
+                found.update(type_violations(path, defined))
         self.assertEqual(sorted(found), [])
 
     def test_checker_catches_the_e900735d_break(self):

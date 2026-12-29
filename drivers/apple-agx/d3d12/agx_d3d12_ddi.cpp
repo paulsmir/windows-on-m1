@@ -8661,6 +8661,10 @@ struct OcclusionUses {
         }
     }
 };
+/* C27/C37: the bindings of a draw's optional stages (recorded slots) */
+struct AgxD3d12OptionalBinds {
+    const AgxD3d12Dispatch *gs, *hs, *ds;
+};
 static void OcclusionDraw(AGX_D3D12_OWNER *owner, const AgxD3d12Draw &d, const AgxD3d12OptionalBinds &optional) {
     const OcclusionUses uses(owner);
     if (!uses.count) return;
@@ -8839,10 +8843,6 @@ static void FreeDrawScratch(AgxD3d12DrawScratch *scratch) {
         if (heap) HeapFree(GetProcessHeap(), 0, heap);
     HeapFree(GetProcessHeap(), 0, scratch);
 }
-/* C27/C37: the bindings of a draw's optional stages (recorded slots) */
-struct AgxD3d12OptionalBinds {
-    const AgxD3d12Dispatch *gs, *hs, *ds;
-};
 static void StageBindings(const AgxD3d12OwnerBindings &bind, decltype(AGX_D3D12_DRAW::Gs) *out) {
     out->Cbvs = bind.cbvs;
     out->Srvs = bind.srvs;
