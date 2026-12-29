@@ -115375,3 +115375,9 @@ EXP3437 HARDWARE ACTUAL 2026-12-29T16:03:47Z: A5 NOT PASSED, stopped at 16:02:52
 - State before the refusal as on the page: grants 1, drops 0, volume code c8, doubts, faults and lost grants 0, timer 221 us, event 30409 us. m1n1 counters 0 after the stop.
 - STATE NOW: IsRebootRequired True, device OK, ConfigFlags 0. SpeakerProtection reads 0 but takes effect only at the next start of Windows, because the restart of the device is refused until then. So the speaker endpoint is still active: muted 1, slider at -95.5 dB, amplifiers down, no stream. No Windows reset.
 - Evidence: EXP3427-vis/evidence/q43.
+
+EXP3438 HARDWARE BEFORE 2026-12-29T16:04:43Z: AppleSmc 0.1.0.25 (sys 7982ed29ab4172e7, INF 5dbe97107728c3d5) over 0.1.0.24 (d6a599935a2388f6). Install on boot EXP3427-vis, second reading after the restart into EXP3436-vis. GPU 30.0.3137.0, the STANDING package, at the install. Release of the architect 2026-12-29 for the next restart that is planned anyway.
+- Hypothesis: the INF creates ButtonsEnabled 2 and the value survives a full restart. SINGLE VARIABLE at the install: the AppleSmc package. The restart also changes the GPU package; that does not touch this device key.
+- WHY THIS HYPOTHESIS: 1. ButtonsEnabled 2 set by hand worked in EXP3434; 2. the architect read the difference, only the INF; 3. AGAINST it: a Wi-Fi device key was found empty after a start (EXP3291).
+- PASS: value 2, PwrPresent 1, read errors 0, battery and charger as before, no sleep by itself, the same after the restart. If the value is gone: report, not written by hand. The two presses come with the next visit of Pavel.
+- RECOVERY: BENCH-CHECK.md step 6, 0.1.0.24, and the value deleted. Kit KIT-SMC25. Evidence: EXP3438-smc.
