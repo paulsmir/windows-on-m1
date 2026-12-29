@@ -115316,3 +115316,11 @@ EXP3434 HARDWARE BEFORE 2026-12-29T15:11:37Z: power button, section 1 of POWER-B
 - Course: observe, one short press (the page says three, Pavel wants one, so a missed short press is tested less), then value 2, one short press to sleep, 30 s, one short press to wake.
 - PASS: PwrPresses +1 without a reaction of Windows; then PwrReported +2, events 506 and 507, no second sleep. FAIL and stop: fewer presses or reports, or no picture 60 s after the second press.
 - No SMC write, no build, no firmware change; no sound, SpeakerProtection 0; no host watchdog that acts. Kit KIT-PBTN, sums 3858fc24e1fc5e88, dry run passes. RECOVERY: key or trackpad, delete the value, restart ACPI/APPL0008; without SSH for 3 min hold the button 10 s, standing pair, delete the value first. Evidence: EXP3427-vis/evidence/pbtn.
+
+EXP3434 HARDWARE ACTUAL 2026-12-29T15:22:47Z: CONFIRMED. The power button works in Windows once ButtonsEnabled lets AppleSmc read and report it. Boot EXP3427-vis, Pavel at the machine.
+- Observe, value 4, 15:11:53Z to 15:14:57Z: one short press, PwrPresses 0 to 1, PwrReported 0, no reaction on the screen (Pavel). ButtonReadErrors 0.
+- Report, value 2, ready 15:16:11Z: event 506 at 15:16:24Z and 507 at 15:16:55Z, then 506 at 15:17:07Z and 507 at 15:17:09Z. PwrPresses +4, PwrReported +4, read errors 0.
+- The kit stopped at the count, because it wanted 2 reports and read 4. Pavel says that the button was pressed again after the first wake, so 4 presses belong to 4 events and none came by itself. The stop was after the last reading; nothing was repeated.
+- Pavel: the first press made the picture black, the light of the panel stayed on; the second press brought everything back. dwm 1368 before and after, no Windows reset.
+- Limits: one press in the observe step instead of three; a press shorter than the 100 ms of the poll can still be missed. The two cycles were 31 s and 2 s long, a longer sleep by the button is not tested.
+- State: value deleted and read back, device OK, so the button does nothing again until the value becomes a default. Evidence: EXP3427-vis/evidence/pbtn.
