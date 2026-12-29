@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
-from tools.generate_j313_agx_abi_admission import AdmissionContract, render_asl_include
+from tools.generate_j313_agx_abi_admission import AdmissionContract, mu_blocks, render_asl_include
 
 
 CONTRACT = AdmissionContract(
@@ -30,7 +30,7 @@ class LocalReserveAmlTest(unittest.TestCase):
         config = json.loads((root / "config/j313-agx-abi-admission.json").read_text())
         source = root / "mu/Platform/MacBookAirMid2020Pkg/AcpiTables/J313AppleAgxAbiAdmission.asl.inc"
         contract = replace(CONTRACT, source_g2_sha256=config["source_g2_sha256"])
-        self.assertEqual(render_asl_include(contract), source.read_text())
+        self.assertEqual(render_asl_include(contract, mu_blocks(root / "mu")), source.read_text())
 
     def test_dynamic_crs_compiles_and_has_versioned_reserve(self):
         rendered = render_asl_include(CONTRACT)

@@ -7,6 +7,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.generate_j313_agx_abi_admission import (
     load_admission_contract,
+    mu_blocks,
     render_asl_include,
     render_m1n1_header,
     render_windows_header,
@@ -68,7 +69,7 @@ class J313AgxAbiAdmissionContractTests(unittest.TestCase):
         contract = load_admission_contract(CONTRACT, G2)
         self.assertEqual(render_windows_header(contract), WINDOWS_HEADER.read_text())
         self.assertEqual(render_m1n1_header(contract), M1N1_HEADER.read_text())
-        self.assertEqual(render_asl_include(contract), ASL_INCLUDE.read_text())
+        self.assertEqual(render_asl_include(contract, mu_blocks(ROOT / "mu")), ASL_INCLUDE.read_text())
         for rendered, prefix in (
             (WINDOWS_HEADER.read_text(), "J313_AGX_ABI_ADMISSION"),
             (M1N1_HEADER.read_text(), "HV_AGX_ABI_ADMISSION"),

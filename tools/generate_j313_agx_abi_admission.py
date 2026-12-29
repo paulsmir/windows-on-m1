@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
+import re
 
 try:
     from tools.generate_j313_agx_g2_contract import (
@@ -28,14 +29,11 @@ WINDOWS_HEADER = (
     / "j313_agx_abi_admission.generated.h"
 )
 M1N1_HEADER = ROOT / "m1n1_windows" / "src" / "hv_agx_abi_admission.generated.h"
-ASL_INCLUDE = (
-    ROOT
-    / "mu"
-    / "Platform"
-    / "MacBookAirMid2020Pkg"
-    / "AcpiTables"
-    / "J313AppleAgxAbiAdmission.asl.inc"
-)
+MU_ROOT = ROOT / "mu"
+MU_PACKAGE = Path("Platform") / "MacBookAirMid2020Pkg"
+MU_DSC = MU_PACKAGE / "MacBookAirMid2020.dsc"
+MU_ASL_INCLUDE = MU_PACKAGE / "AcpiTables" / "J313AppleAgxAbiAdmission.asl.inc"
+ASL_INCLUDE = MU_ROOT / MU_ASL_INCLUDE
 OUTPUTS = {
     WINDOWS_HEADER: "windows",
     M1N1_HEADER: "m1n1",
@@ -217,7 +215,72 @@ def _qword_memory(base, size):
             0x{size:016X}, ,, , AddressRangeMemory, TypeStatic)"""
 
 
-def render_asl_include(contract):
+@dataclass(frozen=True)
+class MuBlock:
+    """An optional part of the GPU device, there only in a Mu tree whose .dsc has its switch."""
+
+    switch: str   # in the .dsc
+    define: str   # the word that the switch gives to the ASL preprocessor
+    wrapper: str  # the method that adds its resources in _CRS
+    text: str     # its names and methods, in front of the resources
+
+
+# In the order in which they stand in the device.  Only one of them can be on in a build; the
+# last one is asked first.
+MU_BLOCKS = (
+    MuBlock("J313_AGX_DISPLAY_INSTANCES", "AGX_DISPLAY_INSTANCES", "ADIS", """\
+    // TBX-S1p-b: the panel scan-out block of m1n1's broker page: magic,
+    // ABI version, capabilities (bits 19:16 = displays, panel included).
+    OperationRegion (DREG, SystemMemory, 0x0000000300000400, 0x0C)
+    Field (DREG, DWordAcc, NoLock, Preserve)
+    { DMAG, 32, DVER, 32, DCAP, 32 }
+    Name (DISR, ResourceTemplate ()
+    {
+        QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed,
+            NonCacheable, ReadWrite, 0x0,
+            0x0000000300030000, 0x000000030003FFFF, 0x0,
+            0x0000000000010000, ,, , AddressRangeMemory, TypeStatic)
+    })
+    // The external display pages exist only when m1n1 counts more than the
+    // panel; without them the resources are today's, byte for byte.
+    Method (ADIS, 1, Serialized)
+    {
+        If ((DMAG == 0x53584741) && (And (ShiftRight (DCAP, 0x10), 0x0F) >= 0x02))
+        {
+            Return (ConcatenateResTemplate (Arg0, DISR))
+        }
+        Return (Arg0)
+    }
+"""),
+    MuBlock("J313_EXT_DISPLAY", "J313_EXT_DISPLAY_ACPI", "XADD", """\
+    // XADD (resources) and DRST (pipe) for the external display pipes that Windows owns.
+    Include ("ExtPipes.asl.inc")
+"""),
+)
+
+
+def mu_blocks(mu_root):
+    """The optional blocks that this Mu tree has."""
+    path = Path(mu_root) / MU_DSC
+    try:
+        dsc = path.read_text()
+    except OSError as exc:
+        raise AdmissionContractError(f"no Mu tree: {exc}") from exc
+    return tuple(block for block in MU_BLOCKS
+                 if re.search(rf"^\s*{block.switch}\s*=", dsc, re.M))
+
+
+def _return(resources, blocks, indent):
+    lines = []
+    for block in reversed(blocks):
+        lines.append(f"#elif defined ({block.define})" if lines else f"#ifdef {block.define}")
+        lines.append(f"{indent}Return ({block.wrapper} ({resources}))")
+    lines += ["#else"] * bool(blocks) + [f"{indent}Return ({resources})"] + ["#endif"] * bool(blocks)
+    return "\n".join(lines)
+
+
+def render_asl_include(contract, blocks=()):
+    optional = "".join(f"#ifdef {block.define}\n{block.text}#endif\n" for block in blocks)
     memory = "\n".join(
         _qword_memory(base, size)
         for _name, base, size in contract.memory_resources
@@ -256,7 +319,7 @@ Device (AGX0)
     {{ LMAG, 32, LVER, 32, LVAL, 32,
       Offset (0x10), LIPL, 32, LIPH, 32, LHPL, 32, LHPH, 32,
       LBYL, 32, LBYH, 32 }}
-    Name (BAS0, ResourceTemplate ()
+{optional}    Name (BAS0, ResourceTemplate ()
     {{
 {base_resources}
     }})
@@ -293,9 +356,9 @@ Device (AGX0)
             Store (Local0, MMIN)
             Store (Subtract (Add (Local0, LBYL), One), MMAX)
             Store (LBYL, MLEN)
-            Return (LOCR)
+{_return("LOCR", blocks, " " * 12)}
         }}
-        Return (BAS0)
+{_return("BAS0", blocks, " " * 8)}
     }}
     Name (_DSD, Package ()
     {{
@@ -316,22 +379,31 @@ Device (AGX0)
 """
 
 
-def _render(kind, contract):
+def _render(kind, contract, mu_root):
+    if kind == "asl":
+        return render_asl_include(contract, mu_blocks(mu_root))
     return {
         "windows": render_windows_header,
         "m1n1": render_m1n1_header,
-        "asl": render_asl_include,
     }[kind](contract)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--mu", type=Path, metavar="TREE",
+                        help="only the ASL include of this Mu tree, instead of all outputs")
     args = parser.parse_args()
     contract = load_admission_contract()
+    mu_root = args.mu or MU_ROOT
+    outputs = {args.mu / MU_ASL_INCLUDE: "asl"} if args.mu else OUTPUTS
+    try:
+        # All of them first, so that a missing Mu tree leaves the others as they are.
+        texts = {path: _render(kind, contract, mu_root) for path, kind in outputs.items()}
+    except AdmissionContractError as exc:
+        raise SystemExit(str(exc)) from exc
     stale = []
-    for path, kind in OUTPUTS.items():
-        rendered = _render(kind, contract)
+    for path, rendered in texts.items():
         if args.check:
             if not path.is_file() or path.read_text() != rendered:
                 stale.append(str(path))
