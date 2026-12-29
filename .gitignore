@@ -12,6 +12,7 @@ proxyenv/
 # Firmware images: 30 MB each. Kept on disk, not in git.
 *.fd
 firmware/
+!drivers/apple-extdisplay/firmware/
 archive/
 
 # Runtime state and logs.

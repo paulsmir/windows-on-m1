@@ -25,13 +25,18 @@ Only the **monitor's cable at the hub** is plugged and pulled. That changes one 
 hub's "monitor there" signal. The PHY mode should already be set by then [HYP]; if it is not, USB devices on the
 hub drop out once, and SSH over Wi-Fi must be ready for that.
 
-**Start 1: new images and packages, all switches off, no monitor.**
-`ExtDisplay`, `PortOwner`, `UsbDartOwner` = 0.
+**Start 1: new Mu, new packages, all switches off, no monitor. m1n1 gives Windows the pipe, not the port.**
+`ExtDisplay`, `PortOwner`, `UsbDartOwner` = 0; owner mark 0x54580100.
 Pass: everything as before (panel, GPU without an error code, USB and network on the hub),
 `Wom1DisplayExtHidden` above 0, no `Wom1DisplayExtPipes`. This proves that the way back works before
 anything new runs. If it fails, stop.
 
-**Start 2: the three switches on, no monitor plugged in.**
+The port must stay with m1n1 here (corrected 2026-12-29): once it is given to Windows, the
+standard USB controller is hidden, and with `PortOwner` = 0 nobody would serve it. The hub and the network cable
+would be dead.
+
+**Start 2: m1n1 gives Windows the port as well (mark 0x54580102), the three switches on, no
+monitor plugged in.**
 
 | Step | Pass | If not, look at |
 |---|---|---|
@@ -52,7 +57,8 @@ games, sleep, lid. Each comes later on its own.
 ## Way back
 
 1. Pull the monitor's cable. The panel never depends on the monitor.
-2. `ExtDisplay`, `PortOwner`, `UsbDartOwner` = 0, one restart: the state of start 1.
+2. `ExtDisplay`, `PortOwner`, `UsbDartOwner` = 0 **and** the m1n1 image of start 1, one restart: the
+   state of start 1. The switches alone would leave the hub without USB; then use SSH over Wi-Fi.
 3. The standing GPU package and the standing port package.
 4. The standing Mu and m1n1 images. With these the tables are gone, and the new GPU driver
    behaves like the old one even if it is still installed.
