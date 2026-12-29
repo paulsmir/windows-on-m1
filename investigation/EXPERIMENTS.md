@@ -115505,3 +115505,13 @@ EXP3449 HARDWARE ACTUAL 2026-12-29T18:54:36Z: CONFIRMED for the sound work, one 
 - Next: EXP3445, run 1 of the speakers, when both packages are built and released.
 
 EXP3449 HARDWARE NOTE 2026-12-29T18:55:17Z: addition to the ACTUAL. A second connect order over the cable brought Wi-Fi up, SSH over Wi-Fi then answered. So Wi-Fi works on m1n1 84fc405e with GPU 30.0.3140.0; with the cable in Windows does not connect by itself.
+
+EXP3445 HARDWARE BEFORE 2026-12-29T19:28:03Z: run 1 of the speakers, AppleAudio 0.1.23.40, all MUTED twice, nobody at the machine. Boot EXP3449-vis: m1n1 84fc405e with the three display values absent, Mu 6952e63b, GPU 30.0.3140.0. The standing set is another one: m1n1 750619fa, Mu 170a91b4, GPU 30.0.3137.0.
+- Release of the architect 2026-12-29 in GO-SPK46.txt; the muted rows of tones in GO-SPK46-SWEEP.txt. The lost-data part with 0.1.24.95 waits for its own release and runs in the next boot.
+- WHY THIS HYPOTHESIS: 1. 0.1.20.40 passed 300 closes, load and sleep in EXP3432, EXP3440 and EXP3441; 2. the changes since then are the capture from Run to Pause, no grant without sense data, a shorter hold of the lock and 60 s of silence after three doubts, all with host tests and a review; 3. the unknown sent level of 28 to 73 percent of the blocks in EXP3441 is what the new count is made for.
+- Hypothesis: all steps of SPEAKER_BENCH_RUN1.md pass with doubts 0 and no lost grant. SINGLE VARIABLE against EXP3441: the audio driver. Different against EXP3441 as well, by order of the architect: the firmware and the GPU package, both passed their own starts in EXP3442 and EXP3446.
+- Driver: AppleAudio.sys 1a3cd0851321ac385608ed8bb9c03b5bd05762dd6ba483ba2b00b7865c497260, commit e38c40d3e8f73c8a67659f7bc6c7b4dd5d61595a. Kit KIT-SPK46, sums 188dc5492da7171d.
+- Steps: 300 closes; 40 short pauses and one hard end; 10 minutes of CPU and disk load; 10 minutes beside GravityMark; two rows of tones, muted; restart of the device; restart of Windows under a muted sound; after the next start the first sound again.
+- Stop: a doubt, a fault, a rest after three doubts, a lost grant, past the lease, a restart of the capture, missing sense data, a buffer not given back, a mute that does not read back, growth of the m1n1 counters, a reset that was not ordered.
+- Recovery: mute, receipts first, SpeakerProtection 0, restart of the audio device; way back to the standing set by one restart from the Mac. Evidence: EXP3449-vis/evidence/run1.
+- The older package 0.1.20.40 leaves the driver store after the install, by the order of one audio package at a time; its folder stays on the Mac.
