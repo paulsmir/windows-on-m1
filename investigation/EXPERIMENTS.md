@@ -115112,3 +115112,12 @@ WINDOWS CONTRACT, AGX/ASAHI CONTRACT, TRANSLATION: as EXP3419. WHAT IS STILL UNK
 EXPECTED: boot as EXP3419, settings back within seconds after SSH, event 1001 with the stop code, a new minidump and MEMORY.DMP.
 STOP: another bugcheck or reset before or after the settings are back: no third boot, report. RECOVERY: machine stays at the proxy.
 - Launcher launch-kbd3422.sh sha256 0020f9f500a843b2 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 86cda77560ebac7d8ca86479f9b1ed2a1ba11558514ab14c5d23fefad77ce654; Mu 03d706a5cc35cec9a15b09e851ff945e8880baab6ec56153ef55da2abcf030d9; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD cc694df99.
+
+EXP3421 HARDWARE ACTUAL 2026-12-29T12:18:31Z: FAIL, stopped by a Windows bugcheck in round B1-1 of part B, 2026-12-29T12:04:22Z. No wake was reached.
+- Stop code 0x0000001A MEMORY_MANAGEMENT (0x1230, 0xffff998fc9193f30, 0x0000025780e10000, 0x1), CPU 7, IRQL 0, process audiodg.exe. Read by the boot EXP3422.
+- Stack: NtClose, Acx01000 AfxStream::FileClose, WdfObjectDelete, EvtCxObjectContextPostCleanup, AfxRtStream::Deinitialize, FreeStreamAllocations, UnmapMdls, nt MmUnmapLockedPages, MiUnmapLockedPagesInUserSpace.
+- Dump: ACX unmaps 2 packets of 0x5000 bytes. The mapping has 5 pages, which is right. The first MDL passed is already reused by sshd.exe (0x3e8 bytes, 1 page), and the packet array of the stream (tag Audo) is marked free. So the packet buffers were described by freed memory when ACX unmapped them.
+- Inference, not proven: AppleAudio 0.1.18.40 freed them too early in its cleanup or free callback. AppleAudio is on no stack at the crash.
+- Before the crash: 7 of 7 short sounds muted, grants 7 = drops 7, no doubt, no fault. Display timeout of 60 s set 12:03:59Z. No event 506 found afterwards. Display, input, SSH lost with the reset; the machine went to the proxy by itself.
+- The older MEMORY.DMP on the guest was overwritten by this crash and is lost.
+- Verdict: part B FAIL. The wake delay stays untested. Next: the audio line settles which path frees too early; no repeat of part B before that and without the word of the architect.
