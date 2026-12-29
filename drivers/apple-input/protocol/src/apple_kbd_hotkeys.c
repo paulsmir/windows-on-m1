@@ -408,9 +408,14 @@ bool ai_media_process(const struct ai_media_map *map, struct ai_media_state *sta
         !report_matches(&map->keys, map->keys.keys.report_id, report, length) ||
         ai_hotkey_field_value(&map->keys, &map->keys.fn, report, length) < 0)
         return false;
-    /* Too many keys down: the slots do not tell which, keep the state. */
-    if (array_has(&map->keys, report, length, AI_KEY_ERROR_ROLLOVER, NULL))
+    /* Too many keys down: the slots do not tell which, keep the state.  A
+     * taken key that is still listed stays hidden. */
+    if (array_has(&map->keys, report, length, AI_KEY_ERROR_ROLLOVER, NULL)) {
+        for (i = 0; i < AI_MEDIA_KEY_COUNT; i++)
+            if ((state->swallowed & (1u << i)) != 0)
+                (void)array_has(&map->keys, report, length, ai_media_keys[i].key, out);
         return false;
+    }
     fn = read_bit(&map->keys, &map->keys.fn, report, length);
     active = state->active;
     for (i = 0; i < AI_MEDIA_KEY_COUNT; i++) {
@@ -440,4 +445,42 @@ bool ai_media_process(const struct ai_media_map *map, struct ai_media_state *sta
     consumer_report[1] = (uint8_t)(active & 0xFFu);
     consumer_report[2] = (uint8_t)(active >> 8);
     return true;
+}
+
+bool ai_media_deliver(struct ai_media_delivery *delivery, const uint8_t *report,
+                      ai_media_submit submit, void *context)
+{
+    if (report) {
+        AI_MEMCPY(delivery->report, report, AI_MEDIA_REPORT_SIZE);
+        delivery->pending = true;
+        delivery->tries = 0;
+    }
+    if (!delivery->pending)
+        return false;
+    if (submit(context, delivery->report)) {
+        delivery->held = delivery->report[1] != 0 || delivery->report[2] != 0;
+        delivery->pending = false;
+    } else if (delivery->tries < AI_MEDIA_FAST_TRIES) {
+        delivery->tries++;
+    }
+    return delivery->pending;
+}
+
+uint32_t ai_media_retry_ms(const struct ai_media_delivery *delivery)
+{
+    return delivery->tries < AI_MEDIA_FAST_TRIES ? 20u : 1000u;
+}
+
+void ai_media_stop(struct ai_media_delivery *delivery, uint8_t report_id,
+                   ai_media_submit submit, void *context)
+{
+    uint8_t released[AI_MEDIA_REPORT_SIZE];
+
+    if (delivery->held) {
+        released[0] = report_id;
+        released[1] = 0;
+        released[2] = 0;
+        (void)submit(context, released);
+    }
+    AI_MEMSET(delivery, sizeof(*delivery));
 }

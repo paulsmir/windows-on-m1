@@ -314,6 +314,10 @@ static void test_media_overlap_and_bounds(void)
     CHECK(!ai_media_process(&m, &st, false, in, sizeof(in), out, c));
     CHECK(memcmp(in, out, sizeof(in)) == 0);
     CHECK(!step(&m, &st, false, 1, 0x43, 0, out, c));
+    /* One slot with the error code, the taken key still listed: it stays hidden. */
+    CHECK(!step(&m, &st, false, 1, 0x43, 0x01, out, c));
+    CHECK(out[3] == 0 && out[4] == 0x01);
+    CHECK(step(&m, &st, false, 1, 0, 0, out, c) && sent(&m, c, 0));
 
     /* Other report id, truncated report, invalid map: pass unchanged. */
     memset(&st, 0, sizeof(st));

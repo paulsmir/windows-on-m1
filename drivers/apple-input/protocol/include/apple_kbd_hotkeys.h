@@ -117,4 +117,26 @@ bool ai_media_process(const struct ai_media_map *map, struct ai_media_state *sta
                       bool media_first, const uint8_t *report, size_t length,
                       uint8_t *out, uint8_t consumer_report[AI_MEDIA_REPORT_SIZE]);
 
+/* Delivery of the consumer reports.  A refused report is kept and sent again;
+ * a newer one replaces it.  Without this a refused release would leave Windows
+ * repeating the key. */
+#define AI_MEDIA_FAST_TRIES 50u       /* 20 ms apart, then once a second */
+
+typedef bool (*ai_media_submit)(void *context, const uint8_t *report);
+
+struct ai_media_delivery {
+    bool pending;                     /* 'report' was refused */
+    bool held;                        /* Windows last accepted a pressed key */
+    uint8_t report[AI_MEDIA_REPORT_SIZE];
+    uint32_t tries;
+};
+
+/* Send 'report', or with NULL the pending one.  True = send again later. */
+bool ai_media_deliver(struct ai_media_delivery *delivery, const uint8_t *report,
+                      ai_media_submit submit, void *context);
+uint32_t ai_media_retry_ms(const struct ai_media_delivery *delivery);
+/* Before the virtual device goes: release a held key, forget the rest. */
+void ai_media_stop(struct ai_media_delivery *delivery, uint8_t report_id,
+                   ai_media_submit submit, void *context);
+
 #endif
