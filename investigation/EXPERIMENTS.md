@@ -115606,3 +115606,8 @@ EXP3448 HARDWARE ACTUAL 2026-12-29T21:07:00Z: the start is good (Windows reachab
 - NEXT: by the word of the architect, the visit of the owner or the muted run of the next version; the cause of the refused prep mute from the audio line.
 
 EXP3445 HARDWARE NOTE 2026-12-29T21:07:27Z: decision of the architect. Run 1 counts for the attended visit at -50 and -40 dB without the lost data part. It does not count for everyday use: the everyday set does not become standing before L0 to L3 have passed. The try of LOST at 20:57:28Z to 20:59:26Z is VOID, stopped before anything was played. A muted repeat is released in advance only if the player or the command alone changes, the audio line names the cause, the simulation passes and the package 63a2a3bb stays the same.
+
+EXP3445 HARDWARE NOTE 2026-12-29T21:23:45Z: lost sense data L0 to L3 once more in the boot EXP3448-vis, MUTED, new release of the architect (GO-SPK46-LOST.txt).
+- SINGLE VARIABLE against the void try of 20:57:28Z: the player, spk.exe 11d1cfc0e5912e9feb407419b887d0b922482933d154705389497e41dd6ed48a, build 3f64f5117. Driver AppleAudio 0.1.24.95 63a2a3bb unchanged, ceiling -95.5 dB.
+- WHY THIS HYPOTHESIS: the old player set -95.0 dB first; this package offers only -96 to -95.5 dB, so Windows refused with hr=0x80070057; the same command passes on 0.1.23.40, whose ceiling is -40 dB.
+- Kit: KIT-SPK46E, sums 5ef2fa9832de324b. EXPECTED: L0 and L1 without a doubt, then three times LOST DATA VERDICT: PASS with volumes 0xc8. STOP: any other verdict, a rest after three doubts, more than one lost grant for each run. RECOVERY: test package out first, then 0.1.23.40, read back.
