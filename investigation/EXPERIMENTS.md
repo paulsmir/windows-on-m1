@@ -115653,3 +115653,10 @@ EXP3450 HARDWARE NOTE 2026-12-29T23:04:22Z: the architect releases the music ste
 - Report beside it: row a is 3.63 ohm left and 3.64 ohm right at 60 Hz, below the 3.7 ohm of SPEAKER_BENCH_RUN2.md at 7c561c789; the limit of the driver is 3.43 ohm. A false doubt with a held bass note is possible.
 - Kit: KIT-VISIT2, sums 86afa68a3a875296: only the gate changed, bound to the hash of raw-Vb.txt, plus the step again (SpeakerProtection 1, device restart, one muted stream). Simulated: good case passes; another stop, another recording, no release and no word of the owner refuse.
 - NEXT: step again muted, then music at -40 dB only after an own yes of the owner that names it.
+
+EXP3450 HARDWARE NOTE 2026-12-29T23:13:45Z: music with bass at -40 dB, everyday package 0.1.24.40, own yes of the owner that names -40 dB. PASS, 23:07:58Z to 23:13:02Z, accepted by the architect.
+- The step again before it (muted stream of 60 s after the device restart) passed at 23:04:22Z.
+- doubts 0, faults 0, lost grants 0, past the lease 0, level not known 0 of 5672 blocks, S-DART VERDICT NO FAULT, volume 0x50 at the top of the slider.
+- The owner made three pauses, one reached the driver: capture starts 2, pauses 1. A short pause can leave the stream open; no repeat, 41 muted pauses passed in run 1.
+- Reports: SpkLock held 34923 us once (event), whole DPC 324 us, receipts lost 1.
+- NEXT if the owner wants: display off, sleep, volume keys; then 0.1.23.40 back, muted.
