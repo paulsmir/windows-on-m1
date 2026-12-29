@@ -115611,3 +115611,11 @@ EXP3445 HARDWARE NOTE 2026-12-29T21:23:45Z: lost sense data L0 to L3 once more i
 - SINGLE VARIABLE against the void try of 20:57:28Z: the player, spk.exe 11d1cfc0e5912e9feb407419b887d0b922482933d154705389497e41dd6ed48a, build 3f64f5117. Driver AppleAudio 0.1.24.95 63a2a3bb unchanged, ceiling -95.5 dB.
 - WHY THIS HYPOTHESIS: the old player set -95.0 dB first; this package offers only -96 to -95.5 dB, so Windows refused with hr=0x80070057; the same command passes on 0.1.23.40, whose ceiling is -40 dB.
 - Kit: KIT-SPK46E, sums 5ef2fa9832de324b. EXPECTED: L0 and L1 without a doubt, then three times LOST DATA VERDICT: PASS with volumes 0xc8. STOP: any other verdict, a rest after three doubts, more than one lost grant for each run. RECOVERY: test package out first, then 0.1.23.40, read back.
+
+EXP3445 HARDWARE NOTE 2026-12-29T21:34:09Z: lost sense data repeated with the new player, muted, 21:24:09Z to 21:33:51Z. NOT complete: L0, L1 and two of three loss runs passed, the third FAILED as INTERRUPTED.
+- Confirmed: the refused prep mute came from the player; build 3f64f5117 sets the level on 0.1.24.95.
+- Loss runs 1 and 2: LOST DATA VERDICT: PASS. Silent 153325 and 155728 us after the last good block, new grant 2153346 and 2154836 us, open again 3101992 and 3101495 us, doubts=1, revokes=0, fault=0, both volumes 0xc8.
+- Loss run 3: result=INTERRUPTED, before=400, thrown away=7, silent 107364 us after the last good block, new grant=0. The player ended at played_ms=20948 with reason=AMP_FAULT. SpkAmpRcpt readFail=1 faults=0 last=STOP/REVOKED(ask again), amp-write gate ioFailed=1. The return of the data was not tested. Cause not proven; the guess is an access to the amplifier under way when the lease ran out.
+- m1n1: expiries 3 for three runs, violations 0, link faults 0. No reset, no stop code.
+- WAYBACK passed at 21:33:25Z at the first try: 0.1.23.40 the only audio package, device OK on it, running file 1a3cd085, ceilingCdB=-4000, muted; SpeakerProtection 0 afterwards.
+- NEXT: judgement of the audio line, then the word of the architect. Not repeated by me. Everyday use stays closed until L0 to L3 have passed.
