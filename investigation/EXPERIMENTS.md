@@ -115126,3 +115126,8 @@ EXP3422 HARDWARE ACTUAL 2026-12-29T12:18:46Z: CONFIRMED. Launch 2026-12-29T12:10
 - Event 1001 names the stop code of EXP3421. MEMORY.DMP 791565500 bytes, sha256 ff44e6258e3ca5b2519c5555e1ac07d1d44bbebdd97582862a269cf1015c0bf9; minidump 122926-7734-01.dmp, sha256 d3370ff7b80d29a34a50318ad62ddd97ee4109b5adff7f6c49b7c7d95acc4a72; both hashes equal on guest and Mac. The dumps stay local.
 - Evidence: EXP3422-vis/evidence/crash, fix.log. The analysis is in the ACTUAL of EXP3421.
 - Verdict: confirmed, the crash left a complete dump and the settings are back. AppleAudio 0.1.18.40 stays loaded, so the defect of EXP3421 is still present in this boot.
+
+EXP3421 NOTE (2026-12-29T12:19:16Z, scope of earlier audio passes, ruling of the architect 2026-12-29):
+- The passes of AppleAudio 0.1.15.40 to 0.1.18.40 stand for what they measured, but not for closing streams, until it is known since when the defect of EXP3421 exists. No part B, no sound and no stream before the fix.
+- That AppleAudio itself freed the buffers too early is the likely reading and is still to be proven by the audio line.
+- State of the running boot EXP3422, read only: speakers endpoint not present, headphones and microphone endpoints unplugged, no audiodg process. No endpoint is active. Plugging in a headset would make one active.
