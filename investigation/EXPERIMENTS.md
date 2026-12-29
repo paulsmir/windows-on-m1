@@ -115476,3 +115476,12 @@ EXP3442 HARDWARE ACTUAL 2026-12-29T18:30:47Z: CONFIRMED, GPU 30.0.3140.0 (59937b
 - Not covered: Portal 2 and Counter-Strike (their path is unchanged since 3138, order of the architect), display off, the two new values. Next: EXP3446.
 
 EXP3447 HARDWARE ACTUAL 2026-12-29T18:30:47Z: CONFIRMED as a reading, no change of the taskbar in 220 captures on 30.0.3140.0, 9 key presses fell into them, difference 0 on every taskbar point read. Muted before and after, SpeakerProtection 0, m1n1 counters 0. As in EXP3444 a capture does not see an overlay plane or the panel, so this does not say that the flicker is gone; a person looks in the visit.
+
+EXP3446 HARDWARE BEFORE 2026-12-29T18:34:06Z:
+First start of m1n1 84fc405e (display/bright-power-mark 4c6fd17a: brightness, panel light, colour and speaker guard in one image) + Mu MUWLANAUDSPK002 6952e63b, AP GPIO filter on. GPU 30.0.3140.0, passed on 3814a7f9 in EXP3442, not the standing package (that stays 30.0.3137.0). AppleAudio 0.1.20.40 installed, SpeakerProtection 0, no sound. Step 1 of BRIGHT-POWER-MARK-CHECK-2026-12-29, allowed by the architect without a person.
+SINGLE VARIABLE: the m1n1 image, 84fc405e instead of 3814a7f9. Wom1DisplayPower, Wom1Brightness and Wom1ColorTest are absent and read back before the start. HYPOTHESIS: with nothing asked for it behaves as 3814a7f9.
+WHY THIS HYPOTHESIS: 1. three control builds with the flags off are bit for bit the known images; 2. each new command is sent only by a driver with its value set; 3. host tests passed.
+WINDOWS CONTRACT: unchanged, no new call is made. AGX/ASAHI CONTRACT: the display firmware gets the same swaps as before. TRANSLATION: only the capability bits differ. WHAT IS STILL UNKNOWN: the image was never on hardware.
+EXPECTED: the capability line for brightness, no fail-safe line, guard mark and tick gaps as in EXP3423, smoke equal, short GravityMark within 1 percent of the one of EXP3442.
+STOP: a fault, a reset, picture different, a fail-safe line. Nothing turns the display off in this boot. RECOVERY: start on 3814a7f9, or the standing pair 750619fa + 170a91b4; nothing is written to the boot partition.
+- Launcher launch-kbd3446.sh sha256 9930f58bba221b5f (launch-kbd.sh 7a1e552094f7eb2c); m1n1 84fc405e6f863acc1077ad1656572fa8e55d3e2e16908c258bd10fb847bf7d4e; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 251a2eae8.
