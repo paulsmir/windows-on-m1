@@ -690,6 +690,7 @@ APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutQueueSetBrightness(
     APPLE_AGX_SCANOUT_U64 *Sequence, APPLE_AGX_SCANOUT_BOOL *SwapPending) {
   APPLE_AGX_SCANOUT_U64 sequence;
   APPLE_AGX_SCANOUT_U64 receipt = 0ULL;
+  APPLE_AGX_SCANOUT_U64 applied = 0ULL;
   APPLE_AGX_SCANOUT_U32 broker_result = 0u;
   APPLE_AGX_SCANOUT_U32 state = 0u;
   APPLE_AGX_SCANOUT_RESULT result;
@@ -744,6 +745,19 @@ APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutQueueSetBrightness(
     /* Stored: the broker answers with the terminal receipt at once. */
     return receipt == sequence ? AppleAgxScanoutOk
                                : AppleAgxScanoutInconsistentReceipt;
+  }
+  if (receipt == sequence) {
+    /* ACTIVE with the receipt at once: stored because the panel is dark, or a
+     * swap that has ended already.  An applied swap has APPLIED_SEQUENCE; a
+     * failed one has not, but its RESULT came with the receipt.  So RESULT is
+     * read again, last.  Its interrupt ends a swap of either kind. */
+    if (!AppleAgxScanoutRead64(Client, APPLE_AGX_SCANOUT_REG_APPLIED_SEQUENCE,
+                               &applied) ||
+        !AppleAgxScanoutRead32(Client, APPLE_AGX_SCANOUT_REG_RESULT,
+                               &broker_result))
+      return AppleAgxScanoutTransportFailed;
+    if (applied != sequence && broker_result == APPLE_AGX_SCANOUT_BROKER_OK)
+      return AppleAgxScanoutOk;
   }
   Client->PendingPresentSequence = sequence;
   Client->PresentPending = APPLE_AGX_SCANOUT_TRUE;

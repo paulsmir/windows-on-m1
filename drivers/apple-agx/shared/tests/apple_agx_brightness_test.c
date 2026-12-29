@@ -142,13 +142,20 @@ typedef struct _FAKE {
   APPLE_AGX_SCANOUT_U32 ForceBusy;
   APPLE_AGX_SCANOUT_U64 Receipt;
   APPLE_AGX_SCANOUT_U64 Latched;
+  APPLE_AGX_SCANOUT_U64 AppliedSequence;
   APPLE_AGX_SCANOUT_U64 RequestSequence;
+  APPLE_AGX_SCANOUT_U32 Dark;
+  /* The service runs beside the guest: when this counts down to 0 at a
+   * register read, the pending swap ends first (EndFailed: with a failure). */
+  APPLE_AGX_SCANOUT_U32 EndAtRead;
+  APPLE_AGX_SCANOUT_U32 EndFailed;
   APPLE_AGX_SCANOUT_U32 Commands;
   APPLE_AGX_SCANOUT_U64 Matrix[APPLE_AGX_SCANOUT_COLOR_ENTRIES];
   APPLE_AGX_SCANOUT_U32 Violations; /* C1 access without the bit */
 } FAKE;
 
 static FAKE Fake;
+static void FakeProgress(void);
 
 static APPLE_AGX_SCANOUT_BOOL C1Register(APPLE_AGX_SCANOUT_U32 Reg) {
   if (Reg >= APPLE_AGX_SCANOUT_REG_COLOR_MATRIX)
@@ -175,6 +182,7 @@ static APPLE_AGX_SCANOUT_BOOL FakeRead32(void *Context,
   (void)Context;
   if (!C1Register(reg))
     return APPLE_AGX_SCANOUT_FALSE;
+  FakeProgress();
   switch (reg) {
   case APPLE_AGX_SCANOUT_REG_COLOR_STATUS:
     *Value = APPLE_AGX_SCANOUT_COLOR_REFUSED; break;
@@ -200,8 +208,11 @@ static APPLE_AGX_SCANOUT_BOOL FakeRead64(void *Context,
                                          APPLE_AGX_SCANOUT_U64 *Value) {
   APPLE_AGX_SCANOUT_U32 reg = Offset - APPLE_AGX_SCANOUT_MMIO_OFFSET;
   (void)Context;
+  FakeProgress();
   switch (reg) {
   case APPLE_AGX_SCANOUT_REG_RECEIPT_SEQUENCE: *Value = Fake.Receipt; break;
+  case APPLE_AGX_SCANOUT_REG_APPLIED_SEQUENCE:
+    *Value = Fake.AppliedSequence; break;
   case APPLE_AGX_SCANOUT_REG_LATCHED_SEQUENCE: *Value = Fake.Latched; break;
   default: return APPLE_AGX_SCANOUT_FALSE;
   }
@@ -218,7 +229,7 @@ static void FakeSetBrightness(void) {
   }
   Fake.Result = APPLE_AGX_SCANOUT_BROKER_OK;
   Fake.Target = target;
-  if (Fake.State == APPLE_AGX_SCANOUT_STATE_ACTIVE) {
+  if (Fake.State == APPLE_AGX_SCANOUT_STATE_ACTIVE && !Fake.Dark) {
     Fake.State = APPLE_AGX_SCANOUT_STATE_PENDING;
     return; /* receipt and latch later */
   }
@@ -284,9 +295,29 @@ static APPLE_AGX_SCANOUT_BOOL FakePause(void *Context) {
 static void FakeLatch(void) {
   Fake.State = APPLE_AGX_SCANOUT_STATE_ACTIVE;
   Fake.Receipt = Fake.RequestSequence;
+  Fake.AppliedSequence = Fake.RequestSequence;
   Fake.Latched = Fake.RequestSequence;
   Fake.Applied = Fake.Target;
   Fake.IrqStatus |= APPLE_AGX_SCANOUT_IRQ_LATCHED;
+}
+
+/* hv_agx_scanout_broker_complete_present with a failure: one step under the
+ * broker's lock, APPLIED_SEQUENCE keeps the swap before. */
+static void FakeFail(void) {
+  Fake.State = APPLE_AGX_SCANOUT_STATE_ACTIVE;
+  Fake.Receipt = Fake.RequestSequence;
+  Fake.Result = APPLE_AGX_SCANOUT_BROKER_PRESENT_FAILED;
+  Fake.IrqStatus |= APPLE_AGX_SCANOUT_IRQ_ERROR;
+}
+
+static void FakeProgress(void) {
+  if (Fake.State != APPLE_AGX_SCANOUT_STATE_PENDING || Fake.EndAtRead == 0u ||
+      --Fake.EndAtRead != 0u)
+    return;
+  if (Fake.EndFailed)
+    FakeFail();
+  else
+    FakeLatch();
 }
 
 static void Boot(APPLE_AGX_SCANOUT_CLIENT *Client, APPLE_AGX_SCANOUT_U32 Caps,
@@ -402,6 +433,70 @@ static void TestClientStoredAndPending(void) {
   CHECK(Fake.Violations == 0u);
 }
 
+/* A dark panel (m1n1 display/bright-power-mark): ACTIVE, yet stored. */
+static void TestClientStoredWhileDark(void) {
+  APPLE_AGX_SCANOUT_CLIENT client;
+  APPLE_AGX_SCANOUT_U64 sequence = 0ULL;
+  APPLE_AGX_SCANOUT_U64 latched = 0ULL;
+  APPLE_AGX_SCANOUT_U32 irq = 0u;
+  APPLE_AGX_SCANOUT_BOOL pending = APPLE_AGX_SCANOUT_TRUE;
+
+  Boot(&client, V2_CAPS | APPLE_AGX_SCANOUT_CAP_BRIGHTNESS,
+       APPLE_AGX_SCANOUT_STATE_ACTIVE);
+  Fake.Dark = 1u;
+  CHECK(AppleAgxScanoutQueueSetBrightness(&client, 60000u, &sequence,
+                                          &pending) == AppleAgxScanoutOk);
+  CHECK(!pending && sequence != 0ULL && !client.PresentPending);
+  CHECK(AppleAgxScanoutQueueSetBrightness(&client, 70000u, &sequence,
+                                          &pending) == AppleAgxScanoutOk);
+  CHECK(!pending && !client.PresentPending && Fake.Target == 70000u);
+  /* Lit again: a swap, as ever. */
+  Fake.Dark = 0u;
+  CHECK(AppleAgxScanoutQueueSetBrightness(&client, 80000u, &sequence,
+                                          &pending) == AppleAgxScanoutOk);
+  CHECK(pending && client.PresentPending);
+  FakeLatch();
+  CHECK(AppleAgxScanoutConsumeInterrupt(&client, &irq, &latched) ==
+        AppleAgxScanoutOk);
+  CHECK(latched == sequence && !client.PresentPending);
+}
+
+/* A real swap that ends while its command is still being read back is a swap:
+ * its interrupt is on the way, latched or failed. */
+static void TestClientSwapEndsDuringTheCommand(void) {
+  APPLE_AGX_SCANOUT_U32 failed;
+  APPLE_AGX_SCANOUT_U32 read;
+
+  for (failed = 0u; failed < 2u; ++failed)
+    for (read = 2u; read < 6u; ++read) {
+      APPLE_AGX_SCANOUT_CLIENT client;
+      APPLE_AGX_SCANOUT_U64 sequence = 0ULL;
+      APPLE_AGX_SCANOUT_U64 ended = 0ULL;
+      APPLE_AGX_SCANOUT_U32 broker = 0u;
+      APPLE_AGX_SCANOUT_BOOL pending = APPLE_AGX_SCANOUT_FALSE;
+
+      Boot(&client, V2_CAPS | APPLE_AGX_SCANOUT_CAP_BRIGHTNESS,
+           APPLE_AGX_SCANOUT_STATE_ACTIVE);
+      Fake.EndAtRead = read; /* 1 is RESULT, 2 RECEIPT_SEQUENCE */
+      Fake.EndFailed = failed;
+      CHECK(AppleAgxScanoutQueueSetBrightness(&client, 60000u, &sequence,
+                                              &pending) == AppleAgxScanoutOk);
+      CHECK(pending && client.PresentPending &&
+            client.PendingPresentSequence == sequence);
+      if (Fake.State == APPLE_AGX_SCANOUT_STATE_PENDING)
+        continue; /* fewer reads than that */
+      if (failed) {
+        CHECK(AppleAgxScanoutTakePresentFailure(&client, &ended, &broker) ==
+              AppleAgxScanoutOk);
+        CHECK(broker == APPLE_AGX_SCANOUT_BROKER_PRESENT_FAILED);
+      } else {
+        CHECK(AppleAgxScanoutConsumeInterrupt(&client, &broker, &ended) ==
+              AppleAgxScanoutOk);
+      }
+      CHECK(ended == sequence && !client.PresentPending);
+    }
+}
+
 static void TestAbiValues(void) {
   CHECK(APPLE_AGX_SCANOUT_CAP_BRIGHTNESS == 0x1000u);
   CHECK(APPLE_AGX_SCANOUT_REG_TARGET_MNITS == APPLE_AGX_SCANOUT_V3_MMIO_SIZE);
@@ -454,6 +549,8 @@ int main(void) {
   TestCoalescing();
   TestClientWithoutCapability();
   TestClientStoredAndPending();
+  TestClientStoredWhileDark();
+  TestClientSwapEndsDuringTheCommand();
   TestColorMatrix();
   TestAbiValues();
   if (Failures != 0u) {

@@ -18,6 +18,10 @@ typedef struct { ULONG VidPnSourceId, PrimarySegment; struct { LONG64 QuadPart; 
 #define ADMISSION_DISPLAY_SCALED_MODES 1
 #define ADMISSION_MPO_RETIRE_STAGE_COMMIT 2u
 #define STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE -22
+#define ADMISSION_BRIGHTNESS_SUBMIT_FAILED 0u
+#define ADMISSION_BRIGHTNESS_SUBMIT_STORED 1u
+#define ADMISSION_BRIGHTNESS_SUBMIT_PENDING 2u
+#define ADMISSION_BRIGHTNESS_SUBMIT_BUSY 3u
 /*SET_VISIBLE*/
 /*GLUE*/
 
@@ -26,6 +30,9 @@ typedef struct {
   unsigned blanks, ons, renews, auto_lights, presents, refused;
   APPLE_AGX_SCANOUT_U64 request, receipt, lease_ms, offset;
   int never_latch;
+  /* Brightness: staged, stored, on the panel; the swap that carries it. */
+  unsigned mnits_staged, mnits, mnits_shown, brightness_swap;
+  APPLE_AGX_SCANOUT_U64 applied;
 } BROKER;
 static BROKER b;
 static ADMISSION_CONTEXT c;
@@ -92,6 +99,7 @@ static APPLE_AGX_SCANOUT_BOOL bread64(void *x, unsigned o, APPLE_AGX_SCANOUT_U64
   ++b.accesses;
   if (o == APPLE_AGX_SCANOUT_MMIO_OFFSET + APPLE_AGX_SCANOUT_REG_LATCHED_SEQUENCE) *v = latch;
   else if (o == APPLE_AGX_SCANOUT_MMIO_OFFSET + APPLE_AGX_SCANOUT_REG_RECEIPT_SEQUENCE) *v = b.receipt;
+  else if (o == APPLE_AGX_SCANOUT_MMIO_OFFSET + APPLE_AGX_SCANOUT_REG_APPLIED_SEQUENCE) *v = b.applied;
   else return 0;
   return 1;
 }
@@ -102,6 +110,7 @@ static APPLE_AGX_SCANOUT_BOOL bwrite32(void *x, unsigned o, unsigned v) {
   case APPLE_AGX_SCANOUT_REG_IRQ_STATUS: irq &= ~v; return 1;
   case APPLE_AGX_SCANOUT_REG_IRQ_ENABLE: return 1;
   case APPLE_AGX_SCANOUT_REG_DISPLAY_POWER: b.staged = v; return 1;
+  case APPLE_AGX_SCANOUT_REG_TARGET_MNITS: b.mnits_staged = v; return 1;
   case APPLE_AGX_SCANOUT_REG_COMMAND:
     if (v == APPLE_AGX_SCANOUT_CMD_PRESENT) {
       b.result = APPLE_AGX_SCANOUT_BROKER_OK;
@@ -112,6 +121,17 @@ static APPLE_AGX_SCANOUT_BOOL bwrite32(void *x, unsigned o, unsigned v) {
         return 1;
       }
       ++b.presents;
+      b.mnits_shown = b.mnits;
+      b.dark = 0;
+      b.applied = b.request;
+      return 1;
+    }
+    /* m1n1 display/bright-power-mark: a dark panel stores, a lit one swaps. */
+    if (v == APPLE_AGX_SCANOUT_CMD_SET_BRIGHTNESS) {
+      b.result = APPLE_AGX_SCANOUT_BROKER_OK;
+      b.mnits = b.mnits_staged;
+      if (b.dark || b.power == APPLE_AGX_SCANOUT_DISPLAY_BLANK) b.receipt = b.request;
+      else { b.state = APPLE_AGX_SCANOUT_STATE_PENDING; b.brightness_swap = 1; }
       return 1;
     }
     assert(v == APPLE_AGX_SCANOUT_CMD_DISPLAY_POWER);
@@ -152,6 +172,19 @@ static void swap_ends(int latched) {
     irq = APPLE_AGX_SCANOUT_IRQ_ERROR;
   }
   isr();
+}
+static void brightness_latches(void) {
+  assert(b.brightness_swap && b.state == APPLE_AGX_SCANOUT_STATE_PENDING);
+  b.brightness_swap = 0;
+  b.state = APPLE_AGX_SCANOUT_STATE_ACTIVE;
+  b.receipt = b.applied = latch = b.request;
+  b.mnits_shown = b.mnits;
+  irq = APPLE_AGX_SCANOUT_IRQ_LATCHED;
+  isr();
+}
+static void brightness_then_blank(void) {
+  if (b.brightness_swap) brightness_latches();
+  else if (b.state == APPLE_AGX_SCANOUT_STATE_PENDING) swap_ends(1);
 }
 static void late_latch(void) { swap_ends(1); }
 static void swap_latches_meanwhile(void) {
@@ -426,6 +459,41 @@ int main(void) {
         if (commit && path) assert(b.presents == 1 && b.offset == OLD_OFFSET && !r.BlackSwap);
       } }
   puts("commit then primary lights PASS");
+
+  /* The level of a dark panel is stored: the gate stays free, so renewals and
+   * the light go on, and the next picture has the new level. */
+#define LEVEL(m) AdmissionScanoutBrightnessSubmit(&c, m)
+#define BRIGHT_BOOT() do { boot(1, 1); r.Panel.Scanout.Capabilities |= APPLE_AGX_SCANOUT_CAP_BRIGHTNESS; \
+    b.mnits = b.mnits_shown = 100000; shown_before(); } while (0)
+  BRIGHT_BOOT(); dark();
+  assert(LEVEL(20000) == ADMISSION_BRIGHTNESS_SUBMIT_STORED && !r.PresentGate && !r.BrightnessPending && b.mnits_shown == 100000);
+  assert(LEVEL(30000) == ADMISSION_BRIGHTNESS_SUBMIT_STORED && !r.PresentGate);
+  seconds(60, 1); assert(RECEIPT.Renewals == 12 && !RECEIPT.RenewSkips && !b.auto_lights);
+  MONITOR(PowerDeviceD0); assert(b.ons == 1 && !RECEIPT.ForcedOns && b.presents == 1 && b.mnits_shown == 30000);
+  latch = b.request; irq = APPLE_AGX_SCANOUT_IRQ_LATCHED; isr(); lit();
+  /* Lit: one swap, the gate held until its latch. */
+  assert(LEVEL(40000) == ADMISSION_BRIGHTNESS_SUBMIT_PENDING && r.PresentGate == 1 && r.BrightnessPending);
+  brightness_latches(); assert(!r.PresentGate && !r.BrightnessPending && b.mnits_shown == 40000);
+  puts("level stored while dark PASS");
+
+  /* The slider moves while the panel goes off: its swap ends first; one that
+   * meets the blank swap waits and is stored after it. */
+  BRIGHT_BOOT();
+  assert(LEVEL(50000) == ADMISSION_BRIGHTNESS_SUBMIT_PENDING);
+  delay_hook = brightness_then_blank; MONITOR(PowerDeviceD3); delay_hook = 0;
+  assert(b.blanks == 1 && b.dark && !r.PresentGate && c.DisplayPower.Machine.State == AppleAgxDisplayPowerBlank);
+  BRIGHT_BOOT();
+  MONITOR(PowerDeviceD3); assert(b.blanks == 1 && r.PresentGate == 1);
+  assert(LEVEL(60000) == ADMISSION_BRIGHTNESS_SUBMIT_BUSY && b.mnits == 100000);
+  c.Brightness.Owed = 1; { unsigned d = dpcs; swap_ends(1); assert(dpcs > d && !r.PresentGate); } c.Brightness.Owed = 0;
+  assert(LEVEL(60000) == ADMISSION_BRIGHTNESS_SUBMIT_STORED && !r.PresentGate);
+  /* And while it comes back: the light's own picture holds the gate, then a
+   * swap carries the level. */
+  MONITOR(PowerDeviceD0); assert(b.presents == 1 && b.mnits_shown == 60000 && r.PresentGate == 1);
+  assert(LEVEL(70000) == ADMISSION_BRIGHTNESS_SUBMIT_BUSY);
+  latch = b.request; irq = APPLE_AGX_SCANOUT_IRQ_LATCHED; isr();
+  assert(LEVEL(70000) == ADMISSION_BRIGHTNESS_SUBMIT_PENDING); brightness_latches(); assert(b.mnits_shown == 70000); lit();
+  puts("level during off and on PASS");
 
   /* The latch comes while the command is still being issued: it is not lost
    * (the interrupt waits for the synchronized routine). */

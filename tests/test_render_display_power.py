@@ -47,7 +47,11 @@ class DisplayPowerTests(unittest.TestCase):
             function(scanout, "_Use_decl_annotations_ static BOOLEAN AdmissionScanoutVisibleSync("),
             function(scanout, "_Use_decl_annotations_ NTSTATUS AdmissionScanoutSetVisible("),
             function(scanout, "_Use_decl_annotations_ NTSTATUS AdmissionScanoutCommit("),
-            function(scanout, "static NTSTATUS AdmissionScanoutDeferPresent(")]))
+            function(scanout, "static NTSTATUS AdmissionScanoutDeferPresent("),
+            function(scanout, "static ULONG AdmissionScanoutBrightnessSubmitLocked("),
+            typedef(scanout, "ADMISSION_SCANOUT_BRIGHTNESS_ARGS"),
+            function(scanout, "_Use_decl_annotations_ static BOOLEAN AdmissionScanoutBrightnessSync("),
+            function(scanout, "_Use_decl_annotations_ ULONG AdmissionScanoutBrightnessSubmit(")]))
         scenario = scenario.replace(
             "/*GLUE*/", glue.replace('#include "render_admission.h"', ""))
         compile_and_run(scenario)

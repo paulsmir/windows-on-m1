@@ -213,7 +213,9 @@ typedef enum _APPLE_AGX_SCANOUT_COMMAND {
    * receipt and latch of the commit, once for the whole commit. */
   APPLE_AGX_SCANOUT_CMD_COMMIT_LAYERS = 4u,
   /* C1: commit REG_TARGET_MNITS.  The outcome depends on the broker state
-   * alone: UNREGISTERED/READY store it (receipt at once); ACTIVE queues one
+   * and on a dark panel alone: UNREGISTERED/READY, and ACTIVE from an applied
+   * BLANK until the next picture, store it (receipt at once, the next picture
+   * carries it); ACTIVE with a lit panel queues one
    * swap re-sending the last applied surface(s) with only the backlight
    * changed, completed by the V2 receipt and latch like a present; BUSY
    * while a request is pending or the last swap has not latched. */
@@ -457,8 +459,9 @@ APPLE_AGX_SCANOUT_BOOL AppleAgxScanoutBrightnessAdvertised(
 APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutReadBrightness(
     APPLE_AGX_SCANOUT_CLIENT *Client, APPLE_AGX_SCANOUT_BRIGHTNESS *Brightness);
 /* Reads REG_STATE, stages Mnits, writes the sequence and SET_BRIGHTNESS,
- * then reads RESULT and RECEIPT_SEQUENCE once.  Ok with *SwapPending FALSE:
- * stored (broker READY/UNREGISTERED, receipt == sequence).  Ok with
+ * then reads RESULT and RECEIPT_SEQUENCE once (in ACTIVE with the receipt
+ * there also APPLIED_SEQUENCE and RESULT again).  Ok with *SwapPending FALSE:
+ * stored (receipt == sequence, and READY/UNREGISTERED or a dark panel).  Ok with
  * *SwapPending TRUE: one swap pending until its latch, tracked exactly like
  * QueuePresent (ConsumeInterrupt clears it).  Busy: a present, commit or
  * brightness swap is outstanding (client or broker), nothing queued.
