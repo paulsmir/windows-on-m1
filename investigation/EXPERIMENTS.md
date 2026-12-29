@@ -115419,3 +115419,14 @@ HYPOTHESIS: the start is as EXP3427: mark 0x53445a05, APPL0006 with 8 memory ran
 WINDOWS CONTRACT / AGX-ASAHI CONTRACT / TRANSLATION: as EXP3427, no change. WHAT IS STILL UNKNOWN: nothing new in the start; it only carries the steps after it.
 STOP: bugcheck, hang, a load that is not emulated, Unmapped IPA, another mark, another number of ranges. RECOVERY: 750619fa + 170a91b4 with LCV2-pc-81c450e2 and no filter, GPU 3137.
 - Launcher launch-kbd3439.sh sha256 bbd724bb719c822e (launch-kbd.sh 7a1e552094f7eb2c); m1n1 3814a7f98cbc5d5816674175f928ce091a00b4254593809a015480d9da8e6442; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 34cf22d34.
+
+EXP3439 HARDWARE ACTUAL 2026-12-29T17:05:30Z: the start is as EXP3427; one check of my kit did not fit. 3137 staged again over 3138, boot EXP3439-vis up at 17:03:44Z on 3814a7f9 + 6952e63b with the filter.
+- mark 0x53445a05, 64 maps, 15 routes, contract differences 0, preflight with the log PASS, APPL0006 with 8 memory ranges, HV errors 0, Wi-Fi and cable answer, GPU 30.0.3137.0 without a problem code, events 0, audio packages 0.
+- START_c NOT_PASSED only by the state of APPL0006: OK in place of FAILED_INSTALL. Read afterwards: no driver, no service, no file AppleAudio.sys. Windows configured the device with a null driver when the package was uninstalled at 16:06:11Z (event 400), and such a device shows OK. In EXP3423 to 3427 the package had been removed in another way. The check expected too much; nothing in the firmware or Windows is wrong. No restart.
+
+EXP3440 HARDWARE BEFORE 2026-12-29T17:05:30Z: AppleAudio 0.1.20.40 (c1a2c3ce41730268) installed on boot EXP3439-vis, then A6, A6b, A6c, A3 and A4 of part A, MUTED. GPU 30.0.3137.0, the STANDING package. Order of the architect 2026-12-29; A5 is left out until the audio line gives a method.
+- Hypothesis: as 0.1.19.40 in EXP3430 with the later repairs: 300 closes with FREE status 0, pauses, three restarts of the audio service and 10 minutes each without and with load, no lost grant, no fault, m1n1 counters 0. SINGLE VARIABLE against EXP3430: the audio driver.
+- WHY THIS HYPOTHESIS: 1. A0 to A2 passed in EXP3435; 2. FREE status was 0 for all 23 streams there; 3. A5 was refused by Windows before the driver was asked, so it says nothing against the driver.
+- KNOWN BEFORE: the whole DPC was 184 us in A2 and about 31 percent of the blocks were not known, both without load. A3 and A4 may therefore end as not passed by the limit of 100 us; that is a report, no stop.
+- One muted start more than on the page, before A6: a driver start without any sound has no protection line to compare with. Found in the dry run.
+- STOP, muting and RECOVERY as in EXP3435. Kit KIT-SPK44, sums a3f297ad57926588, dry run passes, 8 fault cases judged as intended. Evidence: EXP3439-vis/evidence/q44.
