@@ -115084,3 +115084,12 @@ EXP3420 HARDWARE ACTUAL:
 - Two stops before A2 were mistakes of the kits (KIT-SPK32, KIT-SPK33), named in the notes; no sound was played in them.
 - This does not show that the delay of EXP3417 is gone: no start fell into a wake of the display. Next: part B with KIT-SPK30, released by the architect 2026-12-29 on two conditions: the own yes of the owner to the display timeout of one minute, and the owner at the machine.
 - Ended muted, SpeakerProtection 0, speakers endpoint off.
+
+EXP3421 HARDWARE BEFORE (2026-12-29T12:02:39Z, AppleAudio 0.1.18.40, part B of SPEAKER_BENCH_QUIET40.md at ee8e3b6b9, all muted, the owner wakes the machine):
+- Hypothesis: a stream that starts while the display wakes no longer loses its lease, because no registry value is written under SpkLock. Single variable against step d of EXP3417: the audio package 0.1.18.40; the display goes off by the timeout of Windows or the power button, not by the broadcast tool.
+- WHY THIS HYPOTHESIS: 1. in EXP3417 a start in the wake held SpkLock for 234713 us and the lease ran out; 2. nine registry values were written inside such a start in 0.1.17.40; 3. in EXP3420 22 starts of 0.1.18.40 took at most 33117 us.
+- Boot EXP3419 (hashes there), standing GPU package 3137. Package as in EXP3418.
+- Course: KIT-SPK30 partb.sh start, then before and after for B1-1 to B1-3 (timeout 60 s) and B2-1 to B2-3 (power button), then end. Short sounds of 2 s, muted. SHA256SUMS of the kit df44720315885ff25fc76cba283fd98ccda4e75b023caad8c5ced9c2e4c72732.
+- A round without a start within 5 s after event 507 is not tested, never a pass. STOP: lost grant, fault, doubt, past the lease, timer above 20000 us, no fed within 5 s, growth of an m1n1 counter, volume code not mute, machine does not come back.
+- Release: architect 2026-12-29, GO-SPK30.txt; the owner said yes to the display timeout of one minute on 2026-12-29, ok-DISPLAY.txt. Old value 0 s on AC; put back at the end and after a stop.
+- Recovery: mute, receipts, SpeakerProtection 0, device restart, display timeout back. Evidence: EXP3419-vis/evidence/q21.
