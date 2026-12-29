@@ -273,19 +273,51 @@ class DriverMessagePolicy(unittest.TestCase):
 
 
     def test_events_and_buttons_stay_read_only_and_opt_in(self):
-        """PWR-E1: no NTAP (or any) key write; buttons only with ButtonsEnabled=1, which the
-        INF does not set; the interrupt object only from an interrupt resource."""
+        """PWR-E1: no NTAP (or any) key write; buttons only with the ButtonsEnabled
+        mask (INF default: test_power_button_default_in_inf); the interrupt object only from an interrupt resource."""
         src = "".join((DRV / "windows/src" / f).read_text() for f in ("driver.c", "events.c", "platform.c"))
         code = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
         self.assertNotIn("NTAP", code)
         self.assertNotRegex(code, r"smc_(msg_write|write_key|client_write)")
-        self.assertNotIn("ButtonsEnabled", (DRV / "windows/AppleSmc.inf").read_text())
         self.assertEqual(code.count("WdfInterruptCreate("), 1)
         self.assertRegex(code, r"CmResourceTypeInterrupt(?:.*\n){0,30}.*WdfInterruptCreate\(")
         ev = (DRV / "windows/src/events.c").read_text()
         for needle in ("SMC_KEY_MSLD", "SMC_KEY_BHLD", "GUID_DEVICE_SYS_BUTTON",
                        "smc_event_actions", "IOCTL_GET_SYS_BUTTON_CAPS"):
             self.assertIn(needle, ev)
+
+    def test_power_button_default_in_inf(self):
+        """0.1.0.25 (EXP3434): the power key is reported by default, the lid is not (a start with
+        the lid closed is not settled). One DWORD in the device key the driver reads, created only
+        when missing (FLG_ADDREG_NOCLOBBER), so an update keeps the owner's value; the thermal
+        sensor devices do not get it."""
+        inf = re.sub(r";.*", "", (DRV / "windows/AppleSmc.inf").read_text())
+        sections, name = {}, None
+        for line in filter(None, map(str.strip, inf.splitlines())):
+            if line.startswith("["):
+                name = line.strip("[]")
+                self.assertNotIn(name, sections)
+                sections[name] = []
+            else:
+                sections[name].append(line)
+        # a .HW section writes HKR to the device key, which AppleSmcButtonsReadMask opens
+        self.assertEqual(sections.get("AppleSmc_Install.NT.HW"), ["AddReg=AppleSmc_DeviceDefaults"])
+        self.assertIn("PLUGPLAY_REGKEY_DEVICE", (DRV / "windows/src/events.c").read_text())
+        self.assertEqual(len(sections["AppleSmc_DeviceDefaults"]), 1)
+        root, sub, value, flags, data = sections["AppleSmc_DeviceDefaults"][0].split(",")
+        self.assertEqual((root, sub, value), ("HKR", "", "ButtonsEnabled"))
+        flags = int(flags, 0)
+        self.assertEqual(flags & 0x00010001, 0x00010001)  # REG_DWORD
+        self.assertTrue(flags & 0x2)                       # NOCLOBBER: an existing value stays
+        self.assertEqual(flags, 0x00010003)                # and nothing else (no delete, no append)
+        mask = int(data, 0)
+        hdr = (DRV / "common/smc_buttons.h").read_text()
+        bit = {n: int(v) for n, v in re.findall(r"#define SMC_BTN_(\w+) (\d+)u", hdr)}
+        self.assertEqual(mask, bit["PWR"])
+        self.assertFalse(mask & bit["LID"])
+        self.assertEqual(inf.count("ButtonsEnabled"), 1)
+        self.assertEqual([n for n, l in sections.items() if any(x.startswith(("AddReg", "DelReg")) for x in l)],
+                         ["AppleSmc_Install.NT.HW"])
 
     def test_system_button_contract_of_pdc(self):
         """PWR12 (pdc.sys 26100.10248 read with public symbols): the only consumer opens
@@ -665,7 +697,7 @@ class ThermalSensorPwr11(unittest.TestCase):
 
     def test_inf_version(self):
         inf = (DRV / "windows/AppleSmc.inf").read_text()
-        self.assertIn("DriverVer=12/24/2026,0.1.0.24", inf)
+        self.assertIn("DriverVer=12/29/2026,0.1.0.25", inf)
 
     def test_dsd_names_match_generator(self):
         """Every _DSD property the sensor reads is emitted by the generator, and vice versa."""

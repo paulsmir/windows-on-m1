@@ -1367,6 +1367,37 @@ static void test_buttons(void)
     smc_buttons_poll(&b, 1, 0, 1, 0, 0);
     CHECK(smc_buttons_device_take(&b, SMC_BTN_LID) ==
           (SMC_SYS_BUTTON_LID | SMC_SYS_BUTTON_LID_CHANGED | SMC_SYS_BUTTON_LID_OPEN));
+    /* 0.1.0.25, INF default mask 2. As AppleSmcButtonsProbeLocked: MSLD is not read, no lid. */
+    CHECK(smc_buttons_mask_valid(SMC_BTN_PWR));
+    CHECK(smc_buttons_reads_pwr(SMC_BTN_PWR) && !smc_buttons_reads_lid(SMC_BTN_PWR));
+    /* key held across a boot or device restart: no press, held or released */
+    smc_buttons_init(&b, 0, 1);
+    smc_buttons_poll(&b, 0, 0, 1, 1, 0);
+    CHECK(smc_buttons_device_caps(&b, SMC_BTN_PWR) == (SMC_SYS_BUTTON_POWER | SMC_SYS_BUTTON_WAKE));
+    smc_buttons_poll(&b, 0, 0, 1, 1, 0);
+    smc_buttons_poll(&b, 0, 0, 0, 0, 0); /* a failed read is not a release */
+    smc_buttons_poll(&b, 0, 0, 1, 1, 0);
+    CHECK(!smc_buttons_device_pending(&b, SMC_BTN_PWR) && b.pwr_presses == 0);
+    smc_buttons_poll(&b, 0, 0, 1, 0, 0);
+    CHECK(!smc_buttons_device_pending(&b, SMC_BTN_PWR) && b.pwr_presses == 0);
+    /* the next real press is reported once; a lid event never is */
+    smc_buttons_poll(&b, 0, 0, 1, 1, 0);
+    smc_event_decode(0x72030100u, &ev);
+    smc_buttons_event(&b, &ev, 0);
+    CHECK(smc_buttons_device_take(&b, SMC_BTN_PWR) == SMC_SYS_BUTTON_POWER && b.pwr_presses == 1);
+    CHECK(smc_buttons_device_take(&b, SMC_BTN_PWR) == 0 && b.lid_changes == 0);
+    /* a restart drops a word that nobody took */
+    smc_buttons_poll(&b, 0, 0, 1, 0, 0);
+    smc_buttons_poll(&b, 0, 0, 1, 1, 0);
+    CHECK(smc_buttons_device_pending(&b, SMC_BTN_PWR));
+    smc_buttons_init(&b, 0, 1);
+    smc_buttons_poll(&b, 0, 0, 1, 1, 0);
+    CHECK(!smc_buttons_device_pending(&b, SMC_BTN_PWR));
+    /* first read failed: no button until the next start, and no false press */
+    smc_buttons_init(&b, 0, 0);
+    smc_buttons_poll(&b, 0, 0, 0, 0, 0);
+    smc_buttons_poll(&b, 0, 0, 1, 1, 0);
+    CHECK(smc_buttons_device_caps(&b, SMC_BTN_PWR) == 0 && !smc_buttons_device_pending(&b, SMC_BTN_PWR));
     /* MSLD/bHLD are the keys Asahi macsmc-input reads */
     CHECK(SMC_KEY_MSLD == smc_key_from_str("MSLD") && SMC_KEY_BHLD == smc_key_from_str("bHLD"));
 }

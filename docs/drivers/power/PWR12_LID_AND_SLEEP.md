@@ -61,6 +61,8 @@ fallback if step A2 shows that Windows ignores AppleSmc.
 - A lid change needs two equal reads in a row, so one odd read cannot put the machine to sleep. Latency <= about 1 s.
 - A state Windows already has is not repeated.
 - With `ButtonsEnabled` absent, 0.1.0.24 sends the same SMC messages as 0.1.0.23.
+- **0.1.0.25:** the INF creates `ButtonsEnabled` = 2 (power key; EXP3434) if the value is missing. An existing value stays.
+  The lid stays off by default. To turn the key off set 0; a deleted value comes back with the next installation.
 
 **Known limits.**
 - If the lid is already closed when the driver starts with mask 1, Windows is told so and applies the lid action. Do not

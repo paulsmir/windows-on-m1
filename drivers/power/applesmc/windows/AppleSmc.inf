@@ -4,7 +4,7 @@ Signature="$WINDOWS NT$"
 Class=Battery
 ClassGuid={72631E54-78A4-11D0-BCF7-00AA00B7B32A}
 Provider=%ProviderName%
-DriverVer=12/24/2026,0.1.0.24
+DriverVer=12/29/2026,0.1.0.25
 CatalogFile=AppleSmc.cat
 PnpLockdown=1
 
@@ -24,6 +24,16 @@ DefaultDestDir = 13
 CopyFiles=AppleSmc_CopyFiles
 Include=battery.inf
 Needs=Battery_Inst
+
+[AppleSmc_Install.NT.HW]
+AddReg=AppleSmc_DeviceDefaults
+
+[AppleSmc_DeviceDefaults]
+; Device key. 2 = report the power button, 1 = lid (not on by default: a start with the lid
+; closed is not settled), 3 = both, 0 = off. 0x00010003 = DWORD | NOCLOBBER: created only when
+; missing, a package update keeps an existing value. To turn the button off set 0; do not
+; delete the value, the next installation would create it again.
+HKR,,ButtonsEnabled,0x00010003,2
 
 [AppleSmcSensor_Install.NT]
 CopyFiles=AppleSmc_CopyFiles
