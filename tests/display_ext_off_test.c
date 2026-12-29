@@ -3,7 +3,8 @@
  * DriverEntry (driver.c) and the registration of the external display
  * (display_ext_windows.c), real sources with the real Windows headers:
  * without a table of display pipes in the firmware, and with a table while the
- * switch is off, the driver behaves as before.  tests/test_display_ext.py
+ * switch is off, the driver behaves as before.  A table that the driver refuses
+ * costs the pipes, never the panel.  tests/test_display_ext.py
  */
 #include "interrupt.c" /* the panel's own resource parser, also its statics */
 
@@ -32,6 +33,7 @@ static struct {
   int Table;    /* bytes of the table, 0 = none */
   int Switch;   /* -1 = absent */
   ULONG SwitchType;
+  BOOLEAN NoFirmware; /* the firmware's tables cannot be asked for */
   char Log[4096];
   ULONG LogSize;
   DRIVER_INITIALIZATION_DATA Got;
@@ -107,7 +109,19 @@ BOOLEAN AdmissionRecordDdiStatus(ULONG Id, NTSTATUS Status, ULONG Operation,
                                  ULONGLONG Allocation, ULONGLONG Object) {
   return FALSE;
 }
-NTSTATUS AuxKlibInitialize(VOID) { return STATUS_SUCCESS; }
+NTSTATUS AuxKlibInitialize(VOID) {
+  return W.NoFirmware ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
+}
+/* What an earlier start of Windows has left; the names are the driver's. */
+static ULONG Deleted;
+NTSTATUS RtlDeleteRegistryValue(ULONG Relative, PCWSTR Path, PCWSTR Name) {
+  CHECK(Relative == RTL_REGISTRY_ABSOLUTE && Path[0] == L'\\');
+  for (ULONG n = 0; n < 14; n++) /* only our own ones */
+    CHECK(Name[n] == L"Wom1DisplayExt"[n]);
+  CHECK(W.Hidden == 777 && W.TableReceipt == 777); /* before anything is written */
+  Deleted++;
+  return STATUS_OBJECT_NAME_NOT_FOUND;
+}
 NTSTATUS AuxKlibGetSystemFirmwareTable(ULONG Provider, ULONG Id, PVOID Buffer,
                                        ULONG Length, PULONG Got) {
   CHECK(Provider == 0x41435049 && Id == DCP_TABLE_SIGNATURE);
@@ -161,17 +175,24 @@ NTSTATUS ZwQueryValueKey(HANDLE Key, PUNICODE_STRING Name,
 }
 NTSTATUS ZwClose(HANDLE Key) { return STATUS_SUCCESS; }
 
-static WCHAR Path[] = L"\\Registry\\Machine\\Service";
+static WCHAR Path[400] = L"\\Registry\\Machine\\Service";
+static USHORT PathLength = 25 * 2;
+static BOOLEAN NoFirmware;
 static void Load(BOOLEAN base, int table, int value) {
-  UNICODE_STRING path = {sizeof(Path) - 2, sizeof(Path), Path};
+  UNICODE_STRING path = {PathLength, sizeof(Path), Path};
 
   RtlZeroMemory(&W, sizeof(W));
+  W.NoFirmware = NoFirmware;
+  Deleted = 0;
   W.Base = base;
   W.Table = table;
   W.Switch = value;
   W.SwitchType = REG_DWORD;
   W.Hidden = W.TableReceipt = 777;
   CHECK(DriverEntry((PDRIVER_OBJECT)(ULONG_PTR)1, &path) == STATUS_SUCCESS);
+  /* Without a table they stay: evidence of the start before (E7_FIRST_CHECK). */
+  CHECK(base || (Deleted >= 11) == (PathLength < 512 && table != 0));
+  CHECK(table != 0 || Deleted == 0);
 }
 
 /* ---- the start --------------------------------------------------------------- */
@@ -364,15 +385,37 @@ int main(void) {
     CHECK(SAME(W.Got, base) && SAME(W.Log, log));
     CHECK(W.TableReceipt == 777 && W.Hidden == 777);
   }
-  /* A damaged table: the same, and a receipt. */
-  T.P[0].LineCount++;
-  Load(FALSE, sizeof(T), 1);
-  CHECK(SAME(W.Got, base) && SAME(W.Log, log) &&
-        W.TableReceipt == DcpTableShape);
-  T.P[0].LineCount--;
-  Load(FALSE, 1 << 20, 1);
-  CHECK(SAME(W.Got, base) && SAME(W.Log, log) &&
-        W.TableReceipt == DcpTableShape);
+  /* A table that cannot be used: StartDevice alone, and the panel starts though
+   * the rows of the pipes are there. */
+  for (int i = 0; i < 5; i++) {
+    const USHORT length = PathLength;
+
+    if (i == 0)
+      T.P[0].LineCount++;
+    NoFirmware = i == 2;
+    if (i >= 3) /* no room for the name of the service: no receipts */
+      PathLength = 700;
+    Load(FALSE, i == 1 ? 1 << 20 : (int)sizeof(T), i == 4 ? 0 : 1);
+    if (i == 0)
+      T.P[0].LineCount--;
+    NoFirmware = FALSE;
+    PathLength = length;
+    CHECK(SAME(W.Log, log));
+    CHECK(W.TableReceipt == (i < 3 ? DcpTableShape : 777u));
+    got = W.Got;
+    CHECK(got.DxgkDdiStartDevice != base.DxgkDdiStartDevice);
+    got.DxgkDdiStartDevice = base.DxgkDdiStartDevice;
+    CHECK(SAME(got, base));
+    Begin();
+    PanelRows(&Given.L);
+    PipeRows(&Given.L, 0);
+    PipeRows(&Given.L, 1);
+    CHECK(Start() == STATUS_SUCCESS && SeesOnlyPanel());
+    CHECK(W.Hidden == (i < 3 ? 10u : 777u));
+    Begin();
+    PanelRows(&Given.L);
+    CHECK(Start() == STATUS_SUCCESS && Seen == &Given.L);
+  }
 
   /* A table and the switch off, 0, or of another type: StartDevice alone. */
   for (int value = -1; value <= 2; value++) {
@@ -393,11 +436,11 @@ int main(void) {
   W.Got = base;
   CHECK(Start() == STATUS_DEVICE_CONFIGURATION_ERROR);
   W.Got = got;
-  /* ... and are hidden, wherever they stand. */
+  /* ... and are hidden, in any order behind the panel's (ExtPipes.asl.inc). */
   CHECK(Start() == STATUS_SUCCESS && SeesOnlyPanel() && W.Hidden == 10);
   Begin();
-  PipeRows(&Given.L, 1);
   PanelRows(&Given.L);
+  PipeRows(&Given.L, 1);
   PipeRows(&Given.L, 0);
   CHECK(Start() == STATUS_SUCCESS && SeesOnlyPanel() && W.Hidden == 10);
   CHECK(Start() == STATUS_SUCCESS && SeesOnlyPanel());
@@ -424,14 +467,28 @@ int main(void) {
   Begin();
   PanelRows(&Given.L);
   CHECK(Start() == STATUS_SUCCESS && Seen == &Given.L && W.Hidden == 0);
-  /* A row that is nobody's stays for the panel's parser, also its lines. */
+  /* A row that is nobody's: behind the panel's it is hidden with its lines ... */
+  for (int first = 0; first < 2; first++) {
+    Begin();
+    PanelRows(&Given.L);
+    if (!first)
+      PipeRows(&Given.L, 0);
+    MEMORY(&Given.L, 0x500000000ull, 0x4000);
+    LEVEL(&Given.L, 300);
+    if (first)
+      PipeRows(&Given.L, 0);
+    CHECK(Start() == STATUS_SUCCESS && SeesOnlyPanel() && W.Hidden == 7);
+  }
+  /* ... and among the panel's own ones it is for the panel's parser. */
   Begin();
-  PanelRows(&Given.L);
-  PipeRows(&Given.L, 0);
   MEMORY(&Given.L, 0x500000000ull, 0x4000);
-  LEVEL(&Given.L, 300);
+  Panel.L.List[0].PartialResourceList.Count = 0;
   MEMORY(&Panel.L, 0x500000000ull, 0x4000);
+  PanelRows(&Given.L);
+  PanelRows(&Panel.L);
+  LEVEL(&Given.L, 300);
   LEVEL(&Panel.L, 300);
+  PipeRows(&Given.L, 0);
   CHECK(Start() == STATUS_DEVICE_CONFIGURATION_ERROR && SeesOnlyPanel());
 
   /* Rows that do not match exactly are hidden too, but the pipe stays off. */
@@ -483,9 +540,9 @@ int main(void) {
   /* More rows than fit, or data of unknown length: as if we were not there. */
   for (int rows = 101; rows <= 102; rows++) {
     Begin();
-    PipeRows(&Given.L, 0);
     for (int i = 0; i < rows; i++)
       MEMORY(&Given.L, 0x500000000ull + i * 0x10000, 0x4000);
+    PipeRows(&Given.L, 0);
     (void)Start();
     CHECK((Seen == &Given.L) == (rows == 102));
   }

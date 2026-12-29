@@ -61,6 +61,15 @@ typedef struct DCP_BACKEND_CONFIG {
   DCP_REGISTER_RANGE Registers[DCP_BACKEND_MAX_REGISTERS];
 } DCP_BACKEND_CONFIG;
 
+/* What a reset has reached; with DcpResetDone everything was confirmed. */
+typedef enum DCP_RESET_STEP {
+  DcpResetNone = 0,
+  DcpResetPulse,   /* the pulse was not seen, or not allowed */
+  DcpResetStopped, /* the processor runs in spite of the pulse */
+  DcpResetTables,  /* it has stopped; its DARTs or mailbox are not in order */
+  DcpResetDone,
+} DCP_RESET_STEP;
+
 typedef struct DCP_BACKEND {
   DCP_BACKEND_CONFIG Config;
   DCP_DART Firmware, Frames, Piodma;
@@ -72,6 +81,7 @@ typedef struct DCP_BACKEND {
     bool ReadOnly;
     bool Shown; /* or not proved to be hidden */
   } Range;
+  DCP_RESET_STEP Step; /* of the last reset */
   bool Confirmed; /* the last reset was confirmed and all DARTs are clean */
   bool Touched;   /* a DART was written since Init */
   bool Powered;   /* a reset pulse worked: its registers can be used */

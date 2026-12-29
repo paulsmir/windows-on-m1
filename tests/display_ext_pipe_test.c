@@ -191,8 +191,8 @@ static void Flip(void) {
   if (Outstanding() == 0)
     W.FirstOutstanding = Clock;
   W.Of[best] = ++W.Sequence;
-  DexGroupFlip(&W.Group, W.Sequence, PICTURES + best * PICTURE_SIZE, 0, true,
-               W.Sequence);
+  DexGroupFlip(&W.Group, W.Sequence, PICTURES + best * PICTURE_SIZE,
+               &(DEX_PLANES){1, {{W.Sequence, 0}}});
   if (W.Duplicate)
     W.PanelNext = W.Sequence;
   if (W.Routed) {
@@ -503,7 +503,10 @@ static void Nothing(void) {
   Where = "no monitor";
   NewWorld(true);
   Play(3000 * MS);
-  CHECK(Hw.Resets == 0 && Hw.Dart[0].Invalidations == 0 && !Running);
+  /* One reset: a pipe that cannot be stopped is known before a port comes.  It
+   * pulses again after it had to map a part of the image. */
+  CHECK(Hw.Resets == (Backend.Added != 0 ? 2u : 1u) && Backend.Step == DcpResetDone && !Running);
+  CHECK(DexPipeStage(&Pipe) == DexStageNone && Pipe.Counts.Restarts == 0);
   CHECK(W.Reports > 170 && W.MaxGap <= 2 * PANEL_PERIOD);
   EndWorld();
 }
@@ -518,9 +521,11 @@ static void Ordinary(bool duplicate, bool isr) {
   Offer();
   Play(500 * MS);
   CHECK(W.PortHeld && Running && !W.Present);
+  CHECK(DexPipeStage(&Pipe) == DexStageHeld);
   DexPipePlug(&Pipe, W.PortEpoch, true);
   Play(6000 * MS);
   CHECK(W.Present && W.Commits == 1 && Pipe.Open);
+  CHECK(DexPipeStage(&Pipe) == DexStageOpen);
   before = W.Reports;
   shown = W.Shown;
   Play(1000 * MS);
@@ -581,6 +586,50 @@ static void Ordinary(bool duplicate, bool isr) {
   if (duplicate)
     CHECK(W.MaxGap <= PANEL_BOUND);
   CHECK(W.Expired == 0);
+  EndWorld();
+}
+
+/* The monitor's own power, off and on. */
+static void Asleep(void) {
+  Where = "asleep";
+  NewWorld(false);
+  Offer();
+  DexPipePlug(&Pipe, W.PortEpoch, true);
+  Play(6000 * MS);
+  CHECK(W.Present && Pipe.Open);
+  for (uint32_t i = 0; i < 6; i++) {
+    const uint64_t before = W.Reports;
+
+    DexPipeAsleep(&Pipe, true);
+    Play(1000 * MS);
+    CHECK(!Core.Powered && M.Scanout == 0 && Pipe.Hidden && W.Present);
+    CHECK(Pipe.Want.On && W.Reports - before >= 45);
+    if (i % 2 == 1) { /* a mode is still tried, and it is dark again */
+      const uint32_t aborted = Pipe.Counts.Aborted;
+
+      Commit(true);
+      Play(2000 * MS);
+      CHECK(W.CommitBy == 0 && Pipe.Counts.Aborted == aborted);
+      CHECK(!Core.Powered && Pipe.Hidden);
+    }
+    DexPipeAsleep(&Pipe, false);
+    Play(2000 * MS);
+    CHECK(Core.Powered && Pipe.Open && M.Scanout != 0);
+  }
+  /* Without a new flip nothing is shown: the memory of the last picture may be
+   * somebody else's by now. */
+  W.Stop = true;
+  Play(200 * MS);
+  CHECK(M.Scanout != 0);
+  DexPipeAsleep(&Pipe, true);
+  Play(500 * MS);
+  DexPipeAsleep(&Pipe, false);
+  Play(2000 * MS);
+  CHECK(Core.Powered && Pipe.Open && M.Scanout == 0);
+  W.Stop = false;
+  Play(500 * MS);
+  CHECK(M.Scanout != 0);
+  CHECK(Pipe.Counts.Restarts == 0 && W.Arrivals == 1);
   EndWorld();
 }
 
@@ -815,7 +864,7 @@ static void Randomly(uint32_t runs) {
     F.Isr = rand() % 2;
     F.LinkLate = rand() % 2;
     for (uint32_t step = 0; step < 40; step++) {
-      switch (rand() % 9) {
+      switch (rand() % 10) {
       case 0:
         if (!Pipe.PortOffered)
           Offer();
@@ -847,6 +896,9 @@ static void Randomly(uint32_t runs) {
         if (rand() % 6 == 0)
           M.Dead = true;
         break;
+      case 8:
+        DexPipeAsleep(&Pipe, rand() % 2);
+        break;
       default:
         break;
       }
@@ -858,6 +910,7 @@ static void Randomly(uint32_t runs) {
     /* And it always comes back. */
     W.Stop = false;
     DexPipeVisible(&Pipe, true);
+    DexPipeAsleep(&Pipe, false);
     Offer();
     DexPipePlug(&Pipe, W.PortEpoch, true);
     Play(15000 * MS);
@@ -880,6 +933,7 @@ int main(int argc, char **argv) {
   Ordinary(true, false);
   Ordinary(true, true);
   Ordinary(false, true);
+  Asleep();
   DeadMonitor();
   PipeFlood();
   NoLink();

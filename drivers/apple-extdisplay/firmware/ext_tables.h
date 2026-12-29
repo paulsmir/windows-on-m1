@@ -5,7 +5,6 @@
  *   APPT  the ports        (layout: drivers/apple-typec/hw/atc_table.h)
  *   APDP  the pipes        (layout: drivers/apple-dcp/hw/dcp_table.h)
  *   SSDT  data only, in \_SB, for the ASL of the ports and of the GPU:
- *           XOWN  Integer  the owner mark as the hypervisor gave it
  *           XUR<n> Buffer  resources of port n
  *           XPRS  Buffer   resources of all pipes, for behind those of the GPU
  *           XPWR  Package  address of the power word of pipe 1, 2, ... or 0
@@ -29,6 +28,7 @@
 #define EXT_MARK_VALID(mark) (((mark) >> 16) == EXT_MARK_MAGIC)
 #define EXT_MARK_PORTS(mark) ((mark) & 0xffu)
 #define EXT_MARK_PIPES(mark) ((mark) >> 8 & 0xffu)
+#define EXT_MARK_PIPE_BITS 0xff00u
 
 typedef struct EXT_INPUT {
   const uint8_t *Tree; /* the device tree; Size is an upper limit */
@@ -53,9 +53,7 @@ EXT_STATUS ExtPortTable(const EXT_INPUT *in, uint8_t *out, size_t room,
                         size_t *length);
 EXT_STATUS ExtPipeTable(const EXT_INPUT *in, uint8_t *out, size_t room,
                         size_t *length);
-/* complete 0: only XOWN.  The ports are the hypervisor's no longer, and without
- * the tables nobody else can use them. */
-EXT_STATUS ExtNames(const EXT_INPUT *in, int complete, uint8_t *out, size_t room,
+EXT_STATUS ExtNames(const EXT_INPUT *in, uint8_t *out, size_t room,
                     size_t *length);
 
 #endif

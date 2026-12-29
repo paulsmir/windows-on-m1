@@ -22,8 +22,7 @@ static int Install(void *context, const uint8_t *table, size_t length,
     sum = (uint8_t)(sum + table[i]);
   if (sum != 0)
     abort();
-  /* The names with and without content differ in length only. */
-  printf("install %.4s%s", (const char *)table, length < 64 ? " owner" : "");
+  printf("install %.4s", (const char *)table);
   if ((Fail >> Calls++ & 1u) != 0) {
     puts(" refused");
     return 1;

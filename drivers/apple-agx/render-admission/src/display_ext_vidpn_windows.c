@@ -1053,6 +1053,8 @@ static NTSTATUS MakePath(const DEX_ADAPTER *a, const DEX_UNIT *unit,
   if (unit->Modes.List.Count == 0u)
     /* The path may exist without a monitor; nothing is shown on it. */
     return enforce ? STATUS_GRAPHICS_INVALID_VIDPN_TOPOLOGY : STATUS_SUCCESS;
+  if (!powered) /* nothing is shown, so it need not be possible any more */
+    return STATUS_SUCCESS;
   timing = Pinned(&unit->Modes, need);
   if (timing == NULL)
     return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET_MODE;
@@ -1063,11 +1065,9 @@ static NTSTATUS MakePath(const DEX_ADAPTER *a, const DEX_UNIT *unit,
   path->Rate = timing->Rate;
   path->Lines = timing->V.Active;
   path->TotalLines = timing->V.Total;
-  if (powered) {
-    path->Mode.On = true;
-    path->Mode.Timing = timing->Id;
-    path->Mode.Color = color->Id;
-  }
+  path->Mode.On = true;
+  path->Mode.Timing = timing->Id;
+  path->Mode.Color = color->Id;
   return STATUS_SUCCESS;
 }
 
@@ -1087,10 +1087,17 @@ static ULONG PanelSource(const DEX_ADAPTER *a) {
   return DexTargets(a, 0u) == 0u ? 0u : NO_PANEL;
 }
 
+/* PanelVisible is what its code believes, and never anything else. */
+static VOID Told(DEX_ADAPTER *a, BOOLEAN visible) {
+  a->PanelVisible = visible != FALSE;
+  if (visible)
+    a->PanelDark = FALSE;
+}
+
 static NTSTATUS TellVisible(DEX_ADAPTER *a, BOOLEAN visible) {
   DXGKARG_SETVIDPNSOURCEVISIBILITY args;
 
-  a->PanelVisible = visible != FALSE;
+  Told(a, visible);
   args.VidPnSourceId = 0u;
   args.Visible = visible;
   return DexPanel->DxgkDdiSetVidPnSourceVisibility(a->Panel, &args);
@@ -1103,6 +1110,7 @@ static NTSTATUS CommitPanel(DEX_ADAPTER *a, const DXGKARG_COMMITVIDPN *Args,
                         old != path->Source;
   DXGKARG_COMMITVIDPN args = *Args;
   NTSTATUS status;
+  BOOLEAN visible;
   VIEW view;
 
   /* It would go on reading the picture of the old source, which completes on
@@ -1133,10 +1141,13 @@ static NTSTATUS CommitPanel(DEX_ADAPTER *a, const DXGKARG_COMMITVIDPN *Args,
    * the source is visible. */
   if (a->PanelVisible == 2u)
     return status;
+  visible = path->Source != DEX_NO_SOURCE && a->Source[path->Source].Visible;
   if (path->Source == DEX_NO_SOURCE || Args->Flags.PathPoweredOff)
-    a->PanelVisible = 0u;
-  else if (a->PanelVisible != (ULONG)(a->Source[path->Source].Visible != FALSE))
-    status = TellVisible(a, a->Source[path->Source].Visible);
+    a->PanelDark = TRUE;
+  /* A transition says neither on nor off (DexCommitVidPn). */
+  else if (a->PanelVisible != (ULONG)(visible != FALSE) ||
+           (a->PanelDark && visible && !Args->Flags.PathPowerTransition))
+    status = TellVisible(a, visible);
   return status;
 }
 
@@ -1147,7 +1158,7 @@ static NTSTATUS CommitPaths(DEX_ADAPTER *a, const DXGKARG_COMMITVIDPN *Args) {
       (LONGLONG)KeQueryInterruptTime() + DEX_COMMIT_LIMIT;
   DEX_PATH paths[DEX_MAX_TARGETS];
   ULONG id[DEX_MAX_TARGETS] = {0u};
-  ULONG t, changed = 0u, done;
+  ULONG t, changed = 0u, slept = 0u, done;
   BOOLEAN panel;
   NEEDS needs;
   NTSTATUS status = Read(a, Args->hFunctionalVidPn, &needs);
@@ -1191,9 +1202,21 @@ static NTSTATUS CommitPaths(DEX_ADAPTER *a, const DXGKARG_COMMITVIDPN *Args) {
           paths[0].Source == Args->AffectedVidPnSourceId ||
           PanelSource(a) == Args->AffectedVidPnSourceId;
 
-  /* 2. The monitors, all at once. */
+  /* 2. The monitors, all at once.  Those that sleep: see DexCommitVidPn. */
   for (t = 1u; t <= a->Units; ++t)
-    if (!SamePath(&a->Path[t], &paths[t])) {
+    if (paths[t].Mode.On &&
+        (all || paths[t].Source == Args->AffectedVidPnSourceId)) {
+      if (Args->Flags.PathPowerTransition)
+        (VOID)InterlockedCompareExchange(&a->Unit[t - 1u]->Asleep,
+                                         DEX_ASLEEP_COMMITTED, DEX_ASLEEP);
+      else if (DexUnitSleep(a->Unit[t - 1u], FALSE))
+        slept |= 1u << t;
+    }
+  for (t = 1u; t <= a->Units; ++t)
+    /* The pipe may have ended a mode by itself: "makes a specified VidPN
+     * active" (DxgkDdiCommitVidPn) is true for the same one, too. */
+    if (!SamePath(&a->Path[t], &paths[t]) ||
+        (paths[t].Mode.On && a->Unit[t - 1u]->Pipe.Dropped)) {
       changed |= 1u << t;
       DexFlipsHold(a->Unit[t - 1u]);
       id[t] = DexUnitCommit(a->Unit[t - 1u], &paths[t].Mode);
@@ -1215,11 +1238,23 @@ static NTSTATUS CommitPaths(DEX_ADAPTER *a, const DXGKARG_COMMITVIDPN *Args) {
   if (NT_SUCCESS(status) && panel)
     status = CommitPanel(a, Args, &needs, &paths[0]);
   if (!NT_SUCCESS(status)) {
-    for (t = 1u; t <= a->Units; ++t)
+    for (t = 1u; t <= a->Units; ++t) {
       if ((changed >> t & 1u) != 0u)
         DexUnitRestore(a->Unit[t - 1u], &a->Path[t].Mode);
+      if ((slept >> t & 1u) != 0u)
+        (VOID)DexUnitSleep(a->Unit[t - 1u], TRUE);
+    }
     return status;
   }
+  /* Its code must not believe that a source is seen: when the panel's power
+   * comes back, that would show the last picture it had.  If nothing at all has
+   * a path, everything is as without monitors. */
+  if (panel && paths[0].Source == DEX_NO_SOURCE && a->PanelVisible != 0u)
+    for (t = 1u; t <= a->Units; ++t)
+      if (paths[t].Source != DEX_NO_SOURCE) {
+        (VOID)TellVisible(a, FALSE);
+        break;
+      }
 
   /* 4. Both, in one step. */
   for (t = 1u; t <= a->Units; ++t)
@@ -1229,6 +1264,17 @@ static NTSTATUS CommitPaths(DEX_ADAPTER *a, const DXGKARG_COMMITVIDPN *Args) {
   return STATUS_SUCCESS;
 }
 
+/*
+ * What makes a monitor bright again, the same as for the panel (Microsoft,
+ * DXGKARG_COMMITVIDPN_FLAGS, wants no driver to wait for DxgkDdiSetPowerState):
+ *   - its D0,
+ *   - its source made visible,
+ *   - a commit with its path and neither flag set,
+ *   - a commit with its path and PathPowerTransition, which Windows sets for
+ *     off and for on alike, and then a flip.
+ * PathPoweredOff makes it dark as before: "the driver must not turn on the
+ * monitors", and flips "must still be honored".
+ */
 static NTSTATUS APIENTRY DexCommitVidPn(CONST HANDLE Context,
                                         CONST DXGKARG_COMMITVIDPN *Args) {
   DEX_ADAPTER *a = DexFind(Context);
@@ -1301,8 +1347,11 @@ static NTSTATUS APIENTRY DexSetVidPnSourceVisibility(
       a->Source[s].Visible = Args->Visible != FALSE;
   for (t = 1u; t <= a->Units; ++t)
     if (a->Path[t].Source != DEX_NO_SOURCE &&
-        (all || a->Path[t].Source == Args->VidPnSourceId))
+        (all || a->Path[t].Source == Args->VidPnSourceId)) {
       DexUnitVisible(a->Unit[t - 1u], Args->Visible != FALSE);
+      if (Args->Visible)
+        (VOID)DexUnitSleep(a->Unit[t - 1u], FALSE);
+    }
   s = PanelSource(a);
   if (s == NO_PANEL || (!all && s != Args->VidPnSourceId))
     return STATUS_SUCCESS;
@@ -1313,7 +1362,7 @@ static NTSTATUS APIENTRY DexSetVidPnSourceVisibility(
       if (a->Path[t].Source != DEX_NO_SOURCE)
         return STATUS_SUCCESS;
   if (all || s == 0u) { /* as Windows has said it */
-    a->PanelVisible = Args->Visible != FALSE;
+    Told(a, Args->Visible != FALSE);
     return DexPanel->DxgkDdiSetVidPnSourceVisibility(Context, Args);
   }
   return TellVisible(a, Args->Visible);
@@ -1357,7 +1406,8 @@ static BOOLEAN Surface(const DEX_ADAPTER *a, ULONG source, HANDLE allocation,
   }
   if (segment != ADMISSION_MEMORY_LOCAL_SEGMENT || address.QuadPart <= 0 ||
       handle == NULL ||
-      handle->Object.Magic != ADMISSION_ALLOCATION_OBJECT_MAGIC)
+      handle->Object.Magic != ADMISSION_ALLOCATION_OBJECT_MAGIC ||
+      handle->ScanoutCapable == 0u) /* its description may be no picture */
     return FALSE;
   is = &handle->Object.Description;
   if (is->Width != path->Size.Width || is->Height != path->Size.Height ||
@@ -1378,6 +1428,7 @@ static BOOLEAN Counted(const DEX_ADAPTER *a, ULONG source) {
 static NTSTATUS APIENTRY DexSetVidPnSourceAddress(
     CONST HANDLE Context, CONST DXGKARG_SETVIDPNSOURCEADDRESS *Args) {
   DEX_ADAPTER *a = DexFind(Context);
+  static const DEX_PLANES none = {0u, {{0ull, 0u}}};
   DXGKARG_SETVIDPNSOURCEADDRESS args;
   DEX_SURFACE surface;
   PANEL_FLIP flip;
@@ -1403,26 +1454,26 @@ static NTSTATUS APIENTRY DexSetVidPnSourceAddress(
                Args->PrimaryAddress, &surface))
     return STATUS_INVALID_PARAMETER;
   if (!panel)
-    return DexFlip(a, source, &surface, FALSE, 0ull, NULL, NULL);
+    return DexFlip(a, source, &surface, &none, NULL, NULL);
   args = *Args;
   args.VidPnSourceId = 0u;
   flip.Context = Context;
   flip.Legacy = &args;
   flip.Planes = NULL;
-  return DexFlip(a, source, &surface, FALSE, 0ull, PanelFlip, &flip);
+  return DexFlip(a, source, &surface, &none, PanelFlip, &flip);
 }
 
 static NTSTATUS APIENTRY DexSetVidPnSourceAddressWithMultiPlaneOverlay3(
     CONST HANDLE Context,
     DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 *Args) {
   DEX_ADAPTER *a = DexFind(Context);
-  DXGK_MULTIPLANE_OVERLAY_PLANE3 *plane = NULL;
   const DXGK_PRIMARYCONTEXTDATA *primary;
   DEX_SURFACE surface = {0ull, 0u, 0u};
+  DEX_PLANES planes = {0u, {{0ull, 0u}}};
   PANEL_FLIP flip;
   NTSTATUS status;
-  BOOLEAN panel;
-  ULONG source;
+  BOOLEAN panel, listed = FALSE;
+  ULONG source, i, t;
 
   if (a == NULL || Args == NULL)
     return DexPanel->DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3(Context,
@@ -1442,19 +1493,22 @@ static NTSTATUS APIENTRY DexSetVidPnSourceAddressWithMultiPlaneOverlay3(
     Args->VidPnSourceId = source;
     return status;
   }
-  /* DexCheckMultiPlaneOverlaySupport3 has promised just this. */
-  if (Args->PlaneCount > 1u ||
-      (Args->PlaneCount == 1u &&
-       (Args->ppPlanes == NULL || Args->ppPlanes[0] == NULL ||
-        Args->ppPlanes[0]->LayerIndex != 0u)))
+  /* DexCheckMultiPlaneOverlaySupport3 has promised one plane, layer 0.  When a
+   * monitor joins a source that had two, Windows switches the other one off. */
+  if (Args->PlaneCount > DEX_FLIP_PLANES ||
+      (Args->PlaneCount != 0u && Args->ppPlanes == NULL))
     return STATUS_INVALID_PARAMETER;
-  Args->OutputFlags.Value = 0u;
-  /* No plane at all: Windows destroys the picture that is on the screen
-   * (EXP955: DxgkDestroyAllocation calls this).  So the monitor lets go of
-   * it.  The panel's broker cannot and keeps the last picture. */
-  if (Args->PlaneCount != 0u) {
-    plane = Args->ppPlanes[0];
-    plane->OutputFlags.Value = 0u;
+  for (i = 0u; i < Args->PlaneCount; ++i) {
+    DXGK_MULTIPLANE_OVERLAY_PLANE3 *plane = Args->ppPlanes[i];
+
+    if (plane == NULL || (plane->LayerIndex != 0u && plane->InputFlags.Enabled) ||
+        (i != 0u && plane->LayerIndex == planes.Plane[0].Layer))
+      return STATUS_INVALID_PARAMETER;
+    planes.Plane[i].Layer = plane->LayerIndex;
+    planes.Plane[i].PresentId = plane->PresentId;
+    if (plane->LayerIndex != 0u)
+      continue;
+    listed = TRUE;
     if (plane->InputFlags.Enabled) {
       if (plane->ContextCount == 0u || plane->ppContextData == NULL ||
           plane->ppContextData[0] == NULL)
@@ -1465,12 +1519,26 @@ static NTSTATUS APIENTRY DexSetVidPnSourceAddressWithMultiPlaneOverlay3(
         return STATUS_INVALID_PARAMETER;
     }
   }
+  planes.Count = Args->PlaneCount;
+  Args->OutputFlags.Value = 0u;
+  for (i = 0u; i < Args->PlaneCount; ++i)
+    Args->ppPlanes[i]->OutputFlags.Value = 0u;
+  /* No plane at all: Windows destroys the picture that is on the screen
+   * (EXP955: DxgkDestroyAllocation calls this).  So the monitor lets go of
+   * it.  The panel's broker cannot and keeps the last picture.  It is reported
+   * as the panel's code does it: layer 0, identifier 0, when it is over. */
+  if (Args->PlaneCount == 0u) {
+    planes.Count = 1u;
+    listed = TRUE;
+    for (t = 1u; t <= a->Units; ++t)
+      if (a->Path[t].Source == source)
+        InterlockedIncrement(&a->Unit[t - 1u]->NoPlanes);
+  }
   flip.Context = Context;
   flip.Legacy = NULL;
   flip.Planes = Args;
   Args->VidPnSourceId = 0u;
-  status = DexFlip(a, source, &surface, plane != NULL,
-                   plane != NULL ? plane->PresentId : 0ull,
+  status = DexFlip(a, source, listed ? &surface : NULL, &planes,
                    panel ? PanelFlip : NULL, &flip);
   Args->VidPnSourceId = source;
   return status;
@@ -1527,8 +1595,6 @@ static BOOLEAN PlaneOk(const DEX_ADAPTER *a,
          /* Only allocations that can be shown lie in the local segment. */
          Surface(a, plane->VidPnSourceId, plane->hAllocation,
                  ADMISSION_MEMORY_LOCAL_SEGMENT, any, &unused) &&
-         ((const ADMISSION_ALLOCATION_HANDLE *)plane->hAllocation)
-                 ->ScanoutCapable != 0u &&
          ((const ADMISSION_ALLOCATION_HANDLE *)plane->hAllocation)
                  ->Win32ClassId == 0u;
 }
@@ -1667,6 +1733,61 @@ static NTSTATUS APIENTRY DexGetStandardAllocationDriverData(
   return STATUS_SUCCESS;
 }
 
+/*
+ * A flip without the GPU: "the driver's DxgkDdiPresent function must validate
+ * the source surface" (Microsoft).  The panel's code takes only the size that
+ * is committed there, so a picture of a monitor's size is judged here.  Windows
+ * does not say for which source it is.
+ */
+static BOOLEAN MonitorPresent(HANDLE Context, const DXGKARG_PRESENT *Args) {
+  const PHYSICAL_ADDRESS any = {.QuadPart = 1};
+  const ADMISSION_RENDER_CONTEXT *context = Context;
+  const ADMISSION_OPEN_ALLOCATION *opened;
+  const ADMISSION_OBJECT_DEVICE *device;
+  const ADMISSION_CONTEXT *panel;
+  const DEX_ADAPTER *a;
+  DEX_SURFACE unused;
+  ULONG t;
+
+  if (Context == NULL || Args == NULL || Args->pDmaBuffer != NULL ||
+      (Args->Flags.Value & ~8u) != 4u || /* Flip, perhaps FlipWithNoWait */
+      Args->pAllocationInfo == NULL || Args->NumSrcAllocations != 1u ||
+      Args->NumDstAllocations != 0u || Args->pPrivateDriverData != NULL ||
+      Args->PrivateDriverDataSize != 0u ||
+      Args->pAllocationInfo[DXGK_PRESENT_DESTINATION_INDEX]
+              .hDeviceSpecificAllocation != NULL)
+    return FALSE;
+  device = context->Object.Magic == ADMISSION_OBJECT_CONTEXT_MAGIC
+               ? context->Object.Device
+               : &((const ADMISSION_DEVICE *)Context)->Object;
+  if (device == NULL || device->Magic != ADMISSION_OBJECT_DEVICE_MAGIC ||
+      device->Adapter == NULL ||
+      device->Adapter->Magic != ADMISSION_OBJECT_ADAPTER_MAGIC)
+    return FALSE;
+  panel = CONTAINING_RECORD(device->Adapter, ADMISSION_CONTEXT, ObjectAdapter);
+  a = DexFind(panel);
+  opened = Args->pAllocationInfo[DXGK_PRESENT_SOURCE_INDEX]
+               .hDeviceSpecificAllocation;
+  if (a == NULL || opened == NULL ||
+      opened->Magic != ADMISSION_OPEN_ALLOCATION_MAGIC ||
+      &opened->Device->Object != device || opened->Allocation == NULL ||
+      opened->Allocation->Magic != ADMISSION_ALLOCATION_OBJECT_MAGIC ||
+      (opened->Allocation->Description.Width == panel->CommittedWidth &&
+       opened->Allocation->Description.Height == panel->CommittedHeight))
+    return FALSE;
+  for (t = 1u; t <= a->Units; ++t)
+    if (a->Path[t].Source != DEX_NO_SOURCE &&
+        Surface(a, a->Path[t].Source, opened->Allocation,
+                ADMISSION_MEMORY_LOCAL_SEGMENT, any, &unused))
+      return TRUE;
+  return FALSE;
+}
+
+static NTSTATUS APIENTRY DexPresent(HANDLE Context, DXGKARG_PRESENT *Args) {
+  return MonitorPresent(Context, Args) ? STATUS_SUCCESS
+                                       : DexPanel->DxgkDdiPresent(Context, Args);
+}
+
 static NTSTATUS APIENTRY DexGetScanLine(HANDLE Context,
                                         DXGKARG_GETSCANLINE *Line) {
   DEX_ADAPTER *a = DexFind(Context);
@@ -1732,6 +1853,7 @@ static NTSTATUS APIENTRY DexControlInterrupt(CONST HANDLE Context,
 
 VOID DexVidPnStart(DEX_ADAPTER *Adapter) {
   Adapter->PanelVisible = 2u;
+  Adapter->PanelDark = FALSE;
   DexFlipsInit(Adapter);
 }
 
@@ -1757,6 +1879,7 @@ VOID DexVidPnRegister(DRIVER_INITIALIZATION_DATA *Initialization) {
   Initialization->DxgkDdiGetStandardAllocationDriverData =
       DexGetStandardAllocationDriverData;
   Initialization->DxgkDdiGetScanLine = DexGetScanLine;
+  Initialization->DxgkDdiPresent = DexPresent;
   Initialization->DxgkDdiUpdateMonitorLinkInfo = DexUpdateMonitorLinkInfo;
   Initialization->DxgkDdiSetPointerPosition = DexSetPointerPosition;
   Initialization->DxgkDdiSetPointerShape = DexSetPointerShape;

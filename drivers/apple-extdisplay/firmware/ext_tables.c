@@ -3,8 +3,12 @@
  * See ext_tables.h.  Every value comes from the device tree or from the rows of
  * a chip below; a missing one refuses the table.
  *
- * The rows of the T8103 PHY (tuning groups, fuse trims, register indices) are
- * the facts of m1n1 src/atc_tunables.c and src/atcphy_adt.c (MIT).
+ * The rows of the T8103 PHY are the facts of our m1n1 commit f3f7e67f, files
+ * src/atc_tunables.c and src/atcphy_adt.c (MIT): tuning groups, fuse trims and
+ * register indices.  It sets the tunings first and then the trims, in the order
+ * of its lists, so the two fields that a list names twice keep the last value.
+ * Sizes that the tree does not give: Asahi's arch/arm64/boot/dts/apple/
+ * t8103.dtsi (GPL-2.0+ OR MIT), node atcphy1.
  */
 #include "ext_tables.h"
 
@@ -109,14 +113,17 @@ static const FUSE FusesT8103Port1[] = {
 static const PHY_ROW Phys[] = {
     {
         .Phy = "atc-phy,t8103",
-        .Core = {3, 0x4c000},
+        .Core = {3, 0x4c000}, /* "core"; the crossbar's own page follows */
         .Axi = {24, 0x4000},
         .Usb2 = {0, 0},
-        .Dp = {20, 0x8000},
+        .Dp = {20, 0x8000}, /* "lpdptx" */
         .Usb = {0, 0},
         .Pipe = {3, 0},
         .Dart = {{0, 0}, {1, 0}},
         .Stream = {0, 1},
+        /* Ours to choose: seven groups, a line for each.  If a pin of
+         * somebody else uses this one, the driver polls instead
+         * (AtcPinGroupFree). */
         .PinGroup = 0,
         .Tuning = TuningT8103,
         .TuningCount = COUNT(TuningT8103),
@@ -132,13 +139,12 @@ typedef struct PIPE_KIND {
   const char *Cpu, *CpuDart, *DisplayDart;
   const char *CpuDomain; /* the power domain with the reset of the CPU */
   uint32_t Mailbox;      /* which interrupt of the CPU: message received */
-  uint32_t Input;        /* of the crossbars */
   uint32_t FirmwareFirst, FirmwareEnd;
 } PIPE_KIND;
 
 static const PIPE_KIND Kinds[] = {
     {"dispext0,t8103", "dcpext,t8103", "dcpext", "dart-dcpext",
-     "dart-dispext0", "DISPEXT_CPU0", 2, 0, 0x10000000, 0x20000000},
+     "dart-dispext0", "DISPEXT_CPU0", 2, 0x10000000, 0x20000000},
 };
 
 /* ---- device tree --------------------------------------------------------- */
@@ -737,6 +743,24 @@ static int PortBlock(const TREE *t, const PORT *p, uint32_t block,
   return Register(t, where[block].Node, where[block].Region, base, size);
 }
 
+/* The input of the port's crossbar where a pipe arrives.  Both nodes name the
+ * switch that joins them; it numbers its inputs with two values (as our m1n1
+ * f3f7e67f, src/tbx_dpxbar.c). */
+static int PipeInput(const TREE *t, uint32_t port, const PIPE *pipe,
+                     uint32_t *input) {
+  const size_t output = Device(t, "atc%-dpphy", port);
+  uint32_t parent, endpoint, number;
+
+  if (output == NONE || !Word(t, output, "dp-switch-parent", 0, &parent) ||
+      !WordIs(t, pipe->Cpu, "dp-switch-parent", parent) ||
+      !Word(t, pipe->Cpu, "dp-switch-ufp-endpoint", 0, &endpoint) ||
+      !Word(t, pipe->Cpu, "dp-switch-ufp-port", 0, &number) || number > 1 ||
+      endpoint > 7)
+    return 0;
+  *input = endpoint << 1 | number;
+  return 1;
+}
+
 #define PORT_SLICES (PORT_ROW - Slots * 8u)
 
 static EXT_STATUS PutPort(WRITER *o, const TREE *t, const EXT_INPUT *in,
@@ -771,7 +795,8 @@ static EXT_STATUS PutPort(WRITER *o, const TREE *t, const EXT_INPUT *in,
       status = FindPipe(t, i, &pipe);
       if (status != ExtOk)
         return status;
-      input = pipe.Kind->Input;
+      if (!PipeInput(t, index, &pipe, &input))
+        return ExtTree;
     }
     Put(o, input, 4);
   }
@@ -945,7 +970,10 @@ static void EndBuffer(WRITER *o, size_t start) {
 static EXT_STATUS PutPortNames(WRITER *o, const TREE *t, uint32_t index) {
   static const uint8_t Own[] = {Crossbar, Pipe,  PhyCore, PhyAxi,
                                 PhyUsb2,  PhyDp, Dart0,   Dart1};
-  const uint64_t window = 0xc000; /* the page before DWC3's own registers */
+  /* xHCI registers end at 0x7fff and the core's own begin at 0xc100 (Linux
+   * drivers/usb/dwc3/core.h, also m1n1 src/usb_dwc3_regs.h).  Two devices cannot
+   * share a page, so this is the page border between them. */
+  const uint64_t window = 0xc000;
   uint64_t base, size, start[COUNT(Own) + 1], end[COUNT(Own) + 1];
   char name[5] = {'X', 'U', 'R', (char)('0' + index), 0};
   uint32_t usbLine, pinLine;
@@ -1082,8 +1110,8 @@ static EXT_STATUS PutPower(WRITER *o, const TREE *t, uint32_t pipes) {
   return ExtOk;
 }
 
-EXT_STATUS ExtNames(const EXT_INPUT *in, int complete, uint8_t *out,
-                    size_t room, size_t *length) {
+EXT_STATUS ExtNames(const EXT_INPUT *in, uint8_t *out, size_t room,
+                    size_t *length) {
   const uint32_t ports = EXT_MARK_PORTS(in->Mark);
   const uint32_t pipes = EXT_MARK_PIPES(in->Mark);
   WRITER o = {out, room, 0};
@@ -1094,38 +1122,32 @@ EXT_STATUS ExtNames(const EXT_INPUT *in, int complete, uint8_t *out,
 
   if (!EXT_MARK_VALID(in->Mark) || (ports | pipes) == 0)
     return ExtNotOurs;
+  status = OpenTree(in, &t);
+  if (status != ExtOk)
+    return status;
   PutHeader(&o, "SSDT", 2, "EXTNAMES");
   Put(&o, 0x10, 1); /* Scope (\_SB) */
   scope = o.At;
   Put(&o, 0, 3);
   PutText(&o, "\\_SB_");
-  Put(&o, 0x08, 1);
-  PutText(&o, "XOWN");
-  Put(&o, 0x0c, 1);
-  Put(&o, in->Mark, 4);
-  if (complete) {
-    status = OpenTree(in, &t);
-    if (status != ExtOk)
-      return status;
-    for (i = 0; i < 8; i++)
-      if ((ports >> i & 1u) != 0) {
-        status = PutPortNames(&o, &t, i);
-        if (status != ExtOk)
-          return status;
-      }
-    if (pipes != 0) {
-      buffer = BeginBuffer(&o, "XPRS");
-      for (i = 0; i < 8; i++)
-        if ((pipes >> i & 1u) != 0) {
-          status = PutPipeRows(&o, &t, i);
-          if (status != ExtOk)
-            return status;
-        }
-      EndBuffer(&o, buffer);
-      status = PutPower(&o, &t, pipes);
+  for (i = 0; i < 8; i++)
+    if ((ports >> i & 1u) != 0) {
+      status = PutPortNames(&o, &t, i);
       if (status != ExtOk)
         return status;
     }
+  if (pipes != 0) {
+    buffer = BeginBuffer(&o, "XPRS");
+    for (i = 0; i < 8; i++)
+      if ((pipes >> i & 1u) != 0) {
+        status = PutPipeRows(&o, &t, i);
+        if (status != ExtOk)
+          return status;
+      }
+    EndBuffer(&o, buffer);
+    status = PutPower(&o, &t, pipes);
+    if (status != ExtOk)
+      return status;
   }
   SetPackage(&o, scope, o.At - scope);
   return Finish(&o, length);

@@ -109,6 +109,28 @@ VOID DexPortRelease(_Inout_ DEX_UNIT *Unit, ULONG Epoch);
 /* What the boot firmware reserved: the DART tables, then the image. */
 #define DEX_MAX_VIEWS (1u + DCP_BACKEND_MAX_SEGMENTS)
 
+/*
+ * What became of a pipe, in the registry (Wom1DisplayExtPipe<target>, binary,
+ * little-endian 32-bit words in this order).  Written by the worker when a word
+ * changes.  Table for the reader: E4_DISPLAY.md section 10.
+ */
+typedef struct DEX_UNIT_RECEIPT {
+  ULONG Version; /* 1 */
+  ULONG Pipe;
+  ULONG Stage, Highest;     /* DEX_STAGE: now, and the highest since the start */
+  ULONG ResetStep;          /* DCP_RESET_STEP of the last reset */
+  ULONG ResetAnswer;        /* DRST's integer; no answer: its NTSTATUS */
+  ULONG Dead;
+  ULONG Failures, LastFailure; /* DCP_FAILURE */
+  ULONG Restarts, Losses, Aborted, Floods, Pulses;
+  ULONG Modes, EdidBytes;   /* 0 bytes with modes: the EDID was not read */
+  ULONG ReadOnly;           /* the pictures are mapped without write access */
+  ULONG NoPlanes;           /* flips without any plane */
+} DEX_UNIT_RECEIPT;
+
+/* The monitor's own power (rules: DexCommitVidPn). */
+enum { DEX_AWAKE = 0, DEX_ASLEEP, DEX_ASLEEP_COMMITTED };
+
 struct DEX_UNIT {
   DEX_ADAPTER *Adapter;
   ULONG Target;
@@ -143,6 +165,7 @@ struct DEX_UNIT {
   ULONG RestoreId; /* a commit that nobody waits for */
   DEX_MODE Commit;
   BOOLEAN Visible;
+  volatile LONG Asleep; /* DEX_AWAKE, ... */
   volatile LONG Late;
   KEVENT Committed;
   ULONG DoneId;
@@ -152,6 +175,10 @@ struct DEX_UNIT {
   DEX_MODES Modes;
   volatile LONG Connected;
   volatile LONG Asked; /* Windows has asked and wants to hear of changes */
+
+  ULONG ResetAnswer;
+  volatile LONG NoPlanes;
+  DEX_UNIT_RECEIPT Receipt; /* as written last; the worker's */
 
   DEX_PORT *Port;     /* under PortLock */
   DEX_PORT_NEWS News; /* under PortLock */
@@ -185,6 +212,8 @@ NTSTATUS DexUnitWait(_Inout_ DEX_UNIT *Unit, ULONG Id, LONGLONG Until);
 /* The commit failed as a whole: the old mode comes back by itself. */
 VOID DexUnitRestore(_Inout_ DEX_UNIT *Unit, _In_ const DEX_MODE *Mode);
 VOID DexUnitVisible(_Inout_ DEX_UNIT *Unit, BOOLEAN Visible);
+/* TRUE: it was asleep.  PASSIVE. */
+BOOLEAN DexUnitSleep(_Inout_ DEX_UNIT *Unit, BOOLEAN Asleep);
 /* The modes stay as they are until DexModesEnd.  Count 0: no monitor. */
 const DEX_MODES *DexModesBegin(_Inout_ DEX_UNIT *Unit);
 VOID DexModesEnd(_Inout_ DEX_UNIT *Unit);
@@ -231,6 +260,7 @@ struct DEX_ADAPTER {
   EX_RUNDOWN_REF PortCallbacks;
 
   ULONG PanelVisible;  /* what it was told last, 2 = nothing */
+  BOOLEAN PanelDark;   /* a commit has hidden it since */
   ULONG LongestCommit; /* ms */
 };
 
@@ -253,9 +283,10 @@ VOID DexFlipsResume(_Inout_ DEX_UNIT *Unit);
 VOID DexFlipsRoute(_Inout_ DEX_ADAPTER *Adapter, _In_ const DEX_PATH *Paths,
                    ULONG Done);
 VOID DexFlipsLeave(_Inout_ DEX_UNIT *Unit);
+/* Surface NULL: the picture does not change, only planes are told. */
 NTSTATUS DexFlip(_Inout_ DEX_ADAPTER *Adapter, ULONG Source,
-                 _In_ const DEX_SURFACE *Surface, BOOLEAN HasId,
-                 ULONGLONG PresentId,
+                 _In_opt_ const DEX_SURFACE *Surface,
+                 _In_ const DEX_PLANES *Planes,
                  _In_opt_ NTSTATUS (*Panel)(PVOID Context), PVOID Context);
 VOID DexFlipsVsync(_Inout_ DEX_ADAPTER *Adapter, BOOLEAN Enable);
 /* Computed: the pipe does not say where it is. */
@@ -278,6 +309,7 @@ extern const DCP_TABLE *const DexTable;
 extern const DRIVER_INITIALIZATION_DATA *const DexPanel;
 PDRIVER_OBJECT DexDriverObject(VOID);
 VOID DexRecord(_In_ PCWSTR Name, ULONG Value); /* PASSIVE */
+VOID DexRecordUnit(_In_ const DEX_UNIT *Unit); /* PASSIVE */
 /* NULL: this adapter has no pipes; the panel's callback serves it alone. */
 DEX_ADAPTER *DexFind(_In_ const VOID *MiniportDeviceContext);
 

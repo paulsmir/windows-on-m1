@@ -141,6 +141,9 @@ static void TestResetRefuses(void) {
       break;
     }
     CHECK(DcpBackendOps.Reset(&B) == DcpInvalid);
+    CHECK(B.Step == (i < 2    ? DcpResetPulse
+                     : i == 2 ? DcpResetStopped
+                              : DcpResetTables));
     CHECK(DcpBackendOps.StartCpu(&B) == DcpInvalid);
     if (i < 3) { /* no table was written: nothing can reach the memory */
       CHECK(DcpBackendFree(&B) == DcpOk && Allocated() == 0);

@@ -58,10 +58,8 @@ class Mu(unittest.TestCase):
         builder = tables.Builder(cls.temp.name)
         for mark in (0x54580100, 0x54580102):
             r, out = builder.run(tables.ADT.read_bytes(), mark, once=('once',))
-            for kind in ('ssdt', 'none'):
-                path = Path(cls.temp.name) / f'{kind}{mark:x}.aml'
-                path.write_bytes(out[kind])
-                cls.aml[mark, kind] = path
+            cls.aml[mark] = Path(cls.temp.name) / f'names{mark:x}.aml'
+            cls.aml[mark].write_bytes(out['ssdt'])
 
     @classmethod
     def compile(cls, name, text):
@@ -84,21 +82,29 @@ class Mu(unittest.TestCase):
     def test_off_has_no_trace(self):
         for name in ('DSDT.asl', 'J313AppleAgxAbiAdmissionSsdt.asl'):
             aml = self.aml['off', name].read_bytes()
-            for word in (b'XTPO', b'XOWN', b'XPRS', b'XPWR', b'XADD', b'DRST', b'USB1'):
+            for word in (b'XTPO', b'XMRK', b'XPRS', b'XPWR', b'XADD', b'DRST', b'USB1'):
                 self.assertNotIn(word, aml)
 
-    def run_on(self, mark=None, kind='ssdt', which='on'):
+    def test_mark_address(self):
+        """The hypervisor answers in the page of the emulated UART."""
+        dsc = (MU / PLATFORM / 'MacBookAirMid2020.dsc').read_text()
+        parts = [MU / 'Silicon/Apple' / p for p in re.findall(r'^!include (\S+)', dsc, re.M)]
+        text = ''.join(p.read_text() for p in parts if p.is_file())
+        base = re.search(r'PcdAppleUartBase\s*\|\s*(0x\w+)', text)
+        self.assertEqual(int(base[1], 16) + 0xf10, acpi.MARK_AT)
+
+    def run_on(self, mark=None, names=True, which='on'):
         amls = [self.aml[which, 'DSDT.asl'], self.aml[which, 'J313AppleAgxAbiAdmissionSsdt.asl']]
-        return acpi.Machine(self.temp.name, amls + ([self.aml[mark, kind]] if mark else []), 0xff)
+        return acpi.Machine(self.temp.name, amls + ([self.aml[mark]] if mark and names else []), 0xff, mark)
 
     def test_devices(self):
         ask = ('\\_SB.XHC1._STA', '\\_SB.USB0._STA', '\\_SB.USB1._STA', '\\_SB.AGX0.DRST 1', '\\_SB.AGX0._CRS')
         before, = self.run_on(which='off')('\\_SB.AGX0._CRS')
-        for mark, kind, want, more in ((None, None, [0xf, 0, 0, 0], 0), (0x54580100, 'ssdt', [0xf, 0, 0, 1], 156),
-                                       (0x54580102, 'ssdt', [0, 0, 0xf, 1], 156),
-                                       (0x54580102, 'none', [0, 0, 0, 0], 0)):
-            with self.subTest(mark=mark, kind=kind):
-                *states, gpu = self.run_on(mark, kind)(*ask)
+        for mark, names, want, more in ((None, False, [0xf, 0, 0, 0], 0), (0x54580100, True, [0xf, 0, 0, 1], 156),
+                                       (0x54580102, True, [0, 0, 0xf, 1], 156),
+                                       (0x54580102, False, [0, 0, 0, 0], 0)):
+            with self.subTest(mark=mark, names=names):
+                *states, gpu = self.run_on(mark, names)(*ask)
                 self.assertEqual((states, len(gpu)), (want, len(before) + more))
                 self.assertEqual(gpu[:len(before) - 2], before[:-2])
                 if more:

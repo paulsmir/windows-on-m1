@@ -2,9 +2,9 @@
 /*
  * ext_tables_test <tree> <mark> <low guest> <low physical> <low size> <out>
  * Builds the firmware's tables from a device tree and opens them with the
- * checks of the drivers.  Writes <out>.appt, .apdp, .ssdt and .none (without
- * tables); prints one line per table.  Then every damaged tree must be refused
- * or give tables that the drivers accept, without a bad access.
+ * checks of the drivers.  Writes <out>.appt, .apdp and .ssdt; prints one
+ * line per table.  Then every damaged tree must be refused or give tables that
+ * the drivers accept, without a bad access.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -117,9 +117,9 @@ static void Pipes(const EXT_INPUT *in, const char *save) {
   Save(save, ".apdp", length);
 }
 
-static void Names(const EXT_INPUT *in, int complete, const char *save) {
+static void Names(const EXT_INPUT *in, const char *save) {
   size_t length = 0;
-  EXT_STATUS status = ExtNames(in, complete, Out, ROOM, &length);
+  EXT_STATUS status = ExtNames(in, Out, ROOM, &length);
   uint8_t sum = 0;
 
   if (save != NULL)
@@ -130,14 +130,13 @@ static void Names(const EXT_INPUT *in, int complete, const char *save) {
     sum = (uint8_t)(sum + Out[i]);
   CHECK(sum == 0 && length >= 36);
   if (save != NULL)
-    Save(save, complete ? ".ssdt" : ".none", length);
+    Save(save, ".ssdt", length);
 }
 
 static void All(const EXT_INPUT *in, const char *save) {
   Ports(in, save);
   Pipes(in, save);
-  Names(in, 1, save);
-  Names(in, 0, save);
+  Names(in, save);
 }
 
 /* Without room the result is refused, and not one byte too many is written. */
@@ -148,7 +147,7 @@ static void Room(const EXT_INPUT *in) {
 #define BUILD(out, room, len)                                                  \
   (which == 0   ? ExtPortTable(in, out, room, len)                             \
    : which == 1 ? ExtPipeTable(in, out, room, len)                             \
-                : ExtNames(in, 1, out, room, len))
+                : ExtNames(in, out, room, len))
     if (BUILD(Out, ROOM, &length) != ExtOk)
       continue;
     for (size_t n = 0; n < length; n = n + 1 + n / 64) {

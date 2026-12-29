@@ -70,14 +70,14 @@ class Builder:
 
     def run(self, tree, mark=MARK, low=LOW, name='out', once=()):
         base = self.directory / name
-        for suffix in ('.appt', '.apdp', '.ssdt', '.none'):
+        for suffix in ('.appt', '.apdp', '.ssdt'):
             (self.directory / (name + suffix)).unlink(missing_ok=True)
         path = self.directory / 'tree'
         path.write_bytes(tree)
         r = subprocess.run([str(self.program), str(path), hex(mark), *map(hex, low), str(base), *once],
                            capture_output=True, text=True)
         out = {}
-        for suffix in ('appt', 'apdp', 'ssdt', 'none'):
+        for suffix in ('appt', 'apdp', 'ssdt'):
             file = self.directory / f'{name}.{suffix}'
             out[suffix] = file.read_bytes() if file.is_file() else None
         return r, out
@@ -259,7 +259,6 @@ class ExtTables(unittest.TestCase):
         self.assertEqual(self.check_tuning(out['appt'], 528, 1016, first, 1), u32(out['appt'], 56))
         r, out = self.builder.run(self.tree, 0x54580104, name='missing')  # no third port
         self.assertEqual((out['appt'], out['ssdt']), (None, None))
-        self.assertIsNotNone(out['none'])  # the owner is told all the same
 
     def changed(self, path, name, change, once='once'):
         """What the builder makes of a tree with one other property."""
@@ -275,7 +274,7 @@ class ExtTables(unittest.TestCase):
         return out
 
     def test_unexpected_trees(self):
-        """Refused by the firmware; each table for itself, the caller installs all or none."""
+        """Refused by the firmware; each table for itself, the caller installs what belongs together."""
         both = ('appt', 'apdp', 'ssdt')
         self.assertEqual(self.changed('/arm-io/dcpext', 'audio', lambda v: v), self.out)
 
@@ -316,7 +315,31 @@ class ExtTables(unittest.TestCase):
             with self.subTest(path=path, name=name, n=refused):
                 out = self.changed(path, name, change)
                 self.assertEqual([k for k in both if out[k] is None], list(refused))
-                self.assertIsNotNone(out['none'])
+
+    def test_crossbar_input(self):
+        """The tree says at which input of the crossbar a pipe is, and on which switch."""
+        row = 64 + 9 * 4  # the first pipe; before it the panel, which has none
+        self.assertEqual(u32(self.out['appt'], row), 0)
+        for endpoint, port, want in ((0, 1, 1), (1, 0, 2), (1, 1, 3)):
+            root = load_adt(self.tree)
+            props = find(root, '/arm-io/dcpext').props
+            props['dp-switch-ufp-endpoint'] = struct.pack('<I', endpoint)
+            props['dp-switch-ufp-port'] = struct.pack('<I', port)
+            # The driver knows two inputs of this chip and refuses a third.
+            r, out = self.builder.run(pack(root), name='input',
+                                      once=('refused' if want > 1 else 'once',))
+            self.assertEqual(r.returncode, 0, r.stderr[-800:])
+            self.assertEqual(None if want > 1 else want, out['appt'] and u32(out['appt'], row))
+        for name, change in (('dp-switch-ufp-endpoint', lambda v: None),
+                             ('dp-switch-ufp-endpoint', lambda v: struct.pack('<I', 8)),
+                             ('dp-switch-ufp-port', lambda v: v[:2]),
+                             ('dp-switch-ufp-port', lambda v: struct.pack('<I', 2)),
+                             ('dp-switch-parent', lambda v: None),
+                             ('dp-switch-parent', lambda v: struct.pack('<I', 0x5a))):
+            with self.subTest(name=name):
+                out = self.changed('/arm-io/dcpext', name, change)
+                self.assertIsNone(out['appt'])
+                self.assertEqual(out['apdp'], self.out['apdp'])
 
     def test_overlapping_blocks(self):
         """A block inside the window of xHCI: no names, and the driver refuses the table."""
@@ -368,7 +391,6 @@ class ExtTables(unittest.TestCase):
                 gen_usb_acpi.interrupt(481) + gen_usb_acpi.qword_memory(0x27130c000, 0x4000) +
                 gen_usb_acpi.qword_memory(0x271304000, 0x4000))
         source = ('DefinitionBlock ("", "SSDT", 2, "Apple ", "EXTNAMES", 1)\n{\n Scope (\\_SB)\n {\n'
-                  f'  Name (XOWN, 0x{MARK:08X})\n'
                   f'  Name (XUR1, ResourceTemplate ()\n  {{\n{port}  }})\n'
                   f'  Name (XPRS, ResourceTemplate ()\n  {{\n{pipe}  }})\n'
                   '  Name (XPWR, Package () { 0x23B700378 })\n }\n}\n')

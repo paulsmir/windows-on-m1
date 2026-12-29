@@ -216,10 +216,15 @@ static DCP_STATUS ReadRoots(DCP_BACKEND *b) {
 
 /* Without power the pulse is refused, and the register is not read. */
 static bool StopCpu(DCP_BACKEND *b) {
+  b->Step = DcpResetPulse;
   if (!b->Config.Os->PulseReset(b->Config.OsContext))
     return false;
   b->Powered = true;
-  return !DcpHwCpuRuns(b->Config.Io);
+  b->Step = DcpResetStopped;
+  if (DcpHwCpuRuns(b->Config.Io))
+    return false;
+  b->Step = DcpResetTables;
+  return true;
 }
 
 /* Whether the reset empties the mailbox is not known.  An old message would be
@@ -263,6 +268,7 @@ static DCP_STATUS DoReset(DCP_BACKEND *b) {
   /* m1n1 resets once more after it had to map a part of the image. */
   if ((b->Added != 0 && !StopCpu(b)) || !Drain(c->Io))
     return DcpInvalid;
+  b->Step = DcpResetDone;
   b->Confirmed = true;
   b->Live = true;
   return DcpOk;

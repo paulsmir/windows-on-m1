@@ -169,15 +169,13 @@ void DexGroupInit(DEX_GROUP *group, uint32_t members, uint64_t address) {
 }
 
 void DexGroupFlip(DEX_GROUP *group, uint64_t sequence, uint64_t address,
-                  uint32_t layer, bool hasId, uint64_t presentId) {
+                  const DEX_PLANES *planes) {
   DEX_FLIP *flip = Slot(group, sequence);
 
   group->Newest = sequence;
   flip->Sequence = sequence;
   flip->Address = address;
-  flip->PresentId = presentId;
-  flip->Layer = layer;
-  flip->HasId = hasId;
+  flip->Planes = *planes;
 }
 
 void DexGroupCancel(DEX_GROUP *group, uint64_t sequence) {
@@ -190,14 +188,15 @@ void DexGroupCancel(DEX_GROUP *group, uint64_t sequence) {
 uint64_t DexGroupFindId(const DEX_GROUP *group, uint32_t layer,
                         uint64_t presentId) {
   uint64_t best = 0;
-  uint32_t i;
+  uint32_t i, n;
 
   for (i = 0; i < DEX_FLIPS; i++) {
     const DEX_FLIP *f = &group->Flips[i];
 
-    if (f->Sequence > best && f->HasId && f->Layer == layer &&
-        f->PresentId == presentId)
-      best = f->Sequence;
+    for (n = 0; n < f->Planes.Count; n++)
+      if (f->Sequence > best && f->Planes.Plane[n].Layer == layer &&
+          f->Planes.Plane[n].PresentId == presentId)
+        best = f->Sequence;
   }
   return best;
 }
@@ -209,7 +208,7 @@ uint64_t DexGroupFindAddress(const DEX_GROUP *group, uint64_t address) {
   for (i = 0; i < DEX_FLIPS; i++) {
     const DEX_FLIP *f = &group->Flips[i];
 
-    if (f->Sequence > best && !f->HasId && f->Address == address)
+    if (f->Sequence > best && f->Planes.Count == 0 && f->Address == address)
       best = f->Sequence;
   }
   return best;
@@ -306,7 +305,7 @@ bool DexGroupReused(const DEX_GROUP *group, uint64_t address) {
 
   for (i = 0; i < DEX_FLIPS; i++)
     if (group->Flips[i].Sequence > group->Done.Sequence &&
-        !group->Flips[i].HasId && group->Flips[i].Address == address)
+        group->Flips[i].Planes.Count == 0 && group->Flips[i].Address == address)
       return true;
   return false;
 }
@@ -319,7 +318,7 @@ const DEX_FLIP *DexGroupReport(DEX_GROUP *group, uint32_t target) {
   /* Without an identifier Windows knows a picture by its address only.  If the
    * same address was flipped to again, it would take this for the later one
    * and write to a picture between them that is still on a screen. */
-  if (!done->HasId && DexGroupReused(group, done->Address))
+  if (done->Planes.Count == 0 && DexGroupReused(group, done->Address))
     return NULL;
   group->Reported[target] = done->Sequence;
   return done;

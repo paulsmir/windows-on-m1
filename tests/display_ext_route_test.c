@@ -151,7 +151,9 @@ static void Lists(void) {
 static uint64_t Counter;
 static uint64_t Flip(DEX_GROUP *g, uint64_t address, uint32_t layer, bool hasId,
                      uint64_t id) {
-  DexGroupFlip(g, ++Counter, address, layer, hasId, id);
+  const DEX_PLANES planes = {hasId, {{id, layer}}};
+
+  DexGroupFlip(g, ++Counter, address, &planes);
   return Counter;
 }
 
@@ -172,7 +174,7 @@ static void Groups(void) {
   CHECK(DexGroupShown(&g, 1, 1, 160));
   CHECK(DexGroupLate(&g, 3, 9999, 50) == 0);
   f = DexGroupReport(&g, 0);
-  CHECK(f != NULL && f->PresentId == 7 && f->Address == 0xa000);
+  CHECK(f != NULL && f->Planes.Plane[0].PresentId == 7 && f->Address == 0xa000);
   CHECK(DexGroupReport(&g, 0) == NULL && DexGroupReport(&g, 1) != NULL);
   CHECK(!DexGroupShown(&g, 1, 1, 170) && !DexGroupShown(&g, 1, 2, 170));
   CHECK(!DexGroupShown(&g, 2, 1, 170) && !DexGroupShown(&g, 9, 1, 170));
@@ -213,7 +215,23 @@ static void Groups(void) {
   (void)Flip(&g, 0x7000, 0, true, 502);
   CHECK(DexGroupReport(&g, 0) == NULL);
   DexGroupIdle(&g);
-  CHECK(DexGroupReport(&g, 0)->PresentId == 502);
+  CHECK(DexGroupReport(&g, 0)->Planes.Plane[0].PresentId == 502);
+
+  /* Two planes: found by either, and both are told. */
+  Counter = 0;
+  DexGroupInit(&g, 2, 0);
+  {
+    const DEX_PLANES two = {2, {{7, 0}, {9, 1}}};
+
+    DexGroupFlip(&g, ++Counter, 0xa000, &two);
+  }
+  CHECK(DexGroupFindId(&g, 0, 7) == 1 && DexGroupFindId(&g, 1, 9) == 1);
+  CHECK(DexGroupFindId(&g, 1, 7) == 0 && DexGroupFindId(&g, 0, 9) == 0);
+  CHECK(DexGroupFindAddress(&g, 0xa000) == 0); /* it has identifiers */
+  CHECK(DexGroupShown(&g, 1, 1, 1));
+  f = DexGroupReport(&g, 1);
+  CHECK(f != NULL && f->Planes.Count == 2 && f->Planes.Plane[1].PresentId == 9 &&
+        f->Planes.Plane[1].Layer == 1);
 
   /* The panel refused a flip: nobody shows it, the next one counts. */
   Counter = 0;
@@ -223,7 +241,7 @@ static void Groups(void) {
   CHECK(!DexGroupShown(&g, 0, 1, 1));
   CHECK(Flip(&g, 0x1000, 0, true, 1) == 2);
   CHECK(!DexGroupShown(&g, 0, 2, 1) && DexGroupShown(&g, 1, 2, 1));
-  CHECK(DexGroupReport(&g, 1)->PresentId == 1);
+  CHECK(DexGroupReport(&g, 1)->Planes.Plane[0].PresentId == 1);
 
   /* Only addresses: A, B, A.  A is not reported while B may be read. */
   Counter = 0;

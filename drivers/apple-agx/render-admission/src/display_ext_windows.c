@@ -3,8 +3,9 @@
  * Registration, begin and end, interrupts.
  *
  * Without a table of display pipes in the firmware nothing here is ever called
- * again after DriverEntry.  With a table and the switch off only StartDevice is
- * taken, because the panel's code refuses resource rows it does not know.
+ * again after DriverEntry.  With a table and the switch off, or with one that
+ * cannot be used, only StartDevice is taken, because the panel's code refuses
+ * resource rows it does not know.
  */
 #include "display_ext.h"
 
@@ -53,6 +54,30 @@ VOID DexRecord(PCWSTR Name, ULONG Value) {
     AdmissionRecordService(&G.Service, Name, Value);
 }
 
+/* One for each target; target 0 is the panel. */
+static const PCWSTR DexUnitReceipts[DCP_TABLE_MAX_PIPES] = {
+    L"Wom1DisplayExtPipe1", L"Wom1DisplayExtPipe2", L"Wom1DisplayExtPipe3",
+    L"Wom1DisplayExtPipe4", L"Wom1DisplayExtPipe5", L"Wom1DisplayExtPipe6",
+    L"Wom1DisplayExtPipe7",
+};
+
+VOID DexRecordUnit(const DEX_UNIT *Unit) {
+  if (ReadAcquire(&G.Silent) == 0)
+    (VOID)RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE, G.ServiceBuffer,
+                                DexUnitReceipts[Unit->Target - 1u], REG_BINARY,
+                                (PVOID)&Unit->Receipt, sizeof(Unit->Receipt));
+}
+
+/* Whoever reads them after a start must not take old ones for new. */
+static const PCWSTR DexReceipts[] = {
+    L"Wom1DisplayExtCommitMs", L"Wom1DisplayExtCommitStatus",
+    L"Wom1DisplayExtDead",     L"Wom1DisplayExtExpired",
+    L"Wom1DisplayExtHidden",   L"Wom1DisplayExtPipes",
+    L"Wom1DisplayExtPort",     L"Wom1DisplayExtPortKept",
+    L"Wom1DisplayExtStart",    L"Wom1DisplayExtTable",
+    L"Wom1DisplayExtUnload",
+};
+
 /* Also between a stop and the next start, when it has no units. */
 static DEX_ADAPTER *AdapterOf(const VOID *context) {
   ULONG i;
@@ -74,14 +99,25 @@ DEX_ADAPTER *DexFind(const VOID *MiniportDeviceContext) {
 
 /* ---- resources ------------------------------------------------------------- */
 
+/*
+ * The firmware puts the rows of the pipes behind the panel's own ones
+ * (ExtPipes.asl.inc, XADD).  Each part has its memory first and then its
+ * interrupts, so the first memory row behind an interrupt ends the panel's
+ * part.  All behind it is hidden, also what no table explains: the panel must
+ * start whatever the firmware says of the pipes.
+ * The order is the firmware's: raw and translated resources are "in the same
+ * order" (Microsoft, Raw and Translated Resources).
+ */
+
 _Use_decl_annotations_ BOOLEAN DexFilterResources(
     const DCP_TABLE *Table, const CM_RESOURCE_LIST *List,
     PCM_RESOURCE_LIST Copy, ULONG Bytes, DEX_RESOURCES *Found) {
-  const ULONG pipes = Table->Header->PipeCount;
+  const ULONG pipes = Table->Header != NULL ? Table->Header->PipeCount : 0u;
   const CM_PARTIAL_RESOURCE_LIST *in;
   CM_PARTIAL_RESOURCE_LIST *out;
   ULONG i, room, owner = pipes;
   uint32_t block = DcpBlockCount;
+  BOOLEAN lines = FALSE, behind = FALSE;
 
   RtlZeroMemory(Found, sizeof(*Found));
   if (List == NULL || List->Count != 1u ||
@@ -105,8 +141,11 @@ _Use_decl_annotations_ BOOLEAN DexFilterResources(
     if (row->Type == CmResourceTypeDeviceSpecific)
       return FALSE; /* data of unknown length follows */
     if (row->Type == CmResourceTypeMemory) {
-      owner = DcpTableFind(Table, (ULONGLONG)row->u.Memory.Start.QuadPart,
-                           &block);
+      behind = behind || lines;
+      owner = pipes;
+      if (pipes != 0u)
+        owner = DcpTableFind(Table, (ULONGLONG)row->u.Memory.Start.QuadPart,
+                             &block);
       if (owner != pipes) {
         const DCP_TABLE_AREA *area = &Table->Pipes[owner].Block[block];
 
@@ -126,6 +165,12 @@ _Use_decl_annotations_ BOOLEAN DexFilterResources(
       if (block != DcpBlockCpu ||
           row->Flags != CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE)
         Found->Pipe[owner].Wrong = TRUE;
+      continue;
+    }
+    lines = lines || row->Type == CmResourceTypeInterrupt;
+    if (behind && (row->Type == CmResourceTypeMemory ||
+                   row->Type == CmResourceTypeInterrupt)) {
+      ++Found->Hidden;
       continue;
     }
     if (out->Count == room)
@@ -230,10 +275,15 @@ static VOID APIENTRY DexNotifyInterrupt(
   for (i = 0u; i < DEX_MAX_STARTS; ++i) {
     DEX_ADAPTER *a = ReadPointerAcquire((PVOID volatile *)&G.Adapter[i]);
 
-    if (a != NULL && a->Device == Device && a->Units != 0u) {
+    if (a == NULL || a->Device != Device)
+      continue;
+    InterlockedIncrement(&a->InInterrupt); /* FreePipes waits for it */
+    if (ReadULongAcquire(&a->Units) != 0u) {
       DexPanelNotify(a, Data);
+      InterlockedDecrement(&a->InInterrupt);
       return;
     }
+    InterlockedDecrement(&a->InInterrupt);
   }
   G.NotifyInterrupt(Device, Data);
 }
@@ -257,7 +307,8 @@ static VOID EndPipes(DEX_ADAPTER *a) {
   DexPortsStop(a);
 }
 
-/* Nothing of them runs any more, except perhaps the interrupt routine. */
+/* Nothing of them runs any more, except perhaps the interrupt routine and the
+ * panel's vertical sync. */
 static VOID FreePipes(DEX_ADAPTER *a) {
   const ULONG units = a->Units;
   ULONG i;
@@ -313,6 +364,61 @@ static NTSTATUS FindSegment(DEX_ADAPTER *a) {
   return STATUS_SUCCESS;
 }
 
+static BOOLEAN Touches(ULONGLONG a, ULONGLONG aSize, ULONGLONG b,
+                       ULONGLONG bSize) {
+  return a < b + bSize && b < a + aSize;
+}
+
+static BOOLEAN TouchesPipe(const DCP_TABLE_PIPE *row, ULONGLONG base,
+                           ULONGLONG size) {
+  ULONG i;
+
+  if (Touches(base, size, row->TableStart, row->TableEnd - row->TableStart))
+    return TRUE;
+  for (i = 0u; i < row->SegmentCount; ++i)
+    if (Touches(base, size, row->Segments[i].Physical, row->Segments[i].Size))
+      return TRUE;
+  for (i = 0u; i < row->RegisterCount; ++i)
+    if (Touches(base, size, row->Registers[i].Base, row->Registers[i].Size))
+      return TRUE;
+  for (i = 0u; i < DcpBlockCount; ++i)
+    if (Touches(base, size, row->Block[i].Base, row->Block[i].Size))
+      return TRUE;
+  return FALSE;
+}
+
+/*
+ * Stage 2 does not limit what a device reads and writes, so the pages that this
+ * driver leaves or puts into the pipe's DARTs are the only border.  Whatever the
+ * firmware's table gives to the pipe must therefore be memory that Windows does
+ * not use; the table itself knows only the part that lies elsewhere for a
+ * device.
+ */
+static BOOLEAN ApartFromWindows(const DCP_TABLE_PIPE *row) {
+  PPHYSICAL_MEMORY_RANGE ranges = MmGetPhysicalMemoryRangesEx2(NULL, 0u);
+  BOOLEAN apart = ranges != NULL;
+  ULONG i;
+
+  for (i = 0u; apart && (ranges[i].BaseAddress.QuadPart != 0 ||
+                         ranges[i].NumberOfBytes.QuadPart != 0);
+       ++i) {
+    ULONGLONG base = (ULONGLONG)ranges[i].BaseAddress.QuadPart;
+    ULONGLONG left = (ULONGLONG)ranges[i].NumberOfBytes.QuadPart;
+
+    while (apart && left != 0u) {
+      uint64_t physical;
+      const uint64_t piece = DcpTableTranslate(&G.Table, base, left, &physical);
+
+      apart = piece != 0u && !TouchesPipe(row, physical, piece);
+      base += piece;
+      left -= piece;
+    }
+  }
+  if (ranges != NULL)
+    ExFreePool(ranges);
+  return apart;
+}
+
 static NTSTATUS BeginPipes(ADMISSION_CONTEXT *panel,
                            const DXGKRNL_INTERFACE *windows,
                            const DEX_RESOURCES *found, ULONG *units) {
@@ -332,6 +438,10 @@ static NTSTATUS BeginPipes(ADMISSION_CONTEXT *panel,
   for (i = 0u; i < G.Table.Header->PipeCount; ++i) {
     if (!DexPipeComplete(&G.Table, found, i) || (G.Dead >> i & 1) != 0)
       continue;
+    if (!ApartFromWindows(&G.Table.Pipes[i])) {
+      status = STATUS_CONFLICTING_ADDRESSES;
+      continue;
+    }
     a->Unit[count] = DexUnitCreate(a, &G.Table.Pipes[i], count + 1u);
     if (a->Unit[count] != NULL)
       ++count;
@@ -366,8 +476,10 @@ static NTSTATUS APIENTRY DexStartDevice(PVOID MiniportDeviceContext,
   ULONG units;
 
   InterlockedExchange(&G.Silent, 0);
-  if (a != NULL)
-    FreePipes(a); /* of an earlier start, ended by its stop */
+  if (a != NULL) { /* of an earlier start, as a rule ended by its stop */
+    EndPipes(a);
+    FreePipes(a);
+  }
   status = DexStartPanel(panel, StartInfo, Interface, Sources, Children, &found);
   DexRecord(L"Wom1DisplayExtHidden", found.Hidden);
   if (!NT_SUCCESS(status) || found.Hidden == 0u)
@@ -399,21 +511,26 @@ static NTSTATUS APIENTRY DexStopDeviceAndReleasePostDisplayOwnership(
       Context, Target, Information);
 }
 
+/* The panel's code ends its vertical sync only here, and that one runs through
+ * DexNotifyInterrupt: what it reads is freed when the panel's code has returned. */
 static NTSTATUS APIENTRY DexRemoveDevice(PVOID Context) {
+  DEX_ADAPTER *a = NULL;
   NTSTATUS status;
   ULONG i;
 
-  for (i = 0u; i < DEX_MAX_STARTS; ++i) {
-    DEX_ADAPTER *a = G.Adapter[i];
-
-    if (a == NULL || a->Panel != Context)
-      continue;
+  for (i = 0u; i < DEX_MAX_STARTS; ++i)
+    if (G.Adapter[i] != NULL && G.Adapter[i]->Panel == Context) {
+      a = G.Adapter[i];
+      break;
+    }
+  if (a != NULL)
     EndPipes(a);
+  status = DexPanel->DxgkDdiRemoveDevice(Context);
+  if (a != NULL) {
     FreePipes(a);
     InterlockedExchangePointer((PVOID volatile *)&G.Adapter[i], NULL);
     ExFreePoolWithTag(a, DEX_TAG);
   }
-  status = DexPanel->DxgkDdiRemoveDevice(Context);
   return status;
 }
 
@@ -465,7 +582,12 @@ static VOID PowerPipes(DEX_ADAPTER *a, BOOLEAN on) {
     InterlockedExchange(&G.Silent, 0);
 }
 
-/* The monitors have no power states of their own here. */
+/*
+ * A child is a monitor.  Off, it is dark and its source goes on completing
+ * flips.  "The driver must handle such situations without failing"
+ * (DxgkDdiSetPowerState) is about one that has been pulled: so no failure here.
+ * What else brings the picture back: DexCommitVidPn.
+ */
 static NTSTATUS APIENTRY DexSetPowerState(PVOID Context, ULONG DeviceUid,
                                           DEVICE_POWER_STATE State,
                                           POWER_ACTION Action) {
@@ -473,8 +595,10 @@ static NTSTATUS APIENTRY DexSetPowerState(PVOID Context, ULONG DeviceUid,
   const BOOLEAN adapter = a != NULL && DeviceUid == DISPLAY_ADAPTER_HW_ID;
   NTSTATUS status;
 
-  if (a != NULL && DeviceUid != 0u && DexUnitOf(a, DeviceUid) != NULL)
+  if (a != NULL && DeviceUid != 0u && DexUnitOf(a, DeviceUid) != NULL) {
+    (VOID)DexUnitSleep(DexUnitOf(a, DeviceUid), State != PowerDeviceD0);
     return STATUS_SUCCESS;
+  }
   if (adapter && State != PowerDeviceD0)
     PowerPipes(a, FALSE);
   status = DexPanel->DxgkDdiSetPowerState(Context, DeviceUid, State, Action);
@@ -539,12 +663,13 @@ static BOOLEAN DexSwitch(PUNICODE_STRING RegistryPath) {
   return on;
 }
 
-/* DcpTableOk with Header NULL: the firmware has no such table. */
+/* DcpTableOk with Header NULL: the firmware has no such table.  If it cannot be
+ * asked, there may be rows of pipes. */
 static DCP_TABLE_STATUS DexReadTable(VOID) {
   ULONG size = 0u, got = 0u;
 
   if (!NT_SUCCESS(AuxKlibInitialize()))
-    return DcpTableOk;
+    return DcpTableShape;
   (void)AuxKlibGetSystemFirmwareTable('ACPI', DCP_TABLE_SIGNATURE, NULL, 0u,
                                       &size);
   if (size == 0u)
@@ -559,23 +684,37 @@ static DCP_TABLE_STATUS DexReadTable(VOID) {
 _Use_decl_annotations_ VOID AdmissionDisplayExtRegister(
     PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath,
     DRIVER_INITIALIZATION_DATA *Initialization) {
-  DCP_TABLE_STATUS status = DexReadTable();
+  const BOOLEAN named = RegistryPath->Length < sizeof(G.ServiceBuffer);
+  DCP_TABLE_STATUS status;
+  ULONG i;
 
+  /* A path that does not fit: no receipts and no switch. */
+  InterlockedExchange(&G.Silent, !named);
+  if (named) {
+    RtlCopyMemory(G.ServiceBuffer, RegistryPath->Buffer, RegistryPath->Length);
+    G.ServiceBuffer[RegistryPath->Length / sizeof(WCHAR)] = 0;
+    G.Service.Buffer = G.ServiceBuffer;
+    G.Service.Length = RegistryPath->Length;
+    G.Service.MaximumLength = (USHORT)sizeof(G.ServiceBuffer);
+  }
+  status = DexReadTable();
+  /* Without a table everything is as without this file.  Also the receipts stay:
+   * after a start that hung, the next one comes with the old firmware, and there
+   * they are read. */
   if (status == DcpTableOk && G.Table.Header == NULL)
     return;
-  if (status != DcpTableOk) {
-    AdmissionRecordService(RegistryPath, L"Wom1DisplayExtTable",
-                           (ULONG)status);
-    return;
+  if (named) {
+    for (i = 0u; i < RTL_NUMBER_OF(DexReceipts); ++i)
+      (VOID)RtlDeleteRegistryValue(RTL_REGISTRY_ABSOLUTE, G.ServiceBuffer,
+                                   DexReceipts[i]);
+    for (i = 0u; i < RTL_NUMBER_OF(DexUnitReceipts); ++i)
+      (VOID)RtlDeleteRegistryValue(RTL_REGISTRY_ABSOLUTE, G.ServiceBuffer,
+                                   DexUnitReceipts[i]);
   }
-  if (RegistryPath->Length >= sizeof(G.ServiceBuffer))
-    return;
-  RtlCopyMemory(G.ServiceBuffer, RegistryPath->Buffer, RegistryPath->Length);
-  G.Service.Buffer = G.ServiceBuffer;
-  G.Service.Length = RegistryPath->Length;
-  G.Service.MaximumLength = (USHORT)sizeof(G.ServiceBuffer);
+  if (status != DcpTableOk)
+    DexRecord(L"Wom1DisplayExtTable", (ULONG)status);
   G.Panel = *Initialization;
-  if (!DexSwitch(RegistryPath)) {
+  if (status != DcpTableOk || !named || !DexSwitch(RegistryPath)) {
     Initialization->DxgkDdiStartDevice = DexStartDeviceHidden;
     return;
   }

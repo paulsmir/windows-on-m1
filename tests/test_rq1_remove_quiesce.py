@@ -176,15 +176,18 @@ class RemoveQuiesce(unittest.TestCase):
 
     def test_external_display_ends_first(self):
         """RemoveDevice of the layer ends every pipe before the panel's code, which
-        may refuse, is called; and the end cancels and waits."""
+        may refuse, is called; and the end cancels and waits.  Only the panel's code
+        ends its own vertical sync, which runs through the layer, so what that one
+        reads is freed afterwards."""
         windows = (SRC / "display_ext_windows.c").read_text()
         pipe = (SRC / "display_ext_pipe_windows.c").read_text()
         self.assertIn("Initialization->DxgkDdiRemoveDevice = DexRemoveDevice;", windows)
         remove = function_body(windows, "DexRemoveDevice")
-        order = [remove.index(t) for t in ("EndPipes(a)", "FreePipes(a)",
-                                           "DexPanel->DxgkDdiRemoveDevice(Context)")]
+        order = [remove.index(t) for t in ("EndPipes(a)", "DexPanel->DxgkDdiRemoveDevice(Context)",
+                                           "FreePipes(a)", "InterlockedExchangePointer(",
+                                           "ExFreePoolWithTag(a,")]
         self.assertEqual(order, sorted(order))
-        self.assertNotIn("return", remove[:order[2]])
+        self.assertNotIn("return", remove[:order[4]])
         end = function_body(windows, "EndPipes")
         self.assertIn("i < units", end)
         self.assertIn("DexUnitStop(a->Unit[i])", end)

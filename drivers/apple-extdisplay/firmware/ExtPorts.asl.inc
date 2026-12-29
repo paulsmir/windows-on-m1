@@ -1,19 +1,23 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent OR MIT
 // USB-C ports that Windows owns, in Scope (\_SB).  m1n1 says which (its owner mark), and Mu
-// publishes the mark and the resources in the SSDT "EXTNAMES".  Without that table no device
-// here exists.  The form is the one UrsCx expects: tools/usb/gen_usb_acpi.py.
-External (\_SB.XOWN, IntObj)    // 0x5458ppPP, bit n of PP: port n belongs to Windows
+// publishes the resources in the SSDT "EXTNAMES".  Without that table no device here exists.
+// The form is the one UrsCx expects: tools/usb/gen_usb_acpi.py.
 External (\_SB.XUR0, BuffObj)
 External (\_SB.XUR1, BuffObj)
 
-// One if Windows owns port Arg0
-Method (XTPO, 1, NotSerialized)
+// The owner mark: EXT_MARK_OFFSET in the page of the emulated UART (PcdAppleUartBase).
+// 0x5458ppPP, bit n of PP: port n belongs to Windows.  A hypervisor without it answers 0.
+OperationRegion (XMKR, SystemMemory, 0x0000000235200F10, 0x04)
+Field (XMKR, DWordAcc, NoLock, Preserve) { XMRK, 32 }
+
+// One if Windows owns port Arg0.  Asked of the hypervisor itself, not of a table: whatever
+// the firmware could not build or install, the port is not offered to a driver that relies
+// on the hypervisor's set-up.
+Method (XTPO, 1, Serialized)
 {
-    If (CondRefOf (\_SB.XOWN))
-    {
-        Return ((\_SB.XOWN >> Arg0) & One)
-    }
-    Return (Zero)
+    Local0 = XMRK
+    If ((Local0 >> 0x10) != 0x5458) { Return (Zero) }
+    Return ((Local0 >> Arg0) & One)
 }
 
 Device (USB0)

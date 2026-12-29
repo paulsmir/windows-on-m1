@@ -82,13 +82,22 @@ const DCP_TIMING *DexFindTiming(const DCP_TIMING *timings,
  * member shows it.  All functions: one caller at a time.
  */
 #define DEX_FLIPS 16u /* power of two */
+#define DEX_FLIP_PLANES 2u
+
+/* Windows wants to hear of each plane that a flip listed, also of one that it
+ * only switched off. */
+typedef struct DEX_PLANES {
+  uint32_t Count; /* 0: the flip came without identifiers */
+  struct {
+    uint64_t PresentId;
+    uint32_t Layer;
+  } Plane[DEX_FLIP_PLANES];
+} DEX_PLANES;
 
 typedef struct DEX_FLIP {
   uint64_t Sequence; /* grows over all sources and routes; 0 = none */
   uint64_t Address;  /* as Windows knows it, 0 = black */
-  uint64_t PresentId;
-  uint32_t Layer;
-  bool HasId; /* it came with a PresentId */
+  DEX_PLANES Planes;
 } DEX_FLIP;
 
 typedef enum DEX_RELEASE {
@@ -112,7 +121,7 @@ typedef struct DEX_GROUP {
 void DexGroupInit(DEX_GROUP *group, uint32_t members, uint64_t address);
 /* sequence: higher than any before, also of other groups. */
 void DexGroupFlip(DEX_GROUP *group, uint64_t sequence, uint64_t address,
-                  uint32_t layer, bool hasId, uint64_t presentId);
+                  const DEX_PLANES *planes);
 /* The panel refused it, so no member gets it. */
 void DexGroupCancel(DEX_GROUP *group, uint64_t sequence);
 /* The newest flip with this identifier; 0 = it is older than the group. */

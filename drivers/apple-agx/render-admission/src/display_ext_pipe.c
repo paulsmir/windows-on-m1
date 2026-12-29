@@ -62,12 +62,19 @@ static void Gone(DEX_PIPE *p) {
   p->EdidDone = false;
 }
 
+static void Drop(DEX_PIPE *p) {
+  if (p->Want.On)
+    p->Dropped = true;
+  p->Want.On = false;
+}
+
 static void EndCommit(DEX_PIPE *p, bool done) {
   if (!p->CommitPending)
     return;
   p->CommitPending = false;
   if (done) {
     p->Want = p->Commit;
+    p->Dropped = false;
   } else {
     p->Counts.Aborted++;
   }
@@ -276,7 +283,8 @@ static bool ModeStep(DEX_PIPE *p) {
     return false;
   if (p->Known && !p->Core->ModeValid)
     p->Known = false;
-  if (!goal->On || p->Monitor == DexMonitorNone) {
+  if (!goal->On || p->Monitor == DexMonitorNone ||
+      (p->Asleep && !p->CommitPending)) {
     if (!p->Core->Powered)
       return false;
     if (!Hide(p)) {
@@ -331,7 +339,7 @@ static void ModeDone(DEX_PIPE *p, DCP_STATUS status) {
     /* It was possible once; do not try for ever.  Windows believes that this
      * mode is on the screen, so the monitor goes and comes back: then Windows
      * chooses again. */
-    p->Want.On = false;
+    Drop(p);
     p->Unplugged = true;
   }
 }
@@ -493,6 +501,7 @@ static void Events(DEX_PIPE *p) {
 
 void DexPipeStart(DEX_PIPE *p) {
   p->Running = true;
+  p->Untried = true;
   p->Tries = 0;
   p->Work = true;
 }
@@ -501,7 +510,7 @@ bool DexPipeStop(DEX_PIPE *p) {
   p->Running = false;
   Reset(p);
   FreePort(p);
-  p->Want.On = false;
+  Drop(p);
   p->HasLast = false;
   return !p->Dead;
 }
@@ -566,9 +575,38 @@ void DexPipeVisible(DEX_PIPE *p, bool visible) {
   p->Work = true;
 }
 
+void DexPipeAsleep(DEX_PIPE *p, bool asleep) {
+  if (p->Asleep == asleep)
+    return;
+  p->Asleep = asleep;
+  p->HasLast = false; /* its memory may be another's when it wakes */
+  p->Send = false;
+  p->Work = true;
+}
+
 void DexPipeLate(DEX_PIPE *p) {
   p->Late = true;
   p->Work = true;
+}
+
+DEX_STAGE DexPipeStage(const DEX_PIPE *p) {
+  if (p->Open)
+    return DexStageOpen;
+  if (p->Known)
+    return DexStageMode;
+  if (p->Monitor == DexMonitorPresent)
+    return DexStagePresent;
+  if (p->Monitor == DexMonitorReading)
+    return DexStageReading;
+  if (p->Monitor == DexMonitorConnecting)
+    return DexStageLinking;
+  if (p->PortHeld)
+    return DexStageHeld;
+  if (p->Ready)
+    return DexStageReady;
+  if (p->Core->State != DcpCoreOff && p->Core->State != DcpCorePoisoned)
+    return DexStageCore;
+  return p->PortOffered ? DexStagePort : DexStageNone;
 }
 
 /* ---- the run ----------------------------------------------------------------- */
@@ -576,6 +614,11 @@ void DexPipeLate(DEX_PIPE *p) {
 static bool Step(DEX_PIPE *p) {
   if (!Usable(p))
     return false;
+  if (p->Untried) {
+    p->Untried = false;
+    (void)DcpCoreReset(p->Core); /* the next step sees a failure (Poisoned) */
+    return true;
+  }
   if (p->Flood)
     p->Counts.Floods++;
   if (p->Late || p->Flood || p->Core->State == DcpCoreFailed ||

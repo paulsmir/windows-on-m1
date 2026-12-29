@@ -208,11 +208,13 @@ static bool OsPulseReset(void *context) {
                                          DISPLAY_ADAPTER_HW_ID, &in, sizeof(in),
                                          &out, sizeof(out));
   InterlockedExchange(&unit->Quiet, 0);
-  return NT_SUCCESS(status) &&
-         out.Signature == ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE &&
-         out.Count == 1u &&
-         out.Argument[0].Type == ACPI_METHOD_ARGUMENT_INTEGER &&
-         out.Argument[0].Argument == 1u;
+  if (NT_SUCCESS(status) &&
+      (out.Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE || out.Count != 1u ||
+       out.Argument[0].Type != ACPI_METHOD_ARGUMENT_INTEGER))
+    status = STATUS_ACPI_INVALID_DATA;
+  unit->ResetAnswer =
+      NT_SUCCESS(status) ? out.Argument[0].Argument : (ULONG)status;
+  return unit->ResetAnswer == 1u;
 }
 
 static const DCP_OS_OPS OsOps = {
@@ -293,6 +295,8 @@ static void OpMonitor(void *context, bool present) {
   }
   DexModesEnd(unit);
   InterlockedExchange(&unit->Connected, present);
+  if (present && !before) /* a new monitor begins with its power on */
+    (VOID)DexUnitSleep(unit, FALSE);
   if (same || (!before && !present))
     return;
   if (before)
@@ -419,7 +423,9 @@ _Use_decl_annotations_ static VOID UnitDpc(PKDPC Dpc, PVOID Context,
   if (!TryOwn(unit))
     return; /* the owner queues it again */
   next = DexPipeRun(&unit->Pipe, false);
-  passive = unit->Pipe.Passive || unit->Late != 0;
+  passive = unit->Pipe.Passive || unit->Late != 0 ||
+            unit->Pipe.Asleep != (unit->Asleep != DEX_AWAKE) ||
+            unit->Receipt.NoPlanes != (ULONG)unit->NoPlanes;
   Disown(unit, passive && next <= OsNow(unit) ? 0u : next);
   if (passive)
     DexUnitWake(unit);
@@ -490,8 +496,41 @@ static VOID WindowsWishes(DEX_UNIT *unit) {
   if (commit)
     DexPipeCommit(&unit->Pipe, id, &mode);
   DexPipeVisible(&unit->Pipe, visible != FALSE);
+  DexPipeAsleep(&unit->Pipe, ReadAcquire(&unit->Asleep) != DEX_AWAKE);
   if (InterlockedExchange(&unit->Late, 0) != 0)
     DexPipeLate(&unit->Pipe);
+}
+
+/* Whoever reads it after a check without a picture must see where it ended. */
+static VOID Tell(DEX_UNIT *unit) {
+  const DEX_PIPE *pipe = &unit->Pipe;
+  const DEX_PIPE_COUNTS *counts = &pipe->Counts;
+  DEX_UNIT_RECEIPT now;
+
+  RtlZeroMemory(&now, sizeof(now));
+  now.Version = 1u;
+  now.Pipe = unit->Row->Pipe;
+  now.Stage = (ULONG)DexPipeStage(pipe);
+  now.Highest = now.Stage > unit->Receipt.Highest ? now.Stage
+                                                  : unit->Receipt.Highest;
+  now.ResetStep = (ULONG)unit->Backend.Step;
+  now.ResetAnswer = unit->ResetAnswer;
+  now.Dead = pipe->Dead;
+  now.Failures = counts->Failures;
+  now.LastFailure = counts->LastFailure;
+  now.Restarts = counts->Restarts;
+  now.Losses = counts->Losses;
+  now.Aborted = counts->Aborted;
+  now.Floods = counts->Floods;
+  now.Pulses = counts->Pulses;
+  now.Modes = unit->Modes.List.Count; /* only this thread changes them */
+  now.EdidBytes = unit->Modes.EdidSize;
+  now.ReadOnly = unit->Backend.Range.ReadOnly;
+  now.NoPlanes = (ULONG)ReadAcquire(&unit->NoPlanes);
+  if (RtlEqualMemory(&now, &unit->Receipt, sizeof(now)))
+    return;
+  unit->Receipt = now;
+  DexRecordUnit(unit);
 }
 
 static VOID Own(DEX_UNIT *unit) {
@@ -519,6 +558,7 @@ _Use_decl_annotations_ static VOID UnitWorker(PVOID Context) {
     WindowsWishes(unit);
     offered = unit->Pipe.PortOffered;
     next = DexPipeRun(&unit->Pipe, true);
+    Tell(unit);
     if (offered && !unit->Pipe.PortOffered)
       DexUnitWake(unit); /* PortWishes lets another port in */
     Disown(unit, next);
@@ -526,8 +566,10 @@ _Use_decl_annotations_ static VOID UnitWorker(PVOID Context) {
   }
   Own(unit);
   WindowsWishes(unit); /* whoever waits gets an answer */
-  if (!DexGone(unit->Adapter))
+  if (!DexGone(unit->Adapter)) {
     (VOID)DexPipeStop(&unit->Pipe);
+    Tell(unit);
+  }
   InterlockedExchange(&unit->Ended, 1);
   Disown(unit, 0u);
   PsTerminateSystemThread(STATUS_SUCCESS);
@@ -596,6 +638,14 @@ VOID DexUnitVisible(DEX_UNIT *Unit, BOOLEAN Visible) {
   Unit->Visible = Visible;
   KeReleaseSpinLock(&Unit->Lock, irql);
   DexUnitWake(Unit);
+}
+
+BOOLEAN DexUnitSleep(DEX_UNIT *Unit, BOOLEAN Asleep) {
+  const LONG old =
+      InterlockedExchange(&Unit->Asleep, Asleep ? DEX_ASLEEP : DEX_AWAKE);
+
+  DexUnitWake(Unit);
+  return old != DEX_AWAKE;
 }
 
 /* ---- begin and end ------------------------------------------------------------------------- */
@@ -718,6 +768,8 @@ BOOLEAN DexUnitEnd(DEX_UNIT *Unit, LONGLONG Until) {
 BOOLEAN DexUnitStop(DEX_UNIT *Unit) {
   PEX_TIMER tick = Unit->Tick;
 
+  /* Without a limit: a thread that runs on would use a stopped device, or at the
+   * unload freed code.  Each wait inside it has a limit of its own. */
   (VOID)DexUnitEnd(Unit, 0);
   OsWaitInterrupt(Unit); /* one that has not seen the end may queue a DPC */
   (VOID)KeCancelTimer(&Unit->Timer);

@@ -53,6 +53,28 @@ class DisplayExtTests(unittest.TestCase):
                  *HW.glob("*.c"), DPTX / "src/axd_dptx.c"]
         self.assertEqual(listed, {path.name for path in there})
 
+    def test_every_receipt_is_deleted_at_the_start(self):
+        """The list in display_ext_windows.c names each value that these files write."""
+        text = {p.name: p.read_text() for p in (KMD / "src").glob("display_ext_*.c")}
+        listed = re.search(r"DexReceipts\[\] = \{(.*?)\};", text["display_ext_windows.c"], re.S)
+        self.assertIsNotNone(listed)
+        names = re.findall(r'L"(Wom1DisplayExt\w+)"', listed[1])
+        # One value for each pipe; their names are written once, in a second list.
+        pipes = re.search(r"DexUnitReceipts\[\w+\] = \{(.*?)\};",
+                          text["display_ext_windows.c"], re.S)
+        self.assertIsNotNone(pipes)
+        self.assertEqual(re.findall(r'L"(\w+)"', pipes[1]),
+                         ["Wom1DisplayExtPipe%u" % n for n in range(1, 8)])
+        used = set()
+        for t in text.values():
+            t = t.replace(listed[0], "").replace(pipes[0], "")
+            used |= set(re.findall(r'L"(Wom1DisplayExt\w+)"', t))
+        self.assertEqual(sorted(names), sorted(used))
+        for array in ("DexReceipts", "DexUnitReceipts"):
+            self.assertRegex(text["display_ext_windows.c"],
+                             r"RTL_NUMBER_OF\(%s\); \+\+i\)\s+\(VOID\)RtlDeleteRegistryValue"
+                             % array)
+
     def test_route_rules(self):
         # Paths, sizes, completion of a duplicated picture, the sync clock.
         self.build_and_run("route", ROOT / "tests/display_ext_route_test.c",

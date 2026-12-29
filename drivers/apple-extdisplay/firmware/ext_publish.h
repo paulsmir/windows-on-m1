@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent OR MIT */
-/* Hands the tables to ACPI: all of them, or only the word that names the
- * owner.  That word must be there as soon as m1n1 has left a port to Windows:
- * without it the ASL would offer the port to the driver for m1n1's set-up. */
+/* Hands the tables to ACPI: all of them; without the pipes if these are not as
+ * expected, for a port carries the network and must not depend on a monitor; or
+ * none.  Whose a port is, the ASL asks the hypervisor itself (EXT_MARK_OFFSET):
+ * a port of Windows without its tables is offered to nobody. */
 #ifndef EXT_PUBLISH_H
 #define EXT_PUBLISH_H
 
@@ -20,8 +21,8 @@ typedef struct EXT_ACPI {
 typedef enum EXT_PUBLISHED {
   ExtPublishedNothing = 0, /* nothing here belongs to Windows */
   ExtPublishedAll,
-  ExtPublishedOwner, /* only the owner word: no port, no pipe */
-  ExtPublishedFailed /* not even that */
+  ExtPublishedPorts, /* the ports; the pipes stay unseen */
+  ExtPublishedFailed /* no port, no pipe */
 } EXT_PUBLISHED;
 
 /* room: EXT_TABLE_ROOM bytes, 8-byte aligned.  *why: the first table that

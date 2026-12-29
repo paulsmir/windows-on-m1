@@ -60,17 +60,17 @@ VOID DexFlipsInit(DEX_ADAPTER *Adapter) {
 /* ---- reports ---------------------------------------------------------------- */
 
 typedef struct DEX_REPORT {
-  BOOLEAN Wanted, HasId;
-  ULONG Layer;
-  ULONGLONG Address, PresentId;
+  BOOLEAN Wanted;
+  DEX_PLANES Planes;
+  ULONGLONG Address;
 } DEX_REPORT;
 
 static VOID Report(DEX_ADAPTER *a, ULONG target) {
   DEX_REPORT r;
   DXGKARGCB_NOTIFY_INTERRUPT_DATA data;
-  DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 plane;
+  DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 planes[DEX_FLIP_PLANES];
   const DEX_FLIP *flip;
-  ULONG source;
+  ULONG source, i;
   KIRQL irql;
 
   RtlZeroMemory(&r, sizeof(r));
@@ -80,10 +80,12 @@ static VOID Report(DEX_ADAPTER *a, ULONG target) {
     r.Wanted = TRUE;
     flip = DexGroupReport(&a->Source[source].Group, target);
     if (flip != NULL) {
-      a->Told[target] = flip->Address;
-      r.HasId = flip->HasId;
-      r.Layer = flip->Layer;
-      r.PresentId = flip->PresentId;
+      /* Black has no address, and Windows "still expects a non-NULL physical
+       * address" (DXGKARGCB_NOTIFY_INTERRUPT_DATA): the last one stays, as in
+       * the panel's reports. */
+      if (flip->Address != 0ull)
+        a->Told[target] = flip->Address;
+      r.Planes = flip->Planes;
     }
     if (!DexGroupReused(&a->Source[source].Group, a->Told[target]))
       r.Address = a->Told[target]; /* else none: a sync without news */
@@ -92,14 +94,17 @@ static VOID Report(DEX_ADAPTER *a, ULONG target) {
   if (!r.Wanted)
     return;
   RtlZeroMemory(&data, sizeof(data));
-  if (r.HasId) {
-    RtlZeroMemory(&plane, sizeof(plane));
-    plane.LayerIndex = r.Layer;
-    plane.PresentId = r.PresentId;
+  if (r.Planes.Count != 0u) {
+    RtlZeroMemory(planes, sizeof(planes));
+    for (i = 0u; i < r.Planes.Count; ++i) {
+      planes[i].LayerIndex = r.Planes.Plane[i].Layer;
+      planes[i].PresentId = r.Planes.Plane[i].PresentId;
+    }
     data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2;
     data.CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId = target;
-    data.CrtcVsyncWithMultiPlaneOverlay2.MultiPlaneOverlayVsyncInfoCount = 1u;
-    data.CrtcVsyncWithMultiPlaneOverlay2.pMultiPlaneOverlayVsyncInfo = &plane;
+    data.CrtcVsyncWithMultiPlaneOverlay2.MultiPlaneOverlayVsyncInfoCount =
+        r.Planes.Count;
+    data.CrtcVsyncWithMultiPlaneOverlay2.pMultiPlaneOverlayVsyncInfo = planes;
   } else {
     data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
     data.CrtcVsync.VidPnTargetId = target;
@@ -164,12 +169,19 @@ VOID DexPanelNotify(DEX_ADAPTER *Adapter,
     if (sync) {
       sequence = DexGroupFindAddress(
           group, (uint64_t)Data->CrtcVsync.PhysicalAddress.QuadPart);
-    } else if (Data->CrtcVsyncWithMultiPlaneOverlay2
-                   .MultiPlaneOverlayVsyncInfoCount == 1u) {
+    } else {
       const DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 *plane =
           Data->CrtcVsyncWithMultiPlaneOverlay2.pMultiPlaneOverlayVsyncInfo;
+      ULONG n = Data->CrtcVsyncWithMultiPlaneOverlay2
+                    .MultiPlaneOverlayVsyncInfoCount;
 
-      sequence = DexGroupFindId(group, plane->LayerIndex, plane->PresentId);
+      for (; n != 0u; --n, ++plane) {
+        const uint64_t one =
+            DexGroupFindId(group, plane->LayerIndex, plane->PresentId);
+
+        if (one > sequence)
+          sequence = one;
+      }
       ours = sequence != 0ull; /* else a flip from before the monitor came */
     }
     if (sequence != 0ull)
@@ -313,14 +325,20 @@ static BOOLEAN Showable(const DEX_ADAPTER *a, const DEX_PATH *path,
 }
 
 NTSTATUS DexFlip(DEX_ADAPTER *Adapter, ULONG Source, const DEX_SURFACE *Surface,
-                 BOOLEAN HasId, ULONGLONG PresentId,
-                 NTSTATUS (*Panel)(PVOID Context), PVOID Context) {
+                 const DEX_PLANES *Planes, NTSTATUS (*Panel)(PVOID Context),
+                 PVOID Context) {
+  static const DEX_SURFACE black = {0ull, 0u, 0u};
   DEX_SOURCE *source = &Adapter->Source[Source];
+  DEX_SURFACE same;
   NTSTATUS status = STATUS_SUCCESS;
   uint64_t sequence;
   ULONG t;
   KIRQL irql = DexFlipLock(Adapter);
 
+  if (Surface == NULL) { /* the picture stays, if there is a valid one */
+    same = source->Sequence != 0ull ? source->Surface : black;
+    Surface = &same;
+  }
   for (t = 1u; t <= Adapter->Units; ++t)
     if (Surface->Address != 0ull && Adapter->Path[t].Source == Source &&
         !Showable(Adapter, &Adapter->Path[t], Surface)) {
@@ -328,7 +346,7 @@ NTSTATUS DexFlip(DEX_ADAPTER *Adapter, ULONG Source, const DEX_SURFACE *Surface,
       return STATUS_INVALID_PARAMETER;
     }
   sequence = ++Adapter->Sequence;
-  DexGroupFlip(&source->Group, sequence, Surface->Address, 0u, HasId, PresentId);
+  DexGroupFlip(&source->Group, sequence, Surface->Address, Planes);
   DexFlipUnlock(Adapter, irql);
 
   /* The panel can refuse; a picture that it does not show goes nowhere. */
@@ -339,6 +357,15 @@ NTSTATUS DexFlip(DEX_ADAPTER *Adapter, ULONG Source, const DEX_SURFACE *Surface,
   if (!NT_SUCCESS(status)) {
     DexGroupCancel(&source->Group, sequence);
   } else {
+    for (t = 1u; t <= Adapter->Units; ++t) {
+      DEX_UNIT *unit = Adapter->Unit[t - 1u];
+
+      if (Surface->Address != 0ull && Adapter->Path[t].Source == Source &&
+          InterlockedCompareExchange(&unit->Asleep, DEX_AWAKE,
+                                     DEX_ASLEEP_COMMITTED) ==
+              DEX_ASLEEP_COMMITTED)
+        (VOID)KeInsertQueueDpc(&unit->Dpc, NULL, NULL);
+    }
     if (sequence > source->Sequence) {
       source->Sequence = sequence;
       source->Surface = *Surface;

@@ -64,6 +64,20 @@ typedef enum DEX_MONITOR_STATE {
   DexMonitorLeaving,    /* the core is told */
 } DEX_MONITOR_STATE;
 
+/* How far it has come: where a start ends that shows no picture. */
+typedef enum DEX_STAGE {
+  DexStageNone = 0,
+  DexStagePort,    /* a port offers its lanes */
+  DexStageCore,    /* the coprocessor has been started */
+  DexStageReady,   /* and takes requests */
+  DexStageHeld,    /* the port is ours; the monitor's plug is awaited */
+  DexStageLinking, /* DisplayPort link */
+  DexStageReading, /* the link is there: mode list and EDID */
+  DexStagePresent, /* Windows knows the monitor */
+  DexStageMode,    /* a mode is set */
+  DexStageOpen,    /* pictures are shown */
+} DEX_STAGE;
+
 typedef struct DEX_PIPE_COUNTS {
   uint32_t Failures, Restarts, Losses, Pulses, Aborted, Floods;
   uint32_t LastFailure; /* DCP_FAILURE */
@@ -78,6 +92,7 @@ typedef struct DEX_PIPE {
 
   bool Running;  /* the adapter wants the pipe */
   bool Dead;     /* not confirmed to be stopped: off until the next boot */
+  bool Untried;  /* no reset yet since DexPipeStart */
   bool Work;     /* a wish or an event waits for PASSIVE level */
   bool Passive;  /* a passive run is needed */
   bool Ready;    /* the core takes requests */
@@ -99,6 +114,8 @@ typedef struct DEX_PIPE {
   uint64_t PresentAt;
 
   DEX_MODE Want; /* the last one that was committed */
+  volatile bool Dropped; /* Windows has not taken it back, but it ended here */
+  bool Asleep;           /* the monitor shall be dark; Want stays */
   DEX_MODE Have; /* what the core shows */
   bool Known;    /* Have is true */
   bool Setting;  /* a mode set runs */
@@ -131,7 +148,10 @@ void DexPipeInit(DEX_PIPE *pipe, const DEX_PIPE_OPS *ops, void *context,
 
 /* ---- wishes: they take effect in the next DexPipeRun(passive) ------------- */
 
+/* First comes a reset, also without a port: the pipe is proved to be silent and
+ * ours before anything depends on it, or it stays off. */
 void DexPipeStart(DEX_PIPE *pipe);
+DEX_STAGE DexPipeStage(const DEX_PIPE *pipe);
 /*
  * PASSIVE.  Hides the pictures, releases the port and stops the coprocessor by
  * a reset.  True: confirmed; DexPipeStart may follow.
@@ -151,6 +171,8 @@ void DexPipeGoing(DEX_PIPE *pipe, uint32_t epoch, uint64_t deadline);
  */
 void DexPipeCommit(DEX_PIPE *pipe, uint32_t id, const DEX_MODE *mode);
 void DexPipeVisible(DEX_PIPE *pipe, bool visible);
+/* The monitor's own power.  A commit is still tried on it. */
+void DexPipeAsleep(DEX_PIPE *pipe, bool asleep);
 /* It does not follow the other target of its source: end it. */
 void DexPipeLate(DEX_PIPE *pipe);
 
