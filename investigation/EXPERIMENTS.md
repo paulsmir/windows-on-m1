@@ -115693,3 +115693,10 @@ EXP3450 HARDWARE NOTE 2026-12-30T00:02:49Z: heat test, the muted half. H0 PASS 2
 - MISTAKE OF THE KIT: it wanted past the lease=0 also in the run with taken data. The page asks that only of the heat run. T4 of the same evening has the same past the lease=1.
 - Accepted by the architect from the receipts, no repeat: line HB muted accepted in GO-SPKHEAT.txt, bound to raw-HB.txt 8b9cc58293331380b652393899091c5af1f69dfe990799c1f7fe1a806e023890. No sound was played.
 - The rest runs with KIT-SPKHEAT2, sums ac9fc7b1b3cc669a: the condition is a note for runs with taken data and stays a stop in the heat run. Simulated, good runs and 8 fault cases.
+
+EXP3450 HARDWARE NOTE 2026-12-30T00:17:46Z: ACTUAL of the heat run, step 2 of SPEAKER_BENCH_HEAT.md, -40 dB, own yes of the owner that names -40 dB, 00:15:44Z to 00:16:45Z. The driver PASS.
+- Player line: SPK HEAT loud=87..87 quiet=80..80 again=87..88 level_not_known=0 of 1116 ok. SPK RESULT counts=1 reason=OK play=heat. Limits of the page 84 to 111, 80 or 81, 84 to 111.
+- doubts 0, fault 0, rests after three doubts 0, past the lease 0, level not known 0 blocks. m1n1 expiries 2, none new, violations 0, link faults 0. The owner: clean sound.
+- VERDICT: confirmed. The heat protection was seen acting for the first time: lower by 3.5 dB at the full tone, back at -40 dB in the quiet part, lower again. Not shown: that the calculated temperature is the true one.
+- MISTAKE OF THE KIT at 00:17:08Z, after the run: stop no good line SPK HEAT, its pattern did not allow the CR at the end of the line. No driver value involved, the run is not repeated. raw-HT.txt 25117c5594317500460cfc7fb383fa883e075b2b7f04d0c9c66ddbc537bd6774.
+- KIT-SPKHEAT2 ran with sums 99db252966dfe02f (two stops more for the runs with taken data than ac9fc7b1b3cc669a). The rest runs with KIT-SPKHEAT3, sums 0ee131e555a2cd5d, simulated: good runs and 9 fault cases.
