@@ -115713,3 +115713,14 @@ EXP3450 HARDWARE NOTE 2026-12-30T00:27:39Z: own buffer, MUTED. B0 PASS 00:25:00Z
 - MISTAKE 1: the count of the ten closes compared the first one with the receipt of the device start before (free=1) and reported bad=1. The log shows 10 closes of 10 with create, alloc, cleanup and free 1 to 10, last status 0.
 - MISTAKE 2: no restart of the device before the 60 s of pauses. The player takes one recording for each start of the device and refused with NOT_FRESH before it played anything.
 - No sound was played, no doubt, fault, lost grant or m1n1 counter was involved, no condition of the page is loosened. KIT-SPKBUF2, sums dc303332870681f8: the closes have to read exactly 1 to 10, a restart stands before the pauses. Simulated: good run and 9 fault cases. The files of the first B1 are in evidence/buf/first-b1.
+
+EXP3450 HARDWARE NOTE 2026-12-30T01:01:22Z: ACTUAL of the own buffer, AppleAudio 0.1.22.40, MUTED, KIT-SPKBUF2, 00:27:39Z to 01:00:49Z. B0 PASS, B1 PASS, B2 NOT_PASSED, B3 NOT_PASSED, B4 PASS, way back PASS. No doubt, fault, lost grant or new DMA fault in any step.
+- THE QUESTION, the level under load: known in every block. Not known 0 of 6232, 0 of 5992 (load), 0 of 6389 (after), 0 of 12008 (10 minutes without load). The builds without the own buffer had 14 to 61 percent unknown.
+- Lead of Windows 465 to 1425 frames under load, 1409 to 1425 without. Too late 0, queue empty 0, played while written 0, overwritten 0 everywhere, longest time between two pieces 10215 us.
+- B2 failed one line: copied too early=6 after 5 minutes of load, 12 at its end, none more in the 5 minutes after it, largest 1440 frames. Audio line, from the code: two events of six parts each, Windows wrote at least 18 ms behind its own position; heard as about 30 ms of old sound, twice, also in a build without the own buffer. Not proven by a clock.
+- B3 failed one line: over the limit=1, one part of 122220 took 104 us, limit 100.
+- B1: 10 closes of 10, 41 starts and 41 pauses, a hard end, the next start plays. B4: counts from 0 after the restart, the start plays.
+- Reports: whole DPC up to 162 us, begun up to 333 us.
+- VERDICT: hypothesis confirmed, the two failed lines are with the architect. 0.1.22.40 is out of the store, 0.1.23.40 back, muted, SpeakerProtection 0.
+
+EXP3450 HARDWARE NOTE 2026-12-30T01:01:22Z: BEFORE the long run of m1n1 84fc405e, order of the architect: the machine stays on until the morning in this boot, display on, muted, nothing else runs. Start 01:00:51Z, Windows up since 22:17:14Z. Baseline: free memory 3663 MB, commit 3579 MB, paged pool 230 MB, nonpaged pool 234 MB, dwm 170 MB and 930 handles, no error event since the start, m1n1 no storm, no unhandled interrupt, no stop code, no reset. READ IN THE MORNING: the same values, m1n1 counters, Windows event log. FAILURE: a reset, a stop code, no answer, or memory that grows steadily.
