@@ -115729,3 +115729,12 @@ EXP3450 HARDWARE NOTE 2026-12-30T01:01:49Z: judgement of the architect on the tw
 - B2, copied too early=12: a report. Two events, 1360 and 1440 frames, both above 480, so by calculation Windows wrote behind its own position. RULE FROM NOW ON: an event up to 480 frames is an error of the driver and a stop, above 480 a report.
 - B3, one part of 122220 took 104 us: a report. RULE FROM NOW ON: more than one part in 10000 above 100 us, or any part above 200 us, is a stop.
 - The own buffer counts as proven for the build of -30 dB.
+
+## EXP3450 HARDWARE NOTE 2026-12-30T02:12Z: a simulation of the bench reached the machine during the long run
+- What: 02:11:58Z to about 02:12:36Z. A simulation of the new kit for the volume ramp (0.1.26.40, KIT-RAMP) ran two of its stages against the real machine. On the machine: process list and battery query, twice; the helper awake.ps1 (task AgxAwake, one powershell) was started and its old log deleted.
+- What did not happen: both stages refused before the audio part. No install, no player, no registry value, no request to m1n1.
+- Cause: a syntax error in the stand-in file of the simulation (simramp.sh). It was not loaded, so the real link functions stayed in force, and the starter did not notice.
+- Read back 02:12:38Z: helper ended by its own stop file, task removed, SpeakerProtection 0, AppleAudio 0.1.23.40, no Windows reset, up since 22:17:14Z.
+- Fix, simulation side: the three starters check the stand-in file first, the copy has no address and no link tool of the machine, and it ends unless the stand-in file was loaded to its last line. Shown with a broken and with an empty stand-in file.
+- Fix, kit side (KIT-RUN30, KIT-RAMP): real.sh runs before anything can reach the machine and refuses when a variable of a simulation is set, when a simulation starter is among the parent processes, or when no launcher runs for the named boot (this one alone would have prevented it). The word of the owner may be 10 minutes old at most. KIT-RUN30 simulated again and sealed, sums 2ac093a29740584a, not run on hardware.
+- The long run is counted as it is, with these 40 s named (word of the architect).
