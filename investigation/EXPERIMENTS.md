@@ -115702,3 +115702,8 @@ EXP3450 HARDWARE NOTE 2026-12-30T00:17:46Z: ACTUAL of the heat run, step 2 of SP
 - KIT-SPKHEAT2 ran with sums 99db252966dfe02f (two stops more for the runs with taken data than ac9fc7b1b3cc669a). The rest runs with KIT-SPKHEAT3, sums 0ee131e555a2cd5d, simulated: good runs and 9 fault cases.
 
 EXP3450 HARDWARE NOTE 2026-12-30T00:18:15Z: step 3 of the heat test (audible gap) SKIPPED by the architect, not passed: the same path passed muted three times tonight and pauses at -40 dB were heard. Next the way back: 0.1.27.40 out of the driver store, 0.1.23.40 back, read back, then the own buffer run.
+
+EXP3450 HARDWARE NOTE 2026-12-30T00:21:09Z: BEFORE the own buffer, SPEAKER_BENCH_QUIET40.md, all MUTED twice, released by the architect (GO-SPKBUF.txt). No sound, nobody at the machine.
+- Package AppleAudio 0.1.22.40, commit cbdef4a70e84dbd42688564ef9dbd197ed89e5f9, sys e0ec17ff0c2475f0c05bd09ff7cdbd6ee1695bccb040520a4a3d2009af2b499b, inf 76141932, ceiling -40 dB. SINGLE VARIABLE against 0.1.23.40: the driver plays from its own buffer and takes the sent level from there. GPU 3140, m1n1 84fc405e, Mu 6952e63b as before in this boot.
+- HYPOTHESIS: with the own buffer the sent level is known also when the lead of Windows is short. WHY THIS HYPOTHESIS: under load and in the visit the level was unknown in 14 to 61 percent of the blocks, always with a lead of Windows of 13.3 to 16.7 ms where the driver reads 20 ms ahead; the own buffer reads 5 ms parts at most 10 ms ahead.
+- Kit: KIT-SPKBUF, sums a35d4876e4c4e334, 2 lease expiries of this boot before it, stages B0 B1 B2 B3 B4 BACK. EXPECTED: the values of the page for each stage. STOP: a doubt, a fault, a lost grant, past the lease, not muted. RECOVERY: BACK, 0.1.22.40 out of the store, 0.1.23.40 back.
