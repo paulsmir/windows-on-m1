@@ -115832,3 +115832,12 @@ EXP3450 HARDWARE ACTUAL 2026-12-30T15:00:11Z: minus 30 dB visit, part 2 (KIT-DAI
 - Kernel memory by tag, 07:06:54Z against 13:59:27Z: nonpaged 256.4 to 254.4 MB, paged 254.9 to 258.5 MB (MB = 10^6); most growth MmRe 3.4 MB paged.
 - Receipts (sha256, first 16): dec-dm-q1.txt 0286736bd6b67e5d, after-stop2.txt 3c0e545cbc2d19af, raw-stop-a6.txt 7a3423d3548b3ee7, run.log at this time d08adaeea8bb4267.
 - Next: BACK, muted, then a muted search for the cause.
+
+EXP3450 HARDWARE BEFORE 2026-12-30T15:16:09Z: muted search for what takes the time inside the DPC of AppleAudio 0.1.28.30. Order of the architect of today; no sound, no presence of the owner.
+- State before: KIT-DAILY30B stage BACK PASS 15:14:39Z, SESSION_END PASS BACK 15:15:09Z, AppleAudio 0.1.23.40 alone in the store, SpeakerProtection 0, muted.
+- WHY THIS HYPOTHESIS: (1) with browser music parts took up to 265 us, 9 of 23494 above 100 us; with the player no part above 50 us in 12020. (2) The measured time is wall clock at DISPATCH level, so only an interrupt routine, m1n1 or a slow core can stretch it from outside. (3) In the same stream the wait for StreamLock, held by the protection thread, was 289 us (reading of the audio line).
+- Variable: what plays. CA player only, CB own page with sound, CC own page with sound and moving picture, CD player with silent moving picture; 3 minutes each, a new device start for each. Same machine, same boot (EXP3450-vis, m1n1 84fc405e, Mu 6952e63b, GPU 30.0.3140.0).
+- Trace: DPC, interrupts, IPI, context switches, clock events, no stacks (trace.wprp).
+- Kit: KIT-WHO sum 861f7fba4c25b238; simulated: good from both bases; doubt, lease, copied too early, unmute in CB and CD, no page, page left open, no trace, trace not ended, no file, full disk all stop. Times are a report here, by order.
+- Expected: a long DPC of AppleAudio in CC or CD with the interrupt routine of another driver inside it on the same core. If nothing lies inside: m1n1 or the core clock is left. If no case shows a long part: the page does not reproduce the browser of the owner.
+- Failure: any doubt, strike, fault, lost grant, new expiry, sound or unmute. Recovery: stage BACK. Limit: our page is local, so there is no network load of a video site.
