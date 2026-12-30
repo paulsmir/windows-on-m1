@@ -115763,3 +115763,15 @@ The simulation missed it because its stand-in always answered -95.50. It now ans
 
 EXP3450 HARDWARE BEFORE muted tones, second start (written before the start, time in the commit): same step, same package 0.1.28.195, same hypothesis, expectation, failure and recovery as in the BEFORE of the first start. Single change: KIT-TONES sends prep mute before the first reading; no condition of the page or the release is changed. New sum 0b1748775b6213a2, simulation good on both base packages, a plug in the headphone jack still stops. This is the first of at most two restarts under the standing rule of the architect for muted steps.
 Pool tags were read at 07:06:54Z on the base package, before this start (evidence/long/tags-a.txt).
+
+EXP3450 HARDWARE ACTUAL muted tones, second start (07:07:19Z to 07:15:15Z): PASS. Last line of the judge: SILENT RUN GOOD: nothing is said about the speakers.
+muted: every tone sent and recorded whole; the largest value heard is 2.82 LSB, the noise of the current up to 10.1 LSB RMS. Limits of the judge: 3.0 LSB and 20 LSB RMS, so the largest value is close to its limit.
+Per channel, read with the parser of the judge: side 0 V largest 2.37 noise 9.0, I largest 2.51 noise 9.7; side 1 V largest 2.82 noise 7.1, I largest 2.43 noise 10.1. 23 of 3024 values are above 1 LSB, 9 above 2 LSB; the largest is V of side 1 at the third harmonic of 460 Hz in sweep 4.
+Tones: 14 of 14 sweeps, 504 of 504 tones with V and I, blocks missing 0, refused by rule 0, waited 150 parts. Player counts=1 reason=OK played_ms=130184, muted after, amplifiers down. Protection: doubts 0, strikes 0, lost grants 0, boundaries lost 0, level not known 0 of 2587 blocks, latest timer 2071 us. Report without stop: whole DPC up to 157 us (limit 100), its work without the wait for the lock 56 us.
+m1n1: violations 0, link faults 0, expiries 2 before and after. No reset. Nothing could be heard.
+Way back complete: 0.1.28.195 out of the store, 0.1.23.40 alone in it, SESSION_END PASS 07:15:15Z.
+Verdict: confirmed for the muted ceiling. No statement about the speakers or an audible level. Evidence: EXP3450-vis/evidence/tones.
+
+EXP3450 HARDWARE BEFORE slider check (written before the start, time in the commit): question of the audio line, does Windows bring a stored speaker level back over a restart of the audio device. Driver as it stands (AppleAudio 0.1.23.40), GPU 3140, m1n1 84fc405e + Mu 6952e63b.
+Hypothesis: open, there is no wrong result. WHY IT IS WORTH A RUN: the level at every start decides how the everyday package has to set its first volume. Single variable: one restart of the audio device after prep -50, muted, with no command after it that sets anything.
+Nothing can be heard: muted during the whole run, nothing plays. Kit KIT-SLIDER, sum e34fb253652656b3, simulated with planted faults. Expected: calls=0 and -6000, or calls above 0 and a level. Failure: muted=0 at any point. Recovery: mute, SpeakerProtection 0, restart of the audio device. Evidence: EXP3450-vis/evidence/slider.
