@@ -115935,3 +115935,13 @@ EXP3452 HARDWARE BEFORE 2026-12-30T21:48:24Z, short visit of the owner in this b
 - WHAT IS STILL UNKNOWN: sleep, dark display and restart with this image under music; the first blocks of a start less than 1000 ms after loud sound; music under a closing Windows.
 - Stop: a doubt, fault, lost grant, part above 1000 us, less than 5 ms in front of the DMA, stale or late latch, reset, black screen, the word of the owner. Way back: mute, receipts, KIT-SHORT30 BACK (0.1.23.40, muted).
 - No sound before the own yes of the owner that names the levels. N0 is muted.
+
+EXP3452 HARDWARE ACTUAL 2026-12-30T23:21:14Z, short visit of the owner with AppleAudio 0.1.28.30 on the m1n1 swap split (5c1aa06e): NOT COMPLETE, no fault. Kit KIT-SHORT30 e62f93b16f867ce2, evidence/short30.
+- N0 PASS 21:52:38Z (muted), guard expiries 0. The owner gave the word for music up to -30 dB, seven tones of 60 Hz at -30 dB, sleep, dark display and restart.
+- Music from 22:13:54Z at -40 dB, at -30 dB from 22:29:04Z. The slider stood one point below the top at 22:17:36Z, the kit wants the top and muted at 22:20:13Z for want of an answer, although the owner was there: a fault of the kit, a moved slider is not counted as an answer.
+- Sleep under music: RESULT PASS 22:31:57Z.
+- Dark display under music: dark 22:34:49Z to 22:47:51Z (782 s). In the dark 775 seconds of records, 20.01 blocks per second, no stall, no lost grant, the first four minutes at -30 dB, then muted by the kit for want of an answer (22:39:00Z). Data again 1831 ms after the key. The judge of the page names one failure only, the other level after the wake, which is the mute of the kit. The ruling of the architect is open; not proven: audible sound at -30 dB straight after the key.
+- After the display the slider was twice put to the top in the same seconds in which the kit muted (22:54:25Z and 23:11:08Z).
+- Not done: the two and the five tones, the restart under music.
+- Last reading: 775118 parts, longest 231 us, 135 above 100, latest 40694 us at the sleep, doubts, strikes, faults, losses, revokes, retries 0; copied too early 6 by up to 1440 frames, none of 480 frames or less. Swaps applied = latched, step_us max 34, submit_us max 1282, nothing stale or late.
+- End 23:19:46Z by order of the architect, no further answer of the owner: muted, slider at the bottom, SpeakerProtection 0. The browser still held a muted stream, so the device restart waits for the restart of Windows and m1n1 was not asked: its count of expiries for the music is not known, the receipts of the driver say 0 revokes.
