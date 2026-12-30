@@ -115724,3 +115724,8 @@ EXP3450 HARDWARE NOTE 2026-12-30T01:01:22Z: ACTUAL of the own buffer, AppleAudio
 - VERDICT: hypothesis confirmed, the two failed lines are with the architect. 0.1.22.40 is out of the store, 0.1.23.40 back, muted, SpeakerProtection 0.
 
 EXP3450 HARDWARE NOTE 2026-12-30T01:01:22Z: BEFORE the long run of m1n1 84fc405e, order of the architect: the machine stays on until the morning in this boot, display on, muted, nothing else runs. Start 01:00:51Z, Windows up since 22:17:14Z. Baseline: free memory 3663 MB, commit 3579 MB, paged pool 230 MB, nonpaged pool 234 MB, dwm 170 MB and 930 handles, no error event since the start, m1n1 no storm, no unhandled interrupt, no stop code, no reset. READ IN THE MORNING: the same values, m1n1 counters, Windows event log. FAILURE: a reset, a stop code, no answer, or memory that grows steadily.
+
+EXP3450 HARDWARE NOTE 2026-12-30T01:01:49Z: judgement of the architect on the two failed lines of the own buffer. The lines stay failed as written.
+- B2, copied too early=12: a report. Two events, 1360 and 1440 frames, both above 480, so by calculation Windows wrote behind its own position. RULE FROM NOW ON: an event up to 480 frames is an error of the driver and a stop, above 480 a report.
+- B3, one part of 122220 took 104 us: a report. RULE FROM NOW ON: more than one part in 10000 above 100 us, or any part above 200 us, is a stop.
+- The own buffer counts as proven for the build of -30 dB.
