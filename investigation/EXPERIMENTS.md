@@ -115856,3 +115856,11 @@ EXP3450 HARDWARE ACTUAL 2026-12-30T15:47:14Z: muted search for what takes the ti
 - Way back: BACK PASS 15:46:28Z, AppleAudio 0.1.23.40, muted, SpeakerProtection 0.
 - Side finding: Edge logged 0x8007000E for a 1920x1080 video texture and restarted its GPU process once (trial-page.txt); no GPU reset.
 - Evidence: EXP3450-vis/evidence/who (etl, C?-irq.txt, C?-csw.txt, an2.py to an6.py). Sums of the text exports (first 16): CA 51cb2250c0817e86, CB 186fcc53e1e396a5, CC 0ebd4ca827423c43, CD 3af8980d60211d06.
+
+EXP3450 HARDWARE BEFORE 2026-12-30T15:50:24Z: half an hour of music at up to minus 30 dB as a new run, AppleAudio 0.1.28.30, KIT-DAILY30C sum c98cb043f351cbe8, evidence/daily30c. The two earlier starts of M30 stay as they are.
+- What changed against KIT-DAILY30B 56d025b4302b5cca: only the time rule (SPEAKER_TIME_RULE.md ddea2dcd0, in force by the architect from 2026-12-30 17:00). Stop: a part above 1000 us, least time in front of the DMA below 5 ms; everything about the protection as before. Report: above 100 us with histogram, least time below 8 ms. The tone minute is not repeated (same package, passed 13:58:51Z); the muted install needs no word of the owner; the music needs a new own yes of the owner, at most 10 minutes old, naming minus 30 dB.
+- WHY THIS HYPOTHESIS: the long parts are core 0 standing still about 280 us once per display frame (ACTUAL of the muted search), with 10 ms left in front of the DMA and no loss of sound or protection.
+- Expected: RESULT 30 MINUTES PASS, display and sleep PASS, RESTART PASS, AFTER PASS; long parts up to about 320 us as a report.
+- Failure: any doubt, strike, lost grant, new expiry, a part above 1000 us, less than 5 ms, harsh sound or the word Stop. Recovery: stage BACK; a hang at the restart is left alone, dump first.
+- Checked offline: the real reading of the stopped run and the four muted cases pass as a report; 1001 us and 4.9 ms made from the real reading stop, 1000 us and 5 ms do not. Sixteen simulated visits: four good, twelve stop or refuse as they should.
+- Order: N0 now, muted. The music only when the owner says yes.
