@@ -115923,3 +115923,5 @@ EXP3452 HARDWARE ACTUAL 2026-12-30T21:24:07Z, first part: second start of the m1
 - Smoke after it: 18 cases, DIFFERENT 0, no refusal, no reset, SMOKE_PASS 21:23:27Z.
 - Long unattended run started 21:23:46Z for 23400 s (evidence/long/run.log): display numbers every minute from the m1n1 log, memory of Windows every hour, pool tags at start and end. Its result follows.
 - Correction: the NOTE of EXP3452 above carries the stamp 21:18:00Z, it was written before 21:16:43Z.
+
+EXP3452 HARDWARE NOTE 2026-12-30T21:32:59Z: KIT-SHORT30 (short visit of the owner, not yet run) sealed as aa408de3147b6d80, replaces b737c59aba8735e2, which was never run. Added on the review of the architect: before each group of tones the slider of Windows must read -30.00 dB and not muted with the music closed; after it the volume codes recorded by the driver at each start must all be 0x3c and at least one start must lie below 1000 ms, else NOT PASSED; two tones that did not pass are not followed by the five; a word older than 10 minutes is asked for again. Simulation only, 25 cases, no sound and nothing sent to the machine, the long run goes on.
