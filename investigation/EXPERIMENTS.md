@@ -115864,3 +115864,8 @@ EXP3450 HARDWARE BEFORE 2026-12-30T15:50:24Z: half an hour of music at up to min
 - Failure: any doubt, strike, lost grant, new expiry, a part above 1000 us, less than 5 ms, harsh sound or the word Stop. Recovery: stage BACK; a hang at the restart is left alone, dump first.
 - Checked offline: the real reading of the stopped run and the four muted cases pass as a report; 1001 us and 4.9 ms made from the real reading stop, 1000 us and 5 ms do not. Sixteen simulated visits: four good, twelve stop or refuse as they should.
 - Order: N0 now, muted. The music only when the owner says yes.
+
+EXP3450 HARDWARE ACTUAL 2026-12-30T19:03:00Z: KIT-DAILY30C c98cb043f351cbe8, muted part and way back only; the half hour of music was not started, no word of the owner by 20:00 local (order of the architect: use the night for the m1n1 swap split instead).
+- N0 PASS 15:54:17Z (longest part 32 us, 142 routines, no doubt, no fault). BACK PASS 19:02:21Z: 0.1.28.30 out of the store, AppleAudio 0.1.23.40 alone in it (sys 1a3cd0851321ac38), mute confirmed, SpeakerProtection 0, SError 1, guard expiries 3 as before. No sound was played.
+- Kernel pool per tag over 11.89 h (evidence/long/tags-a to tags-d): paged +7.24 MB, nonpaged +13.80 MB. Largest nonpaged AGRm +12.50 (all of it between 13:59Z and 16:50Z, none after), smNp +1.73, smBt +0.79, ConT +0.75, Etwr +0.61; paged MmRe +3.55, FMfn +2.85, NtfF +0.83. No tag grows steadily in all three intervals at a rate that matters. Owner of AGRm not looked up here.
+- Verdict: the way back works; the music run stays open and needs a new boot, KIT-DAILY30D and a new word of the owner.
