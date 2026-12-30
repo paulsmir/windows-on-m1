@@ -115687,3 +115687,9 @@ EXP3450 HARDWARE NOTE 2026-12-29T23:54:57Z: BEFORE the heat test, SPEAKER_BENCH_
 - HYPOTHESIS: the heat model lowers the volume at -40 dB and raises it again. WHY THIS HYPOTHESIS: the host model of the whole driver gives codes 87 to 90 for the full tone and 80 for the quiet part; the 0.1.24.40 music kept 0x50 because its limit lies 70 degC up.
 - Kit: KIT-SPKHEAT, sums df8828d148863300, 1 lease expiry of this boot before it. Order: muted run, muted run with 2 s of data taken away, then HEAT and GAP at -40 dB, each only with its own yes of the owner.
 - EXPECTED: SPK HEAT ok, seconds 12 to 24 codes 84 to 111, 38 to 44 codes 80 or 81, 55 to 59 codes 84 to 111. STOP: a failed muted step means no sound; HEAT_RULE no second try; a fault, a lost grant outside the taken data. RECOVERY: 0.1.27.40 out of the store tonight, 0.1.23.40 back, read back.
+
+EXP3450 HARDWARE NOTE 2026-12-30T00:02:49Z: heat test, the muted half. H0 PASS 23:58:41Z. H1 (run HB, 2 s of data taken away): the driver PASS, stopped by a mistake of the kit at 00:01:11Z.
+- HB: LOST DATA VERDICT: PASS, silent 115979 us after the last good block, new grant 2172262 us, open again 3102283 us, volumes 0xc8, fault 0, revokes 0. m1n1 expiries 1 to 2 as expected, violations 0, link faults 0.
+- MISTAKE OF THE KIT: it wanted past the lease=0 also in the run with taken data. The page asks that only of the heat run. T4 of the same evening has the same past the lease=1.
+- Accepted by the architect from the receipts, no repeat: line HB muted accepted in GO-SPKHEAT.txt, bound to raw-HB.txt 8b9cc58293331380b652393899091c5af1f69dfe990799c1f7fe1a806e023890. No sound was played.
+- The rest runs with KIT-SPKHEAT2, sums ac9fc7b1b3cc669a: the condition is a note for runs with taken data and stays a stop in the heat run. Simulated, good runs and 8 fault cases.
