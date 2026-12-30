@@ -115811,3 +115811,5 @@ The two reasons: a tone nobody played, 100 Hz, 0 to 3 s, left I 1.400 LSB, right
 Preliminary cause, from the architect and still to be confirmed by the audio line: the beginning of the next tone, 60 Hz, lies inside the last block of the first section. So this verdict stays as it is; a judgement with a corrected judge is a separate entry.
 Waiting time of the protection thread for SpkLock (latest) grew over the runs: NA 1609, RA 19390, TA 22775, TB 26375, RB 27894 us; the counter timer stayed below 1000 us. Open, asked of the audio line.
 Not done: music with 0.1.25.30, no repeat. Way back PASS 12:05:24Z: 0.1.23.40 alone, SpeakerProtection 0, muted. Evidence: EXP3450-vis/evidence/run30, copy at the stop run30-at-stop. Verdict: up to the tone at -30 dB confirmed, the row at -30 dB inconclusive.
+
+EXP3450 HARDWARE NOTE row at -30 dB, word of the owner: everything sounded clean (asked about hum, buzz and rattle, above all at the beginning). The verdict of the judge stays until the corrected judge is there.
