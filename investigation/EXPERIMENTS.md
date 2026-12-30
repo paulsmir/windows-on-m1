@@ -115742,3 +115742,11 @@ EXP3450 HARDWARE NOTE 2026-12-30T01:01:49Z: judgement of the architect on the tw
 ## EXP3450 HARDWARE NOTE 2026-12-30T02:16Z: CORRECTION of the sums of KIT-RUN30 in the note before
 - The sums 2ac093a29740584a are not valid: the list of hashes held itself, so the check of the kit would have refused every stage. The simulation leaves that check out and did not show it.
 - Sealed again with seal.sh, which runs the check of the kit after the seal: sums e8d1dbc4a181afc3. No other file of the kit changed. Nothing ran on hardware.
+
+EXP3450 HARDWARE ACTUAL long run without load (read 2026-12-30T07:01:01Z, start reading 01:00:51Z, 6 h 0 min):
+Windows was not restarted: PSCI RESET 0, up since 22:17 UTC (8 h 44 min). m1n1 counters unchanged against the baseline of 01:01Z: IRQ PACED 0, IRQ STORM 0, UNHANDLED 0, BUGCHECK with a code 0, SError 1 (the usual one of the start). Guard counters are the last report before the run (violations 0, link faults 0, expiries 2); no new report was asked at the end.
+Memory start to end: free 3663 to 3359 MB, commit 3579 to 3656 MB, paged pool 230 to 278 MB, nonpaged pool 234 to 263 MB, C: free 6249 to 6162 MB, dwm 170 to 172 MB and 930 to 947 handles. PnP problems 1 to 1 (the old one).
+Event log: one error in System, 05:07:33Z DistributedCOM 10001, a background task of the Phone Link app could not be started (error 2147942402, file not found); none in Application.
+Not clean: one guest load of 40 s, 02:11:58Z to 02:12:36Z, by mistake of the operator. No sound was played. Display timeout on AC was 0, so the display stayed on.
+Open: the nonpaged pool grew by 29 MB and the paged pool by 48 MB. Two readings cannot tell a leak from a cache that fills; no pool tags were taken at the start. Verdict: no reset, no fault, no new counter in 6 h; memory growth inconclusive.
+Evidence: EXP3450-vis/evidence/long (start.txt, end.txt, hv-start.txt, hv-end.txt, ev.txt).
