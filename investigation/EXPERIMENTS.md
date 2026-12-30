@@ -115845,3 +115845,14 @@ EXP3450 HARDWARE BEFORE 2026-12-30T15:16:09Z: muted search for what takes the ti
 EXP3450 HARDWARE NOTE 2026-12-30T15:22:25Z: KIT-WHO N0 PASS 15:18:48Z; CA stopped 15:20:55Z before any stream opened: the player spk.exe refuses a tone of 180 s. Mistake of the kit; muted, no doubt, no lost grant, expiries 3 as before. The run.log (sha256 b580e90d1a81bb50acdc7f2827245f3e52f18eb5387338bf804a0f5923423a05) stands unchanged in evidence/who/ca-first.
 - Correction: KIT-WHO2 sum 76962bb35f30e719; the player cases use one stream of 440 Hz for 185 s from snd.ps1 (used in earlier muted runs), no condition loosened. Simulated: good, unmute in CA and CD, doubt, tone not started, tone too short all stop. First of two own restarts of this step, by the standing rule of the architect for muted steps.
 - Consequence for reading: CA and CD do not use the player spk.exe of the minute TB; both go through the mixer of Windows.
+
+EXP3450 HARDWARE ACTUAL 2026-12-30T15:47:14Z: muted search for what takes the time inside the DPC of AppleAudio 0.1.28.30 (KIT-WHO2 76962bb35f30e719): all four cases passed, the cause is narrowed to core 0 standing still at a fixed point of the display frame.
+- Parts above 100 us, longest part (reading CA-b to CD-b, before the stream closed): CA tone alone 0, 52 us; CB page with sound 0, 61 us; CC sound and moving picture 25, 298 us; CD tone and silent moving picture 8, 292 us. Doubts, strikes, faults, lost grants 0; expiries 3 as before; least time in front of the DMA 10 ms.
+- Trace, no lost events: 51 audio DPCs above 150 us (CC 32, CD 19), 50 of them on core 0; none has an interrupt routine or another DPC inside. Other routines on core 0 are stretched in the same way. The other cores go on working.
+- Stalls of 230 to 360 us on core 0 (the tcpip timer left out): CC 46 of 52 and CD 30 of 37 end 3.7 to 4.4 ms before the next interrupt 2561, modulo 16.67 ms.
+- No change of the performance state within 1 ms before a long part.
+- Verdict: confirmed that the time comes from outside the audio driver and outside the routines Windows records, and that it needs the moving picture. NOT proved: that it is the work of m1n1 for each swap (its log shows 60 scanout holds a second, longest 101 to 135, and two printed lines for each swap; which core does it was not checked).
+- Correction inside the work: a first reading said the whole machine stands still; a fair comparison with nearby windows showed that only core 0 does.
+- Way back: BACK PASS 15:46:28Z, AppleAudio 0.1.23.40, muted, SpeakerProtection 0.
+- Side finding: Edge logged 0x8007000E for a 1920x1080 video texture and restarted its GPU process once (trial-page.txt); no GPU reset.
+- Evidence: EXP3450-vis/evidence/who (etl, C?-irq.txt, C?-csw.txt, an2.py to an6.py). Sums of the text exports (first 16): CA 51cb2250c0817e86, CB 186fcc53e1e396a5, CC 0ebd4ca827423c43, CD 3af8980d60211d06.
