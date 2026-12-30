@@ -115961,3 +115961,11 @@ EXP3452 HARDWARE NOTE 2026-12-30T23:27:28Z to the ACTUAL of the short visit.
 - The restart of Windows (23:21:34Z) came before the order to stop the stream and read the receipts first. The receipt of the starts was written at the shutdown and read before anything else in the next boot (after-restart/raw-first.txt): start 2 after the sleep, 49058 ms after the last sound, largest V of the first 12 blocks 7.9 mV left, 44.9 mV right, limit 120 mV. No new dump file.
 
 EXP3453 HARDWARE ACTUAL 2026-12-30T23:27:28Z, first part: third start of the split image 5c1aa06e, up 23:22:54Z, KIT-SHORT30 BACK PASS 23:25:26Z (AppleAudio 0.1.23.40, muted, SpeakerProtection 0, guard expiries of this boot 0), START_c PASS 23:26:47Z. Long unattended run since 23:27:08Z for 21900 s.
+
+EXP3453 NOTE 2026-12-30T23:47:39Z, kit for the rest of the visit, not run yet: KIT-REST30, seal d8096a2ee163b699, 29 files, generator KIT-SPKSIM/mkrest30.py, from KIT-SHORT30.
+- Stages: N0 (0.1.28.30, muted), R0 (every script once on the machine, mute on, slider at -95.5 dB, nobody needed), V30 with two parts, each with its own word of the owner naming -30 dB: three low tones; music with the restart of Windows under it. Then AFTER and BACK.
+- The kit itself moves slider and mute (-60, -50, -40, -35, -30 dB, 5 s each, never above -30) and starts the music from a file on the machine. Moved by hand: the kit leaves it. Muted between the parts. No sign of the Mac for 30 s: the script in Windows mutes.
+- Music: a piece made by genmusic.c, seed 20261231, no foreign material; or a file of the owner that lies on the machine.
+- Start voltages of the two starts after loud sound: below 80 mV closed, 80 to 120 report, above 120 stop.
+- Fault of KIT-SHORT30 found while building: the number of tones was written with cmd echo and a digit straight before the redirection sign, which cmd takes as a handle; the file would have held no number and the tones would have stopped at once. The simulation stood in for that line and did not show it. R0 is there for faults of this kind.
+- Simulation of the sealed kit: 40 cases, all as expected. PowerShell parsed and C# compiled on the builder, not run there.
