@@ -115738,3 +115738,7 @@ EXP3450 HARDWARE NOTE 2026-12-30T01:01:49Z: judgement of the architect on the tw
 - Fix, simulation side: the three starters check the stand-in file first, the copy has no address and no link tool of the machine, and it ends unless the stand-in file was loaded to its last line. Shown with a broken and with an empty stand-in file.
 - Fix, kit side (KIT-RUN30, KIT-RAMP): real.sh runs before anything can reach the machine and refuses when a variable of a simulation is set, when a simulation starter is among the parent processes, or when no launcher runs for the named boot (this one alone would have prevented it). The word of the owner may be 10 minutes old at most. KIT-RUN30 simulated again and sealed, sums 2ac093a29740584a, not run on hardware.
 - The long run is counted as it is, with these 40 s named (word of the architect).
+
+## EXP3450 HARDWARE NOTE 2026-12-30T02:16Z: CORRECTION of the sums of KIT-RUN30 in the note before
+- The sums 2ac093a29740584a are not valid: the list of hashes held itself, so the check of the kit would have refused every stage. The simulation leaves that check out and did not show it.
+- Sealed again with seal.sh, which runs the check of the kit after the seal: sums e8d1dbc4a181afc3. No other file of the kit changed. Nothing ran on hardware.
