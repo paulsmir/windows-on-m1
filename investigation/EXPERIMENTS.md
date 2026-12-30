@@ -115892,3 +115892,16 @@ EXP3451 HARDWARE BEFORE 2026-12-30T19:28:00Z: half an hour of music at up to min
 - Steps: N0 muted now; then only with a new word of the owner, younger than 10 minutes and naming minus 30 dB for music and for tones of 60 Hz: music one minute at -40 dB, small steps to -30 dB, pauses, load, tones, display off, sleep, 30 minutes in all, a Windows restart under music.
 - Variable against the run of EXP3450: the m1n1 image only. Display off and sleep are the first ones on this image; the owner wakes it with a key.
 - Stop: the time rule in force (part above 1000 us, less than 5 ms in front of the DMA, anything late or empty), the protection as before, the word Stop, and for the image: stale or late D589, invalid RPC, applied minus latched above 1 and growing, reset, a picture that does not come back. Recovery: mute, receipts, KIT-DAILY30D BACK, ordinary restart to 84fc405e.
+
+EXP3451 HARDWARE ACTUAL 2026-12-30T21:09:00Z: music at minus 30 dB on the split image (KIT-DAILY30D 767caa44035b294b, stage M30): 35 minutes at the top without a fault, the stage is NOT complete.
+- N0 PASS 19:38:00Z. Word of the owner taken at 20:22Z, music from 20:26:07Z at -40 dB, top at 20:31:11Z, stopped by the bench at 21:06:17Z because the owner had not answered since 20:42Z; -30 dB is not left playing without the owner.
+- Last full reading (sleep-0, 20:59:56Z): 408814 parts, longest 135 us, 4 above 100 us; doubts, strikes, faults, dropped and lost data 0; ceiling and applied level -30 dB. The guard counters of m1n1 were not read, the stream is still open. No word of the owner yet on how it sounded.
+- Split image during it: applied = latched, 90932 at 21:08Z, step_us max 51, submit_us max 1294, no stale, late or abandoned swap.
+- Not done: tones (word given 20:42Z, the music was not stopped within 4 minutes), display off (Edge held a video wake lock, not a fault of the image), sleep (not seen), restart of Windows under music.
+- Mistake of the kit: after the 7 and 4 minute waits the minute counter lagged behind, so load_end looped without a reading or a look for a stop file from 20:46:33Z to 20:51:21Z. The watch on the guest and the protection of the driver went on.
+- State after the stop: mute confirmed, slider -95.5 dB, SpeakerProtection 0 in the registry; Edge still plays into the muted stream, so amps_down=0 and the device restart answered that a system reboot is needed.
+- Verdict: inconclusive for the stage as a whole; no fault found in the 35 minutes.
+
+EXP3451 HARDWARE NOTE 2026-12-30T21:09:30Z: short GravityMark on the split image 62.737 frames per second (gm3451az, VALID, REF none), before the music; EXP3442 on m1n1 3814a7f9 gave 62.714. No short value on 84fc405e exists yet, so no comparison with it.
+
+EXP3451 HARDWARE CORRECTION to the two blocks before the music: their stamps 19:27:00Z and 19:28:00Z are too late, both were written before 19:23:51Z. The BEFORE of the music stands before N0 and before the music as required.
