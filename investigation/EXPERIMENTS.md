@@ -115700,3 +115700,5 @@ EXP3450 HARDWARE NOTE 2026-12-30T00:17:46Z: ACTUAL of the heat run, step 2 of SP
 - VERDICT: confirmed. The heat protection was seen acting for the first time: lower by 3.5 dB at the full tone, back at -40 dB in the quiet part, lower again. Not shown: that the calculated temperature is the true one.
 - MISTAKE OF THE KIT at 00:17:08Z, after the run: stop no good line SPK HEAT, its pattern did not allow the CR at the end of the line. No driver value involved, the run is not repeated. raw-HT.txt 25117c5594317500460cfc7fb383fa883e075b2b7f04d0c9c66ddbc537bd6774.
 - KIT-SPKHEAT2 ran with sums 99db252966dfe02f (two stops more for the runs with taken data than ac9fc7b1b3cc669a). The rest runs with KIT-SPKHEAT3, sums 0ee131e555a2cd5d, simulated: good runs and 9 fault cases.
+
+EXP3450 HARDWARE NOTE 2026-12-30T00:18:15Z: step 3 of the heat test (audible gap) SKIPPED by the architect, not passed: the same path passed muted three times tonight and pauses at -40 dB were heard. Next the way back: 0.1.27.40 out of the driver store, 0.1.23.40 back, read back, then the own buffer run.
