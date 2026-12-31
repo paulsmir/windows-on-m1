@@ -116180,3 +116180,9 @@ EXP3454 HARDWARE ACTUAL 2026-12-31T15:14:32Z, stage IN (muted), second run, KIT-
 
 EXP3454 HARDWARE BEFORE 2026-12-31T15:15:34Z, stage IN (muted), third and last run, KIT-DAILY35 1a6bb12d28691264, released by the architect. Same boot, same single variable, hypothesis, failure and recovery as in the BEFORE of 74af4bb3a6f7a670; the top of the slider is read from Windows, -24 dB wanted. A further stop goes to the architect, no further try.
 - Checked before it against real records: the look of chainsound.sh 7bb318f237c022f2 accepts the status of 15:09:13Z; the package guard accepts the draft 070df5f35290a42f in standing mode, before and after; the checks of the start read no audio receipt.
+
+EXP3454 HARDWARE ACTUAL 2026-12-31T15:17:04Z, stage IN (muted), third run, KIT-DAILY35 1a6bb12d28691264. VERDICT: hypothesis CONFIRMED, DAILY35 IN PASS 15:16:57Z. Nothing was played.
+- AppleAudio 0.1.35.30 runs alone, file 92abc6d8, ADDSTEP 302 and D0STEP 499 with status 0; SpeakerProtection 1, SpeakerStartDb 60, SpeakerReceipts 0.
+- First look before any command to the volume: speakers there, -60.00 dB, muted, amplifiers down. Windows gives the slider -96 to -24 dB in steps of 0.5. Driver: calls=0 requestedCdB=-6000 ceiling -3000.
+- Guard: violations 0, link faults 0, expiries 0. No reset. Left muted, protection 1. STANDING.json is still the old one; the first start of the new set is EXP3455.
+- Evidence: EXP3454-vis/evidence/daily35.
