@@ -116272,3 +116272,10 @@ EXP3455 HARDWARE ACTUAL 2026-12-31T17:52:07Z KIT-MUSIC35 7d9a91d16325c428 stage 
 - End: 0.1.35.30, -60.00 dB (the end level of this stage, not the -40 dB of before), muted, SpeakerProtection 1, SpeakerReceipts 0. No reset.
 - Next: stage PLAY only with the own yes of the owner for each part, in this boot and with no change of driver. The question whether the standing package can keep the amplifiers on after a quick stop and start is open with the audio line.
 - Evidence: EXP3455-vis/evidence/music35, gomusic35-PREP.out.
+
+EXP3455 NOTE 2026-12-31T18:05:56Z to the ACTUAL of KIT-STAND36 fec48126b22184a5: cause of AMPS_NOT_DOWN, by the audio line. The verdict stays: S1 is a refused run, S2 and S3 did not run.
+- The player miscounted: it demands as many drops as grants, and the refused request LOW_TIME added one drop without a grant (16 grants, 17 drops). It stays so until the device restarts. The receipt itself says granted=False, dropsFailed=0, and m1n1 had the shutdown line low.
+- amp=ACTIVE after a stop is normal, the receipt is written before the shutdown: the good reading S0-end of the same run shows the same words with equal grants and drops.
+- LOW_TIME: m1n1 wants the line low for 10 ms; the driver waits as long, but on a clock that moves in steps, so it can ask too early. The line lost grant=1 is a wrong label by the audio line, no grant that played was lost.
+- The standing package 0.1.35.30 has the same code: after a quick stop and start a request can be refused there too. The driver asks again; usual delay about 50 ms, up to 1.7 s in the model of the audio line for many short sounds in a row. Not measured on the machine.
+- Open: a corrected player and driver need the word of the architect. The music visit is on hold until then. No rule of a sealed kit is changed.
