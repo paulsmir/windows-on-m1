@@ -116071,3 +116071,7 @@ EXP3453 HARDWARE ACTUAL 2026-12-31T08:29:35Z, stage PRE (muted) of KIT-LF34B 2e6
 - The simulation missed it because its stand-in played on after the list. Corrected: the second reading has a fixed place between the last pause and the sounds of Windows, and the stand-in closes the stream in a pause; the old kit now fails in the simulation at the same check, one reading earlier.
 - WAY BACK PASS at 08:28:25Z: 0.1.28.30 alone in the store, muted, SpeakerProtection 0, session end 08:29:00Z.
 - NEXT: the corrected kit under a new seal needs a new release line of the architect; stage B is not released. Evidence: EXP3453-vis/evidence/lf34b.
+
+EXP3453 HARDWARE BEFORE 2026-12-31T08:37:44Z, stage PRE (muted) again, KIT-LF34B 361759837460a3e3, accepted by the architect. Same boot, same single variable, hypothesis, failure and recovery as in the BEFORE of 2e61f9a7831b7394.
+- Changed in the kit: only partb.sh. The second reading of a music lies between the last pause and the sounds of Windows; the rehearsal list is 25 P, 40 P, 55 P, 84 N2, the -40 dB list ends at 92 s. 85 simulated cases as wanted, with a stand-in that closes the stream in a pause.
+- Evidence: EXP3453-vis/evidence/lf34b; the evidence of the first run has moved to EXP3453-vis/evidence/lf34b-2e61f9a7.
