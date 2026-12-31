@@ -116256,3 +116256,11 @@ EXP3455 HARDWARE ACTUAL 2026-12-31T17:46:07Z KIT-STAND36 fec48126b22184a5 stage 
 - Not shown: whether the refusal and the missing amplifiers down have one cause, and whether 0.1.35.30 can do the same after a stop and start in quick succession. That is a question to the audio line.
 - Way back by itself: BACK PASS 17:45:06Z, 0.1.35.30 (.sys 92abc6d8200ea433) alone in the store, -40.00 dB, muted, amplifiers down, SpeakerProtection 1, SpeakerReceipts 0. No reset of Windows. No second try tonight.
 - Evidence: EXP3455-vis/evidence/stand36 (dec-stop-a6-offline.txt is the decoded receipt), gostand36.out.
+
+EXP3455 HARDWARE BEFORE 2026-12-31T17:46:46Z KIT-MUSIC35 7d9a91d16325c428 stage PREP, second time: muted rehearsal after the change of driver and back (KIT-STAND36 above). Order of the architect 2026-12-31: after BACK PASS the rehearsal again, their line of 15:57:41Z stays valid.
+- No music ran in the stage PLAY of 16:04:04Z. The marks of the first PREP and of PLAY are renamed with their times, nothing is deleted.
+- Base: m1n1 5c1aa06e, Mu 6952e63b, GPU 30.0.3140.0, AppleAudio 0.1.35.30 (.sys 92abc6d8200ea433), -40.00 dB, muted, protection 1, receipts 0.
+- Hypothesis: after the way back the standing package passes the same rehearsal as at 16:03:27Z. Single variable: SpeakerReceipts 0 to 1 and back, muted restarts of the audio device.
+- WHY THIS HYPOTHESIS: the same file passed it two hours ago in the same boot; the way back read back its sum, level, mute and values.
+- Expected, failure and recovery as in the BEFORE of 15:58:14Z. A lost grant is looked at with special care because of the stop of 0.1.36.95.
+- Launch: gomusic35.sh PREP with BOOT=EXP3455-vis XB=0. Evidence: EXP3455-vis/evidence/music35.
