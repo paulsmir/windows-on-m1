@@ -116317,3 +116317,11 @@ EXP3455 HARDWARE ACTUAL 2026-12-31T21:28:19Z KIT-MUSIC35 7d9a91d16325c428 stage 
 - The four guard reactions came as wanted: link lost, level above, wrong step, hand. m1n1: denials 1 unchanged, expiries 0, violations 0. No reset.
 - End: 0.1.35.30, slider -60 dB, muted, protection 1, receipts 0. Verdict: confirmed, muted only. PLAY still needs the presence of the owner and the own yes for each part, in this boot and with no change of the driver.
 - Evidence: EXP3455-vis/evidence/music35, gomusic35-PREP.out.
+
+## EXP3455 NOTE 2026-12-31T23:02:22Z: KIT-MUSIC38 for the music evening, offline only
+
+- Nothing was started on the machine. The boot EXP3455-vis stands as KIT-MUSIC35 PREP left it at 2026-12-31T21:27:59Z.
+- KIT-MUSIC38 puts AppleAudio 0.1.38.30 in without sound, plays the two music parts up to -24 dB and goes back to 0.1.35.30. Seal 694e27b8295c8aa3c360ef9b5accb46603c5ced18120c27ae1d9059e1f4f527c. Earlier seals 3a3e17c8, 260b7424, 81fc0904, 77491838 and beda4c47 are void.
+- Model: the whole list on this seal ended 248 of 249. The wrong case was still40 (40 ms without silence in part 1): its expectation was from the rule before (a stop), the ordered rule is a report up to 40 ms. The expectation was corrected and that case alone was run again: right. The other 248 were not run again. The kit was not changed. Wrapper check 10 of 10.
+- The audio line said yes to this seal on the condition of a list without a wrong one; the architect took 248 + 1 as meeting it and released IN, PREP and PLAY.
+- Next: only when the owner is present, with an own yes for the new version and for each of the two music parts.
