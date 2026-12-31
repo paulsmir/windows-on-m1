@@ -116204,3 +116204,12 @@ EXP3455 HARDWARE ACTUAL 2026-12-31T15:20:43Z, first start of the set with sound 
 - STANDING.json is now the new set, 070df5f35290a42f; the old one is EXP3455-vis/evidence/gate/STANDING-replaced.json and STANDING-3137-before-sound.json. Way back: wayback3137.sh 83882f8d8488f32e, not run on the machine as a whole; the stage BACK of the audio package ran twice today and passed.
 - Open, as told to the owner: GravityMark FULL pair 3140 against 3137, the allocation error of Edge, short distortion under very heavy load, half an hour of music at the new level.
 - Evidence: EXP3455-vis/evidence, chainsound-3455.out.
+
+EXP3455 HARDWARE BEFORE 2026-12-31T15:58:14Z KIT-MUSIC35 stage PREP: muted rehearsal of the music evening, in the running boot EXP3455-vis. Seal 7d9a91d16325c428, page MUSIC35.md 82e61aa4f64e00d7, released by the architect 2026-12-31T15:57:41Z for this seal.
+- Base, unchanged: m1n1 5c1aa06e, Mu 6952e63b, GPU 30.0.3140.0, AppleAudio 0.1.35.30 (.sys 92abc6d8200ea433). Nothing is installed.
+- Hypothesis: with SpeakerReceipts 1 the kit can start music, raise the slider step by step to -24 dB, read every receipt within the limits and give everything back, all with the mute on. Single variable: SpeakerReceipts 0 to 1 and back, each with a muted restart of the audio device.
+- WHY THIS HYPOTHESIS: the same driver file passed -24 dB at noon with receipts on (EXP3453); the start with it passed today (EXP3455); the kit was right in 130 of 130 cases on its model. New are only the scripts that move the slider and start the music.
+- Expected: gate passed with top_cdb -2400, gain 0 dB in every reading, register 0xc8, four reactions of the guard, end at -60 dB muted, protection 1, receipts 0.
+- Failure: any line of the list Stop of the page. Then mute, receipts saved, SpeakerReceipts 0, SpeakerProtection 0, restart of the device, report. No second try with something changed.
+- Launch: gomusic35.sh PREP with BOOT=EXP3455-vis XB=0. Recovery: stage END on the word of the architect; the whole set back with wayback3137.sh.
+- Evidence: EXP3455-vis/evidence/music35. CHECK passed 15:58:03Z: battery 97 percent on AC, C: 7489 MB free, nobody uses the speakers.
