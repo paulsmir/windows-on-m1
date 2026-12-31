@@ -116128,3 +116128,11 @@ EXP3453 HARDWARE ACTUAL 2026-12-31T13:13:08Z, stage V30 of KIT-REST30 b615fc4f28
 - Receipts: doubts, strikes, gaps, past the lease, lost grants, boundaries lost and DART faults 0; level not known 0 of 2147 blocks; copied too early 0. Reports: longest part 125 us, one of 22260 above 100 us; timer 974 us.
 - The boot ends here after 13 h 50 min with one ordinary PSCI reset, the first of the boot. Next: EXP3454 with chain3454.sh, no sound.
 - Evidence: EXP3453-vis/evidence/rest30.
+
+EXP3454 HARDWARE BEFORE 2026-12-31T13:13:30Z:
+Start of Windows after the restart that ended the 90 seconds of music at -30 dB (KIT-REST30, stage V30, SPEAKER_DAILY.md section 7 d). m1n1 5c1aa06e (swap split) + Mu MUWLANAUDSPK002 6952e63b, AP GPIO filter on, GPU 30.0.3140.0, not the standing package (that stays 30.0.3137.0), the three display values absent. AppleAudio 0.1.28.30 as it was at the restart. No sound is played by this start.
+SINGLE VARIABLE: the restart of Windows while music played, before this start. HYPOTHESIS: Windows comes up without a new dump and shows the speakers muted or at the level it stored.
+WHY THIS HYPOTHESIS: 1. EXP3452 came up muted in the same way after the restart under music; 2. the restart before this start was ordered by Windows and ended by itself, else the chain refuses.
+WINDOWS CONTRACT / AGX-ASAHI CONTRACT / TRANSLATION: unchanged. WHAT IS STILL UNKNOWN: which level and mute Windows brings back for the speakers (second half of the slider check).
+AFTER THE START: nothing touched, stage AFTER of KIT-REST30 only reads; then BACK takes 0.1.28.30 out and puts the base back. STOP: a new dump, a reset, another package. RECOVERY: BACK, or the standing pair 750619fa + 170a91b4 with SpeakerProtection 0.
+- Launcher launch-kbd3454.sh sha256 3d6c5d95b00b10de (launch-kbd.sh 7a1e552094f7eb2c); m1n1 5c1aa06eb68fd809eda711bff2d7968879e7412e8a929894d96326b90cabd9f4; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 47585d3b4.
