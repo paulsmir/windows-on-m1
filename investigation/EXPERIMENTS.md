@@ -116149,3 +116149,11 @@ The owner was asked once whether ten named folders on the guest's C: may be dele
 Deleted at 15:00:50Z, by full literal path under the guest user's folder: P2COLD, P2LIM, P2DRAW, P2LOCK2, DISKC, EXP3341, EXP3283, EXP3272t, P2STALL/run-984729576, P2STALL/run-2792926792. Before it: all ten present, no links inside, no process using them.
 C: free 5285 MB before, 7463 MB after. The checked copies stay on the Mac in .local/experiments (rescue archives in GUEST-RESCUE-20261231); two files of EXP3272t were not copied, as told to the owner.
 P2-watch.cmd still names P2STALL, and P2STALL, its watch.ps1, P2-record.cmd and the task P2stallWatch are present. The game itself was not started. Three old on-demand tasks (EXP3341desk, EXP3341tr, P2coldTrace) now point at deleted scripts; left as they are.
+
+EXP3454 HARDWARE BEFORE 2026-12-31T15:02:07Z, stage IN (muted, nothing is played) of KIT-DAILY35 74af4bb3a6f7a670, released by the architect at 15:01:53Z; the owner's word to sound at every start with the slider up to -24 dB, about 15:00Z: Можно. Same boot, m1n1 5c1aa06e, Mu 6952e63b, GPU 30.0.3140.0 (not the standing package).
+- SINGLE VARIABLE: AppleAudio 0.1.35.30 (package sum d2b3ef5f, driver file 92abc6d8, byte for byte that of 0.1.34.30) in place of 0.1.28.30 (8d3c5529). Its INF turns the protection on, starts at -60 dB and leaves the receipts off.
+- HYPOTHESIS: after the install the speakers are there, muted, at -60 dB, without any command to the volume.
+- WHY THIS HYPOTHESIS: 1. the same driver file ran in EXP3453 stage B to -24 dB with no doubt, strike or fault; 2. every fresh install of this line so far came up at -60 dB muted; 3. the INF differs from that of 0.1.34.30 only in the version and the three values.
+- WHAT IS STILL UNKNOWN: whether the everyday INF gives these values on the machine.
+- EXPECTED: DAILY35 IN PASS. FAILURE: not muted at the first look, another package or value, a reset. RECOVERY: stage BACK to 0.1.28.30, by itself after a stop without a reset; then the standing pair 750619fa + 170a91b4.
+- START: stdaily35.py CHECK, then IN. EVIDENCE: EXP3454-vis/evidence/daily35. The first start of the new set follows as EXP3455 with its own BEFORE.
