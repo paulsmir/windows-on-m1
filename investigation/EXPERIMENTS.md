@@ -116113,3 +116113,10 @@ EXP3453 HARDWARE ACTUAL 2026-12-31T12:18:29Z, stage B (with sound), KIT-LF34B d8
 - Protection: doubts, strikes, gaps, copied too early, overwritten, place not sure, past the lease, guard expiries and DART faults 0. Windows reset 0.
 - Reports: Windows stood still once for 30 ms in the music at -40 dB (M0-2), nothing beside it. Longest part 209 us in the music at -30 dB, 183 us at -27, 56 us at -24.
 - STATE: 0.1.28.30 runs again and is alone in the store, muted, SpeakerProtection 0. Evidence: EXP3453-vis/evidence/lf34b.
+
+EXP3453 HARDWARE NOTE 2026-12-31T12:23:56Z, to the ACTUAL of stage B: the owner answered through the architect about the last music at -24 dB: Все отлично. Whether it swells and how the sounds of Windows were was not answered separately.
+EXP3453 HARDWARE BEFORE 2026-12-31T12:23:56Z, stage V30 of KIT-REST30 b615fc4f28e7fc0d, second BEFORE for the same stage (the first one is 2ace2657a, nothing had been played). AppleAudio 0.1.28.30, GPU 30.0.3140.0, m1n1 5c1aa06e.
+- Hypothesis: a start straight after loud sound stays below 80 mV on both sides, and an ordinary restart of Windows under music at -30 dB ends without a bang or a hang.
+- Steps: muted gate, three tones of 60 Hz at -30 dB, music up to -30 dB with the restart; an own yes of the owner naming -30 dB for each part.
+- Failure: above 120 mV, any protection count, a harsh sound, a hang at the restart. 80 to 120 mV is a report. Recovery: mute, receipts, way back; after the restart a launch from the Mac with chain3454.sh.
+- Evidence: EXP3453-vis/evidence/rest30.
