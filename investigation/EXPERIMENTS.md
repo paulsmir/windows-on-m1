@@ -116284,3 +116284,14 @@ EXP3455 NOTE 2026-12-31T18:06:23Z KIT-STAND36 S1, reading of the architect: the 
 - The next silent package carries the fixes, S0 to S3 run again with it, KIT-STAND36 is the base of its kit.
 - KIT-MUSIC35 7d9a91d16325c428: the hold is lifted, the line for PLAY is valid again. It needs the own yes of the owner for each part, in this boot, with no change of driver since the PREP of 17:51:46Z.
 - If PLAY stops with amps_down=0 while the receipt says granted=False, hard=False, dropsFailed=0 and page LOW, it is this fault of the count: a stop, a report, no second try without the architect.
+
+EXP3455 HARDWARE BEFORE 2026-12-31T20:50:38Z KIT-STAND37 f1db3a92654dd2b104751da6a6b795da93abc84061dace65bb2dca647bbd4348 stage ALL: second silent run of the silence for a late Windows, AppleAudio 0.1.37.95. Same boot EXP3455-vis, every step muted, unattended, about 60 minutes.
+- Release: architect 2026-12-31T20:48:00Z, on condition of the yes of the audio line to this sum; that yes was given for exactly this sum. No second try tonight.
+- Package AUDIO-SPK-0.1.37.95: SHA256SUMS d9be038ecd9aa465bb8cc9a72758635bb480f43389d6beeaac8c5648f0f3c457, .sys c989a9e65cce8e1de9bff3834f04b35f8b6ce1ec3ea5b387858a218df0636ddb, spk.exe 2c1d347737fa2ce6af1baf841b9745c04eb8b8098067e4fe00c714b6c2370761, build ed41f9d8c0ac9a3e307e59f668601453c9eb16b7. Page SPEAKER_BENCH_STANDSTILL.md 5d9a2c1248e94093.
+- Base: m1n1 5c1aa06e, Mu 6952e63b, GPU 30.0.3140.0, AppleAudio 0.1.35.30 (.sys 92abc6d8200ea433), -60.00 dB, muted, SpeakerProtection 1, SpeakerReceipts 0. m1n1 before the run: denials 1, expiries 0, violations 0.
+- Hypothesis: with a clock as fine as that of m1n1 the 15 quick restarts of S1 bring no LOW_TIME, the player says amplifiers down, and the rule of silence leaves music and load alone. Single variable: the audio package.
+- WHY THIS HYPOTHESIS: the first try showed one LOW_TIME, 16 grants and 17 drops, and the player asked for equal numbers; the silences themselves came 13 times for 15 standstills; the audio line concluded the step of the clock from a model.
+- WINDOWS CONTRACT: exclusive and shared streams start and stop at will, SpeakerReceipts 0 is the everyday state. AGX/ASAHI CONTRACT: none, no GPU question. TRANSLATION: a request to m1n1 not sooner than 10 ms after a drop. WHAT IS STILL UNKNOWN: whether the finer clock is enough on the machine, whether music or load bring a silence or a seam, whether the small receipt behaves as written.
+- Expected: S0, S1 with LOW_TIME 0 and 12 to 15 silences, S2, S3, S4 with amps_down=unknown and exit 3, BACK. Failure: a failed line or a stop of the page; after a stop the way back runs by itself.
+- Recovery: 0.1.35.30 by stage BACK, -60 dB, muted, protection 1, receipts 0. If it does not pass: muted, protection 0, report. After a reset of Windows nothing is touched, dump first.
+- Launch: gostand37.sh with BOOT=EXP3455-vis XB=0. Evidence: EXP3455-vis/evidence/stand37, gostand37.out.
