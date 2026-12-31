@@ -116194,3 +116194,13 @@ WHY THIS HYPOTHESIS: 1. EXP3454 brought level and mute back as they were at the 
 WINDOWS CONTRACT / AGX-ASAHI CONTRACT / TRANSLATION: unchanged. WHAT IS STILL UNKNOWN: whether the protection on at the start of Windows keeps the mute, and the first start in standing mode with this pair.
 STOP: not muted, a reset, a bugcheck, another driver. RECOVERY: STANDING.json of before goes back by itself; then KIT-DAILY35 BACK, or wayback3137.sh for the whole set.
 - Launcher launch-kbd3455.sh sha256 6b6ec924ec1619f1 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 5c1aa06eb68fd809eda711bff2d7968879e7412e8a929894d96326b90cabd9f4; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD aa2837ac5.
+
+EXP3455 HARDWARE ACTUAL 2026-12-31T15:20:43Z, first start of the set with sound at every start, chainsound.sh 7bb318f237c022f2. VERDICT: hypothesis CONFIRMED, CHAINSOUND_END PASS 15:20:17Z. Nothing was played.
+- Previous boot ended 15:18:14Z, register inventory 0 differences, up 15:18:58Z. First look before any command to the volume 15:19:00Z: speakers there, -60.00 dB, muted, amplifiers down; the same at 15:20:17Z. Level before the restart -60.00. Windows gives the slider -96 to -24 dB.
+- This start shows muted at -60 dB. It does not show that another level or an open mute comes back as left with this package: the start after the first music has to show that.
+- SpeakerProtection 1; AppleAudio 0.1.35.30 is the only audio package. AGX package guard ACCEPT in standing mode before and after the start, GPU 30.0.3140.0. START_c PASS: events 0, contract 64/15, differences 0, no other device changed.
+- Speaker guard of m1n1 on request, no stream open: HV: audio SDZ guard status=0x01000000 facts_last=0x080807bf gen=1 tick gap_max=147216us gap_max_clr=147216us long=1 covered_max=303us covered_long=0 inhibits_cleared=8 skips=0 timeouts=0 violations=0 link_faults=0 expiries=0 aborted=0 denials=0 coalesced=0 reentry_lows=0
+- Wi-Fi: found and SSH over it at 15:19:24Z, cable up as well. No reset, no new dump (last one 2026-12-29). Guest C: 7437 MB free.
+- STANDING.json is now the new set, 070df5f35290a42f; the old one is EXP3455-vis/evidence/gate/STANDING-replaced.json and STANDING-3137-before-sound.json. Way back: wayback3137.sh 83882f8d8488f32e, not run on the machine as a whole; the stage BACK of the audio package ran twice today and passed.
+- Open, as told to the owner: GravityMark FULL pair 3140 against 3137, the allocation error of Edge, short distortion under very heavy load, half an hour of music at the new level.
+- Evidence: EXP3455-vis/evidence, chainsound-3455.out.
