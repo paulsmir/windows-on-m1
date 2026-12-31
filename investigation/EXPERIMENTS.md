@@ -116168,3 +116168,12 @@ EXP3454 HARDWARE ACTUAL 2026-12-31T15:07:22Z, stage IN (muted) of KIT-DAILY35 74
 - Evidence: EXP3454-vis/evidence/daily35-in1.
 
 EXP3454 HARDWARE BEFORE 2026-12-31T15:08:02Z, stage IN (muted) again, KIT-DAILY35 f4f5edb8726a3d30, released by the architect; first restart of this muted step. Same boot, same single variable, hypothesis, failure and recovery as in the BEFORE of 74af4bb3a6f7a670; only the start step demanded for 0.1.35.30 is 302 in place of 301.
+
+EXP3454 HARDWARE ACTUAL 2026-12-31T15:14:32Z, stage IN (muted), second run, KIT-DAILY35 f4f5edb8726a3d30. VERDICT: INCONCLUSIVE, stopped at 15:09:14Z by a second mistake of the kit; BACK ran by itself, PASS 15:11:12Z. Nothing was played.
+- Reached and as wanted: 0.1.35.30 alone in the store, ADDSTEP 302 and D0STEP 499 with status 0, SpeakerProtection 1, SpeakerStartDb 60, SpeakerReceipts 0. First look before any command: speakers there, level -60.00, muted=1, confirmed=1, amplifiers down, ceiling -3000. The hypothesis is confirmed so far; the stage did not end.
+- Why it stopped: the kit wanted top_cdb=-2400, the player said -3000. The player takes this number from the driver's receipt SpkGainRcpt. With SpeakerReceipts 0 the driver writes it only after a doubt or fault, and without it the player names the ceiling (rules.cs, function Scale). The wanted number came from runs with the receipts on.
+- The simulation had -2400 written in as a fixed text. The chain for the first start had the same demand and would have stopped before the restart. Both simulators now follow the receipts switch; the old kit and the old chain stop in them.
+- Correction: the kit wants -3000 from the player and reads the range of the slider from Windows itself (range.ps1, reads only, tried on the builder): anything but -96 to -24 dB, or not read, stops. New seal 1a6bb12d28691264. chainsound.sh is now 7bb318f237c022f2, one number changed. 41 simulated cases of the kit and 25 of the chain as wanted.
+- Guard: violations 0, link faults 0, expiries 0. No reset. State: 0.1.28.30 alone, muted, protection 0, STANDING.json not touched.
+- One restart of this muted step has been used; the next one is the second and last without a new question.
+- Evidence: EXP3454-vis/evidence/daily35-in2.
