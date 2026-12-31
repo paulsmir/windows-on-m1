@@ -116097,3 +116097,10 @@ EXP3453 HARDWARE ACTUAL 2026-12-31T09:24:17Z, stage PRE (muted), third run, KIT-
 - All readings good: doubts, strikes, gaps, rests, copied too early, overwritten, place not sure, past the lease and guard expiries 0. Reports: longest part 124 us in part A and 119 us in the music, one above 100 us in each.
 - STATE: 0.1.34.30 stays installed, muted, SpeakerProtection 0, so there is no speaker endpoint. Stage B is released by the architect for this seal and waits for Pavel and an own yes for each level.
 - Evidence: EXP3453-vis/evidence/lf34b.
+
+EXP3453 HARDWARE BEFORE 2026-12-31T11:01:44Z, stage B (with sound), KIT-LF34B d892c2c2dbf61b23, released by the architect after the PRE PASS of 09:23Z in this boot and this installation. The owner is at the machine; every level waits for an own yes naming it.
+- Hypothesis: with the limiter of 0.1.34.30 music plays cleanly 3 and 6 dB louder than at -30 dB, while the voltage at the speakers never goes above that of -30 dB.
+- Single variable against the evenings before: the digital gain of the limiter, 0, 3 and 6 dB. GPU 30.0.3140.0 stays the base, m1n1 5c1aa06e unchanged.
+- Steps of SPEAKER_BENCH_LIMITER_FIRST.md e22bd516: music -40 dB with three pauses, tone and music -30 dB; tone and music -27 dB; tone and music -24 dB with three sounds of Windows; then the way back to 0.1.28.30 by itself.
+- Failure: anything rough, crackling or buzzing, a tone that gets louder from step to step, a register other than ordered, LEVEL CHECK not PASS, a standstill above 30 ms or with a count beside it, any protection count, a Windows reset. Then mute, receipts, way back, no second try.
+- Recovery: way back of the kit to 0.1.28.30, muted, SpeakerProtection 0. Evidence: EXP3453-vis/evidence/lf34b.
