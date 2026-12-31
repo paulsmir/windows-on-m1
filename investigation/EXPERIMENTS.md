@@ -116136,3 +116136,9 @@ WHY THIS HYPOTHESIS: 1. EXP3452 came up muted in the same way after the restart 
 WINDOWS CONTRACT / AGX-ASAHI CONTRACT / TRANSLATION: unchanged. WHAT IS STILL UNKNOWN: which level and mute Windows brings back for the speakers (second half of the slider check).
 AFTER THE START: nothing touched, stage AFTER of KIT-REST30 only reads; then BACK takes 0.1.28.30 out and puts the base back. STOP: a new dump, a reset, another package. RECOVERY: BACK, or the standing pair 750619fa + 170a91b4 with SpeakerProtection 0.
 - Launcher launch-kbd3454.sh sha256 3d6c5d95b00b10de (launch-kbd.sh 7a1e552094f7eb2c); m1n1 5c1aa06eb68fd809eda711bff2d7968879e7412e8a929894d96326b90cabd9f4; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 47585d3b4.
+
+EXP3454 HARDWARE ACTUAL 2026-12-31T13:18:30Z, start after the restart under music, m1n1 5c1aa06e, GPU 30.0.3140.0, AppleAudio 0.1.28.30. VERDICT: hypothesis CONFIRMED. Launch 13:13:21Z, up 13:14:20Z, no new dump, START_c PASS, no reset, no protection count.
+- First look before any command: Windows brought back level -30 dB and NOT muted, as it was when the restart began; calls=4, requestedCdB=-3000, the same a minute later. Nothing played, amplifiers down. This is the second half of the slider check: a start of Windows keeps level and mute. Level and place of the slider cannot be told apart here, the ceiling was the same.
+- What follows for sound at every start: only the first start after an install is at -60 dB and muted. Every later start comes back as the owner left it.
+- Muted by the bench afterwards (confirmed=1), SpeakerProtection 0, no speaker endpoint. 0.1.28.30 stays installed; the stage BACK to 0.1.23.40 is not run until the architect decides.
+- Evidence: EXP3454-vis/evidence/rest30.
