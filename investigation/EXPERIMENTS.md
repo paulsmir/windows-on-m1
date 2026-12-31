@@ -116166,3 +116166,5 @@ EXP3454 HARDWARE ACTUAL 2026-12-31T15:07:22Z, stage IN (muted) of KIT-DAILY35 74
 - State: 0.1.28.30 alone, muted, protection 0. STANDING.json not touched.
 - Correction: the kit now demands exactly 302 for 0.1.35.30 and 301 for the package of the way back; new seal f4f5edb8726a3d30, one line of head.sh differs. 39 simulated cases as wanted, a package without the speakers (301) stops. First of at most two restarts of this muted step.
 - Evidence: EXP3454-vis/evidence/daily35-in1.
+
+EXP3454 HARDWARE BEFORE 2026-12-31T15:08:02Z, stage IN (muted) again, KIT-DAILY35 f4f5edb8726a3d30, released by the architect; first restart of this muted step. Same boot, same single variable, hypothesis, failure and recovery as in the BEFORE of 74af4bb3a6f7a670; only the start step demanded for 0.1.35.30 is 302 in place of 301.
