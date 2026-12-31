@@ -116075,3 +116075,12 @@ EXP3453 HARDWARE ACTUAL 2026-12-31T08:29:35Z, stage PRE (muted) of KIT-LF34B 2e6
 EXP3453 HARDWARE BEFORE 2026-12-31T08:37:44Z, stage PRE (muted) again, KIT-LF34B 361759837460a3e3, accepted by the architect. Same boot, same single variable, hypothesis, failure and recovery as in the BEFORE of 2e61f9a7831b7394.
 - Changed in the kit: only partb.sh. The second reading of a music lies between the last pause and the sounds of Windows; the rehearsal list is 25 P, 40 P, 55 P, 84 N2, the -40 dB list ends at 92 s. 85 simulated cases as wanted, with a stand-in that closes the stream in a pause.
 - Evidence: EXP3453-vis/evidence/lf34b; the evidence of the first run has moved to EXP3453-vis/evidence/lf34b-2e61f9a7.
+
+EXP3453 HARDWARE ACTUAL 2026-12-31T08:46:41Z, stage PRE (muted), second run, KIT-LF34B 361759837460a3e3, 08:38Z to 08:46:30Z. VERDICT: part A CONFIRMED again; the rehearsal stopped on a line of the sheet. Nothing audible, no Windows reset.
+- Part A PASS at 08:41:44Z. R1, first reading good.
+- 08:43:30Z second reading of R1, after three pauses of 5 s: Windows wrote nothing for more than 27 ms in the middle of its sound 1 time, longest 30 ms. The sheet dd014044 wants 0, so the kit stopped. The place of the reading was right this time (state playing, volume 0xc8).
+- Same receipt: copied too early 0, overwritten 0, place not sure 0, doubts, strikes, gaps, rests, faults 0, least time in front of the DMA 10 ms, longest part 111 us with 1 of 12696 above 100 us, Windows ahead by 465 to 1425 frames.
+- Not known: whether the standstill lay at a pause or in steady music. In the silent run of 0.1.33.95 the same count was 121, longest 30 ms; by the reading of the raw receipts by the audio line all of them lay in the ten minutes with load, 66 is the count in the middle of that load.
+- WAY BACK PASS at 08:45:54Z: 0.1.28.30, muted, SpeakerProtection 0.
+- RULING of the architect 08:44Z: this count is a report while there are at most 5 in one piece of music and none is longer than 40 ms, else a stop; the wrong moment is old sound of the same stream below the ceiling. All other lines stay stops.
+- Evidence: EXP3453-vis/evidence/lf34b-36175983.
