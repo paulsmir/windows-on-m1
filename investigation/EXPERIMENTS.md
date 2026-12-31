@@ -116030,3 +116030,10 @@ EXP3453 HARDWARE ACTUAL 2026-12-31T07:40:26Z, silent run of the limiter package 
 - Evidence: evidence/lim33. Not shown: protection by voltage and current, sleep with gain, how it sounds. 0.1.34.30 is not released.
 
 EXP3453 NOTE 2026-12-31T07:42:04Z: ruling of the architect on the failed line of step 4 of the silent limiter run: accepted, the tone peaks at 32278, so 6 dB of gain needs 5.87 dB taken away; the line of the sheet was written for 32767. The silent run counts as passed. The entry above stays as written.
+
+EXP3453 HARDWARE BEFORE 2026-12-31T07:43:03Z, visit V30 with KIT-REST30 b615fc4f28e7fc0d, same boot (m1n1 5c1aa06e, Mu 6952e63b, GPU 30.0.3140.0, not the standing package), AppleAudio 0.1.28.30. Released by the architect (GO-SPK-VISIT-1231.txt). Starts only when Pavel is at the machine, no headphones; each part needs an own yes of Pavel that names -30 dB, younger than 10 minutes.
+- Part 1: three tones of 60 Hz, up in steps to -30 dB, each cut off with a knock. SINGLE VARIABLE: a start straight after a loud sound. HYPOTHESIS: the start voltage after loud sound stays below 80 mV, as in the evening visit (44.9 mV at most) and in the muted rehearsal (39.1 mV). Below 80 closed, 80 to 120 report and no more tones, above 120 stop.
+- Part 2: 90 s of music at -30 dB, then a restart of Windows under it. Expected: orderly end, no dump, the next start (EXP3454) comes up muted or at the stored level.
+- FAILURE: a doubt, a fault, a lost grant, expiries not 0, a volume code below 0x3c, a reset, the word Stop. RECOVERY: mute, receipts, SpeakerProtection 0, BACK to 0.1.23.40.
+- Checked before: LIM33 left its own watch.ps1 in the guest folder; every stage of KIT-REST30 copies its own scripts again first (run1.sh line 36).
+- Evidence: EXP3453-vis/evidence/rest30.
