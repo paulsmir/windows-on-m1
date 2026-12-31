@@ -116037,3 +116037,11 @@ EXP3453 HARDWARE BEFORE 2026-12-31T07:43:03Z, visit V30 with KIT-REST30 b615fc4f
 - FAILURE: a doubt, a fault, a lost grant, expiries not 0, a volume code below 0x3c, a reset, the word Stop. RECOVERY: mute, receipts, SpeakerProtection 0, BACK to 0.1.23.40.
 - Checked before: LIM33 left its own watch.ps1 in the guest folder; every stage of KIT-REST30 copies its own scripts again first (run1.sh line 36).
 - Evidence: EXP3453-vis/evidence/rest30.
+
+## EXP3453 NOTE 2026-12-31T07:50Z - the judge of the silent limiter run read only one of two amplifier parts
+
+- Mistake of the kit, not of the driver: limjudge.py of KIT-LIM33 (ff56a51897ac141a) took only the last part of SpkAmpRcpt. The decoder writes two parts. The first one holds the present PLAY_CFG2 of both amplifiers, readFail and faults, and was not judged.
+- Found by a simulated fault (register 0x3b) that passed in the copy of the judge for the next kit.
+- Recheck of all 26 judged readings in evidence/lim33: two parts in each, registers never below 0xbf, readFail=0, faults=0. No verdict of the silent run changes.
+- Fixed in KIT-LF34 (seal 8d8b2e02ccdcb608, part A of SPEAKER_BENCH_LIMITER_FIRST.md, muted, 0.1.34.30). 77 simulated cases behave as wanted. The kit has not run on the machine.
+- The player folder 70dd90f1 has no ring_pattern.py, which its judges import. Part B cannot be judged from it. Reported to the audio line and the architect.
