@@ -116062,3 +116062,12 @@ EXP3453 HARDWARE BEFORE 2026-12-31T08:14:52Z, stage PRE (muted) of KIT-LF34B 2e6
 - HYPOTHESIS: as for part A; and the scripts work in Windows as in the simulation (85 cases as wanted). After a pass the package stays installed, muted, SpeakerProtection 0, ready for the audible stage B, which needs an own yes of Pavel for each level.
 - FAILURE: any line not as on the sheet dd014044, a script that does not do its part, a reset. RECOVERY: the kit goes back to 0.1.28.30 muted by itself, except after a reset. Then stage B is not released.
 - Start: BOOT=EXP3453-vis XB=0 KS=2e61f9a7831b7394 python3 KIT-SPKSIM/stlf34b.py PRE. Evidence: EXP3453-vis/evidence/lf34b.
+
+EXP3453 HARDWARE ACTUAL 2026-12-31T08:29:35Z, stage PRE (muted) of KIT-LF34B 2e61f9a7831b7394, 08:20:16Z to 08:29:00Z. VERDICT: part A CONFIRMED; the rehearsal INCONCLUSIVE, stopped by a mistake of the kit. Nothing audible, no Windows reset.
+- Part A PASS at 08:24:03Z: 0.1.34.30 installed, gate passed, 60 s of tone with the mute on, both readings good, gain used 0 dB, sent at most 32349 of 32767, longest part 169 us, guard expiries 0, no DART fault.
+- Rehearsal R1, music with the mute on at -95.5 dB: first reading good; three pauses and two sounds of Windows played as listed; the guard script gave its sign all the time.
+- 08:26:07Z second reading of R1: state=LOCKED, volume=0xffffffff, so the kit stopped. CAUSE, kit: the reading was taken after the end of the list, where the music stays paused after the sounds of Windows and the stream is closed (RUN=6, PAUSE=6). LOCKED with an unknown volume is the rest state of the driver. In the same receipts doubts, strikes, gaps, rests, faults and late copies are 0.
+- NOT TESTED: the end of R1, R2, and the two reactions of the guard script (the Mac silent, a level above the step).
+- The simulation missed it because its stand-in played on after the list. Corrected: the second reading has a fixed place between the last pause and the sounds of Windows, and the stand-in closes the stream in a pause; the old kit now fails in the simulation at the same check, one reading earlier.
+- WAY BACK PASS at 08:28:25Z: 0.1.28.30 alone in the store, muted, SpeakerProtection 0, session end 08:29:00Z.
+- NEXT: the corrected kit under a new seal needs a new release line of the architect; stage B is not released. Evidence: EXP3453-vis/evidence/lf34b.
