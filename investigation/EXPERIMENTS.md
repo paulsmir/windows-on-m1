@@ -116104,3 +116104,12 @@ EXP3453 HARDWARE BEFORE 2026-12-31T11:01:44Z, stage B (with sound), KIT-LF34B d8
 - Steps of SPEAKER_BENCH_LIMITER_FIRST.md e22bd516: music -40 dB with three pauses, tone and music -30 dB; tone and music -27 dB; tone and music -24 dB with three sounds of Windows; then the way back to 0.1.28.30 by itself.
 - Failure: anything rough, crackling or buzzing, a tone that gets louder from step to step, a register other than ordered, LEVEL CHECK not PASS, a standstill above 30 ms or with a count beside it, any protection count, a Windows reset. Then mute, receipts, way back, no second try.
 - Recovery: way back of the kit to 0.1.28.30, muted, SpeakerProtection 0. Evidence: EXP3453-vis/evidence/lf34b.
+
+EXP3453 HARDWARE ACTUAL 2026-12-31T12:18:29Z, stage B (with sound), KIT-LF34B d892c2c2dbf61b23, 11:01Z to 12:18:15Z. VERDICT: CONFIRMED by the receipts at all steps, B PASS and BACK PASS; the answers of the owner to the last music at -24 dB are still open and follow in a NOTE.
+- Sound: music -40 dB 11:18:32Z, tone -30 dB, music -30 dB 11:22:29Z, tone -27 dB 12:03:31Z, music -27 dB 12:04:59Z, tone -24 dB 12:12:10Z, music -24 dB 12:13:35Z with three sounds of Windows. An own yes of the owner before each of the three groups.
+- The owner after -40 and -30 dB: clean. After -27 dB: a little louder, everything was good.
+- Tone: RECORDING GOOD at -30 dB; LEVEL CHECK PASS at -27 and -24 dB. Voltage against the tone at -30 dB +1.5 percent on both sides at both levels, as the sample ratio 32767 to 32278 gives; impedance within 0.2 percent; harmonics of the current at most 0.09 percent.
+- Limiter: gain used at most 3.0 dB at -27 and 6.0 dB at -24, most it took away 2.9 and 5.9 dB, largest sample sent 32767, amplifier register 0x3c at all steps from -30 dB up.
+- Protection: doubts, strikes, gaps, copied too early, overwritten, place not sure, past the lease, guard expiries and DART faults 0. Windows reset 0.
+- Reports: Windows stood still once for 30 ms in the music at -40 dB (M0-2), nothing beside it. Longest part 209 us in the music at -30 dB, 183 us at -27, 56 us at -24.
+- STATE: 0.1.28.30 runs again and is alone in the store, muted, SpeakerProtection 0. Evidence: EXP3453-vis/evidence/lf34b.
