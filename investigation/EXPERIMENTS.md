@@ -116120,3 +116120,11 @@ EXP3453 HARDWARE BEFORE 2026-12-31T12:23:56Z, stage V30 of KIT-REST30 b615fc4f28
 - Steps: muted gate, three tones of 60 Hz at -30 dB, music up to -30 dB with the restart; an own yes of the owner naming -30 dB for each part.
 - Failure: above 120 mV, any protection count, a harsh sound, a hang at the restart. 80 to 120 mV is a report. Recovery: mute, receipts, way back; after the restart a launch from the Mac with chain3454.sh.
 - Evidence: EXP3453-vis/evidence/rest30.
+
+EXP3453 HARDWARE ACTUAL 2026-12-31T13:13:08Z, stage V30 of KIT-REST30 b615fc4f28e7fc0d, 12:24Z to 13:12:42Z. VERDICT: CONFIRMED, V30 PASS. The owner at the machine, an own yes for each part (Да; Да, можно). Whether there was a bang at the restart is asked, the answer follows in a NOTE.
+- Part 1, three tones of 60 Hz at -30 dB, each cut off: three starts, two of them 74 and 100 ms after the last playing. Highest voltage at a start 39.1 mV, limit 120, below 80 closes the point. The owner: clean.
+- The amplifier level at the starts was 0x64 and 0x78, not -30 dB: the driver ramps up at every start.
+- Part 2, own music, slider from -60 to -30 dB in five steps, at the top from 13:11:16Z; ordinary restart of Windows under it at 13:12:31Z, Windows down after 10 s, no bugcheck.
+- Receipts: doubts, strikes, gaps, past the lease, lost grants, boundaries lost and DART faults 0; level not known 0 of 2147 blocks; copied too early 0. Reports: longest part 125 us, one of 22260 above 100 us; timer 974 us.
+- The boot ends here after 13 h 50 min with one ordinary PSCI reset, the first of the boot. Next: EXP3454 with chain3454.sh, no sound.
+- Evidence: EXP3453-vis/evidence/rest30.
