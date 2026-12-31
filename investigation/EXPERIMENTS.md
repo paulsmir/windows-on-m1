@@ -116028,3 +116028,5 @@ EXP3453 HARDWARE ACTUAL 2026-12-31T07:40:26Z, silent run of the limiter package 
 - Copied too early 0 in every music reading, level not known 0, too late, empty, overwritten 0. Windows stood still under the load of step 2: 66 and 55 times, longest 30 ms (report), 0 without load.
 - L6: counts from 0 after the restart, next start plays.
 - Evidence: evidence/lim33. Not shown: protection by voltage and current, sleep with gain, how it sounds. 0.1.34.30 is not released.
+
+EXP3453 NOTE 2026-12-31T07:42:04Z: ruling of the architect on the failed line of step 4 of the silent limiter run: accepted, the tone peaks at 32278, so 6 dB of gain needs 5.87 dB taken away; the line of the sheet was written for 32767. The silent run counts as passed. The entry above stays as written.
