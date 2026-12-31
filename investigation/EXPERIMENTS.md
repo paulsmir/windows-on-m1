@@ -116311,3 +116311,9 @@ EXP3455 HARDWARE BEFORE 2026-12-31T21:23:00Z KIT-MUSIC35 7d9a91d16325c428 stage 
 - WHY THIS HYPOTHESIS: BACK PASS at 21:22:07Z shows 0.1.35.30 alone, -60.00 dB, muted, protection 1, receipts 0; the same rehearsal passed at 17:51:46Z in this state.
 - Expected: PREP PASS, all readings good, guard reactions right, end -60 dB muted. Failure: any stop or refusal. No second try without the architect. Muted throughout; PLAY is not part of this run.
 - Recovery: the kit mutes and takes the speakers away after a stop; then protection 0 and report. Evidence: EXP3455-vis/evidence/music35, gomusic35-PREP.out. The mark of the second PREP is kept as stage-PREP.174700Z.
+
+EXP3455 HARDWARE ACTUAL 2026-12-31T21:28:19Z KIT-MUSIC35 7d9a91d16325c428 stage PREP, third time: PASS at 21:27:59Z.
+- Six readings GOOD, 0 of 24996 parts above 100 us, longest 99 us; watch lost 0, 67 readings; amplifiers left 37.2 degrees, right 29.6 to 30.2; protection fault 0; register 0xc8 while the stream ran.
+- The four guard reactions came as wanted: link lost, level above, wrong step, hand. m1n1: denials 1 unchanged, expiries 0, violations 0. No reset.
+- End: 0.1.35.30, slider -60 dB, muted, protection 1, receipts 0. Verdict: confirmed, muted only. PLAY still needs the presence of the owner and the own yes for each part, in this boot and with no change of the driver.
+- Evidence: EXP3455-vis/evidence/music35, gomusic35-PREP.out.
