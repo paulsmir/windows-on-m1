@@ -116142,3 +116142,10 @@ EXP3454 HARDWARE ACTUAL 2026-12-31T13:18:30Z, start after the restart under musi
 - What follows for sound at every start: only the first start after an install is at -60 dB and muted. Every later start comes back as the owner left it.
 - Muted by the bench afterwards (confirmed=1), SpeakerProtection 0, no speaker endpoint. 0.1.28.30 stays installed; the stage BACK to 0.1.23.40 is not run until the architect decides.
 - Evidence: EXP3454-vis/evidence/rest30.
+
+### EXP3454 NOTE 2026-12-31T15:01:02Z: guest disk space, ten old test folders deleted with the owner's yes
+
+The owner was asked once whether ten named folders on the guest's C: may be deleted for good, and answered: Можно.
+Deleted at 15:00:50Z, by full literal path under the guest user's folder: P2COLD, P2LIM, P2DRAW, P2LOCK2, DISKC, EXP3341, EXP3283, EXP3272t, P2STALL/run-984729576, P2STALL/run-2792926792. Before it: all ten present, no links inside, no process using them.
+C: free 5285 MB before, 7463 MB after. The checked copies stay on the Mac in .local/experiments (rescue archives in GUEST-RESCUE-20261231); two files of EXP3272t were not copied, as told to the owner.
+P2-watch.cmd still names P2STALL, and P2STALL, its watch.ps1, P2-record.cmd and the task P2stallWatch are present. The game itself was not started. Three old on-demand tasks (EXP3341desk, EXP3341tr, P2coldTrace) now point at deleted scripts; left as they are.
