@@ -116186,3 +116186,11 @@ EXP3454 HARDWARE ACTUAL 2026-12-31T15:17:04Z, stage IN (muted), third run, KIT-D
 - First look before any command to the volume: speakers there, -60.00 dB, muted, amplifiers down. Windows gives the slider -96 to -24 dB in steps of 0.5. Driver: calls=0 requestedCdB=-6000 ceiling -3000.
 - Guard: violations 0, link faults 0, expiries 0. No reset. Left muted, protection 1. STANDING.json is still the old one; the first start of the new set is EXP3455.
 - Evidence: EXP3454-vis/evidence/daily35.
+
+EXP3455 HARDWARE BEFORE 2026-12-31T15:18:15Z:
+First start of the set with sound at every start, launched in standing mode. m1n1 5c1aa06e (swap split) + Mu MUWLANAUDSPK002 6952e63b, AP GPIO filter on, GPU 30.0.3140.0, AppleAudio 0.1.35.30 (d2b3ef5f) put in by KIT-DAILY35, SpeakerProtection 1. No sound is played by this start.
+SINGLE VARIABLE: the set is the standing one, STANDING.json is written from STANDING-sound.DRAFT.json. HYPOTHESIS: Windows starts with the speakers there and muted, as they were left before the restart.
+WHY THIS HYPOTHESIS: 1. EXP3454 brought level and mute back as they were at the restart; 2. the same m1n1, Mu and GPU package started in EXP3452 to EXP3454; 3. the driver file is byte for byte the one of EXP3453 stage B.
+WINDOWS CONTRACT / AGX-ASAHI CONTRACT / TRANSLATION: unchanged. WHAT IS STILL UNKNOWN: whether the protection on at the start of Windows keeps the mute, and the first start in standing mode with this pair.
+STOP: not muted, a reset, a bugcheck, another driver. RECOVERY: STANDING.json of before goes back by itself; then KIT-DAILY35 BACK, or wayback3137.sh for the whole set.
+- Launcher launch-kbd3455.sh sha256 6b6ec924ec1619f1 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 5c1aa06eb68fd809eda711bff2d7968879e7412e8a929894d96326b90cabd9f4; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD aa2837ac5.
