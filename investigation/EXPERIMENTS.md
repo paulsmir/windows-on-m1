@@ -116264,3 +116264,11 @@ EXP3455 HARDWARE BEFORE 2026-12-31T17:46:46Z KIT-MUSIC35 7d9a91d16325c428 stage 
 - WHY THIS HYPOTHESIS: the same file passed it two hours ago in the same boot; the way back read back its sum, level, mute and values.
 - Expected, failure and recovery as in the BEFORE of 15:58:14Z. A lost grant is looked at with special care because of the stop of 0.1.36.95.
 - Launch: gomusic35.sh PREP with BOOT=EXP3455-vis XB=0. Evidence: EXP3455-vis/evidence/music35.
+
+EXP3455 HARDWARE ACTUAL 2026-12-31T17:52:07Z KIT-MUSIC35 7d9a91d16325c428 stage PREP, second time. VERDICT: hypothesis CONFIRMED, PREP PASS 17:51:46Z. Nothing was audible, the mute of Windows was on throughout.
+- Six steps up to -24 dB, muted at each. Five readings GOOD: gain 0 dB, register 0xc8, standstills, too early, overwritten, place not sure 0. Parts up to 157 us, 2 of 24064 above 100 us, a report; the first rehearsal had up to 89 us.
+- Watch: lost 0, 65 readings. The refused grant of KIT-STAND36 did not come again: denials of m1n1 1 before and after, violations 0, link faults 0, expiries 0.
+- Amplifiers: left 37.1 to 37.4, right 29.6 to 30.4 degrees. The four reactions of the guard as wanted.
+- End: 0.1.35.30, -60.00 dB (the end level of this stage, not the -40 dB of before), muted, SpeakerProtection 1, SpeakerReceipts 0. No reset.
+- Next: stage PLAY only with the own yes of the owner for each part, in this boot and with no change of driver. The question whether the standing package can keep the amplifiers on after a quick stop and start is open with the audio line.
+- Evidence: EXP3455-vis/evidence/music35, gomusic35-PREP.out.
