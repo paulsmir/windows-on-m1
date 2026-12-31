@@ -116295,3 +116295,13 @@ EXP3455 HARDWARE BEFORE 2026-12-31T20:50:38Z KIT-STAND37 f1db3a92654dd2b104751da
 - Expected: S0, S1 with LOW_TIME 0 and 12 to 15 silences, S2, S3, S4 with amps_down=unknown and exit 3, BACK. Failure: a failed line or a stop of the page; after a stop the way back runs by itself.
 - Recovery: 0.1.35.30 by stage BACK, -60 dB, muted, protection 1, receipts 0. If it does not pass: muted, protection 0, report. After a reset of Windows nothing is touched, dump first.
 - Launch: gostand37.sh with BOOT=EXP3455-vis XB=0. Evidence: EXP3455-vis/evidence/stand37, gostand37.out.
+
+EXP3455 HARDWARE ACTUAL 2026-12-31T21:22:33Z KIT-STAND37 f1db3a92654dd2b1 stage ALL: PASS. S0, S1, S2, S3, S4 and BACK PASS, no failed line, nothing left unjudged. 20:51:21Z to 21:22:18Z, about 31 minutes. No reset, no blue screen.
+- S1: 15 of 15 standstills made, 12 faded into silence, 238 silent parts, longest standstill 220 ms, releases 16, grants 16, drops 16, LOW_TIME 0. In the first try with 0.1.36.95 it was 17, 16, 17 and LOW_TIME 1. A whole lap the same 9: a report.
+- S2: 5 minutes loud, ten pauses, quiet titles: faded 0, late but back 0, whole lap the same 0; 0 standstills; longest part 85 us; watch lost 0, 353 readings.
+- S3: 5 minutes of load: faded 0, late but back 0, whole lap the same 0; Windows stood still 60 times, longest 30 ms; 2 of 87192 parts above 100 us, longest 192 us (report); watch lost 0, 205 readings.
+- S4 with SpeakerReceipts 0: the small receipt was the same twice during the music, the music moved from 44.8 to 64.8 s; after it sounds=1, too_early=0, trouble=0; spk mute said amps_down=unknown with exit 3; after a restart SPK STATE BEFORE equals the last SPK STATE.
+- lateFixed 0 and L_LATE 0 in every reading. m1n1: denials 1 before and after, expiries 0, violations 0, link faults 0.
+- Register 0xc8 in every reading of S0 to S3, no gain used. End: 0.1.35.30 alone in the store, -60.00 dB, muted, confirmed=1, amps_down=1, protection 1, receipts 0.
+- Verdict: confirmed on the machine, silent only. One run of S1, so rare refusals are not excluded. That the finer clock is the cause of the zero is consistent with this run, not proven by it alone. Nothing audible was tested.
+- Evidence: EXP3455-vis/evidence/stand37, gostand37.out. Next: the muted rehearsal of KIT-MUSIC35 again, because the driver was changed and brought back.
