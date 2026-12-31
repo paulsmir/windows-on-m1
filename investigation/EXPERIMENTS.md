@@ -116235,3 +116235,14 @@ EXP3455 HARDWARE ACTUAL 2026-12-31T16:50:32Z KIT-MUSIC35 7d9a91d16325c428 stage 
 - End 16:50:15Z: -40.00 dB, muted, SpeakerReceipts 0, SpeakerProtection 1; m1n1 guard violations 0, link faults 0, expiries 0. No reset.
 - Next: the same stage on another day, with a new own yes of the owner. Tonight no further ask (word of the architect).
 - Evidence: EXP3455-vis/evidence/music35, gomusic35-PLAY.out.
+
+EXP3455 HARDWARE BEFORE 2026-12-31T17:36:19Z KIT-STAND36 stage ALL: silent run of AppleAudio 0.1.36.95 in the running boot EXP3455-vis. Seal fec48126b22184a5, page STAND36.md a3cdb214c6c002ef, sheet SPEAKER_BENCH_STANDSTILL.md 506487d3f9815344 (commit d33a8c769), released by the architect 2026-12-31T17:35:52Z for this seal.
+- Base: m1n1 5c1aa06e, Mu 6952e63b, GPU 30.0.3140.0, AppleAudio 0.1.35.30 (.sys 92abc6d8200ea433), -40.00 dB, muted, SpeakerProtection 1, SpeakerReceipts 0. Recovery artifact: the package 0.1.35.30, SHA256SUMS d2b3ef5fc17f5c88.
+- Single variable: the driver package, 0.1.35.30 to 0.1.36.95 (SHA256SUMS 0e88a300c2cb1d81, .sys 4a83d41e26eaaa49, commit 9367b823c5969c4f957256dbfee7481fc3ca9d61). It is a test build with the amplifiers at -95.5 dB at most; every step is muted.
+- Hypothesis: when Windows does not write in time, the driver fades to silence and does not play the old lap again; with music and pauses it never does so without need.
+- WHY THIS HYPOTHESIS: 1. a short distortion was heard under heavy load and 0.1.33.95 counted 121 standstills of up to 30 ms in ten minutes of that load (EXP3453); 2. the host tests of the commit show the old lap without the change and silence with it, full run green (347 tests, 4 skipped); 3. nothing else differs in the way of the sound.
+- Expected: S1 15 of 15 standstills, 12 to 15 silences; S2 and S3 the three bold counts 0; register 0xc8 and gain 0 dB throughout.
+- Failure: any line of the list Stops of the page: mute, receipts, way back by the wrapper. A failed line without a stop: the run goes on. No second try tonight. If the way back does not pass: muted, protection 0, report. After a reset of Windows nothing is touched.
+- Unknown before the run: the command stand of the player has never run on a real device.
+- Launch: gostand36.sh with BOOT=EXP3455-vis XB=0 KS=fec48126b22184a5. Model 87 of 87. CHECK passed 17:36:08Z: AC, battery 97 percent, C: 7474 MB free, nobody uses the speakers. Evidence: EXP3455-vis/evidence/stand36, gostand36.out.
+- Also noted: no music ran in the stage PLAY of KIT-MUSIC35 (ACTUAL above); its stage mark is renamed with the time before the next PREP, nothing is deleted.
