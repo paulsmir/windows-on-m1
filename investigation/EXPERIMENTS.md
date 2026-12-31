@@ -116177,3 +116177,6 @@ EXP3454 HARDWARE ACTUAL 2026-12-31T15:14:32Z, stage IN (muted), second run, KIT-
 - Guard: violations 0, link faults 0, expiries 0. No reset. State: 0.1.28.30 alone, muted, protection 0, STANDING.json not touched.
 - One restart of this muted step has been used; the next one is the second and last without a new question.
 - Evidence: EXP3454-vis/evidence/daily35-in2.
+
+EXP3454 HARDWARE BEFORE 2026-12-31T15:15:34Z, stage IN (muted), third and last run, KIT-DAILY35 1a6bb12d28691264, released by the architect. Same boot, same single variable, hypothesis, failure and recovery as in the BEFORE of 74af4bb3a6f7a670; the top of the slider is read from Windows, -24 dB wanted. A further stop goes to the architect, no further try.
+- Checked before it against real records: the look of chainsound.sh 7bb318f237c022f2 accepts the status of 15:09:13Z; the package guard accepts the draft 070df5f35290a42f in standing mode, before and after; the checks of the start read no audio receipt.
