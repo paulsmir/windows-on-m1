@@ -116055,3 +116055,10 @@ EXP3453 HARDWARE BEFORE 2026-12-31T07:50:46Z, part A (muted) of SPEAKER_BENCH_LI
 
 EXP3453 NOTE 2026-12-31T08:07:25Z: correction to the BEFORE of part A (muted) above: KIT-LF34 8d8b2e02ccdcb608 is void and never ran. The audio line replaced the player folder (ring_pattern.py added, SHA256SUMS b439aabac63b2d410d6ccde58dfec5b4149b28fa96234dd173b2c2e32b6e5b09 in place of 70dd90f1; spk.exe, judges and decoder unchanged), so the pinned sum no longer fitted.
 - New seal 28b090046c615768, one file differs (pins34.sh, that one sum). Accepted by the architect for part A, muted, once; the release file names the new folder. Six simulated cases (good, register, gate, install, gain, no release) behave as wanted. The rest of the BEFORE stands, start command with KS=28b090046c615768.
+
+EXP3453 HARDWARE BEFORE 2026-12-31T08:14:52Z, stage PRE (muted) of KIT-LF34B 2e61f9a7831b7394, in place of the run of KIT-LF34 planned for 08:20Z (order of the architect, saves one install; KIT-LF34 stays unused). Same boot, m1n1 5c1aa06e, Mu 6952e63b, GPU 30.0.3140.0, not the standing package. Starts at 08:20Z if Pavel has not written before.
+- SINGLE VARIABLE: the audio package 0.1.34.30 in place of 0.1.28.30, sums as in the BEFORE of part A, player folder b439aaba.
+- PRE = part A as in that BEFORE, then every script of the audible part once, mute on and slider at -95.5 dB: music with three pauses and two sounds of Windows, music again, and two reactions of the guard script: the Mac silent for 40 s, and a level of -60 dB set while muted, each must give a mute. Nothing audible.
+- HYPOTHESIS: as for part A; and the scripts work in Windows as in the simulation (85 cases as wanted). After a pass the package stays installed, muted, SpeakerProtection 0, ready for the audible stage B, which needs an own yes of Pavel for each level.
+- FAILURE: any line not as on the sheet dd014044, a script that does not do its part, a reset. RECOVERY: the kit goes back to 0.1.28.30 muted by itself, except after a reset. Then stage B is not released.
+- Start: BOOT=EXP3453-vis XB=0 KS=2e61f9a7831b7394 python3 KIT-SPKSIM/stlf34b.py PRE. Evidence: EXP3453-vis/evidence/lf34b.
