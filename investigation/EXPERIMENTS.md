@@ -116157,3 +116157,12 @@ EXP3454 HARDWARE BEFORE 2026-12-31T15:02:07Z, stage IN (muted, nothing is played
 - WHAT IS STILL UNKNOWN: whether the everyday INF gives these values on the machine.
 - EXPECTED: DAILY35 IN PASS. FAILURE: not muted at the first look, another package or value, a reset. RECOVERY: stage BACK to 0.1.28.30, by itself after a stop without a reset; then the standing pair 750619fa + 170a91b4.
 - START: stdaily35.py CHECK, then IN. EVIDENCE: EXP3454-vis/evidence/daily35. The first start of the new set follows as EXP3455 with its own BEFORE.
+
+EXP3454 HARDWARE ACTUAL 2026-12-31T15:07:22Z, stage IN (muted) of KIT-DAILY35 74af4bb3a6f7a670. VERDICT: INCONCLUSIVE, stopped at 15:03:40Z by a mistake of the kit; the way back ran by itself, BACK PASS 15:05:29Z. Nothing was played.
+- AppleAudio 0.1.35.30 was in, device OK, the running file 92abc6d8. It gave ADDSTEP 302, status 0, D0STEP 499, status 0. The kit wanted ADDSTEP 301.
+- The mistake: 301 is the last start step with the protection off. device.c at 196d51ed3 writes 302 when the speakers are added as well, which needs the protection on. The INF of this package turns it on, every earlier package of this line was put in with it off. 166 saved decodes of EXP3453 also show 302 with status 0.
+- The simulation had 301 written in as a fixed text, so it could not find this. It now follows the protection value; the old kit stops in it at the same place as on the machine.
+- Receipt saved before the way back: calls=0 requestedCdB=-6000 ceiling -3000 muted=1, of this start. Guard: violations 0, link faults 0, expiries 0. No reset, no new driver doubt.
+- State: 0.1.28.30 alone, muted, protection 0. STANDING.json not touched.
+- Correction: the kit now demands exactly 302 for 0.1.35.30 and 301 for the package of the way back; new seal f4f5edb8726a3d30, one line of head.sh differs. 39 simulated cases as wanted, a package without the speakers (301) stops. First of at most two restarts of this muted step.
+- Evidence: EXP3454-vis/evidence/daily35-in1.
