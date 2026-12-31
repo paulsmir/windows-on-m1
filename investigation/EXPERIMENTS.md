@@ -116084,3 +116084,8 @@ EXP3453 HARDWARE ACTUAL 2026-12-31T08:46:41Z, stage PRE (muted), second run, KIT
 - WAY BACK PASS at 08:45:54Z: 0.1.28.30, muted, SpeakerProtection 0.
 - RULING of the architect 08:44Z: this count is a report while there are at most 5 in one piece of music and none is longer than 40 ms, else a stop; the wrong moment is old sound of the same stream below the ceiling. All other lines stay stops.
 - Evidence: EXP3453-vis/evidence/lf34b-36175983.
+
+EXP3453 HARDWARE BEFORE 2026-12-31T09:14:26Z, stage PRE (muted), third run, KIT-LF34B d892c2c2dbf61b23, accepted by the architect. Same boot, same single variable, hypothesis, failure and recovery as in the BEFORE of 2e61f9a7831b7394.
+- The sheet is now SPEAKER_BENCH_LIMITER_FIRST.md e22bd5168249f736f6cdc0a7deacffd803a86a61ea64a832961a09af8c50f7ee, one line changed against dd014044: Windows standing still in the middle of its sound is a report with a longest of at most 30 ms and copied too early, overwritten and place not sure all 0, else a stop. This replaces the ruling with 5 and 40 ms in the ACTUAL above. Reason of the audio line: 474 simulated runs with 30 ms had no wrong frame, from 50 ms on all had.
+- Changed in the kit against 361759837460a3e3: that line in the judge, for music and tones, the pin of the sheet, and a stop when one piece has a standstill in one reading and place not sure in another. Simulated cases as wanted.
+- Evidence: EXP3453-vis/evidence/lf34b; the runs before are in lf34b-2e61f9a7 and lf34b-36175983.
