@@ -116305,3 +116305,9 @@ EXP3455 HARDWARE ACTUAL 2026-12-31T21:22:33Z KIT-STAND37 f1db3a92654dd2b1 stage 
 - Register 0xc8 in every reading of S0 to S3, no gain used. End: 0.1.35.30 alone in the store, -60.00 dB, muted, confirmed=1, amps_down=1, protection 1, receipts 0.
 - Verdict: confirmed on the machine, silent only. One run of S1, so rare refusals are not excluded. That the finer clock is the cause of the zero is consistent with this run, not proven by it alone. Nothing audible was tested.
 - Evidence: EXP3455-vis/evidence/stand37, gostand37.out. Next: the muted rehearsal of KIT-MUSIC35 again, because the driver was changed and brought back.
+
+EXP3455 HARDWARE BEFORE 2026-12-31T21:23:00Z KIT-MUSIC35 7d9a91d16325c428 stage PREP, third time: the muted rehearsal again, same boot EXP3455-vis, same seal, nothing changed in the kit.
+- Reason: KIT-STAND37 exchanged the audio driver and brought 0.1.35.30 back, so the PASS of 17:51:46Z no longer covers the running driver. Architect: PREP after BACK PASS, his line of 15:57:41Z covers it.
+- WHY THIS HYPOTHESIS: BACK PASS at 21:22:07Z shows 0.1.35.30 alone, -60.00 dB, muted, protection 1, receipts 0; the same rehearsal passed at 17:51:46Z in this state.
+- Expected: PREP PASS, all readings good, guard reactions right, end -60 dB muted. Failure: any stop or refusal. No second try without the architect. Muted throughout; PLAY is not part of this run.
+- Recovery: the kit mutes and takes the speakers away after a stop; then protection 0 and report. Evidence: EXP3455-vis/evidence/music35, gomusic35-PREP.out. The mark of the second PREP is kept as stage-PREP.174700Z.
