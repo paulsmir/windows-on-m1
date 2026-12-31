@@ -116045,3 +116045,10 @@ EXP3453 HARDWARE BEFORE 2026-12-31T07:43:03Z, visit V30 with KIT-REST30 b615fc4f
 - Recheck of all 26 judged readings in evidence/lim33: two parts in each, registers never below 0xbf, readFail=0, faults=0. No verdict of the silent run changes.
 - Fixed in KIT-LF34 (seal 8d8b2e02ccdcb608, part A of SPEAKER_BENCH_LIMITER_FIRST.md, muted, 0.1.34.30). 77 simulated cases behave as wanted. The kit has not run on the machine.
 - The player folder 70dd90f1 has no ring_pattern.py, which its judges import. Part B cannot be judged from it. Reported to the audio line and the architect.
+
+EXP3453 HARDWARE BEFORE 2026-12-31T07:50:46Z, part A (muted) of SPEAKER_BENCH_LIMITER_FIRST.md dd014044 with KIT-LF34 8d8b2e02ccdcb608, same boot (m1n1 5c1aa06e, Mu 6952e63b, GPU 30.0.3140.0, not the standing package). Accepted by the architect, once; planned for 08:20Z, only if Pavel has not written before, else V30 goes first.
+- SINGLE VARIABLE: the audio package 0.1.34.30 (.sys 92abc6d8200ea43365808ccdbcc9849b8363f1b0474879d514fdf25d3a36924d, SHA256SUMS 6ec2ef40) in place of 0.1.28.30, player and decoder from the folder 70dd90f1. Muted from the first line to the last: endpoint mute and slider at -95.5 dB, no audible stage in the kit.
+- WHY THIS HYPOTHESIS: the silent build 0.1.33.95 from the same source passed every step in this boot; the simulation of this kit on its real receipts passes 77 cases.
+- HYPOTHESIS: the audible build comes up with ceiling -30 dB, top -24 dB, gain up to 6 dB, and a muted tone of 60 s runs with register 0xc8 on both sides, gain used 0 dB, refused 0 and every line of the sheet.
+- FAILURE: any line of steps 1 to 3 not as written: nothing is played, no second try. RECOVERY: mute, receipts, way back to 0.1.28.30 muted, 0.1.34.30 out of the store, SpeakerProtection 0; the kit does it by itself, except after a reset of Windows. Recovery image: 750619fa + 170a91b4 with 3137.
+- Start: BOOT=EXP3453-vis XB=0 KS=8d8b2e02ccdcb608 python3 KIT-SPKSIM/stlf34.py. Evidence: EXP3453-vis/evidence/lf34.
