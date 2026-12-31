@@ -116222,3 +116222,10 @@ EXP3455 HARDWARE ACTUAL 2026-12-31T16:03:53Z KIT-MUSIC35 7d9a91d16325c428 stage 
 - End: -60.00 dB, muted, SpeakerReceipts 0, SpeakerProtection 1, 0.1.35.30 runs, no reset.
 - Next: stage PLAY, only with the own yes of the owner for each part.
 - Evidence: EXP3455-vis/evidence/music35, gomusic35-PREP.out.
+
+EXP3455 HARDWARE BEFORE 2026-12-31T16:04:04Z KIT-MUSIC35 7d9a91d16325c428 stage PLAY, released by the architect 2026-12-31T15:57:41Z. Same boot, same base, same single variable (SpeakerReceipts for the time of the run).
+- Hypothesis: music at -24 dB on the slider stays within every limit of the page MUSIC35.md 82e61aa4f64e00d7, first for about 3 minutes with the rise, then for 30 minutes. New against EXP3453: more than 2.5 minutes in one go at -24 dB.
+- WHY THIS HYPOTHESIS: PREP passed 16:03:27Z on the same seal; three minutes at the same level passed at noon (EXP3453); the audio line calculates at most 1.6 degrees more in the coil.
+- Each part only after the own yes of the owner naming the level, younger than 10 minutes. Without an answer for 45 minutes the kit ends muted.
+- Expected: readings GOOD, gain at most 6 dB, register 0x3c, clean to the ear; end at -40 dB muted, protection 1, receipts 0. Failure and recovery as in the BEFORE of PREP; in the half hour a short stutter is a report.
+- Evidence: EXP3455-vis/evidence/music35.
