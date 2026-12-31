@@ -116089,3 +116089,11 @@ EXP3453 HARDWARE BEFORE 2026-12-31T09:14:26Z, stage PRE (muted), third run, KIT-
 - The sheet is now SPEAKER_BENCH_LIMITER_FIRST.md e22bd5168249f736f6cdc0a7deacffd803a86a61ea64a832961a09af8c50f7ee, one line changed against dd014044: Windows standing still in the middle of its sound is a report with a longest of at most 30 ms and copied too early, overwritten and place not sure all 0, else a stop. This replaces the ruling with 5 and 40 ms in the ACTUAL above. Reason of the audio line: 474 simulated runs with 30 ms had no wrong frame, from 50 ms on all had.
 - Changed in the kit against 361759837460a3e3: that line in the judge, for music and tones, the pin of the sheet, and a stop when one piece has a standstill in one reading and place not sure in another. Simulated cases as wanted.
 - Evidence: EXP3453-vis/evidence/lf34b; the runs before are in lf34b-2e61f9a7 and lf34b-36175983.
+
+EXP3453 HARDWARE ACTUAL 2026-12-31T09:24:17Z, stage PRE (muted), third run, KIT-LF34B d892c2c2dbf61b23, 09:14Z to 09:23:58Z. VERDICT: CONFIRMED, PRE PASS. Nothing audible, no Windows reset, no note about a driver value.
+- Part A PASS 09:18:27Z: 60 s of tone with the mute on, gain used 0 dB, sent at most 32349 of 32767, no DART fault.
+- R1 PASS 09:21:13Z: music with three pauses and two sounds of Windows. R2 PASS 09:22:19Z. Both muted at -95.5 dB; the guard script muted at the end of each. Windows stood still 0 times this time.
+- Reactions of the guard script: the Mac silent, mute at 30 s; level -60 dB set while -95.5 was ordered, mute in the same reading.
+- All readings good: doubts, strikes, gaps, rests, copied too early, overwritten, place not sure, past the lease and guard expiries 0. Reports: longest part 124 us in part A and 119 us in the music, one above 100 us in each.
+- STATE: 0.1.34.30 stays installed, muted, SpeakerProtection 0, so there is no speaker endpoint. Stage B is released by the architect for this seal and waits for Pavel and an own yes for each level.
+- Evidence: EXP3453-vis/evidence/lf34b.
