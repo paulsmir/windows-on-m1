@@ -116213,3 +116213,12 @@ EXP3455 HARDWARE BEFORE 2026-12-31T15:58:14Z KIT-MUSIC35 stage PREP: muted rehea
 - Failure: any line of the list Stop of the page. Then mute, receipts saved, SpeakerReceipts 0, SpeakerProtection 0, restart of the device, report. No second try with something changed.
 - Launch: gomusic35.sh PREP with BOOT=EXP3455-vis XB=0. Recovery: stage END on the word of the architect; the whole set back with wayback3137.sh.
 - Evidence: EXP3455-vis/evidence/music35. CHECK passed 15:58:03Z: battery 97 percent on AC, C: 7489 MB free, nobody uses the speakers.
+
+EXP3455 HARDWARE ACTUAL 2026-12-31T16:03:53Z KIT-MUSIC35 7d9a91d16325c428 stage PREP, muted rehearsal. VERDICT: hypothesis CONFIRMED, PREP PASS 16:03:27Z. Nothing was audible, the mute of Windows was on throughout.
+- Gate after the muted restart 15:59:11Z: top_cdb -2400, slider -96 to -24 dB. Slider up in six steps 15:59:42Z to 16:00:48Z, muted at each step. Five readings GOOD: gain 0 dB, register 0xc8, doubts and faults 0, standstills, too early, overwritten, place not sure 0, parts up to 89 us, DART no fault.
+- Amplifiers: start left 37.1 right 29.4, end left 37.4 right 30.4 degrees.
+- Guard of slider and mute: link lost after 30 s, level above, wrong step, moved by hand: all four as wanted. Watch: lost 0, 66 readings.
+- Speaker guard of m1n1 16:03:27Z: violations 0, link faults 0, expiries 0; covered_max 42918 us, covered_long 1: one per stream, as in EXP3453 (up to 49882 us, one more with each stream) and EXP3454 (42661 us).
+- End: -60.00 dB, muted, SpeakerReceipts 0, SpeakerProtection 1, 0.1.35.30 runs, no reset.
+- Next: stage PLAY, only with the own yes of the owner for each part.
+- Evidence: EXP3455-vis/evidence/music35, gomusic35-PREP.out.
