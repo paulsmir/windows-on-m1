@@ -116229,3 +116229,9 @@ EXP3455 HARDWARE BEFORE 2026-12-31T16:04:04Z KIT-MUSIC35 7d9a91d16325c428 stage 
 - Each part only after the own yes of the owner naming the level, younger than 10 minutes. Without an answer for 45 minutes the kit ends muted.
 - Expected: readings GOOD, gain at most 6 dB, register 0x3c, clean to the ear; end at -40 dB muted, protection 1, receipts 0. Failure and recovery as in the BEFORE of PREP; in the half hour a short stutter is a report.
 - Evidence: EXP3455-vis/evidence/music35.
+
+EXP3455 HARDWARE ACTUAL 2026-12-31T16:50:32Z KIT-MUSIC35 7d9a91d16325c428 stage PLAY. VERDICT: INCONCLUSIVE, nothing was played. The owner was asked once, 16:04:58Z, and gave no answer in 45 minutes; the kit ended muted by itself.
+- Gate with receipts on passed 16:04:53Z. No music stream was started, the mute was never taken away.
+- End 16:50:15Z: -40.00 dB, muted, SpeakerReceipts 0, SpeakerProtection 1; m1n1 guard violations 0, link faults 0, expiries 0. No reset.
+- Next: the same stage on another day, with a new own yes of the owner. Tonight no further ask (word of the architect).
+- Evidence: EXP3455-vis/evidence/music35, gomusic35-PLAY.out.
