@@ -116279,3 +116279,8 @@ EXP3455 NOTE 2026-12-31T18:05:56Z to the ACTUAL of KIT-STAND36 fec48126b22184a5:
 - LOW_TIME: m1n1 wants the line low for 10 ms; the driver waits as long, but on a clock that moves in steps, so it can ask too early. The line lost grant=1 is a wrong label by the audio line, no grant that played was lost.
 - The standing package 0.1.35.30 has the same code: after a quick stop and start a request can be refused there too. The driver asks again; usual delay about 50 ms, up to 1.7 s in the model of the audio line for many short sounds in a row. Not measured on the machine.
 - Open: a corrected player and driver need the word of the architect. The music visit is on hold until then. No rule of a sealed kit is changed.
+
+EXP3455 NOTE 2026-12-31T18:06:23Z KIT-STAND36 S1, reading of the architect: the rule of silence worked; the stop came from the count of the player; cause by the audio line. The refusal is observed, the step of the clock as its reason is concluded from a model, not measured.
+- The next silent package carries the fixes, S0 to S3 run again with it, KIT-STAND36 is the base of its kit.
+- KIT-MUSIC35 7d9a91d16325c428: the hold is lifted, the line for PLAY is valid again. It needs the own yes of the owner for each part, in this boot, with no change of driver since the PREP of 17:51:46Z.
+- If PLAY stops with amps_down=0 while the receipt says granted=False, hard=False, dropsFailed=0 and page LOW, it is this fault of the count: a stop, a report, no second try without the architect.
