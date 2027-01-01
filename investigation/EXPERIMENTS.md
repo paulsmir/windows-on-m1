@@ -116356,3 +116356,16 @@ EXP3455 HARDWARE ACTUAL 2026-12-31T21:28:19Z KIT-MUSIC35 7d9a91d16325c428 stage 
 - Expected: RESULT PART 1 PASS, then the half hour PASS. Failure: any stop of MUSIC38.md, a sound that is harsh, or the word stop of the owner.
 - Recovery: BACK by itself to 0.1.35.30, muted.
 - Evidence: EXP3455-vis/evidence/music38, gomusic38-PLAY.out.
+
+## EXP3455 ACTUAL 2027-01-01T19:49:52Z: KIT-MUSIC38 stage PLAY passed, both parts, with sound
+
+- Start 2027-01-01T19:11:05Z, PLAY PASS 19:49:19Z, rc 0. Kit 694e27b8295c8aa3, driver 0.1.38.30, same Windows boot as PREP; the kit restarted the audio device by itself at the begin and at the end (receipts 1, then 0), as planned.
+- Part 1: the owner's own yes for three minutes up to -24 dB. Open 19:12:36Z, steps -60, -50, -40, -35, -30, -27, -24 dB (from 19:13:55Z), muted 19:15:40Z. RESULT PART 1 PASS 19:16:15Z. The owner: the music sounded clean.
+- Part 2: the owner's own yes for half an hour up to -24 dB with a possible short stutter. Open 19:17:15Z, -24 dB from 19:18:12Z, muted 19:48:19Z (1802 s after the rise). RESULT HALF AN HOUR PASS 19:48:49Z. All readings GOOD. The owner's word on this part is still asked.
+- Over both parts: Windows stood still 0 times, faded out 0, parts with silence 0, too early 0, overwritten 0, place not sure 0. So no silence was heard because none was needed; the answer to a standstill was not exercised with open sound.
+- Longest part 127 us, 3 of 414890 above 100 us (report). Refusals LOW_TIME 0, doubts 0, faults 0. Amplifiers left 36.9 and right 30.1 degrees at the end, +0.9 and +1.4 against before the music.
+- m1n1: page DENIALS 1 and DENY LOW_TIME 1 at begin and at end, no growth; violations 0, link faults 0, expiries 0. No reset of Windows.
+- End: 0.1.38.30 runs, slider -40 dB, muted, protection 1, receipts 0, C: 7053 MB free at the start.
+- Verdict: confirmed for music at -24 dB over half an hour. Not shown: a level above -24 dB, and everyday use without the bench.
+- Next: the owner decides whether the new version may become the everyday one (kit for 0.1.39.30); without that yes BACK to 0.1.35.30, muted.
+- Evidence: EXP3455-vis/evidence/music38, gomusic38-PLAY.out.
