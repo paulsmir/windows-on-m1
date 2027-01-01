@@ -116385,3 +116385,13 @@ WINDOWS CONTRACT / AGX-ASAHI CONTRACT / TRANSLATION: unchanged. WHAT IS STILL UN
 EXPECTED: ADDSTEP 302, D0STEP 499, first look muted before any command, level -60 dB, read back 1 / 60 / 0, IN PASS; then SET PASS with STANDING.json 0b3e3837. FAILURE: anything else; BACK to 0.1.35.30 runs by itself, not after a reset of Windows.
 RECOVERY: KIT-DAILY39 BACK (0.1.35.30 and STANDING-sound-0135.json 070df5f3), or wayback3137.sh for the whole set. Evidence: EXP3455-vis/evidence/daily39.
 Released by the architect 2027-01-01 20:08 UTC; owner's yes to the new version at every start, without sound, with one restart, given in the bench chat just before this entry.
+
+### EXP3455 ACTUAL: KIT-DAILY39 stage IN passed (2027-01-01T20:19:23Z)
+
+- Start 20:17:12Z, IN PASS 20:18:59Z, rc 0. No sound was played. 0.1.38.30 out, 0.1.39.30 in as the only audio package, .sys df285f4ef5fab357.
+- First start: ADDSTEP 302, D0STEP 499, both status 0. Values read from the INF install, not written by hand: SpeakerProtection 1, SpeakerStartDb 60, SpeakerReceipts 0.
+- First look before any command: -60 dB, muted; first receipt requested -60 dB, muted 1; small receipt trouble 0, top -2400. Slider range -96 to -24 dB.
+- m1n1: page DENIALS 1 and DENY LOW_TIME 1 as before, violations 0, link faults 0, expiries 0. No reset of Windows, no blue screen. Display, SSH and storage alive.
+- End: -60 dB, muted, protection 1, receipts 0.
+- Verdict: confirmed. Next: stage SET, then the ordinary restart EXP3456.
+- Evidence: EXP3455-vis/evidence/daily39, godaily39-IN.out.
