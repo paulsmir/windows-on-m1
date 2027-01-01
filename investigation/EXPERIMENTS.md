@@ -116374,3 +116374,14 @@ EXP3455 HARDWARE ACTUAL 2026-12-31T21:28:19Z KIT-MUSIC35 7d9a91d16325c428 stage 
 
 - The owner: all clean and good, over the half hour at -24 dB, no stutter heard. This matches the counters (0 standstills, 0 silences).
 - The question had a second part, whether the new version may become the everyday one. The answer is taken as a yes to prepare it offline only; the install itself gets its own question.
+
+### EXP3455 BEFORE: KIT-DAILY39 stages IN and SET, AppleAudio 0.1.39.30 as the everyday version (2027-01-01T20:16:52Z)
+
+Boot EXP3455-vis keeps running: m1n1 5c1aa06e + Mu 6952e63b, GPU 30.0.3140.0 (standing package), AppleAudio 0.1.38.30 running, -40 dB, muted, protection 1. Kit seal d58fe020db1ecd80, wrapper godaily39.sh 49d8cb3624347eb1, draft of STANDING.json 0b3e3837fabf1e3e. Package AUDIO-SPK-0.1.39.30, SHA256SUMS 2975cbe1b807c3cc, .sys df285f4ef5fab357 (the same file as in 0.1.38.30).
+SINGLE VARIABLE: the audio package, 0.1.39.30 instead of 0.1.38.30; only INF values, catalog and version differ. No sound is played.
+HYPOTHESIS: the package starts by its own INF values with protection 1, at -60 dB and muted, receipts 0, without a value written by hand.
+WHY THIS HYPOTHESIS: 1. the same .sys played half an hour at -24 dB in this boot without a fault; 2. 0.1.35.30 with the same INF values started this way three times in EXP3454 (ADDSTEP 302, D0STEP 499); 3. the audio line read kit and driver source and agrees.
+WINDOWS CONTRACT / AGX-ASAHI CONTRACT / TRANSLATION: unchanged. WHAT IS STILL UNKNOWN: the first start of this INF on the machine.
+EXPECTED: ADDSTEP 302, D0STEP 499, first look muted before any command, level -60 dB, read back 1 / 60 / 0, IN PASS; then SET PASS with STANDING.json 0b3e3837. FAILURE: anything else; BACK to 0.1.35.30 runs by itself, not after a reset of Windows.
+RECOVERY: KIT-DAILY39 BACK (0.1.35.30 and STANDING-sound-0135.json 070df5f3), or wayback3137.sh for the whole set. Evidence: EXP3455-vis/evidence/daily39.
+Released by the architect 2027-01-01 20:08 UTC; owner's yes to the new version at every start, without sound, with one restart, given in the bench chat just before this entry.
