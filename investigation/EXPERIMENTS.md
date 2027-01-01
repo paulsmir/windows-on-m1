@@ -116369,3 +116369,8 @@ EXP3455 HARDWARE ACTUAL 2026-12-31T21:28:19Z KIT-MUSIC35 7d9a91d16325c428 stage 
 - Verdict: confirmed for music at -24 dB over half an hour. Not shown: a level above -24 dB, and everyday use without the bench.
 - Next: the owner decides whether the new version may become the everyday one (kit for 0.1.39.30); without that yes BACK to 0.1.35.30, muted.
 - Evidence: EXP3455-vis/evidence/music38, gomusic38-PLAY.out.
+
+## EXP3455 NOTE 2027-01-01T19:51:50Z: the owner's word on the half hour of KIT-MUSIC38
+
+- The owner: all clean and good, over the half hour at -24 dB, no stutter heard. This matches the counters (0 standstills, 0 silences).
+- The question had a second part, whether the new version may become the everyday one. The answer is taken as a yes to prepare it offline only; the install itself gets its own question.
