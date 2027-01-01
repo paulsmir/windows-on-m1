@@ -116401,3 +116401,11 @@ Released by the architect 2027-01-01 20:08 UTC; owner's yes to the new version a
 - STANDING.json names AppleAudio 0.1.39.30 now, sha256 0b3e3837fabf1e3e5503481679ff1012299ee618ee97919a03633e3d9b245609, read back. The set before is STANDING-sound-0135.json 070df5f3. Nothing in the machine was changed by this stage.
 - Verdict: confirmed. Next: the ordinary restart EXP3456 with chainday39.sh f17c7f2b741a5640.
 - Evidence: godaily39-SET.out.
+
+EXP3456 HARDWARE BEFORE 2027-01-01T20:20:55Z:
+First ordinary start with AppleAudio 0.1.39.30 as the everyday version, launched in standing mode. m1n1 5c1aa06e (swap split) + Mu MUWLANAUDSPK002 6952e63b, AP GPIO filter on, GPU 30.0.3140.0, AppleAudio 0.1.39.30 (2975cbe1) put in by KIT-DAILY39 in the boot before, SpeakerProtection 1. No sound is played by this start.
+SINGLE VARIABLE: the audio package of the set is 0.1.39.30 instead of 0.1.35.30; STANDING.json is written from STANDING-sound-0139.DRAFT.json. HYPOTHESIS: Windows starts with the speakers there, muted and at the level they were left.
+WHY THIS HYPOTHESIS: 1. the same .sys played half an hour at -24 dB in EXP3455 without a fault; 2. EXP3455 started the same way with 0.1.35.30 and kept level and mute; 3. only the INF values differ from 0.1.38.30, and they are those of 0.1.35.30.
+WINDOWS CONTRACT / AGX-ASAHI CONTRACT / TRANSLATION: unchanged. WHAT IS STILL UNKNOWN: the first start of Windows itself with this .sys (so far only restarts of the device).
+STOP: not muted, louder than left, a reset, a bugcheck, another driver, protection not 1, trouble in the small receipt. RECOVERY: STANDING.json with 0.1.35.30 goes back by itself; then KIT-DAILY39 BACK (OLD = boot of the install), or wayback3137.sh for the whole set.
+- Launcher launch-kbd3456.sh sha256 1bdc78e5419eda31 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 5c1aa06eb68fd809eda711bff2d7968879e7412e8a929894d96326b90cabd9f4; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 4edae5d1e.
