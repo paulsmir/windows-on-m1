@@ -116409,3 +116409,15 @@ WHY THIS HYPOTHESIS: 1. the same .sys played half an hour at -24 dB in EXP3455 w
 WINDOWS CONTRACT / AGX-ASAHI CONTRACT / TRANSLATION: unchanged. WHAT IS STILL UNKNOWN: the first start of Windows itself with this .sys (so far only restarts of the device).
 STOP: not muted, louder than left, a reset, a bugcheck, another driver, protection not 1, trouble in the small receipt. RECOVERY: STANDING.json with 0.1.35.30 goes back by itself; then KIT-DAILY39 BACK (OLD = boot of the install), or wayback3137.sh for the whole set.
 - Launcher launch-kbd3456.sh sha256 1bdc78e5419eda31 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 5c1aa06eb68fd809eda711bff2d7968879e7412e8a929894d96326b90cabd9f4; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 4edae5d1e.
+
+EXP3456 ACTUAL: the first ordinary start with AppleAudio 0.1.39.30 as the everyday version passed (2027-01-01T20:23:57Z)
+
+- Chain chainday39.sh f17c7f2b741a5640: begin 20:20:19Z, old boot ended 20:20:46Z, register inventory 0 mismatches, launch 20:21:03Z, Windows up 20:21:39Z, CHAINDAY39_END PASS 20:23:06Z. STANDING.json 0b3e3837fabf1e3e.
+- First look 20:21:44Z, before any command: -60.00 dB, muted; before the restart it was -60.00 dB, muted. Protection 1, receipts 0, small receipt trouble 0, top -2400. Second look 20:23:05Z the same.
+- Small receipt sounds=1: one stream ran muted after the start, longest part 73 us, 0 above 100 us, nothing late, empty or overwritten. The bench played no sound.
+- m1n1: DENY LOW_TIME 0, denials 0, violations 0, link faults 0, expiries 0. No reset of Windows, no blue screen, 0 events in the log check.
+- GPU 30.0.3140.0, keyboard, input, display, SSH by cable and by Wi-Fi alive. Known: ACPI APPL8900 install problem, old and normal.
+- Verdict: confirmed. The everyday set is 5c1aa06e + 6952e63b + 30.0.3140.0 + AppleAudio 0.1.39.30. Not shown by this start: open sound.
+- Way back: KIT-DAILY39 BACK with OLD=EXP3455-vis (0.1.35.30 and STANDING-sound-0135.json together), or wayback3137.sh for the whole set (both proved on the model only).
+- Next: the GravityMark pair 3140 against 3137, by the architect's order.
+- Evidence: EXP3456-vis, chainday39-3456.out.
