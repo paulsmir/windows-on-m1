@@ -116395,3 +116395,9 @@ Released by the architect 2027-01-01 20:08 UTC; owner's yes to the new version a
 - End: -60 dB, muted, protection 1, receipts 0.
 - Verdict: confirmed. Next: stage SET, then the ordinary restart EXP3456.
 - Evidence: EXP3455-vis/evidence/daily39, godaily39-IN.out.
+
+### EXP3455 ACTUAL: KIT-DAILY39 stage SET passed (2027-01-01T20:19:55Z)
+
+- STANDING.json names AppleAudio 0.1.39.30 now, sha256 0b3e3837fabf1e3e5503481679ff1012299ee618ee97919a03633e3d9b245609, read back. The set before is STANDING-sound-0135.json 070df5f3. Nothing in the machine was changed by this stage.
+- Verdict: confirmed. Next: the ordinary restart EXP3456 with chainday39.sh f17c7f2b741a5640.
+- Evidence: godaily39-SET.out.
