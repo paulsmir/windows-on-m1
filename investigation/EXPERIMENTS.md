@@ -116325,3 +116325,14 @@ EXP3455 HARDWARE ACTUAL 2026-12-31T21:28:19Z KIT-MUSIC35 7d9a91d16325c428 stage 
 - Model: the whole list on this seal ended 248 of 249. The wrong case was still40 (40 ms without silence in part 1): its expectation was from the rule before (a stop), the ordered rule is a report up to 40 ms. The expectation was corrected and that case alone was run again: right. The other 248 were not run again. The kit was not changed. Wrapper check 10 of 10.
 - The audio line said yes to this seal on the condition of a list without a wrong one; the architect took 248 + 1 as meeting it and released IN, PREP and PLAY.
 - Next: only when the owner is present, with an own yes for the new version and for each of the two music parts.
+
+## EXP3455 BEFORE 2027-01-01T13:40:31Z: KIT-MUSIC38, stages IN and PREP, without sound
+
+- Hypothesis: AppleAudio 0.1.38.30 (everyday ceiling -30 dB, slider up to -24 dB) goes in over 0.1.35.30 and passes the whole gate and the whole muted way, as 0.1.37.95 with the same source did in KIT-STAND37.
+- WHY THIS HYPOTHESIS: KIT-STAND37 passed on the same source (build a6a5ac2c) without a counted fault; the music steps were heard clean on 0.1.34.30 at -24 dB; the only open fault of 0.1.35.30 was the clock of the refusals, changed in this source.
+- One variable: the audio driver, 0.1.35.30 to 0.1.38.30. Its settings (protection 1, receipts 1 while testing) belong to the kit as before. Base stays the standing set: m1n1 5c1aa06e, Mu 6952e63b, GPU 30.0.3140.0, same boot EXP3455-vis.
+- Artifact: AUDIO-SPK-0.1.38.30, SHA256SUMS 0b461a199e86f7daf50f45f872c5b5e4d9915135eb1f1f42f2f4ff1ec616dba4, .sys df285f4ef5fab357906535b41da6635d6d62d49a2dabe196d4baef17c181481c. Kit seal 694e27b8295c8aa3, released by the architect 2026-12-31T22:31:12Z and confirmed after the 248 + 1 of the model.
+- Start: gomusic38.sh IN, then PREP after IN PASS. The owner said yes to the new version without sound in the chat.
+- Expected: IN PASS, PREP PASS, muted throughout, slider -60 dB at the end. Failure: any stop of the page MUSIC38.md, a reset, or a mute that is not confirmed.
+- Recovery: BACK by itself to 0.1.35.30 (SHA256SUMS d2b3ef5fc17f5c88), muted; the recovery of the whole set is wayback3137.sh.
+- Evidence: EXP3455-vis/evidence/music38, gomusic38-IN.out, gomusic38-PREP.out.
