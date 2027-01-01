@@ -116336,3 +116336,23 @@ EXP3455 HARDWARE ACTUAL 2026-12-31T21:28:19Z KIT-MUSIC35 7d9a91d16325c428 stage 
 - Expected: IN PASS, PREP PASS, muted throughout, slider -60 dB at the end. Failure: any stop of the page MUSIC38.md, a reset, or a mute that is not confirmed.
 - Recovery: BACK by itself to 0.1.35.30 (SHA256SUMS d2b3ef5fc17f5c88), muted; the recovery of the whole set is wayback3137.sh.
 - Evidence: EXP3455-vis/evidence/music38, gomusic38-IN.out, gomusic38-PREP.out.
+
+## EXP3455 ACTUAL 2027-01-01T13:49:47Z: KIT-MUSIC38 stages CHECK, IN and PREP all passed, without sound
+
+- CHECK PASS 2027-01-01T13:40:44Z, IN PASS 13:43:36Z, PREP PASS 13:49:20Z (all 2027-01-01).
+- IN: 0.1.35.30 out, 0.1.38.30 in and alone in the store, running .sys df285f4ef5fab357, ADDSTEP 301, D0STEP 499, stage 1, ceiling -30 dB, slider range up to -24 dB, protection 1.
+- PREP: five readings GOOD, volume register 0xc8 in all of them, standstills 0, fades 0, silent parts 0, refusals LOW_TIME 0, longest part 121 us (2 of 24456 above 100 us), doubts 0, faults 0.
+- m1n1: denials 1 unchanged, violations 0, link faults 0, expiries 0. No reset of Windows.
+- End: 0.1.38.30 runs, slider -60 dB, muted, protection 1, receipts 0.
+- Verdict: confirmed, muted only. Next: PLAY part 1, only with an own yes of the owner naming -24 dB.
+- Evidence: EXP3455-vis/evidence/music38, gomusic38-CHECK.out, gomusic38-IN.out, gomusic38-PREP.out.
+
+## EXP3455 BEFORE 2027-01-01T13:49:47Z: KIT-MUSIC38 stage PLAY, with sound
+
+- Hypothesis: 0.1.38.30 plays music in steps from -60 to -24 dB for about three minutes and then for half an hour at -24 dB, clean to the ear, and answers a late Windows with silence instead of old sound.
+- WHY THIS HYPOTHESIS: PREP passed in this boot with the same way muted; the owner heard music at -24 dB clean on 0.1.34.30; the silent runs of the same source had every long standstill answered with silence.
+- One variable: the sound is open. Kit 694e27b8295c8aa3, same boot, no change of the driver since PREP.
+- Start: gomusic38.sh PLAY. Each part waits muted for an own yes of the owner naming -24 dB, younger than ten minutes.
+- Expected: RESULT PART 1 PASS, then the half hour PASS. Failure: any stop of MUSIC38.md, a sound that is harsh, or the word stop of the owner.
+- Recovery: BACK by itself to 0.1.35.30, muted.
+- Evidence: EXP3455-vis/evidence/music38, gomusic38-PLAY.out.
