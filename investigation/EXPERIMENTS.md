@@ -116527,3 +116527,14 @@ Start 1 of the external display, step C. way back: standing images, 3150 stays
 - Stop: any gate of chaindisp1.sh; no second try of the same start. Way back: steps C and D of chaindisp1.sh, from a running Windows, from Running proxy and from a silent Windows. Nothing is written to the boot partition, STANDING.json stays 0b3e3837. Sound muted, level written down and read again. Base of the test: GPU 30.0.3140.0, AppleAudio 0.1.39.30.
 - Evidence: this boot folder, evidence/gate (after.txt.verdict, check.out, start.out), full.log, contract.bin.
 - Launcher launch-kbd3463.sh sha256 a4b1670cd7e63df7 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 5c1aa06eb68fd809eda711bff2d7968879e7412e8a929894d96326b90cabd9f4; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 6eed8f89f.
+
+EXP3462 HARDWARE ACTUAL 2027-01-02T10:32:43Z: the external pipe's processor runs on a fresh restart and waits for a message
+- One run of pipe_state.py at Running proxy, HDMI in, 10:29:19Z, exit 0. Nothing spoke to the proxy before it. JSON EXP3462-pipe/hdmi-in.json, SHA-256 8fb2da9c456b6a8c3f660d6c4728c578017d0e262e964ddd59d7b1903773788b.
+- RESULT RUNS_WAITING; M1 would refuse: start bit. dcpext control 0x10, status 0x2d in 64 samples, both mailboxes empty, marks of iBoot pre-loaded, running, quiesced. dcp reads the same.
+- dart-dcpext locked, error 0xd000400; dart-dispext0 not locked, error 0x3040000; no line up; pages of normal memory the pipe can reach 0. BYPASS only at stream 15, as the tree of iBoot says.
+- Port controller 1: plug 1, DisplayPort 0, monitor signal 0, with the HDMI cable in the hub. Open for the gate of start 3b.
+- The machine was restarted after the read, back at Running proxy 10:29:40Z. Verdict: confirmed. The stop of EXP3458 is explained: M1 expects a stopped processor, and it runs. Whether the monitor plays a part was not tested, the read with HDMI out is dropped by the architect.
+
+EXP3463 HARDWARE ACTUAL 2027-01-02T10:32:43Z: Windows back on the standing images with GPU 30.0.3150.0, passed
+- Step C with WAY=proxy. Launch record 64 mappings and 15 routes, gate G4 PASS 10:32:29Z, CHAINDISP1_END PASS C 10:32:33Z. Cable network up, login over Wi-Fi proven, muted, level -60.00 dB before and after.
+- STANDING.json unchanged; 3150 stays in by the word of the architect, step D is open. Verdict: confirmed. Next: muted repeat of KIT-VISIT1, then the muted tone rows.
