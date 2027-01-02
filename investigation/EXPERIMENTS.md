@@ -116798,3 +116798,10 @@ EXP3478 HARDWARE BEFORE 2027-01-02T16:25:12Z: a temporary task joins the known W
 - Expected: WIFIJOIN SET, then WIFIJOIN PASS with wifi=up, address=1, cable=1, then the login ends at the Wi-Fi adapter.
 - Stop: FAIL, INVALID or REFUSED: no second try before the reason is read. The adapter of the cable is never disabled. Way back: the word remove.
 - Evidence: .local/experiments/EXP3478-wifijoin.
+
+EXP3478 HARDWARE ACTUAL 2027-01-02T16:26:34Z: the task joins Wi-Fi by itself with the cable in
+- Hash of the copy in Windows e658ae88, equal. set: WIFIJOIN SET, task=Ready. trial: started 16:25:36Z, WIFIJOIN PASS, joined by the task after 2 s, wifi=up, address=1, cable=1; its log: START up_s=335, NOT_JOINED, TRY exit=0, JOINED at 1 s with one try. The script had looked for 30 s before that Windows does not join by itself.
+- Login over Wi-Fi from the Mac right after it, 16:26:15Z: good, the session ends at the Wi-Fi adapter. The adapter of the cable stayed enabled and up.
+- Verdict: confirmed for a start by hand. Not shown: that the task runs at a start of Windows; the next restart that is due anyway reads it.
+- The task and its script stay in Windows until the way back (word remove).
+- Evidence: .local/experiments/EXP3478-wifijoin (pre.txt, set.txt, trial.txt, wifi-login.txt, state.txt).
