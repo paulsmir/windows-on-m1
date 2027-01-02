@@ -116626,3 +116626,13 @@ EXP3469 HARDWARE BEFORE 2027-01-02T11:21:29Z: muted tone rows, AppleAudio 0.1.43
 - Recovery: the kit puts 0.1.39.30 back by itself, muted, at -60 dB; STANDING.json stays 0b3e3837. Base of the test: standing images, GPU 30.0.3150.0 (not the standing 30.0.3140.0).
 - Evidence: .local/experiments/EXP3468-vis/evidence/rows43-1.
 - Release: GO-SPK-ROWS43.txt, line of 2027-01-02 11:21:08Z.
+
+EXP3469 HARDWARE ACTUAL 2027-01-02T11:33:52Z: entry 1 was played whole and silent, the judge refused it, the list was closed
+- Ran 11:28:20Z to 11:33:26Z. 0.1.43.195 installed and running, stage 24, M0 as in the sheet. Entry 1: state 2, why 0, over 1, changed 0, begin 0xbf, end 0xc8, 7830 parts made and played, read 1, order 1, holes 0. From the open stream to the receipt 46226 ms.
+- Stop at 11:30:57Z: the judge says line 5, 1350 Hz: 4.2 LSB in a muted run. Its limit for one value in a muted entry is 4 LSB; the value is 4.22, V of the left side in the sweep with both sides. Of 2640 values three are above 3 LSB, the median is 0.21. At 1350 Hz the left V also stands out in the sweep of the left side (1.26) and of the right side (1.06), the right V does not.
+- Entries 2 to 13 and T1 to T5 did not run.
+- Volume: 4 calls until the end of entry 1, asked -92.5 dB; the entry was not cut. Longest part 41 us, over=0. Registers 0xc8 when read. No reset of Windows.
+- Way back: BACK PASS 11:33:17Z, 0.1.39.30 alone, -60.0 dB, muted, protection 1, receipts 0; STANDING.json unchanged.
+- Verdict: inconclusive. The driver did entry 1 as ordered; whether 4.22 LSB is the known wandering tone of the left V or something else is not decided. No second run.
+- The note ROWS43-CLOSED.txt stands and blocks the kit.
+- Evidence: .local/experiments/EXP3468-vis/evidence/rows43-1, raw-M1.txt sha256 0afbb3511af81c1c8c8590f7dbf3e047f659a27c4d6788853df5f6a870dcb609, judge-M1.txt.
