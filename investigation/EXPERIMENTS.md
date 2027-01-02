@@ -116648,3 +116648,11 @@ EXP3470 HARDWARE BEFORE 2027-01-02T11:34:21Z: muted run of the new KIT-VISIT1, A
 - Stop: any line of the kit; then receipts, mute, way back by itself. Without a further stage the way back runs after 30 minutes.
 - Recovery: 0.1.39.30, muted, -60 dB. Base: standing images, GPU 30.0.3150.0.
 - Evidence: .local/experiments/EXP3468-vis/evidence/visit1-1.
+
+EXP3470 HARDWARE ACTUAL 2027-01-02T11:38:44Z: the muted run of the new KIT-VISIT1 passed
+- MU PASS 11:38:23Z, one run of steps60, muted; the third judge: RECORDING GOOD, SILENT RUN, no write.
+- Times: longest part 80 us, none over 100; 69 of 12006 parts above 50 us, 0.57 per cent, more than the 0.3 per cent that is told to the architect before the first sound. Blocks judged up to 3337 us late, limit 10000. Least time in front of the DMA 10 ms. DPC 200 us, over 100, a report.
+- m1n1: violations 0, link faults 0, expiries 0, page DENIALS 0. No reset.
+- 0.1.40.40 stays installed and muted; without a further stage the way back runs at 12:08:29Z.
+- Verdict: confirmed. No audible minute is released.
+- Evidence: .local/experiments/EXP3468-vis/evidence/visit1-1.
