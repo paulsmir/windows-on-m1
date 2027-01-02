@@ -116501,3 +116501,9 @@ Start 1 of the external display, step C. way back: standing images, 3150 stays
 - Stop: any gate of chaindisp1.sh; no second try of the same start. Way back: steps C and D of chaindisp1.sh, from a running Windows, from Running proxy and from a silent Windows. Nothing is written to the boot partition, STANDING.json stays 0b3e3837. Sound muted, level written down and read again. Base of the test: GPU 30.0.3140.0, AppleAudio 0.1.39.30.
 - Evidence: this boot folder, evidence/gate (after.txt.verdict, check.out, start.out), full.log, contract.bin.
 - Launcher launch-kbd3461.sh sha256 3a38885960fc6e06 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 5c1aa06eb68fd809eda711bff2d7968879e7412e8a929894d96326b90cabd9f4; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 28714f4a6.
+
+EXP3461 HARDWARE ACTUAL 2027-01-02T10:15:13Z: step C, way back to the standing images, passed
+- Gate BACK passed 10:11:49Z. Previous boot EXP3458 ended 10:12:26Z. Windows up 10:13:23Z on m1n1 5c1aa06e and Mu 6952e63b with GPU 30.0.3150.0.
+- Launch record 64 mappings and 15 routes, gate G4 PASS 10:15:00Z, no pipe given away. Cable network up, login over Wi-Fi proven. Sound muted before and after, level -60.00 dB both times.
+- 10:15:05Z CHAINDISP1_END PASS C. STANDING.json unchanged. 3150 stays in by the architect's word of today; step D (3140) is still open.
+- Verdict: confirmed. Next: read-only look at the state of the pipe's processor at Running proxy, HDMI in and HDMI out, an experiment of its own after the architect's line.
