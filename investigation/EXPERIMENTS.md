@@ -116787,3 +116787,14 @@ EXP3477 HARDWARE ACTUAL 2027-01-02T16:24:42Z: start 1 of the external display pa
 - Sound: 0.1.39.30, -60.00 dB before and after, muted; protection 1, receipts 0.
 - Verdict: confirmed for start 1. Our driver has not asked the pipe anything yet, and no picture was possible. No speed was measured.
 - Evidence: .local/experiments/EXP3477-vis (evidence/gate, evidence/logcheck.txt, evidence/pipe-lines.txt, evidence/after, evidence/smoke.out), disp1-B-3477.out.
+
+EXP3478 HARDWARE BEFORE 2027-01-02T16:25:12Z: a temporary task joins the known Wi-Fi while the cable is in (preparation of start 3a)
+- Runs in the Windows of EXP3477, no restart. Base: GPU 30.0.3151.0, AppleAudio 0.1.39.30, muted; no sound, no driver change.
+- Hypothesis: the startup task TbxWifiJoin joins Wi-Fi by itself within its first tries, with the cable in and its adapter left enabled.
+- One variable: the task. Without it Windows does not join while a cable is in (EXP3474: Disconnected).
+- WHY THIS HYPOTHESIS: the same tool joins when it is called over the cable, in every start of this kit; the retry logic passed 6 cases on the builder; only the task itself is untried.
+- Files: .local/tbx-3a-wifi, SHA256SUMS b2ecf6a05e027d142c2bab2ca77bad15e702fb25e7593eaadef17c1841223feb, wifi_join.ps1 e658ae8866193137ca75ae69c3bc54d5e6af225a9fcda247480e530ff4d276a9, released by the architect for set, trial, state, remove. It uses the profile Windows already has; no name, key or address is read or stored.
+- Steps over the cable: copy and compare the hash, set, trial (at most 200 s), then a login over Wi-Fi from the Mac.
+- Expected: WIFIJOIN SET, then WIFIJOIN PASS with wifi=up, address=1, cable=1, then the login ends at the Wi-Fi adapter.
+- Stop: FAIL, INVALID or REFUSED: no second try before the reason is read. The adapter of the cable is never disabled. Way back: the word remove.
+- Evidence: .local/experiments/EXP3478-wifijoin.
