@@ -116553,3 +116553,12 @@ EXP3463 NOTE 2027-01-02T10:38:11Z: ACTUAL of KIT-VISIT1, stage MU, session 1, mu
 - The share above 50 us is above 0.3 percent, so the architect is told before the first sound. No sound was played.
 - 0.1.40.40 stays in, muted, for at most 30 minutes; the way back to 0.1.39.30 then runs by itself.
 - Verdict: confirmed.
+
+EXP3463 NOTE 2027-01-02T10:44:29Z: ACTUAL of KIT-VISIT1, stage G60, one audible minute at -40 dB, refused by the ramp judge; way back done
+- Released by the architect 10:38:38Z, times line with the boot name 10:39:33Z. Pavel said yes to this minute, naming -40 dB, at about 10:39Z. A first call at 10:39:19Z was refused by the kit, because the times line named EXP3463 in place of EXP3463-vis; nothing sounded.
+- The minute ran from 10:40:25Z to 10:41:26Z, steps60 at -40.0 dB, 60144 ms, no foreign stream, muted after it. Longest part 87 us, above 100 us 0, least time in front of the DMA 10 ms, doubts 0, late parts 0. Recording and times good.
+- ramp.py: NOT PASSED, 29 writes, not 14 to 16. So stop, muted, no further minute; the kit went back by itself: 0.1.39.30 alone, sys df285f4ef5fab357, -60.0 dB, muted, protection 1, receipts 0, 10:43:56Z BACK PASS. STANDING.json unchanged.
+- What the receipt says: each step is written down twice, first left 80 to 120 with right at 80, then right 80 to 120, 0 to 2 ms apart, and a last write to 200 at the mute: 2 times 14 and 1 make 29. Register codes in half dB. V falls from about 144 to about 17 steps on both sides within about 10 ms. The ring keeps 16 writes, so only the last 8 steps are there.
+- So the sound did the 14 steps of the sheet; the count of the judge does not fit to writes per side. That the two calls come from Windows, one for each side, is a hypothesis. The cause and the rule belong to the audio line; the judge is not changed here.
+- Word of Pavel on the sound of this minute: not given yet.
+- Verdict: the ramp result is inconclusive. No second try without the architect.
