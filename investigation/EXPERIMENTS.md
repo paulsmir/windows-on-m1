@@ -116482,3 +116482,12 @@ Start 1 of the external display, step B. m1n1 bcefd8d2 and Mu 07465b5c with 3150
 - Evidence: this boot folder, evidence/gate (after.txt.verdict, check.out, start.out), full.log, contract.bin.
 ATOMIC CONTRACT: m1n1 and Mu change together, because the Mu tables are published only for the owner mark of this m1n1 and describe the routes it makes (E7_FIRST_CHECK.md, order of installation).
 - Launcher launch-kbd3458.sh sha256 2eafeaff5f93d354 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 bcefd8d2962611e62af82b1898b2da2aa48aa0497ab5c986758791b08e470b0a; Mu 07465b5c9090a956bb38100bf67e5810f372c66f41531d2956e099a202ad603f; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 675495f52.
+
+EXP3458 HARDWARE ACTUAL 2027-01-02T10:10:47Z: step B, start 1 of the external display, stopped by its gates: the pipe was not given to Windows
+- m1n1 bcefd8d2 (M1), Mu 07465b5c, GPU 30.0.3150.0, all switches off. Windows up at 10:08:28Z, guard ACCEPT, panel, GPU device, cable network and Wi-Fi login good.
+- m1n1: HV: /arm-io/dcpext: processor runs, mailbox empty. Expected was stopped. So m1n1 kept the pipe hidden: owner mark 0x0 in place of 0x54580100, launch record 64 mappings and 15 routes in place of 17, routes 469 and 481 not made.
+- Mu: EXT: owner mark 00000000, no table APDP. Windows: APDP missing, so Wom1DisplayExtHidden is not 5. Gate S1 FAIL, logcheck FAIL, CHAINDISP1_HOLD 10:10:11Z.
+- These are consequences of one cause, the running processor. No interrupt storm, no DART fault, no bugcheck, no unmapped access. The fail-closed path of m1n1 worked.
+- HDMI with the Samsung monitor was in the hub during the start. That the monitor is the reason is a hypothesis, named in E7_FIRST_CHECK.md, not shown here.
+- Sound muted before and after, level -60.00 dB both times. Receipts saved in EXP3458-vis/evidence/receipts and evidence/gate before the way back.
+- Verdict: the hypothesis of the start is inconclusive, because its precondition was not given. No second try of this start without the architect. Next: way back 1, step C.
