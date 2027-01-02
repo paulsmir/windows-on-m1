@@ -116805,3 +116805,14 @@ EXP3478 HARDWARE ACTUAL 2027-01-02T16:26:34Z: the task joins Wi-Fi by itself wit
 - Verdict: confirmed for a start by hand. Not shown: that the task runs at a start of Windows; the next restart that is due anyway reads it.
 - The task and its script stay in Windows until the way back (word remove).
 - Evidence: .local/experiments/EXP3478-wifijoin (pre.txt, set.txt, trial.txt, wifi-login.txt, state.txt).
+
+EXP3479 HARDWARE BEFORE 2027-01-02T16:32:31Z:
+External display, start 2: the pipe alone (E7_FIRST_CHECK.md). m1n1 M1 2c4c1360, Mu with the table 3a589e7a, GPU 30.0.3151.0, all as in start 1.
+- Single variable: ExtDisplay = 1. The driver only asks: it reads and compares and writes nothing to the pipe. The port stays with m1n1, no picture is expected.
+- WHY THIS HYPOTHESIS: (1) start 1 passed with the same images and driver, the switch off; (2) EXP3473 took this processor over as the boot firmware leaves it; (3) the model tests of the driver pass for this path.
+- WINDOWS CONTRACT: the GPU device starts as before, its two new lines are connected and silent. AGX/ASAHI CONTRACT: the processor runs and is idle, both mailbox words empty, no DART error. TRANSLATION: DcpBackendAsk at the start of the device. WHAT IS STILL UNKNOWN: whether the firmware menu or the start of Windows changes anything in between.
+- Expected: Start 0, Pipes 1, receipt version 3 with Way 1 and Question 0, ResetStep, ResetAnswer, Dead, Failures, Stage, Faults and Flush 0, no Pulse1, no mark Dead or Used, ExtRestart absent. Way 3 ends start 2 and is a useful result: Question names the difference.
+- Stop: a reset, an interrupt storm, IRQ PACED for 469 or 481, a dead panel, another value. With the mark of a dead pipe the GPU device is not touched any more, only a restart.
+- Sound muted before and after. Images from the Mac only. Recovery: step C, also from Running proxy or after a hang, then step D.
+- Besides the variable: the task of EXP3478, which joins the known Wi-Fi, runs at a start of Windows for the first time. It is read before the checks and decides nothing here.
+- Launcher launch-kbd3479.sh sha256 9e3867ff2b02d1d2 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 2c4c136001a9a94ee90b987ddbff35bdc43746518b2eb0ea40691e07dee0be64; Mu 3a589e7aa5a7346ddea2cfe8ab864a116fe756de85378c5746645eaaaaec29e9; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 12c5b7dae.
