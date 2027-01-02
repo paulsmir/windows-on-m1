@@ -116446,3 +116446,9 @@ EXP3456 HARDWARE BEFORE 2027-01-02T01:47:38Z: Wi-Fi alone while the USB-C hub is
 - EXPECTED: every read over Wi-Fi answers, the cable address does not; then hub, adapter and cable network are back. STOP: a missed read, Windows asks for a restart, the hub does not come back.
 - NOT SHOWN by this: a start of Windows without the hub, and pulling the hub out by hand.
 - Script hubwifi.sh cab71b42de0ef4f0, evidence HUBWIFI/ev.
+
+EXP3456 NOTE 2027-01-02T01:50:26Z: ACTUAL, Wi-Fi alone while the hub is disabled, passed
+- Hub off 01:47:57Z, on 01:50:01Z, both by the script over the Wi-Fi address, no restart asked by Windows. In the 121 s between: 16 of 16 reads answered over the Wi-Fi address, the network adapter of the cable was absent, the cable address did not answer.
+- After it hub and adapter in order, the cable address answers again. The task AgxHubOn of SYSTEM worked once with the hub on and was then removed; it was not needed.
+- Verdict: confirmed for the running Windows. It does not show a start of Windows without the hub, nor the hub pulled out by hand.
+- Evidence: HUBWIFI/ev/run.log, off.out.
