@@ -116562,3 +116562,12 @@ EXP3463 NOTE 2027-01-02T10:44:29Z: ACTUAL of KIT-VISIT1, stage G60, one audible 
 - So the sound did the 14 steps of the sheet; the count of the judge does not fit to writes per side. That the two calls come from Windows, one for each side, is a hypothesis. The cause and the rule belong to the audio line; the judge is not changed here.
 - Word of Pavel on the sound of this minute: not given yet.
 - Verdict: the ramp result is inconclusive. No second try without the architect.
+
+EXP3466 HARDWARE BEFORE 2027-01-02T10:50:57Z: stop, reset and one start of the external pipe's processor at Running proxy, HDMI in
+One measurement at Running proxy of the processor of the external pipe, HDMI in. No Windows is started by it; EXP3467 brings Windows back.
+- Hypothesis: the processor of /arm-io/dcpext, which iBoot leaves running, can be stopped by its start bit, its own power domain DISPEXT_CPU0 can be reset alone, and its firmware then starts again and says hello, while the pipe of the built-in panel stays as it is.
+- WHY THIS HYPOTHESIS: EXP3462 read RUNS_WAITING: control 0x10, status 0x2d, mailboxes empty, no page of normal memory in reach. In the recorded device tree only dcpext hangs under DISPEXT_CPU0. The hello after the wake message is the way m1n1 starts such processors (src/rtkit.c).
+- WHAT IS STILL UNKNOWN: whether the processor stops at all, how long that takes, and whether the firmware comes up after the reset.
+- Single step: reset_measure.py --halt, folder tbx-halt SHA256SUMS 96a5e45c, script pipehalt.sh 4853a0fa5a8ecf0c, one run, the first thing that speaks to the proxy. It writes the power words of the pipe, the start bit, the reset word, one wake message; of the panel it reads only, beside every step.
+- Expected: RESULT GOOD. Every other result is a result and no reason for a second run. Stop: lost proxy or cable that does not come back with the restart.
+- Recovery: the Air is restarted in any case, then chaindisp1.sh C with WAY=proxy as EXP3467, standing images 5c1aa06e and 6952e63b with GPU 30.0.3150.0. Nothing is written to the boot partition. Sound muted.
