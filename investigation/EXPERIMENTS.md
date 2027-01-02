@@ -116721,3 +116721,12 @@ One trip at Running proxy of a fresh restart. No Windows is started by it; EXP34
 - Expected: mask reader exit 0 with GIVES, DOES_NOT or CANNOT_TELL; restart_measure.py RESULT GOOD. Every other result is a result and no reason for a second run. Stop: lost proxy or cable that does not come back with the restart.
 - Recovery: the Air is restarted in any case, then chaindisp1.sh C with WAY=proxy as EXP3474, standing images 5c1aa06e and 6952e63b with GPU 30.0.3150.0 and AppleAudio 0.1.39.30. Nothing is written to the boot partition. Sound muted.
 - Evidence: .local/experiments/EXP3473-restart.
+
+EXP3473 HARDWARE ACTUAL 2027-01-02T14:03:52Z: the external pipe's processor was taken over while it ran, slept, stopped, was reset alone and started again
+- restart_measure.py exit 0, RESULT GOOD. First owner change while it ran: hello, on, quiet, asleep. Status 0x2d while it ran, 0x2e asleep; then the start bit cleared and stopped at read 1, 0.5 ms.
+- Reset of its own power domain: reasons after the reset none, control 0x0, status 0x2a. Second start: hello, on, quiet, asleep, stopped at read 1, 0.5 ms.
+- Panel the same beside every step. Power words the same at each look: RMX 0xf0000ff, DISPEXT_FE 0x20ff, DISPEXT_CPU0 0xf0000ff; power not back: none. Entries taken out of the address table: yes. DART errors 0xd000400 and 0x30c0000, the same from the first look to the last.
+- mask_read.py exit 0, RESULT CANNOT_TELL: all 896 bits of both mask blocks are one, so every line is masked or the block always reads so. 31 lines were up in both readings of the state, all read as masked; lines 469 and 481 were not up.
+- Times: restart sent 14:02:43Z, proxy back 14:03:03Z, measured 14:03:11Z to 14:03:12Z, second restart done and fresh Running proxy 14:03:33Z. No guest, no sound.
+- Verdict: confirmed for the processor. The mask question is open. With EXP3466: the start bit stops this processor only when its firmware sleeps.
+- Evidence: .local/experiments/EXP3473-restart, hdmi-in.json sha256 96a0da0e9525757eda284e4ab583244a1ff6453f50ebc978b18f73a0ecf03145, mask-read.json sha256 c419afc669f40e819393e365b4c51a1b2ed2047b4df2c5c9626d0456b2230320.
