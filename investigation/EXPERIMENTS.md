@@ -116776,3 +116776,14 @@ Start 1 of the external display, step B. m1n1 2c4c1360 and Mu 3a589e7a with 3151
 - Evidence: this boot folder, evidence/gate (after.txt.verdict, check.out, start.out), full.log, contract.bin.
 ATOMIC CONTRACT: m1n1 and Mu change together, because the Mu tables are published only for the owner mark of this m1n1 and describe the routes it makes (E7_FIRST_CHECK.md, order of installation).
 - Launcher launch-kbd3477.sh sha256 60d785bf935a1b42 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 2c4c136001a9a94ee90b987ddbff35bdc43746518b2eb0ea40691e07dee0be64; Mu 3a589e7aa5a7346ddea2cfe8ab864a116fe756de85378c5746645eaaaaec29e9; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 4e29fff83.
+
+EXP3477 HARDWARE ACTUAL 2027-01-02T16:24:42Z: start 1 of the external display passed, m1n1 and Mu hand the pipe to Windows with the switch off
+- Kit as released: KIT-DISP1 f0ab4c82, KIT-DISP1S 4c5b5537, chaindisp1.sh 0d7640c5. CHAINDISP1_END PASS B 16:22:42Z. Images m1n1 2c4c1360 and Mu 3a589e7a from the Mac by proxy, GPU 30.0.3151.0. Old proxy session ended 16:20:09Z, Windows up 16:21:02Z.
+- m1n1: all 21 answers are yes, in the order of the sheet; last line: guest-owned display pipes 0x1, USB-C ports 0x0 wanted, owner mark 0x54580100. The external processor runs and is idle (0x100000002d), both mailboxes empty, no DART error, no picture mapped. The mask words of lines 469 and 481 read all ones, twice each.
+- Mu: table APDP 712 bytes Success, table SSDT 215 bytes Success, result 1, reason 0.
+- Launch record 64 mappings and 17 routes, no difference from the contract. No IRQ STORM, no IRQ PACED, no v469 or v481 in IRQSTAT, no page DENIALS line.
+- Windows: gate S1 PASS, Wom1DisplayExtHidden = 5 and no other value Wom1DisplayExt, ExtDisplay and ExtRestart absent/0. GPU without an error code, network adapter up, login over Wi-Fi good.
+- Smoke 16:22:48Z to 16:24:15Z: SMOKE_PASS, 18 of 18 results equal to the reference EXP3365, no refusal, no reset. Suite exit code 3 as in EXP3476.
+- Sound: 0.1.39.30, -60.00 dB before and after, muted; protection 1, receipts 0.
+- Verdict: confirmed for start 1. Our driver has not asked the pipe anything yet, and no picture was possible. No speed was measured.
+- Evidence: .local/experiments/EXP3477-vis (evidence/gate, evidence/logcheck.txt, evidence/pipe-lines.txt, evidence/after, evidence/smoke.out), disp1-B-3477.out.
