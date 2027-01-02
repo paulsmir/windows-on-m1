@@ -116452,3 +116452,13 @@ EXP3456 NOTE 2027-01-02T01:50:26Z: ACTUAL, Wi-Fi alone while the hub is disabled
 - After it hub and adapter in order, the cable address answers again. The task AgxHubOn of SYSTEM worked once with the hub on and was then removed; it was not needed.
 - Verdict: confirmed for the running Windows. It does not show a start of Windows without the hub, nor the hub pulled out by hand.
 - Evidence: HUBWIFI/ev/run.log, off.out.
+
+EXP3457 HARDWARE BEFORE 2027-01-02T10:01:16Z:
+Start 1 of the external display, step A. GPU 30.0.3150.0 on the standing images
+- Hypothesis: 3150 with its external part switched off and without the new tables runs as 3140 does.
+- One variable: the GPU package, 3140 to 3150; both images are the standing ones.
+- WHY THIS HYPOTHESIS: the libraries are those of 3140 with another number, compared by hash; the additions to the driver end at once when the table APDP is absent (source, two reviews).
+- Expected: gate G1: version and driver file of 3150, no error code, no value Wom1DisplayExt, panel 2560x1600; launch record 64 mappings and 15 routes.
+- Stop: any gate of chaindisp1.sh; no second try of the same start. Way back: steps C and D of chaindisp1.sh, from a running Windows, from Running proxy and from a silent Windows. Nothing is written to the boot partition, STANDING.json stays 0b3e3837. Sound muted, level written down and read again. Base of the test: GPU 30.0.3140.0, AppleAudio 0.1.39.30.
+- Evidence: this boot folder, evidence/gate (after.txt.verdict, check.out, start.out), full.log, contract.bin.
+- Launcher launch-kbd3457.sh sha256 749f81924e269d6e (launch-kbd.sh 7a1e552094f7eb2c); m1n1 5c1aa06eb68fd809eda711bff2d7968879e7412e8a929894d96326b90cabd9f4; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD e7bf73d44.
