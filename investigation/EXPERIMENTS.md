@@ -116507,3 +116507,13 @@ EXP3461 HARDWARE ACTUAL 2027-01-02T10:15:13Z: step C, way back to the standing i
 - Launch record 64 mappings and 15 routes, gate G4 PASS 10:15:00Z, no pipe given away. Cable network up, login over Wi-Fi proven. Sound muted before and after, level -60.00 dB both times.
 - 10:15:05Z CHAINDISP1_END PASS C. STANDING.json unchanged. 3150 stays in by the architect's word of today; step D (3140) is still open.
 - Verdict: confirmed. Next: read-only look at the state of the pipe's processor at Running proxy, HDMI in and HDMI out, an experiment of its own after the architect's line.
+
+EXP3462 HARDWARE BEFORE 2027-01-02T10:28:10Z: read-only state of the external pipe's processor at Running proxy, HDMI in
+Read-only look (one run) at the pipe's processor at Running proxy, HDMI in. No Windows is started by it; EXP3463 brings Windows back.
+- Hypothesis: the processor of /arm-io/dcpext runs already before m1n1 hands anything over, and the monitor on HDMI is or is not the reason.
+- WHY THIS HYPOTHESIS: EXP3458 printed processor runs, mailbox empty, with the Samsung monitor connected by HDMI; M1 tests only the start bit.
+- One read only, HDMI in, by the word of the architect; the read with HDMI out is dropped for now. Nothing else speaks to the proxy before the tool, m1n1.setup neither: the script only watches the USB device.
+- Tool: pipe_state.py 8193a6ee, folder SHA256SUMS 7e6dae56, script piperead.sh 2ce9ba1d71b756b9. It writes nothing but the bus controller i2c0 in its last block; the machine is restarted after it in any case.
+- Expected: RESULT RUNS_WAITING and M1 would refuse: start bit. Stop: exit other than 0 or 1, a hang, no proxy after the restart. No second try.
+- Recovery: chaindisp1.sh C with WAY=proxy, standing images 5c1aa06e and 6952e63b with GPU 30.0.3150.0. Nothing is written to the boot partition. Sound muted.
+- EXP3462 was planned for step D of chaindisp1.sh, the way back to GPU 3140. D gets a later number.
