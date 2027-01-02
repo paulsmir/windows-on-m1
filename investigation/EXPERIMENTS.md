@@ -116765,3 +116765,14 @@ EXP3476 HARDWARE ACTUAL 2027-01-02T16:18:16Z: GPU 30.0.3151.0 runs on the standi
 - Sound: 0.1.39.30, -60.00 dB before and after, muted; protection 1, receipts 0.
 - Verdict: step A passed. No speed was measured.
 - Evidence: .local/experiments/EXP3476-vis (evidence/gate, evidence/after, evidence/smoke.out), disp1-A-3476.out.
+
+EXP3477 HARDWARE BEFORE 2027-01-02T16:20:17Z:
+Start 1 of the external display, step B. m1n1 2c4c1360 and Mu 3a589e7a with 3151, all switches off
+- Hypothesis: with the pipe given to Windows and every switch off, Windows starts as usual and the driver hides the five new rows from the panel code.
+- One variable: the pair of images with the pipe; they belong together. No port package: the port stays with m1n1.
+- WHY THIS HYPOTHESIS: with the switches off both builds are bit for bit the standing images; m1n1 gives the pipe away only after every question about it is answered yes, and now it accepts a processor that runs and is idle, as iBoot leaves it (EXP3458 was refused for that alone, EXP3462 and EXP3473 measured it); 3151 ran in step A.
+- Expected: no line with NO, owner mark 0x54580100, table APDP 712 bytes, EXT result 1, launch record 64 mappings and 17 routes with 469 and 481, Wom1DisplayExtHidden 5, no other value of it, no interrupt storm and no IRQ PACED for 469 or 481, ExtRestart absent, login over the Wi-Fi adapter. No picture on the monitor is expected.
+- Stop: any gate of chaindisp1.sh; no second try of the same start. Way back: steps C and D of chaindisp1.sh, from a running Windows, from Running proxy and from a silent Windows. Nothing is written to the boot partition, STANDING.json stays 0b3e3837. Sound muted, level written down and read again. Base of the test: GPU 30.0.3140.0, AppleAudio 0.1.39.30; 30.0.3150.0 with the same libraries stands in for 3140 since EXP3457.
+- Evidence: this boot folder, evidence/gate (after.txt.verdict, check.out, start.out), full.log, contract.bin.
+ATOMIC CONTRACT: m1n1 and Mu change together, because the Mu tables are published only for the owner mark of this m1n1 and describe the routes it makes (E7_FIRST_CHECK.md, order of installation).
+- Launcher launch-kbd3477.sh sha256 60d785bf935a1b42 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 2c4c136001a9a94ee90b987ddbff35bdc43746518b2eb0ea40691e07dee0be64; Mu 3a589e7aa5a7346ddea2cfe8ab864a116fe756de85378c5746645eaaaaec29e9; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 4e29fff83.
