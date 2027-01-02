@@ -116685,3 +116685,14 @@ EXP3471 HARDWARE ACTUAL 2027-01-02T12:51:58Z: MU and G45 passed, G95 and F did n
 - m1n1: violations, link faults, expiries, DENIALS 0. No reset.
 - Verdict: inconclusive for the ramp; the filter was not measured.
 - Evidence: .local/experiments/EXP3468-vis/evidence/visit1-2.
+
+EXP3472 HARDWARE BEFORE 2027-01-02T13:06:14Z: muted tone rows with the third judge, AppleAudio 0.1.43.195, in the running boot EXP3468
+- Hypothesis: 0.1.43.195 plays the 13 entries and T1 to T5 as the sheet orders them, and the judge with the corrected rule for muted entries finds every entry silent.
+- One variable: row_judge.py of AUDIO-SPK-ROWS-JUDGE3 in place of that of the package. The package is that of EXP3469. EXP3469 stays refused.
+- WHY THIS HYPOTHESIS: entry 1 of EXP3469 was played whole, its receipts as in the sheet; the single value of 4.22 LSB lies where the sensor of left V has a tone of its own in 43 older recordings.
+- WHAT IS STILL UNKNOWN: entries 2 to 13 and T1 to T5 on the machine; how often one place lies above 4 LSB.
+- Sound: none. The package holds the amplifiers at -95.5 dB.
+- Kit KIT-ROWS43 seal f2431dcc81243efb, judge folder 43ce5c52, package 0.1.43.195 1a167147, sys 33168c5029c47ffd. Simulation 99 of 99.
+- Start: BOOT=EXP3468-vis SES=2 XB=0 KS=f2431dcc81243efb gorows43.sh LIST, then BACK by itself.
+- Stop: any line of the kit; no second try without the word of the architect. Recovery: 0.1.39.30, muted, -60 dB. Base: standing images, GPU 30.0.3150.0.
+- Evidence: .local/experiments/EXP3468-vis/evidence/rows43-2.
