@@ -116756,3 +116756,12 @@ Start 1 of the external display, step A. GPU 30.0.3151.0 on the standing images,
 - Stop: any gate of chaindisp1.sh; no second try of the same start. Way back: steps C and D of chaindisp1.sh, from a running Windows, from Running proxy and from a silent Windows. Nothing is written to the boot partition, STANDING.json stays 0b3e3837. Sound muted, level written down and read again. Base of the test: GPU 30.0.3140.0, AppleAudio 0.1.39.30; 30.0.3150.0 with the same libraries stands in for 3140 since EXP3457.
 - Evidence: this boot folder, evidence/gate (after.txt.verdict, check.out, start.out), full.log, contract.bin.
 - Launcher launch-kbd3476.sh sha256 4de2cde877162bd1 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 5c1aa06eb68fd809eda711bff2d7968879e7412e8a929894d96326b90cabd9f4; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 00b059558.
+
+EXP3476 HARDWARE ACTUAL 2027-01-02T16:18:16Z: GPU 30.0.3151.0 runs on the standing images
+- Kit as released: KIT-DISP1 f0ab4c82, KIT-DISP1S 4c5b5537, chaindisp1.sh 0d7640c5. CHAINDISP1_END PASS A 16:16:26Z.
+- Package swap in EXP3474: 30.0.3150.0 removed, 30.0.3151.0 staged 16:13:15Z, guard ACCEPT. Old proxy session ended 16:13:46Z, Windows up 16:14:46Z, guard after the start ACCEPT.
+- Launch record 64 mappings and 15 routes, START_c PASS, gate G1 PASS: ExtDisplay and ExtRestart absent/0, no mark of a dead or used pipe. Network adapter up, login over Wi-Fi good. No IRQ STORM, IRQ PACED or page DENIALS line in the log.
+- Smoke 16:16:35Z to 16:18:02Z: SMOKE_PASS, 18 of 18 results equal to the reference EXP3365, no refusal, no reset, no private pool left. The suite itself ends with exit code 3, because 9 of 18 cases differ from its own expectation; the reference differs in the same way.
+- Sound: 0.1.39.30, -60.00 dB before and after, muted; protection 1, receipts 0.
+- Verdict: step A passed. No speed was measured.
+- Evidence: .local/experiments/EXP3476-vis (evidence/gate, evidence/after, evidence/smoke.out), disp1-A-3476.out.
