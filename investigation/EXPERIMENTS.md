@@ -116636,3 +116636,15 @@ EXP3469 HARDWARE ACTUAL 2027-01-02T11:33:52Z: entry 1 was played whole and silen
 - Verdict: inconclusive. The driver did entry 1 as ordered; whether 4.22 LSB is the known wandering tone of the left V or something else is not decided. No second run.
 - The note ROWS43-CLOSED.txt stands and blocks the kit.
 - Evidence: .local/experiments/EXP3468-vis/evidence/rows43-1, raw-M1.txt sha256 0afbb3511af81c1c8c8590f7dbf3e047f659a27c4d6788853df5f6a870dcb609, judge-M1.txt.
+
+EXP3470 HARDWARE BEFORE 2027-01-02T11:34:21Z: muted run of the new KIT-VISIT1, AppleAudio 0.1.40.40, in the running boot EXP3468
+- Hypothesis: the kit with the third judge of the ramp passes its muted run as the old one did in EXP3463: receipts whole, no write in the ramp receipt, blocks judged at most 10 ms late, no part above 200 us.
+- One variable: the kit (third judge, no G60). Package, player and decoder are those of EXP3463.
+- WHY THIS HYPOTHESIS: the muted run of EXP3463 passed with the same package; the third judge accepts the muted recordings of the simulation.
+- WHAT IS STILL UNKNOWN: the times of this boot, which the architect wants before any audible minute.
+- Sound: none, Windows muted and the slider at the bottom from begin to end. This is not a yes to a minute with sound.
+- Kit KIT-VISIT1 seal a0ca96a493a09a2a, govisit1.sh 53162a5c9028aa55; judge AUDIO-SPK-RAMP-JUDGE3 68c19100; package AUDIO-SPK-0.1.40.40 9791ce49, sys a6fc4e5a23c43104. Released 11:26:01Z, muted part only.
+- Start: BOOT=EXP3468-vis SES=1 XB=0 KS=a0ca96a493a09a2a govisit1.sh MU.
+- Stop: any line of the kit; then receipts, mute, way back by itself. Without a further stage the way back runs after 30 minutes.
+- Recovery: 0.1.39.30, muted, -60 dB. Base: standing images, GPU 30.0.3150.0.
+- Evidence: .local/experiments/EXP3468-vis/evidence/visit1-1.
