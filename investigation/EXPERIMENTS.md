@@ -116606,3 +116606,10 @@ EXP3467 HARDWARE ACTUAL 2027-01-02T10:59:07Z: after a chainload port 1 is USB ho
 - Verdict: hypothesis confirmed for this cabling, HDMI and charger in the hub.
 - Afterwards restart, Running proxy 10:58:42Z. EXP3468 was started by the same script at 10:58:43Z, before this entry was committed; that is against the rule of the ledger and a mistake of my start script.
 - Evidence: .local/experiments/EXP3467-port, port-1.json sha256 f5208c30f453fe5b20625db61c30e32c13a8f7d6de81e01f459eb9c734793d69, port-2.json 8066a9564fb9dd4e902fb0be84f6094f8edbc14ea84b991a2a3cfc233e83e052.
+
+EXP3468 HARDWARE ACTUAL 2027-01-02T11:02:03Z: Windows is back with the standing images and GPU 30.0.3150.0
+- CHAINDISP1_END PASS C 11:01:07Z: launch 10:58:44Z, 64 mappings and 15 routes, START_c PASS, gate G4 PASS, network adapter up, login over Wi-Fi good, external display absent/0.
+- Sound: 0.1.39.30, -60.00 dB before and after, muted; protection 1, receipts 0.
+- The owner saw Windows start and no picture on the external monitor, as expected: its output is switched off.
+- Verdict: step C passed. 30.0.3150.0 stays in this boot, it is not the standing 30.0.3140.0.
+- Evidence: .local/experiments/EXP3468-vis, chaindisp1-C3468.out.
