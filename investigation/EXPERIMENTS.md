@@ -116675,3 +116675,13 @@ EXP3471 HARDWARE BEFORE 2027-01-02T11:41:44Z: visit 1 with sound, session 2 of K
 - Stop: any line of the kit, a word of the owner, a timer above 50 ms, a receipt lost in the middle of a minute. Then muted, receipts, way back, no second try.
 - Recovery: 0.1.39.30, muted, -60 dB. Base: standing images, GPU 30.0.3150.0.
 - Evidence: .local/experiments/EXP3468-vis/evidence/visit1-2.
+
+EXP3471 HARDWARE ACTUAL 2027-01-02T12:51:58Z: MU and G45 passed, G95 and F did not run
+- MU PASS 12:01:52Z: 124 of 12002 parts above 50 us, 1.03 per cent, longest 96 us; DPC 214 us; timer 1790 us late; receipts lost 0; blocks judged up to 3991 us late; least 10 ms in front of the DMA.
+- G45 on the own yes of the owner, started 12:14:55Z, PASS 12:16:08Z: one minute at -40 dB, played whole, 60103 ms. Registers 0x50 to 0x5a. Strikes 0, doubts 0.
+- G45 times: longest part 105 us, 3 of 12008 above 100 and 155 from 50 to 100; DPC 222 us; timer 1855 us late; receipts lost 0; blocks judged up to 5099 us late; least 10 ms in front of the DMA. Accepted by the architect.
+- Ramp: the third judge says RECORDING GOOD, longest left 39 ms at step 13, right 2 ms, up to 5.1 ms for late stamps. Its formula gives 44.1 x 1.5 + 50 = 116 ms, the driver assumes 100. The judge gives a verdict only with both ramps, so there is none; NOT ENOUGH is expected.
+- The owner was asked how G45 sounded and for G95; no answer within 30 minutes. The way back ran by itself: 12:47:58Z BACK PASS 0.1.39.30 runs alone, -60.0 dB, muted, protection 1, receipts 0.
+- m1n1: violations, link faults, expiries, DENIALS 0. No reset.
+- Verdict: inconclusive for the ramp; the filter was not measured.
+- Evidence: .local/experiments/EXP3468-vis/evidence/visit1-2.
