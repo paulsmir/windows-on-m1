@@ -116421,3 +116421,10 @@ EXP3456 ACTUAL: the first ordinary start with AppleAudio 0.1.39.30 as the everyd
 - Way back: KIT-DAILY39 BACK with OLD=EXP3455-vis (0.1.35.30 and STANDING-sound-0135.json together), or wayback3137.sh for the whole set (both proved on the model only).
 - Next: the GravityMark pair 3140 against 3137, by the architect's order.
 - Evidence: EXP3456-vis, chainday39-3456.out.
+
+EXP3456 HARDWARE BEFORE 2027-01-02T01:09:03Z: KIT-VISIT1 stage MU, session 1
+Visit 1 of the louder sound, muted part (KIT-VISIT1 ef53b699eec379be, stage MU, session 1 in boot EXP3456-vis, no new boot): AppleAudio 0.1.39.30 out, test package 0.1.40.40 in (commit 7d82a44c94cb1d98132808996ab2354a5271fe51, SHA256SUMS 9791ce49daf8342c, sys a6fc4e5a23c43104), then the tone steps60 of 60 s muted in every state (0xc8), one to three times. Set: m1n1 5c1aa06e + Mu 6952e63b, GPU 30.0.3140.0 standing, all unchanged. STANDING.json 0b3e3837 is not written.
+SINGLE VARIABLE: the audio package. HYPOTHESIS: on the machine the high-pass and the receipts of the ramp cost no part more than 100 us and no doubt, lost grant or late part appears.
+WHY THIS HYPOTHESIS: 1. the same buffer, limiter and time receipts in 0.1.37.95 took at most 58 us a part in the muted minute of EXP3455 (stand37 S0); 2. the host tests of the filter and the review of the architect's helper passed; 3. the INF differs from that of 0.1.39.30 only in version and the three values 0, 0, 1.
+WINDOWS CONTRACT / AGX-ASAHI CONTRACT / TRANSLATION: unchanged, no graphics. WHAT IS STILL UNKNOWN: the time of a part with the filter on the real processor.
+EXPECTED: stage 4, ceiling -40 dB, HIGH-PASS 100 Hz, RECORDING GOOD, steps60, SILENT RUN, no write. STOP: VISIT1-CONDITIONS-2027-01-02, points 1 to 6; any part above 100 us. RECOVERY: stage BACK (0.1.39.30 with 1, 60, 0, muted, at the level it was left), by itself after a stop and after 30 minutes; never after a reset of Windows, then evidence first. Nothing is heard in this part.
