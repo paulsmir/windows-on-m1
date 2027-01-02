@@ -116696,3 +116696,7 @@ EXP3472 HARDWARE BEFORE 2027-01-02T13:06:14Z: muted tone rows with the third jud
 - Start: BOOT=EXP3468-vis SES=2 XB=0 KS=f2431dcc81243efb gorows43.sh LIST, then BACK by itself.
 - Stop: any line of the kit; no second try without the word of the architect. Recovery: 0.1.39.30, muted, -60 dB. Base: standing images, GPU 30.0.3150.0.
 - Evidence: .local/experiments/EXP3468-vis/evidence/rows43-2.
+
+EXP3471 NOTE 2027-01-02T13:07:02Z: the Mac was not quiet during G45
+- By word of the architect, host tests and random stories of the display session ran on this Mac from about 12:11Z on, in spite of the quiet rule; G45 ran from 12:14:55Z to 12:16:08Z.
+- It stands beside the three parts above 100 us of G45. A connection is not shown.
