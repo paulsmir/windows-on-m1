@@ -116837,3 +116837,10 @@ Start 1 of the external display, step C. way back: standing images, 3151 stays
 - Stop: any gate of chaindisp1.sh; no second try of the same start. Way back: steps C and D of chaindisp1.sh, from a running Windows, from Running proxy and from a silent Windows. Nothing is written to the boot partition, STANDING.json stays 0b3e3837. Sound muted, level written down and read again. Base of the test: GPU 30.0.3140.0, AppleAudio 0.1.39.30; 30.0.3150.0 with the same libraries stands in for 3140 since EXP3457.
 - Evidence: this boot folder, evidence/gate (after.txt.verdict, check.out, start.out), full.log, contract.bin.
 - Launcher launch-kbd3480.sh sha256 a28156e558da2ff3 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 5c1aa06eb68fd809eda711bff2d7968879e7412e8a929894d96326b90cabd9f4; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 956827390.
+
+EXP3480 HARDWARE ACTUAL 2027-01-02T16:59:55Z: step C passed, standing images with GPU 30.0.3151.0 after start 2 of the external display
+- CHAINDISP1_END PASS C 16:59:47Z: START_c PASS, gate G4 PASS, external display switch absent, Wi-Fi task and its script removed.
+- Sound: AppleAudio 0.1.39.30 muted, level not above the one before, protection 1, receipts 0.
+- Reason of the run: the owner is at the machine; the visit with sound needs the standing images.
+- Verdict: step C passed. 30.0.3151.0 stays in this boot, it is not the standing 30.0.3140.0.
+- Evidence: .local/experiments/EXP3480-vis, disp1-C-3480.out.
