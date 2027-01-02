@@ -116827,3 +116827,13 @@ EXP3479 HARDWARE ACTUAL 2027-01-02T16:36:48Z: start 2 of the external display pa
 - Sound: 0.1.39.30, -60.00 dB before and after, muted; protection 1, receipts 0.
 - Verdict: confirmed for start 2. The driver only read. No picture was possible, because the port stays with m1n1.
 - Evidence: .local/experiments/EXP3479-vis (evidence/gate, evidence/pipe-lines.txt, evidence/after, evidence/smoke.out), disp1-E-3479.out.
+
+EXP3480 HARDWARE BEFORE 2027-01-02T16:57:25Z:
+Start 1 of the external display, step C. way back: standing images, 3151 stays
+- Hypothesis: without the new tables 3151 runs as in step A.
+- One variable: the images, back to the standing pair.
+- WHY THIS HYPOTHESIS: step A showed this set.
+- Expected: gate G4: no table APDP, launch record 64 mappings and 15 routes, GPU without an error code.
+- Stop: any gate of chaindisp1.sh; no second try of the same start. Way back: steps C and D of chaindisp1.sh, from a running Windows, from Running proxy and from a silent Windows. Nothing is written to the boot partition, STANDING.json stays 0b3e3837. Sound muted, level written down and read again. Base of the test: GPU 30.0.3140.0, AppleAudio 0.1.39.30; 30.0.3150.0 with the same libraries stands in for 3140 since EXP3457.
+- Evidence: this boot folder, evidence/gate (after.txt.verdict, check.out, start.out), full.log, contract.bin.
+- Launcher launch-kbd3480.sh sha256 a28156e558da2ff3 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 5c1aa06eb68fd809eda711bff2d7968879e7412e8a929894d96326b90cabd9f4; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 956827390.
