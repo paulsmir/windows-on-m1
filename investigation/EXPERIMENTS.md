@@ -116662,3 +116662,16 @@ EXP3470 NOTE 2027-01-02T11:41:09Z: two values that the ACTUAL left out, found by
 - The timer came up to 29403 us late; EXP3463 had 15906 and EXP3456 17219. By the receipt it waited 28309 us for SpkLock. The architect reads this as the known start of the stream, which holds the lock for about 31 ms: under one period of 50 ms, nothing past the lease, no reason to stop.
 - receipts_lost 1, 0 before: one write of a receipt was lost, a report.
 - The verdict stays. In a minute with sound, either of them in the middle, or a lateness above 50 ms, is a stop.
+
+EXP3471 HARDWARE BEFORE 2027-01-02T11:41:44Z: visit 1 with sound, session 2 of KIT-VISIT1 in the running boot EXP3468, AppleAudio 0.1.40.40
+- First the way back of session 1 (EXP3470), muted. Then a new muted run MU at 11:58Z, so that the owner, who can be there at about 12:13Z, does not meet the way back that runs by itself after 30 minutes.
+- Then, each only with its own yes of the owner, not older than 10 minutes: G45, one minute of 1 kHz at -40 dB, volume down and back 14 times; G95, the same down to -95.5 dB; F, one minute of 19 tones at -40 dB behind the high-pass. Nothing above -40 dB. No yes is given yet.
+- Hypothesis: the registers follow the slider fast enough for the 100 ms that the driver assumes for its volume ramp, and the 100 Hz high-pass acts on the speakers as calculated.
+- One variable: the sound at -40 dB; kit, package and boot are those of EXP3470.
+- WHY THIS HYPOTHESIS: in EXP3463 the minute G60 was played whole and its 29 writes came as one left and one right write per move; MU of EXP3470 passed.
+- WHAT IS STILL UNKNOWN: the longest time from the slider to the register over both ramps; V at 60 Hz and 140 Hz with the filter; how it sounds.
+- Kit seal a0ca96a493a09a2a, judge AUDIO-SPK-RAMP-JUDGE3 68c19100, package 9791ce49, sys a6fc4e5a23c43104. Audible part released 11:39:03Z.
+- Start: BOOT=EXP3468-vis SES=2 XB=0 KS=a0ca96a493a09a2a govisit1.sh MU, then G45, G95, F.
+- Stop: any line of the kit, a word of the owner, a timer above 50 ms, a receipt lost in the middle of a minute. Then muted, receipts, way back, no second try.
+- Recovery: 0.1.39.30, muted, -60 dB. Base: standing images, GPU 30.0.3150.0.
+- Evidence: .local/experiments/EXP3468-vis/evidence/visit1-2.
