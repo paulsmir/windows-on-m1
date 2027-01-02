@@ -116592,3 +116592,17 @@ Start 1 of the external display, step C. way back: standing images, 3150 stays
 - Stop: any gate of chaindisp1.sh; no second try of the same start. Way back: steps C and D of chaindisp1.sh, from a running Windows, from Running proxy and from a silent Windows. Nothing is written to the boot partition, STANDING.json stays 0b3e3837. Sound muted, level written down and read again. Base of the test: GPU 30.0.3140.0, AppleAudio 0.1.39.30.
 - Evidence: this boot folder, evidence/gate (after.txt.verdict, check.out, start.out), full.log, contract.bin.
 - Launcher launch-kbd3468.sh sha256 2d514cf6b277ceb6 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 5c1aa06eb68fd809eda711bff2d7968879e7412e8a929894d96326b90cabd9f4; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD ca46481ba.
+
+EXP3466 HARDWARE ACTUAL 2027-01-02T10:59:07Z: the external pipe's processor did not stop, no reset was made
+- Result NO_STOP, exit 1, panel not changed. Control went from 0x10 to 0x0; the status stayed 0x2d for 500 reads, 817.7 ms. The script then ended by itself: no reset, no start, no hello.
+- Word of the power domains 0xf0000ff, mail line 0x0, dart line 0x0, to firmware 0x21101, from firmware 0x22201, dart0 error 0x400, dart1 error 0x30c0000, the same before and after. The power stayed on, because the processor was not seen stopped.
+- Times: restart sent 10:57:15Z, Running proxy back 10:57:36Z, measured 10:57:45Z, second restart done and fresh Running proxy 10:58:06Z. No guest, no sound.
+- Verdict: a result, no second run. Clearing the control bit alone does not show as stopped in the status within 818 ms.
+- Evidence: .local/experiments/EXP3466-halt, hdmi-in.json sha256 c614043b45a312d9bd143ad7f1c7d9607277abc97eae60d5e578978a69a82f98.
+
+EXP3467 HARDWARE ACTUAL 2027-01-02T10:59:07Z: after a chainload port 1 is USB host, in DisplayPort mode, with the monitor signal
+- Chainload of 5c1aa06e good 10:58:10Z. Two readings, 10:58:16Z and 10:58:21Z, the same: power state 0, status 0x108cb2cd, data status 0x8571, plug 1, USB host, DisplayPort mode, monitor signal. By the table: 3a yes, 3b yes.
+- In EXP3462, at a fresh Running proxy, the Mac was the USB device, without DisplayPort mode. After the chainload it is the host.
+- Verdict: hypothesis confirmed for this cabling, HDMI and charger in the hub.
+- Afterwards restart, Running proxy 10:58:42Z. EXP3468 was started by the same script at 10:58:43Z, before this entry was committed; that is against the rule of the ledger and a mistake of my start script.
+- Evidence: .local/experiments/EXP3467-port, port-1.json sha256 f5208c30f453fe5b20625db61c30e32c13a8f7d6de81e01f459eb9c734793d69, port-2.json 8066a9564fb9dd4e902fb0be84f6094f8edbc14ea84b991a2a3cfc233e83e052.
