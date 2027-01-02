@@ -116538,3 +116538,10 @@ EXP3462 HARDWARE ACTUAL 2027-01-02T10:32:43Z: the external pipe's processor runs
 EXP3463 HARDWARE ACTUAL 2027-01-02T10:32:43Z: Windows back on the standing images with GPU 30.0.3150.0, passed
 - Step C with WAY=proxy. Launch record 64 mappings and 15 routes, gate G4 PASS 10:32:29Z, CHAINDISP1_END PASS C 10:32:33Z. Cable network up, login over Wi-Fi proven, muted, level -60.00 dB before and after.
 - STANDING.json unchanged; 3150 stays in by the word of the architect, step D is open. Verdict: confirmed. Next: muted repeat of KIT-VISIT1, then the muted tone rows.
+
+EXP3463 HARDWARE BEFORE 2027-01-02T10:33:39Z: KIT-VISIT1 stage MU, session 1, muted repeat with the second seal
+Kit 7d1225de9a9a0bb4, released by the architect, muted part only; no new boot. AppleAudio 0.1.39.30 out, test package 0.1.40.40 in (commit 7d82a44c94cb1d98132808996ab2354a5271fe51, SHA256SUMS 9791ce49daf8342c, sys a6fc4e5a23c43104), then the tone steps60 of 60 s muted in every state. Set: m1n1 5c1aa06e + Mu 6952e63b, unchanged. GPU 30.0.3150.0 in place of the standing 30.0.3140.0, by the word of the architect; no gate of the kit names the GPU.
+SINGLE VARIABLE against the run of EXP3456: a new start of Windows, and the GPU package 3150. HYPOTHESIS: the time of a part stays as in EXP3456, 98 us at most and about 0.8 percent above 50 us.
+WHY THIS HYPOTHESIS: 1. the same audio package passed muted in EXP3456; 2. GPU 3150 has every new switch off and gave the same smoke as 3140.
+WHAT IS STILL UNKNOWN: how much the longest part and the lateness of the timer (17219 us in EXP3456) vary from start to start.
+EXPECTED: as in EXP3456. STOP: VISIT1-CONDITIONS-2027-01-02; for this muted run a part above 200 us or more than 5 parts above 100 us; up to there the architect is told. RECOVERY: stage BACK, by itself after a stop and after 30 minutes; never after a reset of Windows. Nothing is heard.
