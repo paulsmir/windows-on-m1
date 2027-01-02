@@ -116471,3 +116471,14 @@ EXP3457 HARDWARE ACTUAL 2027-01-02T10:05:49Z: step A passed, GPU package 30.0.31
 - Known line, old and harmless: ACPI APPL8900 without a driver.
 - Smoke 10:04:08Z to 10:05:35Z: SMOKE_PASS, 18 cases, 0 different from the reference of EXP3365; no refusal, no reset, no event, no bugcheck. The suite itself ends with code 3 and 9 cases off its own expectation; the cases are the same as in the reference.
 - Verdict: confirmed. Next: step B, EXP3458, start 1 with M1 and the new Mu, all switches off.
+
+EXP3458 HARDWARE BEFORE 2027-01-02T10:07:46Z:
+Start 1 of the external display, step B. m1n1 bcefd8d2 and Mu 07465b5c with 3150, all switches off
+- Hypothesis: with the pipe given to Windows and every switch off, Windows starts as usual and the driver hides the five new rows from the panel code.
+- One variable: the pair of images with the pipe; they belong together. No port package: the port stays with m1n1.
+- WHY THIS HYPOTHESIS: with the switches off both builds are bit for bit the standing images; m1n1 gives the pipe away only after it read it as stopped and quiet; 3150 ran in step A.
+- Expected: owner mark 0x54580100, EXT result 1, launch record 64 mappings and 17 routes with 469 and 481, Wom1DisplayExtHidden 5, no other value of it, no interrupt storm, login over the Wi-Fi adapter. No picture on the monitor is expected.
+- Stop: any gate of chaindisp1.sh; no second try of the same start. Way back: steps C and D of chaindisp1.sh, from a running Windows, from Running proxy and from a silent Windows. Nothing is written to the boot partition, STANDING.json stays 0b3e3837. Sound muted, level written down and read again. Base of the test: GPU 30.0.3140.0, AppleAudio 0.1.39.30.
+- Evidence: this boot folder, evidence/gate (after.txt.verdict, check.out, start.out), full.log, contract.bin.
+ATOMIC CONTRACT: m1n1 and Mu change together, because the Mu tables are published only for the owner mark of this m1n1 and describe the routes it makes (E7_FIRST_CHECK.md, order of installation).
+- Launcher launch-kbd3458.sh sha256 2eafeaff5f93d354 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 bcefd8d2962611e62af82b1898b2da2aa48aa0497ab5c986758791b08e470b0a; Mu 07465b5c9090a956bb38100bf67e5810f372c66f41531d2956e099a202ad603f; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 675495f52.
