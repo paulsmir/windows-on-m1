@@ -116571,3 +116571,14 @@ One measurement at Running proxy of the processor of the external pipe, HDMI in.
 - Single step: reset_measure.py --halt, folder tbx-halt SHA256SUMS 96a5e45c, script pipehalt.sh 4853a0fa5a8ecf0c, one run, the first thing that speaks to the proxy. It writes the power words of the pipe, the start bit, the reset word, one wake message; of the panel it reads only, beside every step.
 - Expected: RESULT GOOD. Every other result is a result and no reason for a second run. Stop: lost proxy or cable that does not come back with the restart.
 - Recovery: the Air is restarted in any case, then chaindisp1.sh C with WAY=proxy as EXP3467, standing images 5c1aa06e and 6952e63b with GPU 30.0.3150.0. Nothing is written to the boot partition. Sound muted.
+
+EXP3466 NOTE 2027-01-02T10:53:23Z: script and numbers before the run
+- The script is now pipehalt.sh b94612e8adce4759 and no longer 4853a0fa5a8ecf0c: by the word of the architect the port reading EXP3467 follows in the same trip. The halt measurement itself is unchanged. Windows comes back as EXP3468, not EXP3467. Nothing has run yet.
+
+EXP3467 HARDWARE BEFORE 2027-01-02T10:53:23Z: port controller 1 after a chainload, read twice, no guest
+- Hypothesis: after the chainload the controller is in state 0 and enters DisplayPort mode, and the monitor signal is there.
+- WHY THIS HYPOTHESIS: EXP3462 read state 7 and no DisplayPort mode at a fresh Running proxy; EXP2408 and EXP2477 show the mode after the command that m1n1 sends when it is chainloaded.
+- WHAT IS STILL UNKNOWN: the data role with the charger in the hub. In EXP3462 the Mac was the USB device. If that stays, AppleTypeCPort would switch the port off in start 3a and the hub would lose USB and network.
+- Single step: at the fresh Running proxy after EXP3466, standing m1n1 5c1aa06e chainloaded, no guest, at least 6 s, then stage0_hpm_readout.py adcf93f9 on port 1, once more 5 s later. Reads only; the chainload itself sends the command to the controller, as at each launch. HDMI in, charger in the hub.
+- It does not depend on the result of EXP3466. Result by the table of E7_FIRST_CHECK.md, commit 1d9629c5. Stop: the Air does not come back to Running proxy. No second try.
+- Recovery: restart, then chaindisp1.sh C with WAY=proxy as EXP3468, standing images with GPU 30.0.3150.0. Nothing is written to the boot partition. Sound muted.
