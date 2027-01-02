@@ -116462,3 +116462,12 @@ Start 1 of the external display, step A. GPU 30.0.3150.0 on the standing images
 - Stop: any gate of chaindisp1.sh; no second try of the same start. Way back: steps C and D of chaindisp1.sh, from a running Windows, from Running proxy and from a silent Windows. Nothing is written to the boot partition, STANDING.json stays 0b3e3837. Sound muted, level written down and read again. Base of the test: GPU 30.0.3140.0, AppleAudio 0.1.39.30.
 - Evidence: this boot folder, evidence/gate (after.txt.verdict, check.out, start.out), full.log, contract.bin.
 - Launcher launch-kbd3457.sh sha256 749f81924e269d6e (launch-kbd.sh 7a1e552094f7eb2c); m1n1 5c1aa06eb68fd809eda711bff2d7968879e7412e8a929894d96326b90cabd9f4; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD e7bf73d44.
+
+EXP3457 HARDWARE ACTUAL 2027-01-02T10:05:49Z: step A passed, GPU package 30.0.3150.0 runs on the standing images
+- Script chaindisp1.sh 4a12d53d, KIT-DISP1 85c561e6, KIT-DISP1S e6fb6ba7, released by the architect. Pavel said yes at about 10:56 local time, before the start.
+- 10:00:42Z the package staged, guard ACCEPT. 10:01:08Z the previous boot ended. 10:01:57Z Windows up, guard ACCEPT with 3150 after the start. 10:03:34Z gate G1 PASS. 10:03:40Z CHAINDISP1_END PASS A.
+- m1n1 5c1aa06e, Mu 6952e63b. Launch record 64 mappings and 15 routes, as expected for the standing images. ExtDisplay 0.
+- Network by cable up, login over Wi-Fi proven. Sound muted before and after, level -60.00 dB both times.
+- Known line, old and harmless: ACPI APPL8900 without a driver.
+- Smoke 10:04:08Z to 10:05:35Z: SMOKE_PASS, 18 cases, 0 different from the reference of EXP3365; no refusal, no reset, no event, no bugcheck. The suite itself ends with code 3 and 9 cases off its own expectation; the cases are the same as in the reference.
+- Verdict: confirmed. Next: step B, EXP3458, start 1 with M1 and the new Mu, all switches off.
