@@ -116517,3 +116517,13 @@ Read-only look (one run) at the pipe's processor at Running proxy, HDMI in. No W
 - Expected: RESULT RUNS_WAITING and M1 would refuse: start bit. Stop: exit other than 0 or 1, a hang, no proxy after the restart. No second try.
 - Recovery: chaindisp1.sh C with WAY=proxy, standing images 5c1aa06e and 6952e63b with GPU 30.0.3150.0. Nothing is written to the boot partition. Sound muted.
 - EXP3462 was planned for step D of chaindisp1.sh, the way back to GPU 3140. D gets a later number.
+
+EXP3463 HARDWARE BEFORE 2027-01-02T10:30:10Z:
+Start 1 of the external display, step C. way back: standing images, 3150 stays
+- Hypothesis: without the new tables 3150 runs as in step A.
+- One variable: the images, back to the standing pair.
+- WHY THIS HYPOTHESIS: step A showed this set.
+- Expected: gate G4: no table APDP, launch record 64 mappings and 15 routes, GPU without an error code.
+- Stop: any gate of chaindisp1.sh; no second try of the same start. Way back: steps C and D of chaindisp1.sh, from a running Windows, from Running proxy and from a silent Windows. Nothing is written to the boot partition, STANDING.json stays 0b3e3837. Sound muted, level written down and read again. Base of the test: GPU 30.0.3140.0, AppleAudio 0.1.39.30.
+- Evidence: this boot folder, evidence/gate (after.txt.verdict, check.out, start.out), full.log, contract.bin.
+- Launcher launch-kbd3463.sh sha256 a4b1670cd7e63df7 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 5c1aa06eb68fd809eda711bff2d7968879e7412e8a929894d96326b90cabd9f4; Mu 6952e63baa511128545314e57c25db2fcec7a4a20c8a0431c615ccce70d4c187; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 6eed8f89f.
