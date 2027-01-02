@@ -116700,3 +116700,13 @@ EXP3472 HARDWARE BEFORE 2027-01-02T13:06:14Z: muted tone rows with the third jud
 EXP3471 NOTE 2027-01-02T13:07:02Z: the Mac was not quiet during G45
 - By word of the architect, host tests and random stories of the display session ran on this Mac from about 12:11Z on, in spite of the quiet rule; G45 ran from 12:14:55Z to 12:16:08Z.
 - It stands beside the three parts above 100 us of G45. A connection is not shown.
+
+EXP3472 HARDWARE ACTUAL 2027-01-02T13:23:30Z: all 13 muted entries and T1 to T5 as in the sheet
+- LIST PASS 13:21:16Z, BACK PASS 13:23:01Z. 0.1.43.195, amplifiers at -95.5 dB, no sound.
+- Entries 1 to 13: each played whole, holes 0, registers 0xc8 behind, each found silent by the third judge. Largest single place of each entry in LSB: 3.95, 1.16, 1.64, 2.16, 4.83, 3.87, 4.27, 3.00, 3.72, 3.70, 3.52, 4.51, 3.43. Three of them are above the old limit of 4. Places above 2 LSB: 0 to 9 of an entry.
+- From the open stream to the receipt: 46.1 to 47.1 s for the nine long entries, 22.0 to 22.3 s for entries 2 to 5. Longest part 43 us, none over 100; the value is the greatest since the start of the device.
+- T1: no order, left 13. T2: cut by the slider, left 1, over 2. T3: cut by mute, left 1, over 0, played 3466 of 3472 made. T4: an old order refused, state 0, why 2, list closed. T5: another start, the kit wrote no order.
+- m1n1: violations, link faults, expiries, DENIALS 0. No reset. STANDING.json unchanged.
+- Verdict: confirmed, muted. It says nothing of the speakers; no audible entry is released.
+- ROWS43-CLOSED.txt was written by T4 as planned and stands.
+- Evidence: .local/experiments/EXP3468-vis/evidence/rows43-2.
