@@ -116656,3 +116656,9 @@ EXP3470 HARDWARE ACTUAL 2027-01-02T11:38:44Z: the muted run of the new KIT-VISIT
 - 0.1.40.40 stays installed and muted; without a further stage the way back runs at 12:08:29Z.
 - Verdict: confirmed. No audible minute is released.
 - Evidence: .local/experiments/EXP3468-vis/evidence/visit1-1.
+
+EXP3470 NOTE 2027-01-02T11:41:09Z: two values that the ACTUAL left out, found by the architect
+- The time check of the kit ended with rc=1, which means report. The ACTUAL did not say so.
+- The timer came up to 29403 us late; EXP3463 had 15906 and EXP3456 17219. By the receipt it waited 28309 us for SpkLock. The architect reads this as the known start of the stream, which holds the lock for about 31 ms: under one period of 50 ms, nothing past the lease, no reason to stop.
+- receipts_lost 1, 0 before: one write of a receipt was lost, a report.
+- The verdict stays. In a minute with sound, either of them in the middle, or a lateness above 50 ms, is a stop.
