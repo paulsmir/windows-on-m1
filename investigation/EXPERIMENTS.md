@@ -116816,3 +116816,14 @@ External display, start 2: the pipe alone (E7_FIRST_CHECK.md). m1n1 M1 2c4c1360,
 - Sound muted before and after. Images from the Mac only. Recovery: step C, also from Running proxy or after a hang, then step D.
 - Besides the variable: the task of EXP3478, which joins the known Wi-Fi, runs at a start of Windows for the first time. It is read before the checks and decides nothing here.
 - Launcher launch-kbd3479.sh sha256 9e3867ff2b02d1d2 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 2c4c136001a9a94ee90b987ddbff35bdc43746518b2eb0ea40691e07dee0be64; Mu 3a589e7aa5a7346ddea2cfe8ab864a116fe756de85378c5746645eaaaaec29e9; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 12c5b7dae.
+
+EXP3479 HARDWARE ACTUAL 2027-01-02T16:36:48Z: start 2 of the external display passed, the driver takes the pipe over as the boot firmware left it
+- Kit as released: KIT-DISP1 c16a80ee, KIT-DISP1S 4c5b5537, chaindisp1.sh cafe83a5. CHAINDISP1_END PASS E 16:34:53Z. ExtDisplay = 1 written and read back in EXP3477 at 16:31:58Z, old proxy session ended 16:32:22Z, Windows up 16:33:23Z.
+- Receipts: Start 0, Pipes 1, Hidden 5. Pipe1 version 3, Way 1, Question 0; Stage, Highest, ResetStep, ResetAnswer, Dead, Failures, Faults and Flush 0. ExtRestart absent, no mark of a dead or used pipe.
+- m1n1: 21 answers yes, owner mark 0x54580100; Mu: APDP 712 bytes Success, SSDT 215 bytes Success, result 1, reason 0. One value differs from EXP3477, its answer is still yes: the error word of dart-dispext0 read 0x10c0000, in EXP3477 0x3040000.
+- Launch record 64 mappings and 17 routes. No IRQ STORM, no IRQ PACED, no line for 469 or 481, also after the smoke.
+- Windows: gate S2 PASS, one panel, GPU without an error code, network adapter up, login over Wi-Fi good. Smoke 16:36:31Z: SMOKE_PASS, 18 of 18 results equal to the reference EXP3365; suite exit code 3 as before.
+- Wi-Fi task of EXP3478 at a start of Windows: ran, START up_s=14, joined at 2 s with one try, cable in. So this was the second new thing of this start, and it worked.
+- Sound: 0.1.39.30, -60.00 dB before and after, muted; protection 1, receipts 0.
+- Verdict: confirmed for start 2. The driver only read. No picture was possible, because the port stays with m1n1.
+- Evidence: .local/experiments/EXP3479-vis (evidence/gate, evidence/pipe-lines.txt, evidence/after, evidence/smoke.out), disp1-E-3479.out.
