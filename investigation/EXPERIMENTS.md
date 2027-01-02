@@ -116710,3 +116710,14 @@ EXP3472 HARDWARE ACTUAL 2027-01-02T13:23:30Z: all 13 muted entries and T1 to T5 
 - Verdict: confirmed, muted. It says nothing of the speakers; no audible entry is released.
 - ROWS43-CLOSED.txt was written by T4 as planned and stands.
 - Evidence: .local/experiments/EXP3468-vis/evidence/rows43-2.
+
+EXP3473 HARDWARE BEFORE 2027-01-02T14:01:14Z: take over, sleep, stop, reset and one start of the external pipe's processor at Running proxy, HDMI in
+One trip at Running proxy of a fresh restart. No Windows is started by it; EXP3474 brings Windows back.
+- Hypothesis: the firmware of /arm-io/dcpext, which iBoot leaves running, can be taken over while it runs and put to sleep by its own messages; asleep, the processor stops by its start bit, can be reset alone and starts again, while the pipe of the built-in panel stays as it is.
+- WHY THIS HYPOTHESIS: EXP3466 cleared the start bit of the running processor and read the status unchanged 0x2d for 818 ms, so the bit alone does not stop it. EXP3462 read the processor running with empty mailboxes.
+- WHAT IS STILL UNKNOWN: whether the running firmware answers a new owner, whether it goes to sleep, and whether the processor then stops. Also whether a read of the interrupt controller's mask registers gives the mask.
+- Two parts, one trip. First mask_read.py of tbx-mask-read, SHA256SUMS 1021b6ee, once, reads only, limit 60 s, writes no register, so it changes nothing for the second part. Then restart_measure.py of tbx-restart, SHA256SUMS 1f6f5da1, one run, limit 300 s. Script piperestart.sh f4e88b0589f653e7.
+- A failed mask reading is a note; restart_measure.py follows if the proxy answers. It does not follow after another machine (exit 2) or without an answer of the proxy.
+- Expected: mask reader exit 0 with GIVES, DOES_NOT or CANNOT_TELL; restart_measure.py RESULT GOOD. Every other result is a result and no reason for a second run. Stop: lost proxy or cable that does not come back with the restart.
+- Recovery: the Air is restarted in any case, then chaindisp1.sh C with WAY=proxy as EXP3474, standing images 5c1aa06e and 6952e63b with GPU 30.0.3150.0 and AppleAudio 0.1.39.30. Nothing is written to the boot partition. Sound muted.
+- Evidence: .local/experiments/EXP3473-restart.
