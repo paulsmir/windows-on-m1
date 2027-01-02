@@ -116844,3 +116844,14 @@ EXP3480 HARDWARE ACTUAL 2027-01-02T16:59:55Z: step C passed, standing images wit
 - Reason of the run: the owner is at the machine; the visit with sound needs the standing images.
 - Verdict: step C passed. 30.0.3151.0 stays in this boot, it is not the standing 30.0.3140.0.
 - Evidence: .local/experiments/EXP3480-vis, disp1-C-3480.out.
+
+EXP3475 HARDWARE BEFORE 2027-01-02T17:00:08Z: visit 2 with sound, session 1 of KIT-VISIT1 in the running boot EXP3480, AppleAudio 0.1.40.40
+- MU muted first. Then, each only with its own yes of the owner naming the level, not older than 10 minutes: G45, one minute of 1 kHz at -40 dB, volume down and back 14 times; G95, the same down to -95.5 dB; F, one minute of 19 tones at -40 dB behind the high-pass. Nothing above -40 dB. No yes is given yet; the owner is at the machine.
+- Hypothesis: the registers follow the slider fast enough for the 100 ms that the driver assumes for its volume ramp, and the 100 Hz high-pass acts on the speakers as calculated.
+- One variable: the sound at -40 dB. Package 0.1.40.40 as in EXP3471. New against EXP3471: kit efd294600bb4478c, and the base is GPU 30.0.3151.0 in place of 30.0.3150.0, external part absent, standing images 5c1aa06e and 6952e63b. Accepted by the architect.
+- WHY THIS HYPOTHESIS: G45 of EXP3471 was played whole, and the filter was calculated from the rows at -30 dB. G45 is repeated because one sample beside a gap of the recording spoiled its verdict, not the speaker.
+- WHAT IS STILL UNKNOWN: the longest time from the slider to the register over both ramps; V at 60 Hz and 140 Hz with the filter; how it sounds.
+- Start: BOOT=EXP3480-vis SES=1 XB=0 KS=efd294600bb4478c govisit1.sh MU, then G45, G95, F.
+- Stop: any line of the kit, a word of the owner, a timer above 50 ms, a receipt lost in the middle of a minute, a part above 200 us, a lead below 10 ms. Then muted, receipts, way back, no second try.
+- Recovery: 0.1.39.30, muted, -60 dB; the way back runs by itself 30 minutes after the last stage.
+- Evidence: .local/experiments/EXP3480-vis/evidence/visit1-1.
