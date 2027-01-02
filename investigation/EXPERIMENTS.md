@@ -116436,3 +116436,13 @@ EXP3456 NOTE 2027-01-02T01:45:45Z: ACTUAL of KIT-VISIT1, stage MU and the way ba
 - The package waited 30 minutes, then the way back ran by itself (01:43:38Z to 01:45:23Z): 0.1.39.30 alone in the store, sys df285f4ef5fab357, protection 1, start level 60, receipts 0, muted, -60.0 dB, slider ends at -24 dB. STANDING.json 0b3e3837 unchanged. No reset of Windows.
 - Verdict: confirmed, the filter costs time but stays below the limit, with only 2 us of reserve in this minute. Not shown: open sound and the ramp of a real volume change.
 - Evidence: EXP3456-vis/evidence/visit1-1, govisit1.out.
+
+EXP3456 HARDWARE BEFORE 2027-01-02T01:47:38Z: Wi-Fi alone while the USB-C hub is disabled in the running Windows
+- Order of the architect of 2027-01-02; the owner allows switching the hub in Device Manager this night and names Wi-Fi as the spare way in. Standing set, no restart, nothing installed.
+- SINGLE VARIABLE: the first hub device on port 1 is disabled for 2 minutes, with it the network adapter of the cable. HYPOTHESIS: the login over the Wi-Fi address goes on without a gap.
+- WHY THIS HYPOTHESIS: 1. the muted run and its way back ran over the Wi-Fi address; 2. both networks are up at the same time now.
+- WHAT IS STILL UNKNOWN: whether Windows keeps the Wi-Fi network when the cable network goes away.
+- Safety: a task AgxHubOn of SYSTEM enables the hub 5 minutes later and at every start of Windows; tried once with the hub on, result 0. No /force. No restart of the machine while the hub is off.
+- EXPECTED: every read over Wi-Fi answers, the cable address does not; then hub, adapter and cable network are back. STOP: a missed read, Windows asks for a restart, the hub does not come back.
+- NOT SHOWN by this: a start of Windows without the hub, and pulling the hub out by hand.
+- Script hubwifi.sh cab71b42de0ef4f0, evidence HUBWIFI/ev.
