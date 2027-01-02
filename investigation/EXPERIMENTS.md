@@ -116613,3 +116613,16 @@ EXP3468 HARDWARE ACTUAL 2027-01-02T11:02:03Z: Windows is back with the standing 
 - The owner saw Windows start and no picture on the external monitor, as expected: its output is switched off.
 - Verdict: step C passed. 30.0.3150.0 stays in this boot, it is not the standing 30.0.3140.0.
 - Evidence: .local/experiments/EXP3468-vis, chaindisp1-C3468.out.
+
+EXP3469 HARDWARE BEFORE 2027-01-02T11:21:29Z: muted tone rows, AppleAudio 0.1.43.195, in the running boot EXP3468
+- Hypothesis: the driver plays the 13 entries of the list whole at -95.5 dB, each only on its own order, and the judge of the package opens the next one each time; T1 to T5 end as in the sheet.
+- One variable: the audio package, 0.1.39.30 out and 0.1.43.195 in; afterwards 0.1.39.30 again.
+- WHY THIS HYPOTHESIS: EXP3463 showed 0.1.40.40 with the same pipe without late parts; the host tests and the simulation of the kit pass, 93 of 93.
+- WHAT IS STILL UNKNOWN: whether Windows sends the volume again at the start of a stream, and whether the recording keeps up (holes 0).
+- Sound: none. The amplifiers stand at -95.5 dB by the build; the slider of this package ends at -92.5 dB. The player plays digital silence.
+- Kit KIT-ROWS43, seal 12ff775d58e1ba98; package SHA256SUMS 1a1671477b517acd49b6ce5bc912e9cd295401ff22408d30958fe7699fe5e61a, sys 33168c5029c47ffd1e6a401c874d7eb4ad123785fe37b0ff6a5a1268b248dae0, commit b8d33b0e56acdfed3fd99de5f3e017b2df01ac13; sheet audio-ROWS-MUTED-SHEET-2027-01-02.md.
+- Start: BOOT=EXP3468-vis SES=1 XB=0 KS=12ff775d58e1ba98 strows43.py LIST, released by the architect in GO-SPK-ROWS43.txt.
+- Expected: LIST PASS, BACK PASS. Stop: another sys or stage, a register louder than 0xbf, any why not in the sheet, holes, a part above 1000 us, no receipt after the length plus 60 s, a reset of Windows. On a stop: slider, receipts, mute, way back.
+- Recovery: the kit puts 0.1.39.30 back by itself, muted, at -60 dB; STANDING.json stays 0b3e3837. Base of the test: standing images, GPU 30.0.3150.0 (not the standing 30.0.3140.0).
+- Evidence: .local/experiments/EXP3468-vis/evidence/rows43-1.
+- Release: GO-SPK-ROWS43.txt, line of 2027-01-02 11:21:08Z.
