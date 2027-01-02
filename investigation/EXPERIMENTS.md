@@ -116428,3 +116428,11 @@ SINGLE VARIABLE: the audio package. HYPOTHESIS: on the machine the high-pass and
 WHY THIS HYPOTHESIS: 1. the same buffer, limiter and time receipts in 0.1.37.95 took at most 58 us a part in the muted minute of EXP3455 (stand37 S0); 2. the host tests of the filter and the review of the architect's helper passed; 3. the INF differs from that of 0.1.39.30 only in version and the three values 0, 0, 1.
 WINDOWS CONTRACT / AGX-ASAHI CONTRACT / TRANSLATION: unchanged, no graphics. WHAT IS STILL UNKNOWN: the time of a part with the filter on the real processor.
 EXPECTED: stage 4, ceiling -40 dB, HIGH-PASS 100 Hz, RECORDING GOOD, steps60, SILENT RUN, no write. STOP: VISIT1-CONDITIONS-2027-01-02, points 1 to 6; any part above 100 us. RECOVERY: stage BACK (0.1.39.30 with 1, 60, 0, muted, at the level it was left), by itself after a stop and after 30 minutes; never after a reset of Windows, then evidence first. Nothing is heard in this part.
+
+EXP3456 NOTE 2027-01-02T01:45:45Z: ACTUAL of KIT-VISIT1, stage MU and the way back, session 1, passed (seal ef53b699eec379be)
+- Muted minute steps60 with AppleAudio 0.1.40.40 at the first try: longest part 98 us (limit 100), 100 of 12004 parts above 50 us (0.83 %, a report), none above 100 us, least time in front of the DMA 10 ms, judged up to 3744 us after the block.
+- Whole DPC up to 178 us, the timer up to 17219 us late (note above 10000, stop above 20000), none by a whole period. Doubts, strikes, lost grants, late, torn, empty parts: 0. Register of the volume never written in the minute. Refusals of m1n1 0 before and after.
+- Stage 4, ceiling -40 dB, filter 100 Hz in front of the gain, all receipts of this start. Nothing was heard.
+- The package waited 30 minutes, then the way back ran by itself (01:43:38Z to 01:45:23Z): 0.1.39.30 alone in the store, sys df285f4ef5fab357, protection 1, start level 60, receipts 0, muted, -60.0 dB, slider ends at -24 dB. STANDING.json 0b3e3837 unchanged. No reset of Windows.
+- Verdict: confirmed, the filter costs time but stays below the limit, with only 2 us of reserve in this minute. Not shown: open sound and the ramp of a real volume change.
+- Evidence: EXP3456-vis/evidence/visit1-1, govisit1.out.
