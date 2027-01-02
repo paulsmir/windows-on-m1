@@ -116545,3 +116545,11 @@ SINGLE VARIABLE against the run of EXP3456: a new start of Windows, and the GPU 
 WHY THIS HYPOTHESIS: 1. the same audio package passed muted in EXP3456; 2. GPU 3150 has every new switch off and gave the same smoke as 3140.
 WHAT IS STILL UNKNOWN: how much the longest part and the lateness of the timer (17219 us in EXP3456) vary from start to start.
 EXPECTED: as in EXP3456. STOP: VISIT1-CONDITIONS-2027-01-02; for this muted run a part above 200 us or more than 5 parts above 100 us; up to there the architect is told. RECOVERY: stage BACK, by itself after a stop and after 30 minutes; never after a reset of Windows. Nothing is heard.
+
+EXP3463 NOTE 2027-01-02T10:38:11Z: ACTUAL of KIT-VISIT1, stage MU, session 1, muted repeat passed (seal 7d1225de9a9a0bb4)
+- 10:37:43Z MU PASS. 0.1.40.40 alone in the store, running sys a6fc4e5a23c43104, GPU 30.0.3150.0. RECORDING GOOD, steps60, SILENT RUN, no write; muted before and after, register 0xc8 in all 6 readings.
+- Longest part 92 us (EXP3456: 98), over the limit 0, above 50 us 78 of 12004 = 0.65 percent (0.83), least time in front of the DMA 10 ms, late parts 0, doubts 0, implausible 0, strikes 0, past the lease 0.
+- Timer up to 15906 us late (EXP3456: 17219), below the stop of 20000, so it did not grow. A block judged up to 2768 us after its end (3744). Page DENIALS 0. HV PACED 0, STORM 0, BUGCHECK 0, DART 0. STANDING.json unchanged.
+- The share above 50 us is above 0.3 percent, so the architect is told before the first sound. No sound was played.
+- 0.1.40.40 stays in, muted, for at most 30 minutes; the way back to 0.1.39.30 then runs by itself.
+- Verdict: confirmed.
